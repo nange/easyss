@@ -18,8 +18,8 @@ func noopPlatform() platform {
 		closeDev:    func(*Manager) error { return nil },
 		saveDNS:     func(*Manager) error { return nil },
 		restoreDNS:  func(*Manager) error { return nil },
-		engineStart: func() error { return nil },
-		engineStop:  func(string) {},
+		engineStart: func(*Manager) error { return nil },
+		engineStop:  func(*Manager, string) {},
 		settle:      func() {},
 		ifaceMTU:    func(string) (int, error) { return 1500, nil },
 	}
@@ -69,7 +69,7 @@ func TestManagerStopWhileStarting(t *testing.T) {
 	// engineStart 在 Start 发布 ctx/done 之后调用，故这个信号表示"正在进行中"。
 	inStart := make(chan struct{}, 1)
 	m := newTestManager()
-	m.plat.engineStart = func() error {
+	m.plat.engineStart = func(*Manager) error {
 		select {
 		case inStart <- struct{}{}:
 		default:
@@ -119,7 +119,7 @@ func TestManagerStopIsIdempotent(t *testing.T) {
 
 	var engineStops int
 	m := newTestManager()
-	m.plat.engineStop = func(string) { engineStops++ }
+	m.plat.engineStop = func(*Manager, string) { engineStops++ }
 	if err := m.Start(); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -148,7 +148,7 @@ func TestManagerStopBeforeStartGoroutineRuns(t *testing.T) {
 		creates      int
 	)
 	m := newTestManager()
-	m.plat.engineStart = func() error { engineStarts++; return nil }
+	m.plat.engineStart = func(*Manager) error { engineStarts++; return nil }
 	m.plat.createDev = func(*Manager) error { creates++; return nil }
 
 	// 模拟"goroutine 还没被调度到"：Stop 先执行，Start 之后才进入。
@@ -197,8 +197,8 @@ func TestManagerEngineStartFailureReleasesTheDevice(t *testing.T) {
 	errStart := errors.New("create stack: permission denied")
 	var reasons []string
 	m := newTestManager()
-	m.plat.engineStart = func() error { return errStart }
-	m.plat.engineStop = func(reason string) { reasons = append(reasons, reason) }
+	m.plat.engineStart = func(*Manager) error { return errStart }
+	m.plat.engineStop = func(_ *Manager, reason string) { reasons = append(reasons, reason) }
 	err := m.Start()
 	if !errors.Is(err, errStart) {
 		t.Fatalf("Start = %v, want the engine error", err)

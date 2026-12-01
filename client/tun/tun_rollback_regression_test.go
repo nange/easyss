@@ -172,8 +172,8 @@ func TestStartCreateScriptFailureEndToEnd(t *testing.T) {
 // stubStartHooks 用空操作替换引擎、就绪停顿、DNS 步骤与平台脚本：不真正启动
 // tun2socks（要打开 TUN 设备、需要 root）。需要钩子做事的测试在本函数之后再赋值。
 func stubStartHooks(m *Manager) {
-	m.plat.engineStart = func() error { return nil }
-	m.plat.engineStop = func(string) {}
+	m.plat.engineStart = func(*Manager) error { return nil }
+	m.plat.engineStop = func(*Manager, string) {}
 	m.plat.settle = func() {}
 	m.plat.saveDNS = func(*Manager) error { return nil }
 	m.plat.restoreDNS = func(*Manager) error { return nil }
