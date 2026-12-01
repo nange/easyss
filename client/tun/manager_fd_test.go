@@ -48,7 +48,7 @@ func TestManagerReleasesTheHelperFDWhenCancelledEarly(t *testing.T) {
 		Device:     "tun-easyss-test",
 		DeviceFD:   fd,
 	})
-	m.plat.engineStart = func() error { engineStarts++; return nil }
+	m.plat.engineStart = func(*Manager) error { engineStarts++; return nil }
 
 	// Stop 先到、Start 后到：manager 已登记，而 Start 的 goroutine 还没被调度。
 	m.Stop()
@@ -103,7 +103,7 @@ func TestManagerRejectsInvalidConfigBeforeTakingTheFD(t *testing.T) {
 			tc.cfg.DeviceFD = fd
 
 			m := newStubManager(tc.cfg)
-			m.plat.engineStart = func() error { engineStarts++; return nil }
+			m.plat.engineStart = func(*Manager) error { engineStarts++; return nil }
 
 			err := m.Start()
 			require.Error(t, err)
@@ -127,7 +127,7 @@ func TestManagerLeavesTheFDOwnershipToTheEngineOnceItStarts(t *testing.T) {
 		Device:     "tun-easyss-test",
 		DeviceFD:   fd,
 	})
-	m.plat.engineStart = func() error { return errEngineRejected }
+	m.plat.engineStart = func(*Manager) error { return errEngineRejected }
 
 	require.Error(t, m.Start())
 

@@ -292,6 +292,19 @@ func (a *App) notifyTunTeardownProblem(msg string) {
 	a.ui.notify(msg)
 }
 
+// 引擎读写失败后隧道已不再转发，路由却还在：拆除之后必须提示用户手动重开。
+func (a *App) notifyTunEngineFailed(err error) {
+	msg := "系统全局流量已停止：TUN 转发引擎读写失败，已拆除 TUN 并恢复系统网络；请在托盘菜单「代理对象 → 系统全局流量」中重新开启"
+	if err != nil {
+		msg += "。详情：" + err.Error()
+	}
+	if a.ui == nil {
+		log.Warn("[EASYSS-V3] notify skipped: no ui", "msg", msg)
+		return
+	}
+	a.ui.notify(msg)
+}
+
 // 设置/还原系统代理失败不能只留在日志里：托盘的"浏览器(设置系统代理)"仍显示勾选，
 // 用户会以为代理已经生效。没有界面时调用方已经记过日志，这里直接返回。
 func (a *App) notifySysProxyError(addr string, on bool, err error) {

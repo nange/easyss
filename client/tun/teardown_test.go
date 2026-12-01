@@ -35,8 +35,8 @@ func stubTeardownHooks(m *Manager) *teardownRecorder {
 		rec.dnsRestores++
 		return nil
 	}
-	m.plat.engineStart = func() error { return nil }
-	m.plat.engineStop = func(reason string) { rec.engineStops = append(rec.engineStops, reason) }
+	m.plat.engineStart = func(*Manager) error { return nil }
+	m.plat.engineStop = func(_ *Manager, reason string) { rec.engineStops = append(rec.engineStops, reason) }
 	m.plat.settle = func() {}
 	return rec
 }
@@ -200,7 +200,7 @@ func TestCreateScriptFailureUsesItsOwnReason(t *testing.T) {
 
 	m := New(Config{Socks5Addr: "socks5://127.0.0.1:1", Device: "tun-easyss-test"})
 	stubTeardownHooks(m)
-	m.plat.engineStop = func(reason string) { reasons = append(reasons, reason) }
+	m.plat.engineStop = func(_ *Manager, reason string) { reasons = append(reasons, reason) }
 	// 创建脚本失败，但失败之前可能已经装上了地址与路由。
 	m.plat.createDev = func(*Manager) error { return errCreateFailed }
 	require.Error(t, m.Start())
