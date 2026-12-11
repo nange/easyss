@@ -1,0 +1,162 @@
+package congestion
+
+import (
+	"fmt"
+	"sync/atomic"
+
+	quic "github.com/apernet/quic-go"
+	quiccongestion "github.com/apernet/quic-go/congestion"
+
+	"github.com/nange/easyss/v3/config"
+	"github.com/nange/easyss/v3/transport/http3/congestion/bbr"
+)
+
+// Mode 是 h3 拥塞控制模式。cubic 已移除：h3 不再回落到 quic-go 的默认算法。
+type Mode string
+
+const (
+	ModeAuto   Mode = config.H3CongestionAuto
+	ModeBBR    Mode = config.H3CongestionBBR
+	ModeBrutal Mode = config.H3CongestionBrutal
+)
+
+// Config 是一条 h3 传输的拥塞控制配置。MaxTxBPS 是本端发送上限，MaxRxBPS 是本端接收
+// 上限（只用于向对端声明，不参与本端发送决策）。
+type Config struct {
+	Mode     Mode
+	MaxTxBPS uint64
+	MaxRxBPS uint64
+}
+
+// Factory 是不可变的控制器工厂：每条 QUIC 连接调用一次 NewConn。
+type Factory struct {
+	cfg Config
+}
+
+// New 校验配置。客户端/服务端的默认带宽由调用方按角色解析（客户端 30/50，服务端 50/50）；
+// auto/brutal 必须有正的发送目标，bbr 忽略该值。
+func New(cfg Config) (*Factory, error) {
+	mode, err := config.NormalizeH3Congestion(string(cfg.Mode))
+	if err != nil {
+		return nil, err
+	}
+	maxTx := min(cfg.MaxTxBPS, MaxPeerBPS)
+	switch mode {
+	case config.H3CongestionBrutal, config.H3CongestionAuto:
+		if maxTx == 0 {
+			return nil, fmt.Errorf("h3 congestion %s requires a positive max tx bandwidth", mode)
+		}
+	case config.H3CongestionBBR:
+		maxTx = 0
+	default:
+		return nil, fmt.Errorf("unsupported h3 congestion %q", mode)
+	}
+	maxRx := cfg.MaxRxBPS
+	if maxRx > 0 {
+		maxRx = clampPeerBPS(maxRx)
+	}
+	return &Factory{cfg: Config{Mode: Mode(mode), MaxTxBPS: maxTx, MaxRxBPS: maxRx}}, nil
+}
+
+func (f *Factory) Mode() Mode { return f.cfg.Mode }
+
+// EffectiveMaxTxBPS 返回补齐默认值后的发送上限，供启动日志与测试使用。
+func (f *Factory) EffectiveMaxTxBPS() uint64 { return f.cfg.MaxTxBPS }
+
+func (f *Factory) MaxRxBPS() uint64 { return f.cfg.MaxRxBPS }
+
+// NewConn 为一条新 QUIC 连接创建控制器与可变的带宽句柄。调用方负责 Install。
+func (f *Factory) NewConn() *Conn {
+	c := &Conn{cfg: f.cfg}
+	switch f.cfg.Mode {
+	case ModeBBR:
+		c.controller = bbr.NewBbrSender(bbr.DefaultClock{}, quiccongestion.InitialPacketSize, bbr.ProfileStandard)
+	case ModeBrutal:
+		c.handle = newHandle(f.cfg.MaxTxBPS)
+		c.controller = newBrutalSender(c.handle, brutalExplicitMinAckRate)
+	case ModeAuto:
+		c.handle = newHandle(f.cfg.MaxTxBPS)
+		c.controller = newAutoSender(c.handle)
+	}
+	return c
+}
+
+// Conn 是一条 QUIC 连接上的拥塞控制实例。它实现 Negotiator：服务端把它放进请求 context，
+// handler 在认证后把对端声明的接收带宽写进来。
+type Conn struct {
+	cfg        Config
+	handle     *Handle
+	controller quiccongestion.CongestionControl
+}
+
+// Install 把控制器装到连接上。必须在 conn.SetCongestionControl 之前用连接实际的初始包长
+// 播种：fork 的 InitialPacketSize 注释明确要求这样做，否则 PMTU 探测会把“QUIC 认为增大、
+// 控制器认为减小”的尺寸报给控制器。
+func (c *Conn) Install(conn *quic.Conn) {
+	if c == nil || c.controller == nil {
+		return
+	}
+	c.controller.SetMaxDatagramSize(conn.InitialPacketSize())
+	conn.SetCongestionControl(c.controller)
+}
+
+func (c *Conn) SetPeerBPS(bps uint64) {
+	if c == nil || c.handle == nil {
+		return
+	}
+	c.handle.SetPeerBPS(bps)
+}
+
+func (c *Conn) AdvertiseBPS() uint64 {
+	if c == nil {
+		return 0
+	}
+	return c.cfg.MaxRxBPS
+}
+
+// Controller 供测试观察实际安装的算法。
+func (c *Conn) Controller() quiccongestion.CongestionControl {
+	if c == nil {
+		return nil
+	}
+	return c.controller
+}
+
+// TargetBPS 返回当前发送目标，供测试与日志观察协商结果。
+func (c *Conn) TargetBPS() uint64 {
+	if c == nil || c.handle == nil {
+		return 0
+	}
+	return c.handle.TargetBPS()
+}
+
+// Handle 持有本端发送上限与对端声明的接收上限。目标速率按 min 计算，且随连接存活期
+// 动态更新；控制器只读它，不重建。
+type Handle struct {
+	maxTxBPS uint64
+	peerBPS  atomic.Uint64
+}
+
+func newHandle(maxTxBPS uint64) *Handle {
+	return &Handle{maxTxBPS: maxTxBPS}
+}
+
+func (h *Handle) SetPeerBPS(bps uint64) {
+	if h == nil || bps == 0 {
+		return
+	}
+	h.peerBPS.Store(clampPeerBPS(bps))
+}
+
+// TargetBPS 返回当前发送目标：无对端声明时用本端上限；对端更小时取对端值。本端上限为 0
+// 表示该模式不需要目标（bbr），返回 0。
+func (h *Handle) TargetBPS() uint64 {
+	if h == nil || h.maxTxBPS == 0 {
+		return 0
+	}
+	peer := h.peerBPS.Load()
+	if peer == 0 || peer > h.maxTxBPS {
+		return h.maxTxBPS
+	}
+	return peer
+}

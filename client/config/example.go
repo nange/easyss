@@ -42,6 +42,9 @@ func ExampleConfig() ClientConfig {
 			StreamThreshold:   config.DefaultStreamThreshold,
 			PrioritySlotRatio: config.DefaultPrioritySlotRatio,
 			ConnMaxBytes:      config.DefaultConnMaxBytes,
+			H3Congestion:      config.DefaultH3Congestion,
+			H3MaxTxMbps:       config.DefaultClientH3MaxTxMbps,
+			H3MaxRxMbps:       config.DefaultClientH3MaxRxMbps,
 		},
 		Shaper: shaper.Config{
 			BatchWindowMS: config.DefaultBatchWindowMS,

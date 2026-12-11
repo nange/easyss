@@ -31,6 +31,12 @@ type TransportConfig struct {
 	// H3Enabled 开启 UDP 同端口的 HTTP/3（QUIC）监听。实验性：多一个可探测面，
 	// 且依赖服务器 UDP 可达，因此默认关闭。
 	H3Enabled bool `json:"h3_enabled"`
+	// H3Congestion 是 h3 拥塞控制模式（auto/bbr/brutal），空值按 auto。
+	H3Congestion string `json:"h3_congestion"`
+	// H3MaxTxMbps 是服务端发送上限（Mbps）；未配置时服务端默认 50。
+	H3MaxTxMbps uint64 `json:"h3_max_tx_mbps"`
+	// H3MaxRxMbps 是服务端接收上限（Mbps）；未配置时服务端默认 50，并会声明给客户端。
+	H3MaxRxMbps uint64 `json:"h3_max_rx_mbps"`
 }
 
 type FallbackConfig struct {
@@ -216,6 +222,9 @@ func (fc *FileConfig) validateTransport() error {
 		return fmt.Errorf("transport.h2_recv_buf_stream %d is out of range [%d, %d] (0 means the default)",
 			v, h2MinRecvBufStream, math.MaxInt32)
 	}
+	if _, err := config.NormalizeH3Congestion(tr.H3Congestion); err != nil {
+		return fmt.Errorf("transport.h3_congestion: %w", err)
+	}
 	return nil
 }
 
@@ -245,6 +254,10 @@ func applyDefaults(fc *FileConfig) {
 	if fc.Transport.H2RecvBufStream == 0 {
 		fc.Transport.H2RecvBufStream = config.HTTP2ServerReceiveBufferPerStream
 	}
+	if mode, err := config.NormalizeH3Congestion(fc.Transport.H3Congestion); err == nil {
+		fc.Transport.H3Congestion = mode
+	}
+	fc.Transport.H3MaxTxMbps, fc.Transport.H3MaxRxMbps = config.NormalizeServerH3Bandwidth(fc.Transport.H3MaxTxMbps, fc.Transport.H3MaxRxMbps)
 }
 
 // validateListen 要求 Port 已是最终值，否则留到 net.Listen 才暴露成 ": too many colons"。
@@ -350,6 +363,9 @@ func ExampleConfig() FileConfig {
 			H2RecvBufConn:   config.HTTP2ServerReceiveBufferPerConnection,
 			H2RecvBufStream: config.HTTP2ServerReceiveBufferPerStream,
 			H3Enabled:       false,
+			H3Congestion:    config.DefaultH3Congestion,
+			H3MaxTxMbps:     config.DefaultServerH3MaxTxMbps,
+			H3MaxRxMbps:     config.DefaultServerH3MaxRxMbps,
 		},
 		Log: log.Config{
 			Level:    config.DefaultLogLevel,

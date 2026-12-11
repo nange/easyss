@@ -17,8 +17,10 @@ import (
 	utls "github.com/refraction-networking/utls"
 
 	"github.com/nange/easyss/v3/config"
+	"github.com/nange/easyss/v3/log"
 	"github.com/nange/easyss/v3/transport"
 	"github.com/nange/easyss/v3/transport/connpool"
+	"github.com/nange/easyss/v3/transport/http3/congestion"
 )
 
 // Config 是 h3 适配器的输入：调度参数交给 connpool，这里只管 QUIC 与拨号。
@@ -32,6 +34,11 @@ type Config struct {
 	ConnMaxBytes      int64
 	ProbeToken        string
 	OnResponse        func(*http.Response)
+	// Congestion 是 h3 拥塞控制模式（auto/bbr/brutal，空值按 auto）。MaxTxBPS/MaxRxBPS
+	// 是本端发送/接收上限（bytes/sec）；0 表示未配置，客户端按 30/50 Mbps 补齐。
+	Congestion string
+	MaxTxBPS   uint64
+	MaxRxBPS   uint64
 	// ListenPacket 造一个已绑定物理网卡的未连接 UDP socket（TUN 模式下必须绑定，
 	// 否则包会回环进隧道）。nil 时用 net.ListenPacket。
 	ListenPacket func(network, addr string) (net.PacketConn, error)
@@ -58,7 +65,25 @@ func New(cfg Config) (transport.Transport, error) {
 		threshold = config.MaxStreamThreshold
 	}
 
-	f := &factory{cfg: cfg, timeouts: timeouts}
+	txBPS := cfg.MaxTxBPS
+	if txBPS == 0 {
+		txBPS = config.MbpsToBPS(config.DefaultClientH3MaxTxMbps)
+	}
+	rxBPS := cfg.MaxRxBPS
+	if rxBPS == 0 {
+		rxBPS = config.MbpsToBPS(config.DefaultClientH3MaxRxMbps)
+	}
+	cc, err := congestion.New(congestion.Config{
+		Mode:     congestion.Mode(cfg.Congestion),
+		MaxTxBPS: txBPS,
+		MaxRxBPS: rxBPS,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("http3: congestion: %w", err)
+	}
+	log.Info("[TRANSPORT] h3 congestion control", "mode", cc.Mode(), "max_tx_bps", cc.EffectiveMaxTxBPS(), "max_rx_bps", cc.MaxRxBPS())
+
+	f := &factory{cfg: cfg, timeouts: timeouts, cc: cc}
 	return connpool.New(connpool.Config{
 		Factory:           f,
 		ServerURL:         cfg.ServerURL,
@@ -85,10 +110,11 @@ func chromeUserAgent() string {
 type factory struct {
 	cfg      Config
 	timeouts config.Timeouts
+	cc       *congestion.Factory
 }
 
 func (f *factory) NewPool(g connpool.Gen) connpool.Pool {
-	p := &quicPool{g: g, cfg: f.cfg, timeouts: f.timeouts}
+	p := &quicPool{g: g, cfg: f.cfg, timeouts: f.timeouts, ccFactory: f.cc}
 	p.tr = &http3.Transport{
 		TLSClientConfig: f.cfg.TLSConfig,
 		QUICConfig: &quic.Config{
@@ -115,22 +141,57 @@ func handshakeTimeout(dial time.Duration) time.Duration {
 
 // quicPool 是一代 QUIC 连接：一个 http3.Transport（每 host 一条连接）加它用的 UDP socket。
 type quicPool struct {
-	g        connpool.Gen
-	cfg      Config
-	timeouts config.Timeouts
-	tr       *http3.Transport
+	g         connpool.Gen
+	cfg       Config
+	timeouts  config.Timeouts
+	ccFactory *congestion.Factory
+	tr        *http3.Transport
 
 	mu   sync.Mutex
 	udp  *quic.Transport
 	pc   net.PacketConn
 	conn *quic.Conn
+	// cc 挂在当前这一代连接上；重拨会换新控制器，旧连接关闭后不再被更新。
+	cc *congestion.Conn
+	// peerBPS 只为日志去重：同一协商值只在变化时记一条 Debug。
+	peerBPS uint64
 	// closed 由 Close 置位：拨号与关闭是并发路径，握手收尾可能晚于 Close，装进来的
 	// socket 之后再也没人能关。
 	closed bool
 }
 
-func (p *quicPool) RoundTrip(req *http.Request) (*http.Response, error) { return p.tr.RoundTrip(req) }
-func (p *quicPool) CloseIdleConnections()                               { p.tr.CloseIdleConnections() }
+func (p *quicPool) RoundTrip(req *http.Request) (*http.Response, error) {
+	// 声明本端接收上限，让对端的 Brutal/auto 按本端下行能力限速。仅 h3 路径会走到这里。
+	if p.cfg.MaxRxBPS > 0 && req.Header.Get(congestion.HeaderRX) == "" {
+		req.Header.Set(congestion.HeaderRX, strconv.FormatUint(p.cfg.MaxRxBPS, 10))
+	}
+	resp, err := p.tr.RoundTrip(req)
+	if err != nil || resp == nil {
+		return resp, err
+	}
+	if bps, ok := congestion.ParseBPS(resp.Header.Get(congestion.HeaderTX)); ok {
+		p.applyPeerBPS(bps)
+	}
+	return resp, nil
+}
+
+func (p *quicPool) applyPeerBPS(bps uint64) {
+	p.mu.Lock()
+	cc := p.cc
+	changed := bps != p.peerBPS
+	if changed {
+		p.peerBPS = bps
+	}
+	p.mu.Unlock()
+	if cc != nil {
+		cc.SetPeerBPS(bps)
+	}
+	if changed {
+		log.Debug("[TRANSPORT] h3 peer receive bandwidth", "bps", bps)
+	}
+}
+
+func (p *quicPool) CloseIdleConnections() { p.tr.CloseIdleConnections() }
 
 func (p *quicPool) Close() error {
 	p.mu.Lock()
@@ -152,7 +213,7 @@ func (p *quicPool) ConnAlive() bool {
 func (p *quicPool) closeSocket() {
 	p.mu.Lock()
 	qt, pc := p.udp, p.pc
-	p.udp, p.pc, p.conn = nil, nil, nil
+	p.udp, p.pc, p.conn, p.cc = nil, nil, nil, nil
 	p.mu.Unlock()
 	if qt != nil {
 		_ = qt.Close()
@@ -192,7 +253,12 @@ func (p *quicPool) dial(ctx context.Context, addr string, tlsCfg *tls.Config, qu
 			lastErr = err
 			continue
 		}
-		if !p.install(qt, pc, conn) {
+		var connCC *congestion.Conn
+		if p.ccFactory != nil {
+			connCC = p.ccFactory.NewConn()
+			connCC.Install(conn)
+		}
+		if !p.install(qt, pc, conn, connCC) {
 			// Close 已经跑过：这一代不再需要连接，socket 必须就地回收。
 			_ = qt.Close()
 			_ = pc.Close()
@@ -207,14 +273,14 @@ func (p *quicPool) dial(ctx context.Context, addr string, tlsCfg *tls.Config, qu
 }
 
 // install 收下这次拨号的 socket 与连接；池已关闭时拒绝，并由调用方就地回收。
-func (p *quicPool) install(qt *quic.Transport, pc net.PacketConn, conn *quic.Conn) bool {
+func (p *quicPool) install(qt *quic.Transport, pc net.PacketConn, conn *quic.Conn, cc *congestion.Conn) bool {
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
 		return false
 	}
 	oldQT, oldPC := p.udp, p.pc
-	p.udp, p.pc, p.conn = qt, pc, conn
+	p.udp, p.pc, p.conn, p.cc = qt, pc, conn, cc
 	p.mu.Unlock()
 	// 同一代内的重拨（连接静默死亡后 http3.Transport 会自己重来）必须换掉旧 socket。
 	if oldQT != nil {

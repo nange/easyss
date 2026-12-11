@@ -164,6 +164,8 @@ Easyss v3 支持两种配置模式，自动识别：
 
 传输层连接数、缓冲与流量整形参数均可配置，默认值适配绝大多数网络；完整字段与默认值见 `./easyss -show-config-example`。其中 `transport.protocol`（`auto`/`h2`/`h3`）决定客户端到服务端的出站协议，简化模式里对应 `outbound_proto`。
 
+**h3 拥塞控制**：`transport.h3_congestion` 选择 `auto`（默认，在 BBR 与 Brutal 之间按丢包/RTT 自动切换）、`bbr`（只用 BBR）或 `brutal`（固定速率）。`transport.h3_max_tx_mbps` 是本端发送上限，`transport.h3_max_rx_mbps` 是本端接收上限（会通过请求/响应头告诉对端）；未配置时客户端按 30/50 Mbps、服务端按 50/50 Mbps 补齐，建议按实际链路显式配置。这些字段只影响 h3，h2 不使用。
+
 **`timeout`（默认 30，范围 15-60）：** 基础超时，TCP/UDP 空闲、出站拨号与 DNS 响应超时都由它派生。过小会让空闲连接被频繁误杀，过大则让半开连接长时间占用资源；连接轮换到期只影响新流，进行中的流不会被打断。
 
 #### 配置模式自动识别
@@ -292,6 +294,9 @@ regexp:^.*\.youtube\..*$
 | `pprof_enabled` | 否 | false | 是否启用 pprof 调试服务（127.0.0.1:6060） |
 | `timeout` | 否 | 30 | 基础超时时间，秒，范围 15-60；各项空闲/拨号/DNS 超时都由它派生，语义同客户端 |
 | `transport.h3_enabled` | 否 | false | 在 `server.port` 的 **UDP** 上同时提供 HTTP/3（QUIC），并让 TCP 响应带上 `Alt-Svc: h3=":<port>"`。实验性：多一个可探测面且依赖服务器 UDP 可达，默认关闭 |
+| `transport.h3_congestion` | 否 | auto | h3 拥塞控制：`auto`（BBR↔Brutal 按丢包/RTT 自动切换）、`bbr`、`brutal`（固定速率）。对 h2 无影响 |
+| `transport.h3_max_tx_mbps` | 否 | 50 | 服务端→客户端发送上限（Mbps）；未配置时服务端默认 50 |
+| `transport.h3_max_rx_mbps` | 否 | 50 | 服务端接收上限（Mbps），通过 h3 响应头告诉客户端；未配置时服务端默认 50 |
 
 > **自定义证书**：服务器在私有网络（无公网域名/IP）时可使用自签证书：配置 `server.cert_path` + `server.key_path`（必须成对）。证书 SAN 必须包含客户端要连接的地址，客户端需把 CA 证书填到 `servers[].ca_path`，`sn` 留空；`build/certs` 有 cfssl 示例。
 
@@ -299,7 +304,7 @@ regexp:^.*\.youtube\..*$
 
 > **窗口与调优**：服务端 HTTP/2 的 `transport.h2_max_frame_size`、`h2_recv_buf_conn` / `h2_recv_buf_stream`（连接级/流级上行窗口）与 `shaper.*`（流量整形）均可配置，默认值适配绝大多数网络，完整字段见 `-show-config-example`。上传速度上不去时可先调大上行窗口，**连接级窗口应 ≥ 流级窗口**；下载窗口由客户端决定，不可配。
 >
-> **HTTP/3（实验性）**：`transport.h3_enabled` 开启后服务端在同一端口的 UDP 上提供 QUIC。客户端 `outbound_proto` 选 `h3` 即只用 h3（失败不回退，便于验证），选 `auto`（默认）则 h2 优先、h2 传输层失败时才切到 h3 并在恢复后切回；h3 连续救援失败会暂停一个冷却期，避免每个请求都白等一次握手超时。h3 的 QUIC 握手由客户端库按 Chrome 的形态伪装（ClientHello、transport parameters、Initial 包），因此**客户端的接收窗口/并发流数/空闲超时不可配**（配了也会被覆盖）；0-RTT 关闭（请求可被重放），只保留会话复用。UDP 被封锁时选 `auto` 即可，选 `h3` 会直接连不上。
+> **HTTP/3（实验性）**：`transport.h3_enabled` 开启后服务端在同一端口的 UDP 上提供 QUIC。客户端 `outbound_proto` 选 `h3` 即只用 h3（失败不回退，便于验证），选 `auto`（默认）则 h2 优先、h2 传输层失败时才切到 h3 并在恢复后切回；h3 连续救援失败会暂停一个冷却期，避免每个请求都白等一次握手超时。h3 的 QUIC 握手由客户端库按 Chrome 的形态伪装（ClientHello、transport parameters、Initial 包），因此**客户端的接收窗口/并发流数/空闲超时不可配**（配了也会被覆盖）；拥塞算法由 `transport.h3_congestion` 单独选择（默认 auto：未配置带宽时客户端默认 30/50 Mbps、服务端 50/50 Mbps，先跑 BBR，检测到随机丢包且 RTT 稳定时切到 Brutal，RTT 膨胀/高丢包时切回）；0-RTT 关闭（请求可被重放），只保留会话复用。UDP 被封锁时选 `auto` 即可，选 `h3` 会直接连不上。
 
 > **fallback 示例**：
 >

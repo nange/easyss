@@ -328,6 +328,10 @@ type harnessOptions struct {
 	h3Server bool
 	// protocol 是客户端出站协议；空值等同 "h2"。
 	protocol string
+	// h3Congestion/h3MaxTxMbps/h3MaxRxMbps 同时作用于客户端与服务端；空值/0 即默认 auto。
+	h3Congestion string
+	h3MaxTxMbps  uint64
+	h3MaxRxMbps  uint64
 }
 
 func newTestHarness(t *testing.T) *testHarness {
@@ -386,7 +390,12 @@ func newTestHarnessWith(t *testing.T, opts harnessOptions) *testHarness {
 			CertPath: h.certPath,
 			KeyPath:  h.keyPath,
 		},
-		Transport: serverconfig.TransportConfig{H3Enabled: opts.h3Server},
+		Transport: serverconfig.TransportConfig{
+			H3Enabled:    opts.h3Server,
+			H3Congestion: opts.h3Congestion,
+			H3MaxTxMbps:  opts.h3MaxTxMbps,
+			H3MaxRxMbps:  opts.h3MaxRxMbps,
+		},
 	}
 
 	srv, err := server.New(serverCfg)
@@ -428,6 +437,9 @@ func newTestHarnessWith(t *testing.T, opts harnessOptions) *testHarness {
 		Transport: clientconfig.TransportConfig{
 			Protocol:     outboundProto,
 			ConnCountMax: 4,
+			H3Congestion: opts.h3Congestion,
+			H3MaxTxMbps:  opts.h3MaxTxMbps,
+			H3MaxRxMbps:  opts.h3MaxRxMbps,
 		},
 		Shaper: shaper.Config{
 			BatchWindowMS: 3,
@@ -804,7 +816,23 @@ func TestWaitForReadyRejectsForeignListener(t *testing.T) {
 // QUIC 握手、应用层帧、服务端 handler 与回程都走 UDP。目标必须是公网地址：服务端按设计
 // 拒绝拨号私网/回环目标（SSRF 防护），本机目标只能走直连，覆盖不到隧道。
 func TestH3EndToEnd(t *testing.T) {
-	h := newTestHarnessWith(t, harnessOptions{h3Server: true, protocol: "h3"})
+	testH3EndToEnd(t, harnessOptions{h3Server: true, protocol: "h3"})
+}
+
+// TestH3BrutalEndToEnd 覆盖显式 brutal：两端配置带宽后，协商头与控制器安装都不影响链路。
+func TestH3BrutalEndToEnd(t *testing.T) {
+	testH3EndToEnd(t, harnessOptions{
+		h3Server:     true,
+		protocol:     "h3",
+		h3Congestion: "brutal",
+		h3MaxTxMbps:  100,
+		h3MaxRxMbps:  100,
+	})
+}
+
+func testH3EndToEnd(t *testing.T, opts harnessOptions) {
+	t.Helper()
+	h := newTestHarnessWith(t, opts)
 
 	client := &http.Client{
 		Transport: &http.Transport{

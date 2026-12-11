@@ -17,6 +17,7 @@ import (
 	"github.com/nange/easyss/v3/protocol"
 	"github.com/nange/easyss/v3/shaper"
 	"github.com/nange/easyss/v3/stats"
+	h3congestion "github.com/nange/easyss/v3/transport/http3/congestion"
 	"github.com/nange/easyss/v3/util"
 )
 
@@ -219,6 +220,10 @@ func (h *ProxyHandler) preflight(w http.ResponseWriter, r *http.Request) (handsh
 		log.Debug("[SERVER] target resolve failed", "target", target, "remote", r.RemoteAddr, "err", err)
 	}
 
+	// 首记录解出才把对端声明的接收带宽应用到 QUIC 连接：h2 请求的 context 里没有
+	// Negotiator，天然 no-op；未认证流量不会影响本连接的发送目标。
+	h3congestion.ApplyPeerRX(r.Context(), r.Header)
+
 	return handshakeResult{
 		sk:       sk,
 		first:    first,
@@ -269,6 +274,7 @@ func (h *ProxyHandler) serveSession(w http.ResponseWriter, r *http.Request, res 
 
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Cache-Control", "no-store")
+	h3congestion.SetAdvertiseHeader(r.Context(), w.Header())
 	w.WriteHeader(http.StatusOK)
 
 	_ = rc.Flush()

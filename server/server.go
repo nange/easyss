@@ -29,6 +29,7 @@ import (
 	"github.com/nange/easyss/v3/server/handler"
 	"github.com/nange/easyss/v3/server/nextproxy"
 	"github.com/nange/easyss/v3/stats"
+	h3congestion "github.com/nange/easyss/v3/transport/http3/congestion"
 )
 
 type Server struct {
@@ -391,6 +392,7 @@ func (s *Server) Start() error {
 	var (
 		h3srv   *http3.Server
 		udpConn net.PacketConn
+		h3CC    *h3congestion.Factory
 	)
 	if cfg.Transport.H3Enabled {
 		// 与 TCP 共用一个端口号；h3 侧挂裸 mux，Alt-Svc 只加在 TCP 响应上。
@@ -410,12 +412,35 @@ func (s *Server) Start() error {
 			return fmt.Errorf("listen udp %s: %w", srvCfg.ListenAddr(), err)
 		}
 		udpConn = conn
+		txBPS := config.MbpsToBPS(cfg.Transport.H3MaxTxMbps)
+		if txBPS == 0 {
+			txBPS = config.MbpsToBPS(config.DefaultServerH3MaxTxMbps)
+		}
+		rxBPS := config.MbpsToBPS(cfg.Transport.H3MaxRxMbps)
+		if rxBPS == 0 {
+			rxBPS = config.MbpsToBPS(config.DefaultServerH3MaxRxMbps)
+		}
+		cc, err := h3congestion.New(h3congestion.Config{
+			Mode:     h3congestion.Mode(cfg.Transport.H3Congestion),
+			MaxTxBPS: txBPS,
+			MaxRxBPS: rxBPS,
+		})
+		if err != nil {
+			_ = udpConn.Close()
+			return fmt.Errorf("h3 congestion: %w", err)
+		}
+		h3CC = cc
 		// TLSConfig 原样交给 http3.Server：它自行克隆并把 ALPN 换成 h3，TCP 侧的 ALPN 不受影响。
 		h3srv = &http3.Server{
 			Handler:        s.mux,
 			TLSConfig:      tlsConfig,
 			MaxHeaderBytes: config.ServerMaxHeaderBytes,
 			IdleTimeout:    8 * timeout,
+			ConnContext: func(ctx context.Context, conn *quic.Conn) context.Context {
+				c := cc.NewConn()
+				c.Install(conn)
+				return h3congestion.WithNegotiator(ctx, c)
+			},
 			QUICConfig: &quic.Config{
 				MaxIdleTimeout:     config.HTTP3ServerMaxIdleTimeout,
 				MaxIncomingStreams: config.HTTP3ServerMaxConcurrentStreams,
@@ -461,7 +486,7 @@ func (s *Server) Start() error {
 		"h2_max_concurrent_streams", srv.HTTP2.MaxConcurrentStreams)
 
 	if h3srv != nil {
-		log.Info("[SERVER] listening (h3)", "addr", udpConn.LocalAddr().String(), "max_concurrent_streams", config.HTTP3ServerMaxConcurrentStreams, "idle_timeout", config.HTTP3ServerMaxIdleTimeout)
+		log.Info("[SERVER] listening (h3)", "addr", udpConn.LocalAddr().String(), "max_concurrent_streams", config.HTTP3ServerMaxConcurrentStreams, "idle_timeout", config.HTTP3ServerMaxIdleTimeout, "congestion", h3CC.Mode(), "effective_max_tx_bps", h3CC.EffectiveMaxTxBPS(), "max_rx_bps", h3CC.MaxRxBPS())
 		go func() {
 			// h3 失败不连坐 TCP：同端口的 TCP 伪装与代理必须继续服务。
 			if err := h3srv.Serve(udpConn); err != nil && !errors.Is(err, http.ErrServerClosed) {
