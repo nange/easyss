@@ -92,7 +92,9 @@ func (t *Transport) openSecondary(ctx context.Context, req transport.OpenRequest
 		return nil, cause
 	}
 	stats.RecordH3RescueOK()
-	return &watchStream{inner: stream, onDead: t.markH3Unsupported}, nil
+	// 这里不挂 onDead：某条 QUIC 连接死掉由连接池自己换代重拨，判成"服务端不支持 h3"
+	// 会让一次网络切换永久关掉救援路径。
+	return &watchStream{inner: stream}, nil
 }
 
 func (t *Transport) secondaryTransport() (transport.Transport, error) {
@@ -252,8 +254,12 @@ type watchStream struct {
 	inner transport.Stream
 	// onDead 由失效信号触发（InvalidateConn / ErrConnRetired）。
 	onDead func(error)
-	// onWriteError 只在 h2 侧设置：写不出记录说明这一代连接已经不可用。
+	// onWriteError 只在 h2 侧设置，且只在 bootstrap 记录写出去之前生效：那时还写不进去，
+	// 说明这一代连接根本建不起来；bootstrap 之后写失败属于流级收尾（目标先关、服务端
+	// handler 返回），是常规事件，判死会误伤整条传输。
 	onWriteError func(error)
+	// bootstrapped 由代理层在首记录冲刷完成后标记。
+	bootstrapped atomic.Bool
 }
 
 func (s *watchStream) Read(p []byte) (int, error) {
@@ -264,9 +270,10 @@ func (s *watchStream) Read(p []byte) (int, error) {
 
 func (s *watchStream) Write(p []byte) (int, error) {
 	n, err := s.inner.Write(p)
-	if err != nil && s.onWriteError != nil && !errors.Is(err, io.EOF) && !errors.Is(err, context.Canceled) {
-		// 写失败已经说明这条隧道不可用，把它报成 io.ErrClosedPipe：代理层据此换一条流重试，
-		// 而 h2 已判死，重试自然落到 h3。错误原文保留在包装里。
+	if err != nil && s.onWriteError != nil && !s.bootstrapped.Load() &&
+		!errors.Is(err, io.EOF) && !errors.Is(err, context.Canceled) {
+		// 首记录都写不出去，说明这一代连接建不起来。报成 io.ErrClosedPipe 让代理层换一条流
+		// 重试，而 h2 已判死，重试自然落到 h3。错误原文保留在包装里。
 		s.onWriteError(err)
 		return n, fmt.Errorf("%w: %w", io.ErrClosedPipe, err)
 	}
@@ -306,10 +313,13 @@ func (s *watchStream) InvalidateConn() {
 	if inv, ok := s.inner.(transport.ConnInvalidator); ok {
 		inv.InvalidateConn()
 	}
-	s.onDead(errInvalidated)
+	if s.onDead != nil {
+		s.onDead(errInvalidated)
+	}
 }
 
 func (s *watchStream) MarkBootstrapSent() {
+	s.bootstrapped.Store(true)
 	if m, ok := s.inner.(transport.BootstrapSentMarker); ok {
 		m.MarkBootstrapSent()
 	}

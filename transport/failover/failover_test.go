@@ -262,3 +262,59 @@ func TestPrimaryWriteFailureRetriesOnH3(t *testing.T) {
 		t.Fatalf("h3 opened %d times, want 1", secondary.opened.Load())
 	}
 }
+
+// bootstrap 之后的写失败是流级收尾（目标先关、服务端 handler 返回），不能判死整条传输，
+// 更不能伪装成 io.ErrClosedPipe——那会让代理层把它当常规错误吞掉。
+func TestLateWriteDoesNotJudgeH2(t *testing.T) {
+	inner := &fakeStream{writeErr: errors.New("connection reset by peer")}
+	primary := &fakeTransport{stream: inner}
+	secondary := &fakeTransport{}
+	tr := newTestTransport(primary, secondary, nil)
+
+	stream, err := tr.Open(context.Background(), transport.OpenRequest{})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	stream.(transport.BootstrapSentMarker).MarkBootstrapSent()
+
+	_, writeErr := stream.Write([]byte("late"))
+	if errors.Is(writeErr, io.ErrClosedPipe) {
+		t.Fatal("a post-bootstrap write error must keep its original type")
+	}
+	if tr.h2Down.Load() {
+		t.Fatal("a post-bootstrap write failure must not mark h2 down")
+	}
+	if _, err := tr.Open(context.Background(), transport.OpenRequest{}); err != nil {
+		t.Fatalf("second Open: %v", err)
+	}
+	if secondary.opened.Load() != 0 {
+		t.Fatal("the next request must still use h2")
+	}
+}
+
+// h3 的连接换代由连接池自己重拨：单条 QUIC 连接死掉不能被记成"服务端不支持 h3"。
+func TestH3StreamDeathDoesNotDisableH3(t *testing.T) {
+	primary := &fakeTransport{openErr: errors.New("tcp blocked")}
+	h3Stream := &fakeStream{}
+	secondary := &fakeTransport{stream: h3Stream}
+	tr := newTestTransport(primary, secondary, nil)
+
+	if _, err := tr.Open(context.Background(), transport.OpenRequest{}); err == nil {
+		t.Fatal("the first request must surface the h2 error")
+	}
+	stream, err := tr.Open(context.Background(), transport.OpenRequest{})
+	if err != nil {
+		t.Fatalf("rescue Open: %v", err)
+	}
+	stream.(transport.ConnInvalidator).InvalidateConn()
+
+	if tr.h3Unsupported.Load() {
+		t.Fatal("a dead QUIC connection must not disable h3 for the process")
+	}
+	if _, err := tr.Open(context.Background(), transport.OpenRequest{}); err != nil {
+		t.Fatalf("second Open: %v", err)
+	}
+	if secondary.opened.Load() != 2 {
+		t.Fatalf("h3 opened %d times, want 2", secondary.opened.Load())
+	}
+}

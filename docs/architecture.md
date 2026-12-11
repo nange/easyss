@@ -34,7 +34,7 @@
 
 **连接身份的可见性决定判死的粒度**：h2 经 `httptrace.GotConn` 拿到适配器登记的令牌，判死是"代 + 连接身份"双命中（见下条例外）；h3 的 `GotConn` 只回报一个不可用的假连接，身份不可观测，`InvalidateConn` 因此退化为代粒度——关掉整代的 `http3.Transport`（它每个 host:port 只维护一条 QUIC 连接），是否值得换代由 `Pool.ConnAlive` 决定。
 
-**h3 的参数归属**：QUIC 后端是 `github.com/apernet/quic-go`（hysteria 那条 fork 线），`quic.Config.ChromeParrot` 打开后由它统一提供 Chrome 的 ClientHello（uTLS）、transport parameters 线格式、Initial 包 chaos protection 与流控/空闲/包长取值——**这些参数不能在别处再设一遍**，设了也会被覆盖。客户端只剩两项可配：`KeepAlivePeriod`（15s，= Chrome 的 `kPingTimeoutSecs`，且只在连接上有活跃流时才发）与 `HandshakeIdleTimeout`（决定 auto 救援的判定延迟）。0-RTT early data 关闭（bootstrap 请求可被重放放大成重复出站连接），只保留会话复用。服务端 TP 不需要伪装成 Chrome，因此 `max_incoming_streams` 可以、也必须放大到 256，否则一条连接只能承载 100 条代理流。
+**h3 的参数归属**：QUIC 后端是 `github.com/apernet/quic-go`（hysteria 那条 fork 线），`quic.Config.ChromeParrot` 打开后由它统一提供 Chrome 的 ClientHello（uTLS）、transport parameters 线格式、Initial 包 chaos protection 与流控/空闲/包长取值——**这些参数不能在别处再设一遍**，设了也会被覆盖。客户端只剩两项可配：`KeepAlivePeriod`（15s，= Chrome 的 `kPingTimeoutSecs`，且只在连接上有活跃流时才发）与 `HandshakeIdleTimeout`（只约束握手本身）。auto 的判死延迟不在这里：`Open` 从不等响应头（响应头依赖调用方先写 bootstrap 记录，等它必然互锁），判死由代理层在 `awaitBootstrapResponse` 用判活确认连接已死后调 `InvalidateConn` 触发。0-RTT early data 关闭（bootstrap 请求可被重放放大成重复出站连接），只保留会话复用。服务端 TP 不需要伪装成 Chrome，因此 `max_incoming_streams` 可以、也必须放大到 256，否则一条连接只能承载 100 条代理流。
 
 **auto 的降级方向与浏览器相反**：浏览器默认 h3，本项目默认 h2，只有 h2 **传输层**失败（拨号失败、RST、GOAWAY、响应超时）才启用 h3；服务端明确拒绝（`HandshakeRejectedError`/`ServerAnsweredWithPageError`）与调用方取消都不触发切换——前者是配置问题，切协议只会丢掉诊断信息。h3 也失败时记"服务端不支持 h3"的进程内负缓存，避免每个请求都白等一次握手超时。
 
