@@ -21,8 +21,8 @@ const (
 )
 
 // Config 是每条 h3 QUIC 连接的拥塞控制配置。MaxTxBPS/MaxRxBPS 是该连接的发送/接收目标
-// （bytes/sec），不是整个传输的总量：客户端连接池最多 3 条 h3 连接（上限 HTTP3MaxSlotCap，
-// h2 的 conn_count_max 不会把它放大），总量会叠加。
+// （bytes/sec），不是整个传输的总量：h3 槽位上限 HTTP3MaxSlotCap=3（与 h2 的
+// conn_count_max 无关），多条连接的目标会叠加。
 type Config struct {
 	Mode     Mode
 	MaxTxBPS uint64

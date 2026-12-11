@@ -164,7 +164,7 @@ Easyss v3 支持两种配置模式，自动识别：
 
 传输层连接数、缓冲与流量整形参数均可配置，默认值适配绝大多数网络；完整字段与默认值见 `./easyss -show-config-example`。其中 `transport.protocol`（`auto`/`h2`/`h3`）决定客户端到服务端的出站协议，简化模式里对应 `outbound_proto`。
 
-**h3 拥塞控制**：`transport.h3_congestion` 选择 `auto`（默认）、`bbr`（只用 BBR）或 `brutal`（固定速率）。`transport.h3_max_tx_mbps` / `h3_max_rx_mbps` 是**每条 QUIC 连接**的目标（h3 客户端连接池最多 3 条连接（上限 `HTTP3MaxSlotCap`；h2 的 `conn_count_max` 不会把它放大），总量会叠加；它不是硬上限：BBR 不受它限速，显式 `brutal` 才按它固定发）。未配置时客户端按 30/50 Mbps、服务端按 50/50 Mbps 补齐；`brutal` 未显式配置带宽时会使用默认值并打 WARN。auto 在 >10% 丢包且 RTT 稳定时升级 Brutal，要求目标不低于 BBR 实测的 80%；丢包回落到 5% 会回 BBR；目标低于实测 50% 持续 10s 也会回 BBR，但仅当目标由本端 `h3_max_tx_mbps` 约束（对端 `h3_max_rx_mbps` 更小时保持 Brutal）。这些字段只影响 h3，h2 不使用。
+**h3 拥塞控制**：`transport.h3_congestion` 选择 `auto`（默认）、`bbr`（只用 BBR）或 `brutal`（固定速率）。`transport.h3_max_tx_mbps` / `h3_max_rx_mbps` 是**每条 QUIC 连接**的目标：h3 槽位上限 `HTTP3MaxSlotCap`（=3），与 h2 的 `conn_count_max` 无关，多条连接的目标会叠加；它不是硬上限，BBR 不受它限速，显式 `brutal` 才按它固定发。未配置时客户端按 30/50 Mbps、服务端按 50/50 Mbps 补齐；`brutal` 未显式配置带宽时会使用默认值并打 WARN。auto 在 >10% 丢包且 RTT 稳定时升级 Brutal，要求目标不低于 BBR 实测的 80%；丢包回落到 5% 会回 BBR；目标低于实测 50% 持续 10s 也会回 BBR，但仅当目标由本端 `h3_max_tx_mbps` 约束（对端 `h3_max_rx_mbps` 更小时保持 Brutal）。这些字段只影响 h3，h2 不使用。
 
 **`timeout`（默认 30，范围 15-60）：** 基础超时，TCP/UDP 空闲、出站拨号与 DNS 响应超时都由它派生。过小会让空闲连接被频繁误杀，过大则让半开连接长时间占用资源；连接轮换到期只影响新流，进行中的流不会被打断。
 

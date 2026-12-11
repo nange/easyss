@@ -416,12 +416,6 @@ func (s *Server) Start() error {
 			config.MbpsToBPS(cfg.Transport.H3MaxTxMbps),
 			config.MbpsToBPS(cfg.Transport.H3MaxRxMbps),
 		)
-		if mode, modeErr := config.NormalizeH3Congestion(cfg.Transport.H3Congestion); modeErr == nil && mode == config.H3CongestionBrutal &&
-			(cfg.Transport.H3MaxTxMbps == 0 || cfg.Transport.H3MaxRxMbps == 0) {
-			log.Warn("[SERVER] h3 congestion brutal: unset bandwidth filled with server defaults",
-				"defaulted_tx", cfg.Transport.H3MaxTxMbps == 0, "defaulted_rx", cfg.Transport.H3MaxRxMbps == 0,
-				"tx_bps", txBPS, "rx_bps", rxBPS)
-		}
 		cc, err := h3congestion.New(h3congestion.Config{
 			Mode:     h3congestion.Mode(cfg.Transport.H3Congestion),
 			MaxTxBPS: txBPS,

@@ -35,3 +35,23 @@ func TestPacerBudgetNeverNegative(t *testing.T) {
 	p.budgetAtLastSent = -1
 	require.Zero(t, p.Budget(now))
 }
+
+func TestPacerBudgetSaturatesAfterLongIdle(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		bw   quiccongestion.ByteCount
+		idle time.Duration
+	}{
+		{"30mbps one hour", 3_750_000, time.Hour},
+		{"10gbps ten seconds", 1_250_000_000, 10 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := monotime.Now()
+			p := New(func() quiccongestion.ByteCount { return tc.bw })
+			p.lastSentTime = now.Add(-tc.idle)
+			require.Equal(t, p.maxBurstSize(), p.Budget(now))
+		})
+	}
+}

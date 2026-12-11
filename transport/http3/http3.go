@@ -67,12 +67,8 @@ func New(cfg Config) (transport.Transport, error) {
 	}
 
 	txBPS, rxBPS := config.ResolveClientH3BandwidthBPS(cfg.MaxTxBPS, cfg.MaxRxBPS)
-	if mode, modeErr := config.NormalizeH3Congestion(cfg.Congestion); modeErr == nil && mode == config.H3CongestionBrutal &&
-		(cfg.MaxTxBPS == 0 || cfg.MaxRxBPS == 0) {
-		log.Warn("[TRANSPORT] h3 congestion brutal: unset bandwidth filled with client defaults",
-			"defaulted_tx", cfg.MaxTxBPS == 0, "defaulted_rx", cfg.MaxRxBPS == 0,
-			"tx_bps", txBPS, "rx_bps", rxBPS)
-	}
+	// 写回解析后的默认值：RoundTrip 用它发 x-es-rx，避免控制器目标与请求头两份真相。
+	cfg.MaxTxBPS, cfg.MaxRxBPS = txBPS, rxBPS
 	cc, err := congestion.New(congestion.Config{
 		Mode:     congestion.Mode(cfg.Congestion),
 		MaxTxBPS: txBPS,
