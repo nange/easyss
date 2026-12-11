@@ -824,3 +824,30 @@ func TestH3EndToEnd(t *testing.T) {
 	// 该模式下客户端只有 h3 传输，因此 h3 连接数就是"流量确实落在 QUIC 上"的黑盒证据。
 	require.Positive(t, h.cli.Transport().Stats().H3Conns, "the request must be carried over QUIC")
 }
+
+// auto 是新的默认协议：h2 正常时不得回退、也不得在任何路径上等响应头——Open 一旦阻塞，
+// 代理层的 bootstrap（写记录 → 等响应头）就会与它互相等待，每个请求都会空等超时。
+func TestAutoModeEndToEnd(t *testing.T) {
+	h := newTestHarnessWith(t, harnessOptions{h3Server: true, protocol: "auto"})
+
+	client := &http.Client{
+		Transport: &http.Transport{
+			DialContext:         socks5DialFunc(t, h.socksAddr),
+			TLSHandshakeTimeout: 30 * time.Second,
+			MaxConnsPerHost:     1,
+		},
+		Timeout: 60 * time.Second,
+	}
+	t.Cleanup(client.CloseIdleConnections)
+
+	start := time.Now()
+	body, status := fetchExternalURL(t, client)
+	elapsed := time.Since(start)
+	require.Equal(t, http.StatusOK, status)
+	require.Greater(t, len(body), 100)
+	// 正常路径必须是 h2：h3 只在 h2 判死时才启用。
+	stats := h.cli.Transport().Stats()
+	require.Zero(t, stats.H3Conns, "auto must keep h2 while it works")
+	require.Equal(t, "standby", stats.H3State)
+	require.Less(t, elapsed, 30*time.Second, "the request must not stall on the failover path")
+}

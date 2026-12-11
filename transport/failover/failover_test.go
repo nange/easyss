@@ -8,27 +8,48 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/transport"
 )
 
+// fakeStream 只有代理层真正用到的能力：失效信号与等待响应，便于验证降级判定。
 type fakeStream struct {
-	awaitErr error
-	closed   atomic.Bool
+	writeErr     error
+	awaitErr     error
+	blockAwait   chan struct{}
+	invalidated  atomic.Int32
+	bootstrapped atomic.Int32
 }
 
-func (s *fakeStream) Read([]byte) (int, error)    { return 0, io.EOF }
-func (s *fakeStream) Write(p []byte) (int, error) { return len(p), nil }
-func (s *fakeStream) CloseWrite() error           { return nil }
-func (s *fakeStream) Close() error                { s.closed.Store(true); return nil }
-func (s *fakeStream) AwaitResponse(context.Context) error {
+func (s *fakeStream) Read([]byte) (int, error) { return 0, io.EOF }
+func (s *fakeStream) Write(p []byte) (int, error) {
+	if s.writeErr != nil {
+		return 0, s.writeErr
+	}
+	return len(p), nil
+}
+func (s *fakeStream) CloseWrite() error { return nil }
+func (s *fakeStream) Close() error      { return nil }
+
+func (s *fakeStream) AwaitResponse(ctx context.Context) error {
+	if s.blockAwait != nil {
+		select {
+		case <-s.blockAwait:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	return s.awaitErr
 }
 
+func (s *fakeStream) InvalidateConn()                        { s.invalidated.Add(1) }
+func (s *fakeStream) ConnAlive(context.Context) (bool, bool) { return true, true }
+func (s *fakeStream) MarkBootstrapSent()                     { s.bootstrapped.Add(1) }
+func (s *fakeStream) SlotDraining() bool                     { return false }
+
 type fakeTransport struct {
-	openErr  error
-	awaitErr error
-	opened   atomic.Int32
+	openErr error
+	stream  *fakeStream
+	opened  atomic.Int32
 }
 
 func (f *fakeTransport) Open(context.Context, transport.OpenRequest) (transport.Stream, error) {
@@ -36,17 +57,20 @@ func (f *fakeTransport) Open(context.Context, transport.OpenRequest) (transport.
 	if f.openErr != nil {
 		return nil, f.openErr
 	}
-	return &fakeStream{awaitErr: f.awaitErr}, nil
+	if f.stream == nil {
+		f.stream = &fakeStream{}
+	}
+	return f.stream, nil
 }
 func (f *fakeTransport) CloseIdle()                      {}
 func (f *fakeTransport) Close() error                    { return nil }
 func (f *fakeTransport) Stats() transport.TransportStats { return transport.TransportStats{} }
 
-func newTestTransport(mode Mode, primary, secondary *fakeTransport) *Transport {
+func newTestTransport(primary, secondary *fakeTransport, backoff []time.Duration) *Transport {
 	return New(Config{
-		Mode:          mode,
 		Primary:       primary,
-		RescueTimeout: time.Second,
+		RescueTimeout: 200 * time.Millisecond,
+		ProbeBackoff:  backoff,
 		BuildSecondary: func() (transport.Transport, error) {
 			if secondary == nil {
 				return nil, errors.New("no h3")
@@ -56,24 +80,42 @@ func newTestTransport(mode Mode, primary, secondary *fakeTransport) *Transport {
 	})
 }
 
-// auto：h2 完全不通时用 h3 把这次请求救回来，并让后续请求直接走 h3。
-func TestAutoRescuesWhenH2Fails(t *testing.T) {
-	primary := &fakeTransport{openErr: errors.New("tcp blocked")}
+// Open 绝不能在返回流之前等响应头：响应头依赖调用方写出 bootstrap 记录，而 bootstrap
+// 只能在 Open 返回之后写。这条不变量错了会让默认的 auto 模式下每个请求都空等超时。
+func TestOpenDoesNotWaitForResponse(t *testing.T) {
+	block := make(chan struct{})
+	primary := &fakeTransport{stream: &fakeStream{blockAwait: block}}
+	tr := newTestTransport(primary, &fakeTransport{}, nil)
+
+	start := time.Now()
+	stream, err := tr.Open(context.Background(), transport.OpenRequest{})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if elapsed > 100*time.Millisecond {
+		t.Fatalf("Open blocked for %v: it must not wait for the response header", elapsed)
+	}
+	close(block)
+	_ = stream.Close()
+}
+
+// 代理层判定连接已死时调 InvalidateConn：下一次 Open 必须直接走 h3，且不再碰 h2。
+func TestInvalidateSwitchesToH3(t *testing.T) {
+	primary := &fakeTransport{}
 	secondary := &fakeTransport{}
-	tr := newTestTransport(ModeAuto, primary, secondary)
+	tr := newTestTransport(primary, secondary, nil)
 
 	stream, err := tr.Open(context.Background(), transport.OpenRequest{})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	if stream == nil {
-		t.Fatal("rescue must return a stream")
+	inv, ok := stream.(transport.ConnInvalidator)
+	if !ok {
+		t.Fatal("the wrapped stream must expose ConnInvalidator")
 	}
-	if secondary.opened.Load() != 1 {
-		t.Fatalf("h3 opened %d times, want 1", secondary.opened.Load())
-	}
+	inv.InvalidateConn()
 
-	// 第二次请求不应再碰 h2（否则每个请求都白等一次超时）。
 	before := primary.opened.Load()
 	if _, err := tr.Open(context.Background(), transport.OpenRequest{}); err != nil {
 		t.Fatalf("second Open: %v", err)
@@ -81,27 +123,56 @@ func TestAutoRescuesWhenH2Fails(t *testing.T) {
 	if primary.opened.Load() != before {
 		t.Fatal("h2 must not be retried once it was declared down")
 	}
+	if secondary.opened.Load() != 1 {
+		t.Fatalf("h3 opened %d times, want 1", secondary.opened.Load())
+	}
 }
 
-// 传输层错误才算"h2 不通"；服务端明确拒绝是配置问题，绝不能触发协议切换。
-func TestAutoDoesNotRescueOnRejection(t *testing.T) {
-	primary := &fakeTransport{awaitErr: &transport.HandshakeRejectedError{StatusCode: 404, Status: "404 Not Found"}}
+// 开流阶段失败同样说明 h2 不可用：本次如实报错，下一次直接走 h3。
+func TestPrimaryOpenErrorSwitchesNextRequest(t *testing.T) {
+	primary := &fakeTransport{openErr: errors.New("tcp blocked")}
 	secondary := &fakeTransport{}
-	tr := newTestTransport(ModeAuto, primary, secondary)
+	tr := newTestTransport(primary, secondary, nil)
 
 	if _, err := tr.Open(context.Background(), transport.OpenRequest{}); err == nil {
-		t.Fatal("expected the rejection to be returned")
+		t.Fatal("the first request must surface the h2 error")
+	}
+	if _, err := tr.Open(context.Background(), transport.OpenRequest{}); err != nil {
+		t.Fatalf("second Open: %v", err)
+	}
+	if secondary.opened.Load() != 1 {
+		t.Fatalf("h3 opened %d times, want 1", secondary.opened.Load())
+	}
+}
+
+// 服务端明确拒绝（口令/端点错）不是传输层失败：它会由代理层分类，绝不能切换协议。
+func TestRejectionDoesNotSwitch(t *testing.T) {
+	rejected := &transport.HandshakeRejectedError{StatusCode: 404, Status: "404 Not Found"}
+	primary := &fakeTransport{stream: &fakeStream{awaitErr: rejected}}
+	secondary := &fakeTransport{}
+	tr := newTestTransport(primary, secondary, nil)
+
+	stream, err := tr.Open(context.Background(), transport.OpenRequest{})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	awaiter := stream.(transport.ResponseAwaiter)
+	if err := awaiter.AwaitResponse(context.Background()); err == nil {
+		t.Fatal("the rejection must be returned unchanged")
+	}
+	if _, err := tr.Open(context.Background(), transport.OpenRequest{}); err != nil {
+		t.Fatalf("second Open: %v", err)
 	}
 	if secondary.opened.Load() != 0 {
 		t.Fatal("a rejected handshake must not switch to h3")
 	}
 }
 
-// h3 也失败时记负缓存：后续请求不再尝试 h3，也不重建传输。
+// h3 也失败时记负缓存：后续请求不再尝试 h3。
 func TestH3FailureIsCached(t *testing.T) {
 	primary := &fakeTransport{openErr: errors.New("tcp blocked")}
 	secondary := &fakeTransport{openErr: errors.New("udp blocked")}
-	tr := newTestTransport(ModeAuto, primary, secondary)
+	tr := newTestTransport(primary, secondary, nil)
 
 	for range 3 {
 		if _, err := tr.Open(context.Background(), transport.OpenRequest{}); err == nil {
@@ -113,34 +184,81 @@ func TestH3FailureIsCached(t *testing.T) {
 	}
 }
 
-// h3 严格模式：只走 h3，不回退。
-func TestModeH3Only(t *testing.T) {
-	primary := &fakeTransport{}
-	secondary := &fakeTransport{}
-	tr := newTestTransport(ModeH3, primary, secondary)
+// 包装流必须把 BootstrapSent 转发下去：路径 RTT 采样依赖它。
+func TestBootstrapSentIsForwarded(t *testing.T) {
+	inner := &fakeStream{}
+	tr := newTestTransport(&fakeTransport{stream: inner}, &fakeTransport{}, nil)
 
-	if _, err := tr.Open(context.Background(), transport.OpenRequest{}); err != nil {
+	stream, err := tr.Open(context.Background(), transport.OpenRequest{})
+	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	if primary.opened.Load() != 0 {
-		t.Fatal("strict h3 mode must never use h2")
+	marker, ok := stream.(transport.BootstrapSentMarker)
+	if !ok {
+		t.Fatal("the wrapped stream must expose BootstrapSentMarker")
+	}
+	marker.MarkBootstrapSent()
+	if inner.bootstrapped.Load() != 1 {
+		t.Fatalf("inner MarkBootstrapSent called %d times, want 1", inner.bootstrapped.Load())
+	}
+}
+
+// h2 恢复后要能切回：退避探测成功即清掉判死状态，下一次 Open 重新走 h2。
+func TestRecoverySwitchesBack(t *testing.T) {
+	primary := &fakeTransport{}
+	tr := newTestTransport(primary, &fakeTransport{}, []time.Duration{10 * time.Millisecond, 10 * time.Millisecond})
+	tr.cfg.ProbeEndpoint = "/v3/probe"
+	tr.cfg.ProbeToken = "token"
+
+	stream, err := tr.Open(context.Background(), transport.OpenRequest{})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	stream.(transport.ConnInvalidator).InvalidateConn()
+	if !tr.h2Down.Load() {
+		t.Fatal("h2 must be marked down after InvalidateConn")
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for tr.h2Down.Load() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if tr.h2Down.Load() {
+		t.Fatal("h2 was never marked recovered")
+	}
+
+	before := primary.opened.Load()
+	if _, err := tr.Open(context.Background(), transport.OpenRequest{}); err != nil {
+		t.Fatalf("Open after recovery: %v", err)
+	}
+	if primary.opened.Load() != before+1 {
+		t.Fatal("requests must go back to h2 after recovery")
+	}
+}
+
+// 写 bootstrap 记录失败（h2 拨号被阻断时就是这样）必须让代理层换流重试，且重试落到 h3：
+// 这是 auto 模式真正救回请求的路径。
+func TestPrimaryWriteFailureRetriesOnH3(t *testing.T) {
+	dead := &fakeStream{writeErr: errors.New("dial tcp: i/o timeout")}
+	primary := &fakeTransport{stream: dead}
+	secondary := &fakeTransport{}
+	tr := newTestTransport(primary, secondary, nil)
+
+	stream, err := tr.Open(context.Background(), transport.OpenRequest{})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	_, writeErr := stream.Write([]byte("bootstrap"))
+	if !errors.Is(writeErr, io.ErrClosedPipe) {
+		t.Fatalf("write error = %v, want it to wrap io.ErrClosedPipe so the proxy retries", writeErr)
+	}
+	if !tr.h2Down.Load() {
+		t.Fatal("a failed bootstrap write must mark h2 down")
+	}
+	if _, err := tr.Open(context.Background(), transport.OpenRequest{}); err != nil {
+		t.Fatalf("retry Open: %v", err)
 	}
 	if secondary.opened.Load() != 1 {
 		t.Fatalf("h3 opened %d times, want 1", secondary.opened.Load())
 	}
 }
-
-// h2 模式：不创建 h3，也不做任何切换。
-func TestModeH2Only(t *testing.T) {
-	primary := &fakeTransport{openErr: errors.New("down")}
-	tr := newTestTransport(ModeH2, primary, &fakeTransport{})
-
-	if _, err := tr.Open(context.Background(), transport.OpenRequest{}); err == nil {
-		t.Fatal("expected the h2 error")
-	}
-	if tr.loadSecondary() != nil {
-		t.Fatal("h2 mode must not build the h3 transport")
-	}
-}
-
-var _ = config.HTTP3RescueTimeout

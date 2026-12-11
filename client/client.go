@@ -376,6 +376,7 @@ func (c *Client) newTransport(utlsCfg *utls.Config, probeToken string) (transpor
 
 	switch mode {
 	case config.ProtocolH3:
+		log.Warn("[CLIENT] transport.protocol=h3 is experimental: it has no h2 fallback")
 		return newH3()
 	case config.ProtocolH2:
 		return newH2()
@@ -386,7 +387,6 @@ func (c *Client) newTransport(utlsCfg *utls.Config, probeToken string) (transpor
 		return nil, err
 	}
 	return failover.New(failover.Config{
-		Mode:           failover.ModeAuto,
 		Primary:        primary,
 		BuildSecondary: newH3,
 		ProbeEndpoint:  config.EndpointProbe,

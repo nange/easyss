@@ -2,6 +2,9 @@ package failover
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"io"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -12,31 +15,26 @@ import (
 	"github.com/nange/easyss/v3/transport"
 )
 
-// Mode 是出站协议选择：auto 先走 h2，h2 传输层失败才启用 h3 救援；h2/h3 为严格单协议。
-type Mode string
-
-const (
-	ModeAuto Mode = "auto"
-	ModeH2   Mode = "h2"
-	ModeH3   Mode = "h3"
-)
-
+// Config 组合 h2 与 h3 两条传输：h2 是默认路径，只有它被判死时才启用 h3 救援。
 type Config struct {
-	Mode Mode
-	// Primary 是 h2 传输，除 h3 严格模式外总是存在。
+	// Primary 是 h2 传输，始终存在。
 	Primary transport.Transport
-	// BuildSecondary 惰性创建 h3 传输：auto 的常规路径不占 UDP socket，严格 h3 模式第一次
-	// Open 时才建。
+	// BuildSecondary 惰性创建 h3 传输：h2 正常的常规路径不占 UDP socket。
 	BuildSecondary func() (transport.Transport, error)
-	// ProbeEndpoint/ProbeToken 用于 h2 恢复探测（HEAD 走 /v3/probe）；token 为空时放弃恢复，
-	// h2 保持判死直到进程重启。
+	// ProbeEndpoint/ProbeToken 用于 h2 恢复探测；token 为空时放弃恢复，h2 保持判死。
 	ProbeEndpoint string
 	ProbeToken    string
-	// RescueTimeout 是等待首个响应头的上限：QUIC 握手失败是同步错误，用它与"服务端慢"区分开。
+	// RescueTimeout 是恢复探测等待首个响应头的上限。
 	RescueTimeout time.Duration
+	// ProbeBackoff 覆盖恢复探测的退避序列；为空时用 config.H3ProbeBackoff。
+	ProbeBackoff []time.Duration
 }
 
-// Transport 组合两条传输，并把 auto 的降级/恢复状态机放在唯一一处。
+// Transport 是 auto 模式的降级状态机：h2 判死后走 h3，h2 恢复后切回。
+//
+// Open 绝不等响应头。响应头依赖调用方写出 bootstrap 记录，而 bootstrap 只能在 Open 返回
+// 之后写——在 Open 里等会与协议本身死锁（服务端读完首记录才提交 200）。判死因此放在流的
+// 失效信号上：代理层确认连接已死时调 InvalidateConn，这里据此切换到 h3。
 type Transport struct {
 	cfg Config
 
@@ -55,93 +53,46 @@ func New(cfg Config) *Transport {
 }
 
 func (t *Transport) Open(ctx context.Context, req transport.OpenRequest) (transport.Stream, error) {
-	switch t.cfg.Mode {
-	case ModeH3:
-		return t.openSecondary(ctx, req)
-	case ModeH2:
-		return t.cfg.Primary.Open(ctx, req)
-	}
-
-	// auto：h2 已判死时直接走救援路径，不再让每个请求白等一次 h2 超时。
 	if t.h2Down.Load() {
-		stream, err := t.openSecondary(ctx, req)
-		if err != nil {
-			return nil, err
-		}
-		return stream, nil
+		return t.openSecondary(ctx, req, errH2Unavailable)
 	}
 
 	stream, err := t.cfg.Primary.Open(ctx, req)
 	if err != nil {
-		// 开流阶段的错误同样是传输层失败（拨号失败、传输已关闭），与响应超时同等对待。
 		if ctx.Err() != nil {
 			return nil, err
 		}
+		// 开流阶段失败就是 h2 不可用：本次把错误如实返回，代理层按自己的重试预算重来时
+		// 会直接走 h3。
 		t.markH2Down(err)
-		if rescued, rescueErr := t.openSecondary(ctx, req); rescueErr == nil {
-			stats.RecordH3RescueOK()
-			log.Info("[TRANSPORT] h2 blocked, rescued via h3", "reason", err.Error())
-			return rescued, nil
-		}
 		return nil, err
 	}
-	waitErr := t.await(ctx, stream)
-	if waitErr == nil {
-		return stream, nil
-	}
-	if ctx.Err() != nil {
-		_ = stream.Close()
-		return nil, ctx.Err()
-	}
-	// 服务端明确拒绝（口令/端点错）是配置问题：切协议只会把诊断信息弄丢。
-	if transport.IsHandshakeRejected(waitErr) || transport.IsServerAnsweredWithPage(waitErr) {
-		_ = stream.Close()
-		return nil, waitErr
-	}
-	_ = stream.Close()
-	t.markH2Down(waitErr)
-
-	rescued, rescueErr := t.openSecondary(ctx, req)
-	if rescueErr != nil {
-		return nil, waitErr
-	}
-	stats.RecordH3RescueOK()
-	log.Info("[TRANSPORT] h2 blocked, rescued via h3", "reason", waitErr.Error())
-	return rescued, nil
+	return &watchStream{inner: stream, onDead: t.markH2Down, onWriteError: t.markH2Down}, nil
 }
 
-func (t *Transport) openSecondary(ctx context.Context, req transport.OpenRequest) (transport.Stream, error) {
+func (t *Transport) openSecondary(ctx context.Context, req transport.OpenRequest, cause error) (transport.Stream, error) {
 	if t.h3Unsupported.Load() {
-		return nil, errH3Unavailable
+		return nil, cause
 	}
 	secondary, err := t.secondaryTransport()
 	if err != nil {
 		t.markH3Unsupported(err)
-		return nil, err
+		return nil, cause
 	}
 	stats.RecordH3Rescue()
+	if t.warnedH3.CompareAndSwap(false, true) {
+		log.Warn("[TRANSPORT] h3 is an experimental transport: it is only used while h2 is down")
+	}
 	stream, err := secondary.Open(ctx, req)
 	if err != nil {
-		if ctx.Err() == nil {
-			t.markH3Unsupported(err)
-		}
-		return nil, err
-	}
-	if waitErr := t.await(ctx, stream); waitErr != nil {
-		_ = stream.Close()
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, err
 		}
-		if transport.IsHandshakeRejected(waitErr) || transport.IsServerAnsweredWithPage(waitErr) {
-			return nil, waitErr
-		}
-		t.markH3Unsupported(waitErr)
-		return nil, waitErr
+		t.markH3Unsupported(err)
+		return nil, cause
 	}
-	if t.cfg.Mode == ModeH3 && t.warnedH3.CompareAndSwap(false, true) {
-		log.Warn("[TRANSPORT] h3 is an experimental transport: it has no h2 fallback in this mode")
-	}
-	return stream, nil
+	stats.RecordH3RescueOK()
+	return &watchStream{inner: stream, onDead: t.markH3Unsupported}, nil
 }
 
 func (t *Transport) secondaryTransport() (transport.Transport, error) {
@@ -166,22 +117,6 @@ func (t *Transport) secondaryTransport() (transport.Transport, error) {
 	return secondary, nil
 }
 
-// await 等首个响应头：QUIC 握手失败会在这里立刻返回，因此 auto 的判定延迟约等于
-// min(握手超时, RescueTimeout)。
-func (t *Transport) await(ctx context.Context, stream transport.Stream) error {
-	awaiter, ok := stream.(transport.ResponseAwaiter)
-	if !ok {
-		return nil
-	}
-	timeout := t.cfg.RescueTimeout
-	if timeout <= 0 {
-		timeout = config.HTTP3RescueTimeout
-	}
-	waitCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	return awaiter.AwaitResponse(waitCtx)
-}
-
 func (t *Transport) markH2Down(cause error) {
 	if !t.h2Down.CompareAndSwap(false, true) {
 		return
@@ -199,7 +134,8 @@ func (t *Transport) markH3Unsupported(cause error) {
 	log.Warn("[TRANSPORT] h3 transport unavailable on this server, not retrying", "err", cause.Error())
 }
 
-// startRecovery 在 h2 判死期间按退避序列探测它是否恢复；序列用完后停在最后一项。
+// startRecovery 在 h2 判死期间按退避序列探测它是否恢复。退出与判死的竞态由
+// recoveryLoop 尾部复查处理：清掉 recovering 之后若 h2Down 又变回 true，重新起一轮。
 func (t *Transport) startRecovery() {
 	if t.cfg.ProbeToken == "" || t.cfg.ProbeEndpoint == "" {
 		// 没有探测令牌就只能等进程重启：盲试会让每个请求都多付一次握手超时。
@@ -208,29 +144,44 @@ func (t *Transport) startRecovery() {
 	if !t.recovering.CompareAndSwap(false, true) {
 		return
 	}
-	go func() {
-		defer t.recovering.Store(false)
-		for i := 0; t.h2Down.Load(); i++ {
-			delay := config.H3ProbeBackoff[len(config.H3ProbeBackoff)-1]
-			if i < len(config.H3ProbeBackoff) {
-				delay = config.H3ProbeBackoff[i]
-			}
-			time.Sleep(delay)
-			if !t.h2Down.Load() {
-				return
-			}
-			if t.probePrimary() {
-				t.h2Down.Store(false)
-				stats.RecordH2Recovered()
-				log.Info("[TRANSPORT] h2 transport recovered, switching back")
-				return
-			}
+	go t.recoveryLoop()
+}
+
+func (t *Transport) recoveryLoop() {
+	backoff := t.cfg.ProbeBackoff
+	if len(backoff) == 0 {
+		backoff = config.H3ProbeBackoff
+	}
+	for i := 0; t.h2Down.Load(); i++ {
+		delay := backoff[len(backoff)-1]
+		if i < len(backoff) {
+			delay = backoff[i]
 		}
-	}()
+		time.Sleep(delay)
+		if !t.h2Down.Load() {
+			break
+		}
+		if t.probePrimary() {
+			t.h2Down.Store(false)
+			stats.RecordH2Recovered()
+			log.Info("[TRANSPORT] h2 transport recovered, switching back")
+			break
+		}
+	}
+	// 先清标志再复查：清标志与判死之间的窗口里若又发生一次 markH2Down，它的
+	// startRecovery 会因为 recovering 仍为 true 而退出，h2 就永久停在 down。
+	t.recovering.Store(false)
+	if t.h2Down.Load() {
+		t.startRecovery()
+	}
 }
 
 func (t *Transport) probePrimary() bool {
-	ctx, cancel := context.WithTimeout(context.Background(), config.HTTP3RescueTimeout)
+	timeout := t.cfg.RescueTimeout
+	if timeout <= 0 {
+		timeout = config.HTTP3RescueTimeout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	stream, err := t.cfg.Primary.Open(ctx, transport.OpenRequest{
 		Endpoint: t.cfg.ProbeEndpoint,
@@ -240,7 +191,11 @@ func (t *Transport) probePrimary() bool {
 		return false
 	}
 	defer stream.Close() //nolint:errcheck
-	return t.await(ctx, stream) == nil
+	awaiter, ok := stream.(transport.ResponseAwaiter)
+	if !ok {
+		return true
+	}
+	return awaiter.AwaitResponse(ctx) == nil
 }
 
 func (t *Transport) CloseIdle() {
@@ -270,7 +225,9 @@ func (t *Transport) Stats() transport.TransportStats {
 	ts := t.cfg.Primary.Stats()
 	secondary := t.loadSecondary()
 	if secondary == nil {
-		if t.cfg.Mode == ModeH3 {
+		// h3 池是惰性创建的：还没建就仍是待命状态，没有构建能力则明确报 off。
+		ts.H3State = "standby"
+		if t.cfg.BuildSecondary == nil {
 			ts.H3State = "off"
 		}
 		return ts
@@ -282,9 +239,94 @@ func (t *Transport) Stats() transport.TransportStats {
 	case t.h3Unsupported.Load():
 		ts.H3State = "unsupported"
 	case t.h2Down.Load():
-		ts.H3State = "down"
+		ts.H3State = "active"
 	default:
-		ts.H3State = "up"
+		ts.H3State = "standby"
 	}
 	return ts
 }
+
+// watchStream 把底层流的失效信号转成降级判定：引擎在判死时调 InvalidateConn，读写错误里
+// 带 transport.ErrConnRetired 说明这一代连接已作废。两种都只发生一次（由 failover 侧 CAS）。
+type watchStream struct {
+	inner transport.Stream
+	// onDead 由失效信号触发（InvalidateConn / ErrConnRetired）。
+	onDead func(error)
+	// onWriteError 只在 h2 侧设置：写不出记录说明这一代连接已经不可用。
+	onWriteError func(error)
+}
+
+func (s *watchStream) Read(p []byte) (int, error) {
+	n, err := s.inner.Read(p)
+	s.observe(err)
+	return n, err
+}
+
+func (s *watchStream) Write(p []byte) (int, error) {
+	n, err := s.inner.Write(p)
+	if err != nil && s.onWriteError != nil && !errors.Is(err, io.EOF) && !errors.Is(err, context.Canceled) {
+		// 写失败已经说明这条隧道不可用，把它报成 io.ErrClosedPipe：代理层据此换一条流重试，
+		// 而 h2 已判死，重试自然落到 h3。错误原文保留在包装里。
+		s.onWriteError(err)
+		return n, fmt.Errorf("%w: %w", io.ErrClosedPipe, err)
+	}
+	s.observe(err)
+	return n, err
+}
+
+func (s *watchStream) CloseWrite() error { return s.inner.CloseWrite() }
+func (s *watchStream) Close() error      { return s.inner.Close() }
+
+func (s *watchStream) observe(err error) {
+	if err == nil || errors.Is(err, io.EOF) {
+		return
+	}
+	if errors.Is(err, transport.ErrConnRetired) {
+		s.onDead(err)
+	}
+}
+
+func (s *watchStream) AwaitResponse(ctx context.Context) error {
+	awaiter, ok := s.inner.(transport.ResponseAwaiter)
+	if !ok {
+		return nil
+	}
+	return awaiter.AwaitResponse(ctx)
+}
+
+func (s *watchStream) ConnAlive(ctx context.Context) (alive, ok bool) {
+	liveness, ok := s.inner.(transport.ConnLiveness)
+	if !ok {
+		return false, false
+	}
+	return liveness.ConnAlive(ctx)
+}
+
+func (s *watchStream) InvalidateConn() {
+	if inv, ok := s.inner.(transport.ConnInvalidator); ok {
+		inv.InvalidateConn()
+	}
+	s.onDead(errInvalidated)
+}
+
+func (s *watchStream) MarkBootstrapSent() {
+	if m, ok := s.inner.(transport.BootstrapSentMarker); ok {
+		m.MarkBootstrapSent()
+	}
+}
+
+func (s *watchStream) SlotDraining() bool {
+	if d, ok := s.inner.(transport.SlotDrainingStream); ok {
+		return d.SlotDraining()
+	}
+	return false
+}
+
+var (
+	_ transport.Stream              = (*watchStream)(nil)
+	_ transport.ResponseAwaiter     = (*watchStream)(nil)
+	_ transport.ConnLiveness        = (*watchStream)(nil)
+	_ transport.ConnInvalidator     = (*watchStream)(nil)
+	_ transport.BootstrapSentMarker = (*watchStream)(nil)
+	_ transport.SlotDrainingStream  = (*watchStream)(nil)
+)
