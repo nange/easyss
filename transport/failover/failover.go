@@ -42,6 +42,11 @@ type Transport struct {
 	secondary    transport.Transport
 	secondaryErr error
 
+	// done 在 Close 时关闭，用来打断恢复探测的退避睡眠：否则 h2 判死期间关闭客户端会
+	// 留下一个永远对已关闭传输重试的 goroutine。
+	done      chan struct{}
+	closeOnce sync.Once
+
 	h2Down        atomic.Bool
 	h3Unsupported atomic.Bool
 	recovering    atomic.Bool
@@ -49,7 +54,17 @@ type Transport struct {
 }
 
 func New(cfg Config) *Transport {
-	return &Transport{cfg: cfg}
+	return &Transport{cfg: cfg, done: make(chan struct{})}
+}
+
+// closing 报告传输是否已关闭。
+func (t *Transport) closing() bool {
+	select {
+	case <-t.done:
+		return true
+	default:
+		return false
+	}
 }
 
 func (t *Transport) Open(ctx context.Context, req transport.OpenRequest) (transport.Stream, error) {
@@ -143,7 +158,7 @@ func (t *Transport) startRecovery() {
 		// 没有探测令牌就只能等进程重启：盲试会让每个请求都多付一次握手超时。
 		return
 	}
-	if !t.recovering.CompareAndSwap(false, true) {
+	if t.closing() || !t.recovering.CompareAndSwap(false, true) {
 		return
 	}
 	go t.recoveryLoop()
@@ -154,12 +169,19 @@ func (t *Transport) recoveryLoop() {
 	if len(backoff) == 0 {
 		backoff = config.H3ProbeBackoff
 	}
-	for i := 0; t.h2Down.Load(); i++ {
+	for i := 0; t.h2Down.Load() && !t.closing(); i++ {
 		delay := backoff[len(backoff)-1]
 		if i < len(backoff) {
 			delay = backoff[i]
 		}
-		time.Sleep(delay)
+		timer := time.NewTimer(delay)
+		select {
+		case <-timer.C:
+		case <-t.done:
+			timer.Stop()
+			t.recovering.Store(false)
+			return
+		}
 		if !t.h2Down.Load() {
 			break
 		}
@@ -173,7 +195,7 @@ func (t *Transport) recoveryLoop() {
 	// 先清标志再复查：清标志与判死之间的窗口里若又发生一次 markH2Down，它的
 	// startRecovery 会因为 recovering 仍为 true 而退出，h2 就永久停在 down。
 	t.recovering.Store(false)
-	if t.h2Down.Load() {
+	if t.h2Down.Load() && !t.closing() {
 		t.startRecovery()
 	}
 }
@@ -208,6 +230,7 @@ func (t *Transport) CloseIdle() {
 }
 
 func (t *Transport) Close() error {
+	t.closeOnce.Do(func() { close(t.done) })
 	err := t.cfg.Primary.Close()
 	if secondary := t.loadSecondary(); secondary != nil {
 		if cerr := secondary.Close(); err == nil {

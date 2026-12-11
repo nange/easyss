@@ -347,3 +347,36 @@ func TestH3RetiredReadDoesNotPanic(t *testing.T) {
 		t.Fatal("a retired QUIC generation must not disable h3")
 	}
 }
+
+// 恢复探测必须在 Close 时退出：h2 判死期间关闭客户端，不能让 goroutine 一直对已关闭的
+// 传输重试（默认退避最长 5 分钟，等于永久泄漏）。
+func TestRecoveryStopsOnClose(t *testing.T) {
+	primary := &fakeTransport{}
+	tr := newTestTransport(primary, &fakeTransport{}, []time.Duration{10 * time.Millisecond})
+	tr.cfg.ProbeEndpoint = "/v3/probe"
+	tr.cfg.ProbeToken = "token"
+
+	stream, err := tr.Open(context.Background(), transport.OpenRequest{})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	stream.(transport.ConnInvalidator).InvalidateConn()
+
+	// 先确认探测确实在跑，否则"Close 后不再增加"没有意义。
+	deadline := time.Now().Add(2 * time.Second)
+	for primary.opened.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if primary.opened.Load() < 2 {
+		t.Fatal("recovery probing never started")
+	}
+
+	if err := tr.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	after := primary.opened.Load()
+	time.Sleep(120 * time.Millisecond)
+	if got := primary.opened.Load(); got != after {
+		t.Fatalf("recovery kept probing after Close: %d -> %d", after, got)
+	}
+}
