@@ -35,7 +35,8 @@ type Config struct {
 	ProbeToken        string
 	OnResponse        func(*http.Response)
 	// Congestion 是 h3 拥塞控制模式（auto/bbr/brutal，空值按 auto）。MaxTxBPS/MaxRxBPS
-	// 是本端发送/接收上限（bytes/sec）；0 表示未配置，客户端按 30/50 Mbps 补齐。
+	// 是每条 QUIC 连接的发送/接收目标（bytes/sec），不是整个传输的总量；多条连接会叠加。
+	// 0 表示未配置，客户端按 30/50 Mbps 补齐。
 	Congestion string
 	MaxTxBPS   uint64
 	MaxRxBPS   uint64
@@ -65,13 +66,11 @@ func New(cfg Config) (transport.Transport, error) {
 		threshold = config.MaxStreamThreshold
 	}
 
-	txBPS := cfg.MaxTxBPS
-	if txBPS == 0 {
-		txBPS = config.MbpsToBPS(config.DefaultClientH3MaxTxMbps)
-	}
-	rxBPS := cfg.MaxRxBPS
-	if rxBPS == 0 {
-		rxBPS = config.MbpsToBPS(config.DefaultClientH3MaxRxMbps)
+	txBPS, rxBPS := config.ResolveClientH3BandwidthBPS(cfg.MaxTxBPS, cfg.MaxRxBPS)
+	if mode, modeErr := config.NormalizeH3Congestion(cfg.Congestion); modeErr == nil && mode == config.H3CongestionBrutal &&
+		(cfg.MaxTxBPS == 0 || cfg.MaxRxBPS == 0) {
+		log.Warn("[TRANSPORT] h3 congestion brutal without explicit bandwidth, using client defaults",
+			"tx_bps", txBPS, "rx_bps", rxBPS)
 	}
 	cc, err := congestion.New(congestion.Config{
 		Mode:     congestion.Mode(cfg.Congestion),
@@ -129,6 +128,7 @@ func (f *factory) NewPool(g connpool.Gen) connpool.Pool {
 			return p.dial(ctx, addr, tlsCfg, quicCfg)
 		},
 	}
+	p.rt = p.tr
 	return p
 }
 
@@ -146,6 +146,8 @@ type quicPool struct {
 	timeouts  config.Timeouts
 	ccFactory *congestion.Factory
 	tr        *http3.Transport
+	// rt 是 RoundTrip 的入口；生产路径等于 tr，测试可注入 stub 验证头协商契约。
+	rt http.RoundTripper
 
 	mu   sync.Mutex
 	udp  *quic.Transport
@@ -161,11 +163,15 @@ type quicPool struct {
 }
 
 func (p *quicPool) RoundTrip(req *http.Request) (*http.Response, error) {
-	// 声明本端接收上限，让对端的 Brutal/auto 按本端下行能力限速。仅 h3 路径会走到这里。
+	// 声明本连接的接收目标，让对端的 Brutal/auto 按本端下行目标调整。仅 h3 路径会走到这里。
 	if p.cfg.MaxRxBPS > 0 && req.Header.Get(congestion.HeaderRX) == "" {
 		req.Header.Set(congestion.HeaderRX, strconv.FormatUint(p.cfg.MaxRxBPS, 10))
 	}
-	resp, err := p.tr.RoundTrip(req)
+	rt := p.rt
+	if rt == nil {
+		rt = p.tr
+	}
+	resp, err := rt.RoundTrip(req)
 	if err != nil || resp == nil {
 		return resp, err
 	}

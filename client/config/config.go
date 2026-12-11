@@ -109,9 +109,9 @@ type TransportConfig struct {
 	ConnMaxBytes      int64   `json:"conn_max_bytes"` // 单个连接在任一方向承载的最大字节数，0 用默认值
 	// H3Congestion 是 h3 拥塞控制模式（auto/bbr/brutal），空值按 auto。
 	H3Congestion string `json:"h3_congestion"`
-	// H3MaxTxMbps 是 h3 发送上限（Mbps）；未配置时客户端默认 30。
+	// H3MaxTxMbps 是每条 h3 QUIC 连接的发送目标（Mbps），不是传输总量；未配置时客户端默认 30。
 	H3MaxTxMbps uint64 `json:"h3_max_tx_mbps"`
-	// H3MaxRxMbps 是 h3 接收上限（Mbps）；未配置时客户端默认 50，并会声明给对端。
+	// H3MaxRxMbps 是每条 h3 QUIC 连接的接收目标（Mbps）；未配置时客户端默认 50，并会声明给对端。
 	H3MaxRxMbps uint64 `json:"h3_max_rx_mbps"`
 }
 
@@ -293,7 +293,12 @@ func applyDefaults(c *ClientConfig) {
 	if mode, err := config.NormalizeH3Congestion(c.Transport.H3Congestion); err == nil {
 		c.Transport.H3Congestion = mode
 	}
-	c.Transport.H3MaxTxMbps, c.Transport.H3MaxRxMbps = config.NormalizeClientH3Bandwidth(c.Transport.H3MaxTxMbps, c.Transport.H3MaxRxMbps)
+	rawTx, rawRx := c.Transport.H3MaxTxMbps, c.Transport.H3MaxRxMbps
+	c.Transport.H3MaxTxMbps, c.Transport.H3MaxRxMbps = config.NormalizeClientH3Bandwidth(rawTx, rawRx)
+	if c.Transport.H3Congestion == config.H3CongestionBrutal && (rawTx == 0 || rawRx == 0) {
+		log.Warn("[CONFIG] transport.h3_congestion=brutal without explicit bandwidth, using client defaults",
+			"tx_mbps", c.Transport.H3MaxTxMbps, "rx_mbps", c.Transport.H3MaxRxMbps)
+	}
 	if c.Transport.ConnCountMax <= 0 {
 		c.Transport.ConnCountMax = config.DefaultConnCountMax
 	}

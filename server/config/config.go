@@ -33,9 +33,9 @@ type TransportConfig struct {
 	H3Enabled bool `json:"h3_enabled"`
 	// H3Congestion 是 h3 拥塞控制模式（auto/bbr/brutal），空值按 auto。
 	H3Congestion string `json:"h3_congestion"`
-	// H3MaxTxMbps 是服务端发送上限（Mbps）；未配置时服务端默认 50。
+	// H3MaxTxMbps 是每条 h3 QUIC 连接的发送目标（Mbps），不是服务端总量；未配置时默认 50。
 	H3MaxTxMbps uint64 `json:"h3_max_tx_mbps"`
-	// H3MaxRxMbps 是服务端接收上限（Mbps）；未配置时服务端默认 50，并会声明给客户端。
+	// H3MaxRxMbps 是每条 h3 QUIC 连接的接收目标（Mbps），不是服务端总量；未配置时默认 50。
 	H3MaxRxMbps uint64 `json:"h3_max_rx_mbps"`
 }
 
@@ -257,7 +257,12 @@ func applyDefaults(fc *FileConfig) {
 	if mode, err := config.NormalizeH3Congestion(fc.Transport.H3Congestion); err == nil {
 		fc.Transport.H3Congestion = mode
 	}
-	fc.Transport.H3MaxTxMbps, fc.Transport.H3MaxRxMbps = config.NormalizeServerH3Bandwidth(fc.Transport.H3MaxTxMbps, fc.Transport.H3MaxRxMbps)
+	rawTx, rawRx := fc.Transport.H3MaxTxMbps, fc.Transport.H3MaxRxMbps
+	fc.Transport.H3MaxTxMbps, fc.Transport.H3MaxRxMbps = config.NormalizeServerH3Bandwidth(rawTx, rawRx)
+	if fc.Transport.H3Congestion == config.H3CongestionBrutal && (rawTx == 0 || rawRx == 0) {
+		log.Warn("[CONFIG] transport.h3_congestion=brutal without explicit bandwidth, using server defaults",
+			"tx_mbps", fc.Transport.H3MaxTxMbps, "rx_mbps", fc.Transport.H3MaxRxMbps)
+	}
 }
 
 // validateListen 要求 Port 已是最终值，否则留到 net.Listen 才暴露成 ": too many colons"。

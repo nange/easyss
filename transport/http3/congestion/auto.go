@@ -26,15 +26,24 @@ func (m autoMode) String() string {
 
 const (
 	autoUpgradeMinSamples = 100
-	autoUpgradeLoss       = 0.04
+	autoUpgradeLoss       = 0.10 // 5% 丢包是常态，10% 以上才考虑固定速率
 	autoUpgradeMaxLoss    = 0.45
 	autoUpgradeHold       = 2 * time.Second
+	// 进入 Brutal 前要求目标不低于 BBR 实测能力的 80%，避免默认/配置目标远低于
+	// 链路能力时把连接钉在低速率上；估计为 0 时不拦截。
+	autoUpgradeTargetRatio = 0.8
 
 	autoCongestionLoss = 0.45
 	autoCongestionHold = 3 * time.Second
 
-	autoRecoverLoss = 0.015
+	// 5% 丢包视为"链路恢复"：升级阈值 10% 与退出阈值 5% 之间留出迟滞，避免抖动。
+	autoRecoverLoss = 0.05
 	autoRecoverHold = 10 * time.Second
+
+	// 已在 Brutal 时，目标低于 BBR 实测的一半并持续 10s 就回 BBR，兜住对端
+	// x-es-tx 把目标压到极低的情况。
+	autoTargetLowRatio = 0.5
+	autoTargetLowHold  = 10 * time.Second
 
 	autoIdleSamples = brutalMinSamples
 	autoIdleLoss    = 0.04
@@ -49,17 +58,20 @@ const (
 )
 
 // autoSender 同时维护 BBR 与 Brutal：两者接收全部事件，只有活跃者决定窗口与 pacing。
-// 切换只看“丢包 + RTT 是否膨胀”，避免用 BBR 的保守带宽估计把随机丢包误判成拥塞。
+// 切换看“丢包 + RTT 是否膨胀”，并用 BBR 实测带宽约束 Brutal 目标，避免目标远低于链路
+// 能力时把连接钉在低速率上。
 type autoSender struct {
-	bbr      quiccongestion.CongestionControlEx
-	brutal   *brutalSender
-	handle   *Handle
-	rttStats quiccongestion.RTTStatsProvider
-	mode     autoMode
+	bbr         quiccongestion.CongestionControlEx
+	bbrEstimate func() uint64
+	brutal      *brutalSender
+	handle      *Handle
+	rttStats    quiccongestion.RTTStatsProvider
+	mode        autoMode
 
 	upgradeSince    monotime.Time
 	congestionSince monotime.Time
 	recoverSince    monotime.Time
+	lowTargetSince  monotime.Time
 	idleSince       monotime.Time
 	lastSwitch      monotime.Time
 }
@@ -67,14 +79,42 @@ type autoSender struct {
 var _ quiccongestion.CongestionControlEx = (*autoSender)(nil)
 
 func newAutoSender(handle *Handle) *autoSender {
+	b := bbr.NewBbrSender(bbr.DefaultClock{}, quiccongestion.InitialPacketSize, bbr.ProfileStandard)
 	return &autoSender{
-		bbr:    bbr.NewBbrSender(bbr.DefaultClock{}, quiccongestion.InitialPacketSize, bbr.ProfileStandard),
-		brutal: newBrutalSender(handle, brutalAutoMinAckRate),
-		handle: handle,
+		bbr:         b,
+		bbrEstimate: b.BandwidthEstimateBPS,
+		brutal:      newBrutalSender(handle, brutalAutoMinAckRate),
+		handle:      handle,
 	}
 }
 
 func (a *autoSender) currentMode() autoMode { return a.mode }
+
+// estimateBPS 返回 BBR 当前估计的可用带宽（bytes/s）；测试可替换 bbrEstimate。
+func (a *autoSender) estimateBPS() uint64 {
+	if a.bbrEstimate == nil {
+		return 0
+	}
+	return a.bbrEstimate()
+}
+
+// targetAtLeast 表示当前 Brutal 目标不小于 BBR 估计的 fraction。估计为 0 时不拦截。
+func (a *autoSender) targetAtLeast(fraction float64) bool {
+	estimate := a.estimateBPS()
+	if estimate == 0 {
+		return true
+	}
+	return float64(a.handle.TargetBPS()) >= float64(estimate)*fraction
+}
+
+// targetBelow 表示当前 Brutal 目标低于 BBR 估计的 fraction；估计为 0 时恒为 false。
+func (a *autoSender) targetBelow(fraction float64) bool {
+	estimate := a.estimateBPS()
+	if estimate == 0 {
+		return false
+	}
+	return float64(a.handle.TargetBPS()) < float64(estimate)*fraction
+}
 
 func (a *autoSender) active() quiccongestion.CongestionControl {
 	if a.mode == autoModeBrutal {
@@ -145,12 +185,6 @@ func (a *autoSender) OnCongestionEventEx(priorInFlight quiccongestion.ByteCount,
 }
 
 func (a *autoSender) evaluate(now monotime.Time) {
-	if a.handle == nil {
-		return
-	}
-	if a.mode == autoModeBBR && a.handle.TargetBPS() == 0 {
-		return
-	}
 	if !a.lastSwitch.IsZero() && now.Sub(a.lastSwitch) < autoCooldown {
 		return
 	}
@@ -160,7 +194,8 @@ func (a *autoSender) evaluate(now monotime.Time) {
 		randomLoss := samples >= autoUpgradeMinSamples &&
 			lossRate > autoUpgradeLoss &&
 			lossRate <= autoUpgradeMaxLoss &&
-			!a.rttBloated(autoRTTHighFactor, autoRTTHighMargin)
+			!a.rttBloated(autoRTTHighFactor, autoRTTHighMargin) &&
+			a.targetAtLeast(autoUpgradeTargetRatio)
 		if !randomLoss {
 			a.upgradeSince = 0
 			return
@@ -177,6 +212,7 @@ func (a *autoSender) evaluate(now monotime.Time) {
 		if congested {
 			// 拥塞期间低丢包/空闲计时器不成立，清掉旧值，避免拥塞解除后立刻误判"链路恢复"。
 			a.recoverSince = 0
+			a.lowTargetSince = 0
 			a.idleSince = 0
 			if a.congestionSince.IsZero() {
 				a.congestionSince = now
@@ -188,7 +224,18 @@ func (a *autoSender) evaluate(now monotime.Time) {
 		}
 		a.congestionSince = 0
 
-		if samples >= brutalMinSamples && lossRate < autoRecoverLoss {
+		if a.targetBelow(autoTargetLowRatio) {
+			if a.lowTargetSince.IsZero() {
+				a.lowTargetSince = now
+			}
+			if now.Sub(a.lowTargetSince) >= autoTargetLowHold {
+				a.switchMode(now, autoModeBBR, "target_below_measured", lossRate, samples)
+			}
+			return
+		}
+		a.lowTargetSince = 0
+
+		if samples >= brutalMinSamples && lossRate <= autoRecoverLoss {
 			if a.recoverSince.IsZero() {
 				a.recoverSince = now
 			}
@@ -234,6 +281,7 @@ func (a *autoSender) switchMode(now monotime.Time, to autoMode, reason string, l
 	a.upgradeSince = 0
 	a.congestionSince = 0
 	a.recoverSince = 0
+	a.lowTargetSince = 0
 	a.idleSince = 0
 
 	var srtt, minRTT time.Duration

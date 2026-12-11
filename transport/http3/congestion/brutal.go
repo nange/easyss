@@ -13,6 +13,8 @@ const (
 	brutalSlotCount      = 5
 	brutalMinSamples     = 50
 	brutalCWNDMultiplier = 2.0
+	// cwnd 计算里的 RTT 下限：低 RTT/回环链路直接用 srtt 会把窗口压到很小，
+	// 10ms 让窗口至少接近 16*MTU 的量级。
 	brutalMinRTT         = 10 * time.Millisecond
 	brutalMinCWNDPackets = 16
 	brutalMaxCWND        = 64 << 20 // 64 MiB

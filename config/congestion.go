@@ -48,6 +48,40 @@ func NormalizeH3BandwidthMbps(mbps uint64) uint64 {
 }
 
 // NormalizeClientH3Bandwidth 在未配置时填入客户端默认带宽（30/50 Mbps），并夹取配置值。
+// DefaultClientH3BandwidthBPS / DefaultServerH3BandwidthBPS 返回按角色补齐后的默认带宽（bytes/sec），
+// 供 transport 构造层在本端未配置时使用。
+func DefaultClientH3BandwidthBPS() (uint64, uint64) {
+	return MbpsToBPS(DefaultClientH3MaxTxMbps), MbpsToBPS(DefaultClientH3MaxRxMbps)
+}
+
+func DefaultServerH3BandwidthBPS() (uint64, uint64) {
+	return MbpsToBPS(DefaultServerH3MaxTxMbps), MbpsToBPS(DefaultServerH3MaxRxMbps)
+}
+
+// ResolveClientH3BandwidthBPS / ResolveServerH3BandwidthBPS 在对应值为 0 时填入角色默认值，
+// 让 http3.New / server.Start 不必各自维护一份默认口径。
+func ResolveClientH3BandwidthBPS(tx, rx uint64) (uint64, uint64) {
+	return resolveH3BandwidthBPS(tx, rx, DefaultClientH3BandwidthBPS)
+}
+
+func ResolveServerH3BandwidthBPS(tx, rx uint64) (uint64, uint64) {
+	return resolveH3BandwidthBPS(tx, rx, DefaultServerH3BandwidthBPS)
+}
+
+func resolveH3BandwidthBPS(tx, rx uint64, defaults func() (uint64, uint64)) (uint64, uint64) {
+	if tx != 0 && rx != 0 {
+		return tx, rx
+	}
+	defTx, defRx := defaults()
+	if tx == 0 {
+		tx = defTx
+	}
+	if rx == 0 {
+		rx = defRx
+	}
+	return tx, rx
+}
+
 func NormalizeClientH3Bandwidth(tx, rx uint64) (uint64, uint64) {
 	return normalizeH3Bandwidth(tx, DefaultClientH3MaxTxMbps), normalizeH3Bandwidth(rx, DefaultClientH3MaxRxMbps)
 }

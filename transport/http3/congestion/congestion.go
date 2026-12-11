@@ -20,8 +20,8 @@ const (
 	ModeBrutal Mode = config.H3CongestionBrutal
 )
 
-// Config 是一条 h3 传输的拥塞控制配置。MaxTxBPS 是本端发送上限，MaxRxBPS 是本端接收
-// 上限（只用于向对端声明，不参与本端发送决策）。
+// Config 是每条 h3 QUIC 连接的拥塞控制配置。MaxTxBPS/MaxRxBPS 是该连接的发送/接收目标
+// （bytes/sec），不是整个传输的总量：连接池最多 3 条 h3 连接，总量会叠加。
 type Config struct {
 	Mode     Mode
 	MaxTxBPS uint64
@@ -130,7 +130,7 @@ func (c *Conn) TargetBPS() uint64 {
 	return c.handle.TargetBPS()
 }
 
-// Handle 持有本端发送上限与对端声明的接收上限。目标速率按 min 计算，且随连接存活期
+// Handle 持有本连接的发送目标与对端声明的接收目标。目标速率按 min 计算，且随连接存活期
 // 动态更新；控制器只读它，不重建。
 type Handle struct {
 	maxTxBPS uint64

@@ -412,13 +412,14 @@ func (s *Server) Start() error {
 			return fmt.Errorf("listen udp %s: %w", srvCfg.ListenAddr(), err)
 		}
 		udpConn = conn
-		txBPS := config.MbpsToBPS(cfg.Transport.H3MaxTxMbps)
-		if txBPS == 0 {
-			txBPS = config.MbpsToBPS(config.DefaultServerH3MaxTxMbps)
-		}
-		rxBPS := config.MbpsToBPS(cfg.Transport.H3MaxRxMbps)
-		if rxBPS == 0 {
-			rxBPS = config.MbpsToBPS(config.DefaultServerH3MaxRxMbps)
+		txBPS, rxBPS := config.ResolveServerH3BandwidthBPS(
+			config.MbpsToBPS(cfg.Transport.H3MaxTxMbps),
+			config.MbpsToBPS(cfg.Transport.H3MaxRxMbps),
+		)
+		if mode, modeErr := config.NormalizeH3Congestion(cfg.Transport.H3Congestion); modeErr == nil && mode == config.H3CongestionBrutal &&
+			(cfg.Transport.H3MaxTxMbps == 0 || cfg.Transport.H3MaxRxMbps == 0) {
+			log.Warn("[SERVER] h3 congestion brutal without explicit bandwidth, using server defaults",
+				"tx_bps", txBPS, "rx_bps", rxBPS)
 		}
 		cc, err := h3congestion.New(h3congestion.Config{
 			Mode:     h3congestion.Mode(cfg.Transport.H3Congestion),

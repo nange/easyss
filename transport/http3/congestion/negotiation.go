@@ -54,7 +54,7 @@ func ApplyPeerRX(ctx context.Context, header http.Header) {
 	n.SetPeerBPS(bps)
 }
 
-// SetAdvertiseHeader 在服务端写响应头之前调用：声明本端接收上限（未配置则不加头）。
+// SetAdvertiseHeader 在服务端写响应头之前调用：声明本连接的本端接收目标（未配置则不加头）。
 // 仅 h3 请求的 context 里有 Negotiator，h2 响应因此保持原样。
 func SetAdvertiseHeader(ctx context.Context, header http.Header) {
 	n, ok := NegotiatorFromContext(ctx)

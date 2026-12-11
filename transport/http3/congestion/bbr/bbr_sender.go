@@ -636,6 +636,12 @@ func (b *bbrSender) bandwidthEstimate() Bandwidth {
 	return b.maxBandwidth.GetBest()
 }
 
+// BandwidthEstimateBPS returns the current pacing estimate in bytes per second.
+// auto uses it to avoid switching to a fixed-rate Brutal target that is far below measured capacity.
+func (b *bbrSender) BandwidthEstimateBPS() uint64 {
+	return uint64(b.bandwidthForPacer())
+}
+
 func (b *bbrSender) bandwidthForPacer() congestion.ByteCount {
 	bps := congestion.ByteCount(float64(b.PacingRate()) / float64(BytesPerSecond))
 	if bps < minBps {
