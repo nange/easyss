@@ -5,11 +5,13 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/apernet/quic-go"
@@ -157,6 +159,11 @@ type quicPool struct {
 	// closed 由 Close 置位：拨号与关闭是并发路径，握手收尾可能晚于 Close，装进来的
 	// socket 之后再也没人能关。
 	closed bool
+	// inflight 是这一代还在飞的请求数：从 RoundTrip 开始，到响应体读完、关闭或请求
+	// 上下文结束为止。
+	// http3.Transport 用 useCount 判空闲，而它在 RoundTrip 一返回（响应头到达）就归零，
+	// 流式读响应体的连接会被 CloseIdleConnections 整条关掉，同连接的流一起断。
+	inflight atomic.Int64
 }
 
 func (p *quicPool) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -168,9 +175,25 @@ func (p *quicPool) RoundTrip(req *http.Request) (*http.Response, error) {
 	if rt == nil {
 		rt = p.tr
 	}
+	p.inflight.Add(1)
+	// 调用方既不读也不关时，请求上下文结束必须兜底归还：否则这一代的空闲回收永久失效。
+	var once sync.Once
+	release := func() { once.Do(func() { p.inflight.Add(-1) }) }
+	stopCancel := context.AfterFunc(req.Context(), release)
 	resp, err := rt.RoundTrip(req)
 	if err != nil || resp == nil {
+		stopCancel()
+		release()
 		return resp, err
+	}
+	if resp.Body != nil {
+		resp.Body = &inflightBody{
+			ReadCloser: resp.Body,
+			release:    func() { stopCancel(); release() },
+		}
+	} else {
+		stopCancel()
+		release()
 	}
 	if bps, ok := congestion.ParseBPS(resp.Header.Get(congestion.HeaderTX)); ok {
 		p.applyPeerBPS(bps)
@@ -194,7 +217,39 @@ func (p *quicPool) applyPeerBPS(bps uint64) {
 	}
 }
 
-func (p *quicPool) CloseIdleConnections() { p.tr.CloseIdleConnections() }
+// inflightBody 把"这一代还有流在飞"持有到响应体结束：EOF、任何读错误与 Close 都算
+// 流结束。只释放一次：重复 Close 不能把计数减成负数。
+type inflightBody struct {
+	io.ReadCloser
+	release func()
+	once    sync.Once
+}
+
+func (b *inflightBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil {
+		// 读错误即终态（EOF、RST、ctx 取消）：不在这里释放的话，调用方忘了 Close
+		// 会让这一代的空闲回收永久失效，方向与守卫本身相反。
+		b.once.Do(b.release)
+	}
+	return n, err
+}
+
+func (b *inflightBody) Close() error {
+	err := b.ReadCloser.Close()
+	b.once.Do(b.release)
+	return err
+}
+
+func (p *quicPool) CloseIdleConnections() {
+	// 有流在飞时这一代不空闲：http3.Transport 的 useCount 在响应头到达时就归零，
+	// 交给它会把承载流式响应体的连接整条关掉（CONNECTION_CLOSE 0x0）。判死与退役
+	// 路径不经过引擎的 active 守卫，这里是那些调用唯一的防线。
+	if p.inflight.Load() != 0 {
+		return
+	}
+	p.tr.CloseIdleConnections()
+}
 
 func (p *quicPool) Close() error {
 	p.mu.Lock()

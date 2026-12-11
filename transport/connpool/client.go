@@ -413,6 +413,12 @@ func (t *poolTransport) CloseIdle() {
 	t.sched.mu.RLock()
 	for _, pool := range []*slotPool{t.sched.priority, t.sched.bulk} {
 		for _, s := range pool.slots {
+			// 空闲回收只处理 active == 0 的槽位：h3 只认响应头是否回来就判空闲，会把
+			// 承载流式响应体的连接整条关掉。开流窗口由这里守，响应体生命周期由适配器
+			// 自己守（判死/退役路径不经过这里，直接对旧代下发）。
+			if s.active.Load() != 0 {
+				continue
+			}
 			if p := s.pool(); p != nil {
 				p.CloseIdleConnections()
 			}
