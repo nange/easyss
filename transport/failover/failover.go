@@ -252,7 +252,7 @@ func (t *Transport) Stats() transport.TransportStats {
 // 带 transport.ErrConnRetired 说明这一代连接已作废。两种都只发生一次（由 failover 侧 CAS）。
 type watchStream struct {
 	inner transport.Stream
-	// onDead 由失效信号触发（InvalidateConn / ErrConnRetired）。
+	// onDead 由失效信号触发（InvalidateConn / ErrConnRetired）；nil 表示这一侧没有降级动作。
 	onDead func(error)
 	// onWriteError 只在 h2 侧设置，且只在 bootstrap 记录写出去之前生效：那时还写不进去，
 	// 说明这一代连接根本建不起来；bootstrap 之后写失败属于流级收尾（目标先关、服务端
@@ -288,7 +288,9 @@ func (s *watchStream) observe(err error) {
 	if err == nil || errors.Is(err, io.EOF) {
 		return
 	}
-	if errors.Is(err, transport.ErrConnRetired) {
+	// onDead 为 nil 表示这一侧没有降级动作（h3 救援路径）：连接换代由连接池自己重拨，
+	// 这里什么都不做，绝不能对 nil 求值。
+	if s.onDead != nil && errors.Is(err, transport.ErrConnRetired) {
 		s.onDead(err)
 	}
 }

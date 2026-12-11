@@ -14,13 +14,19 @@ import (
 // fakeStream 只有代理层真正用到的能力：失效信号与等待响应，便于验证降级判定。
 type fakeStream struct {
 	writeErr     error
+	readErr      error
 	awaitErr     error
 	blockAwait   chan struct{}
 	invalidated  atomic.Int32
 	bootstrapped atomic.Int32
 }
 
-func (s *fakeStream) Read([]byte) (int, error) { return 0, io.EOF }
+func (s *fakeStream) Read([]byte) (int, error) {
+	if s.readErr != nil {
+		return 0, s.readErr
+	}
+	return 0, io.EOF
+}
 func (s *fakeStream) Write(p []byte) (int, error) {
 	if s.writeErr != nil {
 		return 0, s.writeErr
@@ -316,5 +322,28 @@ func TestH3StreamDeathDoesNotDisableH3(t *testing.T) {
 	}
 	if secondary.opened.Load() != 2 {
 		t.Fatalf("h3 opened %d times, want 2", secondary.opened.Load())
+	}
+}
+
+// h3 流不带 onDead（连接换代由池重拨）：兄弟流判死让整代作废后，其余流读到的
+// ErrConnRetired 必须只是错误，不能让客户端 panic。
+func TestH3RetiredReadDoesNotPanic(t *testing.T) {
+	primary := &fakeTransport{openErr: errors.New("tcp blocked")}
+	retired := &fakeStream{readErr: transport.ErrConnRetired}
+	secondary := &fakeTransport{stream: retired}
+	tr := newTestTransport(primary, secondary, nil)
+
+	if _, err := tr.Open(context.Background(), transport.OpenRequest{}); err == nil {
+		t.Fatal("the first request must surface the h2 error")
+	}
+	stream, err := tr.Open(context.Background(), transport.OpenRequest{})
+	if err != nil {
+		t.Fatalf("rescue Open: %v", err)
+	}
+	if _, readErr := stream.Read(make([]byte, 4)); !errors.Is(readErr, transport.ErrConnRetired) {
+		t.Fatalf("read error = %v, want ErrConnRetired to pass through", readErr)
+	}
+	if tr.h3Unsupported.Load() {
+		t.Fatal("a retired QUIC generation must not disable h3")
 	}
 }
