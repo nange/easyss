@@ -1,0 +1,319 @@
+package congestion
+
+import (
+	"time"
+
+	quiccongestion "github.com/apernet/quic-go/congestion"
+	"github.com/apernet/quic-go/monotime"
+
+	"github.com/nange/easyss/v3/log"
+	"github.com/nange/easyss/v3/transport/http3/congestion/bbr"
+)
+
+type autoMode uint8
+
+const (
+	autoModeBBR autoMode = iota
+	autoModeBrutal
+)
+
+func (m autoMode) String() string {
+	if m == autoModeBrutal {
+		return "brutal"
+	}
+	return "bbr"
+}
+
+const (
+	autoUpgradeMinSamples = 100
+	autoUpgradeLoss       = 0.10 // 5% 丢包是常态，10% 以上才考虑固定速率
+	autoUpgradeMaxLoss    = 0.45
+	autoUpgradeHold       = 2 * time.Second
+	// 进入 Brutal 前要求目标落在 BBR 实测能力的 80%~125% 内：低于下界会把连接
+	// 钉在低速率上，高于上界（如默认 30 Mbps 配到 10 Mbps 链路）会在丢包时超发；
+	// 估计为 0 时不拦截。
+	autoUpgradeTargetRatio    = 0.8
+	autoUpgradeMaxTargetRatio = 1.25
+
+	autoCongestionLoss = 0.45
+	autoCongestionHold = 3 * time.Second
+
+	// 5% 丢包视为"链路恢复"：升级阈值 10% 与退出阈值 5% 之间留出迟滞，避免抖动。
+	autoRecoverLoss = 0.05
+	autoRecoverHold = 10 * time.Second
+
+	// 已在 Brutal 时，本端目标配得远低于实测能力并持续 10s 就回 BBR；对端声明的
+	// x-es-rx 更小时属于协商结果，不触发该回退。
+	autoTargetLowRatio = 0.5
+	autoTargetLowHold  = 10 * time.Second
+
+	autoIdleSamples = brutalMinSamples
+	// idle 分支只看少于 brutalMinSamples 个样本的窗口，丢包率粒度粗；4% 比 recover
+	// 的 5% 更严，避免稀疏流量把量化噪声当成链路已恢复。
+	autoIdleLoss = 0.04
+	autoIdleHold = 15 * time.Second
+
+	autoCooldown = 12 * time.Second
+
+	autoRTTHighFactor       = 1.35
+	autoRTTHighMargin       = 25 * time.Millisecond
+	autoRTTCongestionFactor = 1.80
+	autoRTTCongestionMargin = 60 * time.Millisecond
+)
+
+// autoSender 同时维护 BBR 与 Brutal：两者接收全部事件，只有活跃者决定窗口与 pacing。
+// 切换看“丢包 + RTT 是否膨胀”，并用 BBR 实测带宽约束 Brutal 目标，避免目标远低于链路
+// 能力时把连接钉在低速率上。
+type autoSender struct {
+	bbr         quiccongestion.CongestionControlEx
+	bbrEstimate func() uint64
+	brutal      *brutalSender
+	handle      *Handle
+	rttStats    quiccongestion.RTTStatsProvider
+	mode        autoMode
+
+	upgradeSince    monotime.Time
+	congestionSince monotime.Time
+	recoverSince    monotime.Time
+	lowTargetSince  monotime.Time
+	idleSince       monotime.Time
+	lastSwitch      monotime.Time
+}
+
+var _ quiccongestion.CongestionControlEx = (*autoSender)(nil)
+
+func newAutoSender(handle *Handle) *autoSender {
+	b := bbr.NewBbrSender(bbr.DefaultClock{}, quiccongestion.InitialPacketSize, bbr.ProfileStandard)
+	return &autoSender{
+		bbr:         b,
+		bbrEstimate: b.BandwidthEstimateBPS,
+		brutal:      newBrutalSender(handle, brutalAutoMinAckRate),
+		handle:      handle,
+	}
+}
+
+func (a *autoSender) currentMode() autoMode { return a.mode }
+
+// estimateBPS 返回 BBR 当前估计的可用带宽（bytes/s）；测试可替换 bbrEstimate。
+func (a *autoSender) estimateBPS() uint64 {
+	if a.bbrEstimate == nil {
+		return 0
+	}
+	return a.bbrEstimate()
+}
+
+// targetAtLeast 表示当前 Brutal 目标不小于 BBR 估计的 fraction。估计为 0 时不拦截。
+func (a *autoSender) targetAtLeast(fraction float64) bool {
+	estimate := a.estimateBPS()
+	if estimate == 0 {
+		return true
+	}
+	return float64(a.handle.TargetBPS()) >= float64(estimate)*fraction
+}
+
+// targetBelow 表示当前 Brutal 目标低于 BBR 估计的 fraction；仅在目标由本端上限决定时
+// 才视为异常，对端声明更小时属于协商结果。估计为 0 时恒为 false。
+func (a *autoSender) targetBelow(fraction float64) bool {
+	if !a.handle.LocalBinds() {
+		return false
+	}
+	estimate := a.estimateBPS()
+	if estimate == 0 {
+		return false
+	}
+	return float64(a.handle.TargetBPS()) < float64(estimate)*fraction
+}
+
+// targetAtMost 表示当前目标不高于 BBR 估计的 fraction；估计为 0 时不拦截。
+func (a *autoSender) targetAtMost(fraction float64) bool {
+	estimate := a.estimateBPS()
+	if estimate == 0 {
+		return true
+	}
+	return float64(a.handle.TargetBPS()) <= float64(estimate)*fraction
+}
+
+func (a *autoSender) active() quiccongestion.CongestionControl {
+	if a.mode == autoModeBrutal {
+		return a.brutal
+	}
+	return a.bbr
+}
+
+func (a *autoSender) SetRTTStatsProvider(provider quiccongestion.RTTStatsProvider) {
+	a.rttStats = provider
+	a.bbr.SetRTTStatsProvider(provider)
+	a.brutal.SetRTTStatsProvider(provider)
+}
+
+func (a *autoSender) TimeUntilSend(bytesInFlight quiccongestion.ByteCount) monotime.Time {
+	return a.active().TimeUntilSend(bytesInFlight)
+}
+
+func (a *autoSender) HasPacingBudget(now monotime.Time) bool {
+	return a.active().HasPacingBudget(now)
+}
+
+func (a *autoSender) OnPacketSent(sentTime monotime.Time, bytesInFlight quiccongestion.ByteCount, packetNumber quiccongestion.PacketNumber, bytes quiccongestion.ByteCount, isRetransmittable bool) {
+	a.bbr.OnPacketSent(sentTime, bytesInFlight, packetNumber, bytes, isRetransmittable)
+	a.brutal.OnPacketSent(sentTime, bytesInFlight, packetNumber, bytes, isRetransmittable)
+}
+
+func (a *autoSender) CanSend(bytesInFlight quiccongestion.ByteCount) bool {
+	return a.active().CanSend(bytesInFlight)
+}
+
+func (a *autoSender) MaybeExitSlowStart() {
+	a.bbr.MaybeExitSlowStart()
+	a.brutal.MaybeExitSlowStart()
+}
+
+func (a *autoSender) OnPacketAcked(number quiccongestion.PacketNumber, ackedBytes, priorInFlight quiccongestion.ByteCount, eventTime monotime.Time) {
+	a.bbr.OnPacketAcked(number, ackedBytes, priorInFlight, eventTime)
+	a.brutal.OnPacketAcked(number, ackedBytes, priorInFlight, eventTime)
+}
+
+func (a *autoSender) OnCongestionEvent(number quiccongestion.PacketNumber, lostBytes, priorInFlight quiccongestion.ByteCount) {
+	a.bbr.OnCongestionEvent(number, lostBytes, priorInFlight)
+	a.brutal.OnCongestionEvent(number, lostBytes, priorInFlight)
+}
+
+func (a *autoSender) OnRetransmissionTimeout(packetsRetransmitted bool) {
+	a.bbr.OnRetransmissionTimeout(packetsRetransmitted)
+	a.brutal.OnRetransmissionTimeout(packetsRetransmitted)
+}
+
+func (a *autoSender) SetMaxDatagramSize(size quiccongestion.ByteCount) {
+	a.bbr.SetMaxDatagramSize(size)
+	a.brutal.SetMaxDatagramSize(size)
+}
+
+func (a *autoSender) InSlowStart() bool { return a.active().InSlowStart() }
+func (a *autoSender) InRecovery() bool  { return a.active().InRecovery() }
+
+func (a *autoSender) GetCongestionWindow() quiccongestion.ByteCount {
+	return a.active().GetCongestionWindow()
+}
+
+func (a *autoSender) OnCongestionEventEx(priorInFlight quiccongestion.ByteCount, eventTime monotime.Time, ackedPackets []quiccongestion.AckedPacketInfo, lostPackets []quiccongestion.LostPacketInfo) {
+	a.bbr.OnCongestionEventEx(priorInFlight, eventTime, ackedPackets, lostPackets)
+	a.brutal.OnCongestionEventEx(priorInFlight, eventTime, ackedPackets, lostPackets)
+	a.evaluate(eventTime)
+}
+
+func (a *autoSender) evaluate(now monotime.Time) {
+	if !a.lastSwitch.IsZero() && now.Sub(a.lastSwitch) < autoCooldown {
+		return
+	}
+	lossRate, samples := a.brutal.lossStats(now)
+	switch a.mode {
+	case autoModeBBR:
+		randomLoss := samples >= autoUpgradeMinSamples &&
+			lossRate > autoUpgradeLoss &&
+			lossRate <= autoUpgradeMaxLoss &&
+			!a.rttBloated(autoRTTHighFactor, autoRTTHighMargin) &&
+			a.targetAtLeast(autoUpgradeTargetRatio) &&
+			a.targetAtMost(autoUpgradeMaxTargetRatio)
+		if !randomLoss {
+			a.upgradeSince = 0
+			return
+		}
+		if a.upgradeSince.IsZero() {
+			a.upgradeSince = now
+		}
+		if now.Sub(a.upgradeSince) >= autoUpgradeHold {
+			a.switchMode(now, autoModeBrutal, "random_loss", lossRate, samples)
+		}
+	case autoModeBrutal:
+		congested := (samples >= brutalMinSamples && lossRate > autoCongestionLoss) ||
+			a.rttBloated(autoRTTCongestionFactor, autoRTTCongestionMargin)
+		if congested {
+			// 拥塞期间低丢包/空闲计时器不成立，清掉旧值，避免拥塞解除后立刻误判"链路恢复"。
+			a.recoverSince = 0
+			a.lowTargetSince = 0
+			a.idleSince = 0
+			if a.congestionSince.IsZero() {
+				a.congestionSince = now
+			}
+			if now.Sub(a.congestionSince) >= autoCongestionHold {
+				a.switchMode(now, autoModeBBR, "congestion", lossRate, samples)
+			}
+			return
+		}
+		a.congestionSince = 0
+
+		if a.targetBelow(autoTargetLowRatio) {
+			if a.lowTargetSince.IsZero() {
+				a.lowTargetSince = now
+			}
+			if now.Sub(a.lowTargetSince) >= autoTargetLowHold {
+				a.switchMode(now, autoModeBBR, "target_below_measured", lossRate, samples)
+			}
+			return
+		}
+		a.lowTargetSince = 0
+
+		if samples >= brutalMinSamples && lossRate <= autoRecoverLoss {
+			if a.recoverSince.IsZero() {
+				a.recoverSince = now
+			}
+			if now.Sub(a.recoverSince) >= autoRecoverHold {
+				a.switchMode(now, autoModeBBR, "link_clear", lossRate, samples)
+			}
+			return
+		}
+		a.recoverSince = 0
+
+		if samples < autoIdleSamples && lossRate <= autoIdleLoss {
+			if a.idleSince.IsZero() {
+				a.idleSince = now
+			}
+			if now.Sub(a.idleSince) >= autoIdleHold {
+				a.switchMode(now, autoModeBBR, "idle", lossRate, samples)
+			}
+			return
+		}
+		a.idleSince = 0
+	}
+}
+
+func (a *autoSender) rttBloated(factor float64, margin time.Duration) bool {
+	if a.rttStats == nil {
+		return false
+	}
+	minRTT := a.rttStats.MinRTT()
+	if minRTT <= 0 {
+		return false
+	}
+	threshold := time.Duration(float64(minRTT)*factor) + margin
+	return a.rttStats.SmoothedRTT() > threshold
+}
+
+func (a *autoSender) switchMode(now monotime.Time, to autoMode, reason string, lossRate float64, samples uint64) {
+	if a.mode == to {
+		return
+	}
+	from := a.mode
+	a.mode = to
+	a.lastSwitch = now
+	a.upgradeSince = 0
+	a.congestionSince = 0
+	a.recoverSince = 0
+	a.lowTargetSince = 0
+	a.idleSince = 0
+
+	var srtt, minRTT time.Duration
+	if a.rttStats != nil {
+		srtt = a.rttStats.SmoothedRTT()
+		minRTT = a.rttStats.MinRTT()
+	}
+	log.Info("[TRANSPORT] h3 congestion switched",
+		"from", from.String(),
+		"to", to.String(),
+		"reason", reason,
+		"loss_pct", lossRate*100,
+		"samples", samples,
+		"srtt_ms", srtt.Milliseconds(),
+		"min_rtt_ms", minRTT.Milliseconds(),
+	)
+}

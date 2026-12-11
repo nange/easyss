@@ -23,7 +23,7 @@ func TestInstallAfterCloseIsRejected(t *testing.T) {
 	t.Cleanup(func() { _ = pc.Close() })
 	qt := &quic.Transport{Conn: pc}
 
-	if p.install(qt, pc, nil) {
+	if p.install(qt, pc, nil, nil) {
 		t.Fatal("a closed pool must not adopt a new socket")
 	}
 	if p.udp != nil || p.pc != nil {

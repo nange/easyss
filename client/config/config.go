@@ -107,6 +107,12 @@ type TransportConfig struct {
 	StreamThreshold   int     `json:"stream_threshold"`
 	PrioritySlotRatio float64 `json:"priority_slot_ratio"`
 	ConnMaxBytes      int64   `json:"conn_max_bytes"` // 单个连接在任一方向承载的最大字节数，0 用默认值
+	// H3Congestion 是 h3 拥塞控制模式（auto/bbr/brutal），空值按 auto。
+	H3Congestion string `json:"h3_congestion"`
+	// H3MaxTxMbps 是每条 h3 QUIC 连接的发送目标（Mbps），不是传输总量；未配置时客户端默认 30。
+	H3MaxTxMbps uint64 `json:"h3_max_tx_mbps"`
+	// H3MaxRxMbps 是每条 h3 QUIC 连接的接收目标（Mbps）；未配置时客户端默认 50，并会声明给对端。
+	H3MaxRxMbps uint64 `json:"h3_max_rx_mbps"`
 }
 
 // ClientConfig 是完整模式客户端配置。
@@ -284,6 +290,16 @@ func applyDefaults(c *ClientConfig) {
 	if proto, err := NormalizeProtocol(c.Transport.Protocol); err == nil {
 		c.Transport.Protocol = proto
 	}
+	if mode, err := config.NormalizeH3Congestion(c.Transport.H3Congestion); err == nil {
+		c.Transport.H3Congestion = mode
+	}
+	rawTx, rawRx := c.Transport.H3MaxTxMbps, c.Transport.H3MaxRxMbps
+	c.Transport.H3MaxTxMbps, c.Transport.H3MaxRxMbps = config.NormalizeClientH3Bandwidth(rawTx, rawRx)
+	if c.Transport.H3Congestion == config.H3CongestionBrutal && (rawTx == 0 || rawRx == 0) {
+		log.Warn("[CONFIG] h3 congestion brutal: unset bandwidth filled with client defaults",
+			"defaulted_tx", rawTx == 0, "defaulted_rx", rawRx == 0,
+			"tx_mbps", c.Transport.H3MaxTxMbps, "rx_mbps", c.Transport.H3MaxRxMbps)
+	}
 	if c.Transport.ConnCountMax <= 0 {
 		c.Transport.ConnCountMax = config.DefaultConnCountMax
 	}
@@ -321,6 +337,14 @@ func applyDefaults(c *ClientConfig) {
 			srv.Method = config.DefaultMethod
 		}
 	}
+}
+
+// validateTransport 在加载期拒绝拼错的 h3 拥塞模式：静默回落到 auto 会让配置与行为不一致。
+func (c *ClientConfig) validateTransport() error {
+	if _, err := config.NormalizeH3Congestion(c.Transport.H3Congestion); err != nil {
+		return fmt.Errorf("transport.h3_congestion: %w", err)
+	}
+	return nil
 }
 
 // ResolveFilePaths 把相对路径解析为相对可执行文件目录（前提是当前工作目录找不到）。macOS
@@ -410,6 +434,9 @@ func ParseConfigJSON(jsonStr string) (*ClientConfig, error) {
 		return nil, err
 	}
 	applyDefaults(&cfg)
+	if err := cfg.validateTransport(); err != nil {
+		return nil, err
+	}
 	if err := cfg.validateServers(); err != nil {
 		return nil, err
 	}
