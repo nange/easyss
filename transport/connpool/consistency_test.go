@@ -39,8 +39,12 @@ func TestStatsConnsStatusConsistencyUnderShrink(t *testing.T) {
 			default:
 			}
 			sch.mu.Lock()
-			sch.shrinkIdleLocked()
+			retired := sch.shrinkIdleLocked()
 			sch.mu.Unlock()
+			// 契约：返回的池必须在锁外关闭（生产路径是 Pool.Close，这里只有占位槽位）。
+			for _, gen := range retired {
+				_ = gen.pool.Close()
+			}
 			// 像新流到达那样重新生长。
 			sch.grow(false)
 		}

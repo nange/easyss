@@ -189,10 +189,7 @@ func (s *poolStream) Write(p []byte) (int, error) {
 	if err != nil {
 		s.done()
 		if errors.Is(err, io.ErrClosedPipe) {
-			s.rtErrMu.Lock()
-			rtErr := s.rtErr
-			s.rtErrMu.Unlock()
-			if rtErr != nil {
+			if rtErr := s.awaitRoundTripErr(); rtErr != nil {
 				// 同时包裹两个错误，调用方仍能匹配 io.ErrClosedPipe 做重试决策。
 				return n, s.wrapRetired(fmt.Errorf("%w: %w", io.ErrClosedPipe, rtErr))
 			}
@@ -200,6 +197,27 @@ func (s *poolStream) Write(p []byte) (int, error) {
 		return n, s.wrapRetired(err)
 	}
 	return n, err
+}
+
+// writeErrSettleTimeout 是写方被管道关闭唤醒后等结果落定的上限。
+const writeErrSettleTimeout = 100 * time.Millisecond
+
+// awaitRoundTripErr 等结果落定后回读 RoundTrip 的错误。管道可能被两个地方关闭：我们自己的
+// CloseWithError（结果已先落定），以及 h2 传输层在非 2xx 响应到达时关闭请求体（结果还没
+// 落定）。写方在这两种情况下拿到的都是裸 ErrClosedPipe，没有结果就分不清"服务端拒绝"与
+// "连接坏了"。等待有界：RoundTrip 永远不返回时退回原错误。
+func (s *poolStream) awaitRoundTripErr() error {
+	if s.respReady != nil {
+		timer := time.NewTimer(writeErrSettleTimeout)
+		defer timer.Stop()
+		select {
+		case <-s.respReady:
+		case <-timer.C:
+		}
+	}
+	s.rtErrMu.Lock()
+	defer s.rtErrMu.Unlock()
+	return s.rtErr
 }
 
 // 给连接代已作废的读写错误加上 transport.ErrConnRetired：判死与池的自然回收都会换代，

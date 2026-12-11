@@ -2,9 +2,11 @@ package connpool
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -36,9 +38,8 @@ type blockingRejectFactory struct{ pool Pool }
 
 func (f blockingRejectFactory) NewPool(Gen) Pool { return f.pool }
 
-// 写方被服务端的拒绝唤醒时，错误里必须带着拒绝原因：io.Pipe 只会给写方 ErrClosedPipe
-// （只有读方带错误关闭时才回传那个错误），拒绝原因只能靠结果先落定才能读到。读不到就会
-// 退回裸 ErrClosedPipe，被 failover 判成连接死亡。
+// 写方被我们自己的 CloseWithError 唤醒时，错误里必须带着拒绝原因：io.Pipe 只会给写方
+// ErrClosedPipe（只有读方带错误关闭时才回传那个错误），拒绝原因只能靠结果先落定才能读到。
 func TestWriteAfterRejectionCarriesTheReason(t *testing.T) {
 	pool := &blockingRejectPool{release: make(chan struct{})}
 	tr, err := New(Config{
@@ -81,5 +82,47 @@ func TestWriteAfterRejectionCarriesTheReason(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("the blocked write was never released")
+	}
+}
+
+// h2 传输层在非 2xx 响应到达时会自己关闭请求体（net/http 的 http2 读循环），被唤醒的写方
+// 拿到的同样是裸 ErrClosedPipe，而且此时结果还没落定。用真实 h2 传输覆盖这条释放路径：
+// 没有"等结果落定"这一步，写方会把服务端拒绝当成连接故障。
+func TestH2AbortDuringBlockedWriteCarriesTheReason(t *testing.T) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// 不读请求体：客户端的大块写会停在流控上，直到 429 到达触发 abort。
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	srv.EnableHTTP2 = true
+	srv.Config.Protocols = &http.Protocols{}
+	srv.Config.Protocols.SetHTTP2(true)
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+
+	tr, err := New(Config{
+		ServerURL: srv.URL,
+		Factory:   realFactory{tlsCfg: &tls.Config{InsecureSkipVerify: true}},
+		Timeouts:  config.Timeouts{Base: time.Second},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = tr.Close() })
+
+	stream, err := tr.Open(context.Background(), transport.OpenRequest{
+		Endpoint:     config.EndpointTCP,
+		Salt:         "dGVzdHNhbHR0ZXN0c2FsdA",
+		HighPriority: true,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer stream.Close() //nolint:errcheck
+
+	// 远大于 h2 初始流控窗口：写一定阻塞，429 到达时写方还在管道上。
+	if _, err := stream.Write(make([]byte, 8<<20)); err == nil {
+		t.Fatal("expected a write error after the server rejected the stream")
+	} else if !transport.IsHandshakeRejected(err) {
+		t.Fatalf("write error = %v, want the rejection reason", err)
 	}
 }
