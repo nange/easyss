@@ -406,24 +406,34 @@ func (s *slotScheduler) growTarget(pool *slotPool) (*slotPool, int32) {
 	return nil, 0
 }
 
-// 退役两个池的所有空闲槽位；调用方必须持有 s.mu。
-func (s *slotScheduler) shrinkIdleLocked() {
+// 退役两个池的所有空闲槽位并换掉它们的代，返回被换下的连接池；调用方必须持有 s.mu，
+// 且必须在释放锁之后再关闭返回的池（Pool.Close 会等 socket 关闭）。
+func (s *slotScheduler) shrinkIdleLocked() (retired []*slotTransport) {
 	for _, pool := range []*slotPool{s.priority, s.bulk} {
-		for pool.removeIdleLocked() {
+		for {
+			sl, ok := pool.removeIdleLocked()
+			if !ok {
+				break
+			}
+			if gen := sl.generation(); gen != nil && sl.advanceGeneration(gen) {
+				retired = append(retired, gen)
+			}
 		}
 	}
+	return retired
 }
 
-func (p *slotPool) removeIdleLocked() bool {
+func (p *slotPool) removeIdleLocked() (*transportSlot, bool) {
 	live := int(p.liveCount.Load())
 	for i := range live {
 		if p.slots[i].active.Load() != 0 {
 			continue
 		}
+		sl := p.slots[i]
 		p.removeAtLocked(i, live)
-		return true
+		return sl, true
 	}
-	return false
+	return nil, false
 }
 
 // 交换删除位置 i 的槽位；调用方必须持有 s.mu。

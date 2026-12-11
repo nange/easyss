@@ -124,12 +124,18 @@ type quicPool struct {
 	udp  *quic.Transport
 	pc   net.PacketConn
 	conn *quic.Conn
+	// closed 由 Close 置位：拨号与关闭是并发路径，握手收尾可能晚于 Close，装进来的
+	// socket 之后再也没人能关。
+	closed bool
 }
 
 func (p *quicPool) RoundTrip(req *http.Request) (*http.Response, error) { return p.tr.RoundTrip(req) }
 func (p *quicPool) CloseIdleConnections()                               { p.tr.CloseIdleConnections() }
 
 func (p *quicPool) Close() error {
+	p.mu.Lock()
+	p.closed = true
+	p.mu.Unlock()
 	err := p.tr.Close()
 	p.closeSocket()
 	return err
@@ -186,7 +192,12 @@ func (p *quicPool) dial(ctx context.Context, addr string, tlsCfg *tls.Config, qu
 			lastErr = err
 			continue
 		}
-		p.install(qt, pc, conn)
+		if !p.install(qt, pc, conn) {
+			// Close 已经跑过：这一代不再需要连接，socket 必须就地回收。
+			_ = qt.Close()
+			_ = pc.Close()
+			return nil, net.ErrClosed
+		}
 		return conn, nil
 	}
 	if lastErr == nil {
@@ -195,8 +206,13 @@ func (p *quicPool) dial(ctx context.Context, addr string, tlsCfg *tls.Config, qu
 	return nil, lastErr
 }
 
-func (p *quicPool) install(qt *quic.Transport, pc net.PacketConn, conn *quic.Conn) {
+// install 收下这次拨号的 socket 与连接；池已关闭时拒绝，并由调用方就地回收。
+func (p *quicPool) install(qt *quic.Transport, pc net.PacketConn, conn *quic.Conn) bool {
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return false
+	}
 	oldQT, oldPC := p.udp, p.pc
 	p.udp, p.pc, p.conn = qt, pc, conn
 	p.mu.Unlock()
@@ -207,6 +223,7 @@ func (p *quicPool) install(qt *quic.Transport, pc net.PacketConn, conn *quic.Con
 	if oldPC != nil {
 		_ = oldPC.Close()
 	}
+	return true
 }
 
 // listenPacket 造 QUIC 用的未连接 UDP socket。回环目标必须绕开绑定物理网卡的拨号器：

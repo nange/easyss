@@ -36,9 +36,9 @@ func (f *closeTrackFactory) NewPool(Gen) Pool {
 	return &closeTrackPool{closed: &f.closed}
 }
 
-// Close 必须关掉每个槽位的池，而且覆盖已被 shrink 移出活跃区间的槽位：那些槽位仍持有
-// 这一代的池，按活跃区间遍历会漏掉它们的 socket 与 goroutine。
-func TestTransportCloseClosesEveryPool(t *testing.T) {
+// 被 shrink 移出活跃区间的槽位仍持有这一代的池，必须当场关掉：h3 的池带着 UDP socket
+// 与 quic.Transport 的收发 goroutine，挂在没人使用的槽位上是净泄漏。
+func TestCloseIdleClosesPoolsOfShrunkSlots(t *testing.T) {
 	f := &closeTrackFactory{}
 	tr, err := New(Config{Factory: f, ServerURL: "https://example.com", MaxSlotCount: 2, StreamThreshold: 1})
 	if err != nil {
@@ -46,13 +46,28 @@ func TestTransportCloseClosesEveryPool(t *testing.T) {
 	}
 	pt := tr.(*poolTransport)
 
-	pt.sched.mu.Lock()
-	pt.sched.shrinkIdleLocked()
+	tr.CloseIdle()
+
+	pt.sched.mu.RLock()
 	live := int(pt.sched.priority.liveCount.Load() + pt.sched.bulk.liveCount.Load())
-	pt.sched.mu.Unlock()
+	pt.sched.mu.RUnlock()
 	if live != 0 {
 		t.Fatalf("live slots = %d after shrinking every idle slot, want 0", live)
 	}
+	if got, want := f.closed.Load(), f.created.Load()-2; got != want {
+		// 换代会为每个槽位建一个新池，只有被换下的那批需要关闭。
+		t.Fatalf("closed pools after shrink = %d, want %d", got, want)
+	}
+}
+
+// Close 必须关掉每个槽位的当前一代，包括不在活跃区间里的槽位。
+func TestTransportCloseClosesEveryPool(t *testing.T) {
+	f := &closeTrackFactory{}
+	tr, err := New(Config{Factory: f, ServerURL: "https://example.com", MaxSlotCount: 2, StreamThreshold: 1})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	tr.CloseIdle() // 把所有槽位移出活跃区间，Close 仍必须覆盖它们
 
 	if err := tr.Close(); err != nil {
 		t.Fatalf("Close: %v", err)

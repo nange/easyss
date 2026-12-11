@@ -292,14 +292,11 @@ func (t *poolTransport) Open(ctx context.Context, req transport.OpenRequest) (tr
 		stream.gen.Store(gen)
 		if gen == nil {
 			err := errors.New("connpool: generation is not ready")
-			_ = pw.CloseWithError(err)
 			stream.deliver(roundTripResult{err: err})
+			_ = pw.CloseWithError(err)
 			return
 		}
 		resp, err := gen.pool.RoundTrip(httpReq)
-		if err != nil {
-			_ = pw.CloseWithError(err)
-		}
 		// 拒绝的响应体是 fallback/错误页面而非加密记录，必须立即失败，否则记录
 		// 读取器会把页面误解析为加密数据。
 		if err == nil && resp.StatusCode != http.StatusOK {
@@ -307,7 +304,6 @@ func (t *poolTransport) Open(ctx context.Context, req transport.OpenRequest) (tr
 			_ = resp.Body.Close()
 			resp = nil
 			err = rejectErr
-			_ = pw.CloseWithError(err)
 		}
 		// 200 也不一定是隧道流：首记录解不开时服务端回落的正是伪装首页。按响应头
 		// 提前判定，错误里才能带上"收到的是网页"这一事实。
@@ -316,9 +312,14 @@ func (t *poolTransport) Open(ctx context.Context, req transport.OpenRequest) (tr
 			_ = resp.Body.Close()
 			resp = nil
 			err = pageErr
+		}
+		// 结果必须先落定再关管道：io.Pipe 的写方被 CloseWithError 唤醒时只会拿到
+		// ErrClosedPipe（只有读方带错误关闭时才回传那个错误），它要靠 rtErr 才能认出
+		// "这是服务端拒绝"。否则退回裸 ErrClosedPipe，被 failover 判成连接死亡。
+		stream.deliver(roundTripResult{resp: resp, err: err})
+		if err != nil {
 			_ = pw.CloseWithError(err)
 		}
-		stream.deliver(roundTripResult{resp: resp, err: err})
 	}()
 
 	return stream, nil
@@ -426,8 +427,14 @@ func (t *poolTransport) CloseIdle() {
 	t.sched.mu.RUnlock()
 
 	t.sched.mu.Lock()
-	defer t.sched.mu.Unlock()
-	t.sched.shrinkIdleLocked()
+	retired := t.sched.shrinkIdleLocked()
+	t.sched.mu.Unlock()
+	// 关闭必须在调度锁外：Pool.Close 会等 socket 关闭，占着锁会阻塞所有开流。
+	for _, gen := range retired {
+		if err := gen.pool.Close(); err != nil {
+			log.Debug("[TRANSPORT] pool close failed", "err", err)
+		}
+	}
 }
 
 func (t *poolTransport) Stats() transport.TransportStats {
