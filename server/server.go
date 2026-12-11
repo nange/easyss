@@ -482,7 +482,7 @@ func (s *Server) Start() error {
 		"h2_max_concurrent_streams", srv.HTTP2.MaxConcurrentStreams)
 
 	if h3srv != nil {
-		log.Info("[SERVER] listening (h3)", "addr", udpConn.LocalAddr().String(), "max_concurrent_streams", config.HTTP3ServerMaxConcurrentStreams, "idle_timeout", config.HTTP3ServerMaxIdleTimeout, "congestion", h3CC.Mode(), "effective_max_tx_bps", h3CC.EffectiveMaxTxBPS(), "max_rx_bps", h3CC.MaxRxBPS())
+		log.Info("[SERVER] listening (h3)", "addr", udpConn.LocalAddr().String(), "max_concurrent_streams", config.HTTP3ServerMaxConcurrentStreams, "idle_timeout", config.HTTP3ServerMaxIdleTimeout, "congestion", h3CC.Mode(), "effective_max_tx_mbps", config.BPSToMbps(h3CC.EffectiveMaxTxBPS()), "max_rx_mbps", config.BPSToMbps(h3CC.MaxRxBPS()))
 		go func() {
 			// h3 失败不连坐 TCP：同端口的 TCP 伪装与代理必须继续服务。
 			if err := h3srv.Serve(udpConn); err != nil && !errors.Is(err, http.ErrServerClosed) {

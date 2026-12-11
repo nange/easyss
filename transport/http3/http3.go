@@ -77,7 +77,7 @@ func New(cfg Config) (transport.Transport, error) {
 	if err != nil {
 		return nil, fmt.Errorf("http3: congestion: %w", err)
 	}
-	log.Info("[TRANSPORT] h3 congestion control", "mode", cc.Mode(), "max_tx_bps", cc.EffectiveMaxTxBPS(), "max_rx_bps", cc.MaxRxBPS())
+	log.Info("[TRANSPORT] h3 congestion control", "mode", cc.Mode(), "max_tx_mbps", config.BPSToMbps(cc.EffectiveMaxTxBPS()), "max_rx_mbps", config.BPSToMbps(cc.MaxRxBPS()))
 
 	f := &factory{cfg: cfg, timeouts: timeouts, cc: cc}
 	return connpool.New(connpool.Config{
@@ -190,7 +190,7 @@ func (p *quicPool) applyPeerBPS(bps uint64) {
 		cc.SetPeerBPS(bps)
 	}
 	if changed {
-		log.Debug("[TRANSPORT] h3 peer receive bandwidth", "bps", bps)
+		log.Debug("[TRANSPORT] h3 peer receive bandwidth", "bytes_per_sec", bps)
 	}
 }
 

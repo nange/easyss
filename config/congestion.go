@@ -102,3 +102,8 @@ func normalizeH3Bandwidth(value, defaultValue uint64) uint64 {
 func MbpsToBPS(mbps uint64) uint64 {
 	return mbps * 125_000
 }
+
+// BPSToMbps 把 bytes/sec 换算成 Mbps，供日志展示；配置值均为 125000 B/s 的整数倍。
+func BPSToMbps(bps uint64) uint64 {
+	return bps / 125_000
+}

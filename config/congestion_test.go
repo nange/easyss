@@ -6,6 +6,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestBPSToMbps(t *testing.T) {
+	t.Parallel()
+
+	require.Zero(t, BPSToMbps(0))
+	require.Equal(t, uint64(1), BPSToMbps(MbpsToBPS(1)))
+	require.Equal(t, uint64(100), BPSToMbps(MbpsToBPS(100)))
+}
+
 func TestResolveH3BandwidthBPS(t *testing.T) {
 	t.Parallel()
 
