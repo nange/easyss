@@ -30,7 +30,7 @@
 
 基于标准库 HTTP/2（`http.HTTP2Config`，Go 1.26+，不依赖 `golang.org/x/net/http2`）：初始 1 条连接（`MaxConnsPerHost=1`），按需懒加载到 `conn_count_max`，least-active 调度；TLS 用 uTLS Chrome 指纹。
 
-**h2 与 h3 共用同一套连接池引擎**（`transport/connpool`）：分层调度、懒加载扩容、heavy 流隔离、降级检测、连接轮换与挂起检测只实现一次，协议差异收敛在 `connpool.Pool`（`RoundTrip`/`CloseIdleConnections`/`Close`/`ConnAlive`）与 `connpool.Factory`（每槽位每代造一个池）。`transport/http2` 与 `transport/http3` 只是适配器；`transport/failover` 负责 auto 模式的选择与降级。
+**h2 与 h3 共用同一套连接池引擎**（`transport/connpool`）：分层调度、懒加载扩容、heavy 流隔离、降级检测、连接轮换与挂起检测只实现一次，协议差异收敛在 `connpool.Pool`（`RoundTrip`/`CloseIdleConnections`/`Close`/`ConnAlive`）与 `connpool.Factory`（每槽位每代造一个池）。空闲回收（`CloseIdle`）只对 `active == 0` 的槽位下发 `CloseIdleConnections`，判死/退役路径则会直接对旧代下发（旧代可能还有在飞流）；h3 适配器必须自己守到响应体结束（`http3.Transport` 只按响应头判空闲，提前关会连带断开同连接的其他流）。`transport/http2` 与 `transport/http3` 只是适配器；`transport/failover` 负责 auto 模式的选择与降级。
 
 **连接身份的可见性决定判死的粒度**：h2 经 `httptrace.GotConn` 拿到适配器登记的令牌，判死是"代 + 连接身份"双命中（见下条例外）；h3 的 `GotConn` 只回报一个用不了的假连接（`http3.fakeConn`：除地址外的方法直接 panic，也不实现 `connpool.IdentityConn`），身份不可观测，`InvalidateConn` 因此退化为代粒度——关掉整代的 `http3.Transport`（它每个 host:port 只维护一条 QUIC 连接），是否值得换代由 `Pool.ConnAlive` 决定。
 
