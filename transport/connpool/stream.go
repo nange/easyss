@@ -290,8 +290,8 @@ func (s *poolStream) ConnAlive(ctx context.Context) (alive, ok bool) {
 }
 
 // GotConn 在写出请求前触发。一次 RoundTrip 可能因 errClientConnUnusable 带未读 body
-// 重试并再次触发，记最后一条：那才是这条流实际承载在的那条连接。观测不到身份的适配器
-// （h3）不会走进这里，失效退化为池粒度。
+// 重试并再次触发，记最后一条：那才是这条流实际承载在的那条连接。适配器回报的连接不是
+// connpool.IdentityConn 时（h3 给的是 http3 的假连接）不记身份，失效退化为池粒度。
 func (s *poolStream) noteConn(info httptrace.GotConnInfo) {
 	ic, ok := info.Conn.(IdentityConn)
 	if !ok {

@@ -461,7 +461,7 @@ func (t *poolTransport) Stats() transport.TransportStats {
 		// h3 的连接与流单独计数：运维看到 H3Conns 才知道流量真的在 QUIC 上。
 		ts.H3Conns = ts.Conns
 		ts.H3ActiveStreams = ts.ActiveStreams
-		ts.H3State = "up"
+		ts.H3State = "active"
 	}
 
 	t.growMu.Lock()
@@ -537,18 +537,22 @@ func slotStatusString(pool *slotPool, live int) string {
 
 func (t *poolTransport) Close() error {
 	t.cancel()
-	// shrink/retire 在写锁下交换删除槽位，遍历活跃区间必须持读锁。
+	// 必须遍历全部槽位而不是活跃区间：shrink/退役把槽位移出活跃区间后仍持有这一代的池。
+	// h3 的池带着 UDP socket 与 quic.Transport 的 goroutine，只有 Pool.Close 能回收它们
+	// （CloseIdleConnections 只关空闲连接）。
 	t.sched.mu.RLock()
+	defer t.sched.mu.RUnlock()
+	var err error
 	for _, pool := range []*slotPool{t.sched.priority, t.sched.bulk} {
-		live := int(pool.liveCount.Load())
-		for _, s := range pool.slots[:live] {
+		for _, s := range pool.slots {
 			if p := s.pool(); p != nil {
-				p.CloseIdleConnections()
+				if cerr := p.Close(); cerr != nil && err == nil {
+					err = cerr
+				}
 			}
 		}
 	}
-	t.sched.mu.RUnlock()
-	return nil
+	return err
 }
 
 var _ transport.Transport = (*poolTransport)(nil)

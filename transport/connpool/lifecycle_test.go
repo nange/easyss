@@ -603,6 +603,48 @@ func TestProbeSkippedWithoutConnection(t *testing.T) {
 	}
 }
 
+// 观测不到连接身份的适配器（h3）只能按池粒度降级：池还活着时探测必须执行，否则这条槽位
+// 永远不会被判成 degraded，半死的 QUIC 连接只能等轮换。
+func TestProbeRunsForPoolLevelSlot(t *testing.T) {
+	calls := 0
+	lc, sch := newTestLifecycle(1, func(context.Context, *transportSlot) (float64, probeVerdict) {
+		calls++
+		return 10 * 1024, probeSlow
+	})
+	s := sch.priority.slots[0]
+	// 这一代没有连接身份，只有"池里有活连接"：h3 适配器观测不到 httptrace 的身份。
+	s.gen.Store(&slotTransport{slot: s, pool: stubPool{alive: true}})
+	s.suspected = true
+	s.probeLowCycles = config.ProbeConfirmCycles - 1
+
+	lc.evaluateProbes(true)
+
+	if calls != 1 {
+		t.Fatalf("probe calls = %d, want 1", calls)
+	}
+	if !s.degraded.Load() {
+		t.Fatal("a slow pool-level slot must be marked degraded")
+	}
+}
+
+// 池里也没有活连接时仍然不得探测：那时结论会属于一条不存在的连接。
+func TestProbeStillSkippedWithoutPoolOrConn(t *testing.T) {
+	calls := 0
+	lc, sch := newTestLifecycle(1, func(context.Context, *transportSlot) (float64, probeVerdict) {
+		calls++
+		return 0, probeInconclusive
+	})
+	s := sch.priority.slots[0]
+	s.gen.Store(&slotTransport{slot: s, pool: stubPool{alive: false}})
+	s.suspected = true
+
+	lc.evaluateProbes(true)
+
+	if calls != 0 {
+		t.Fatalf("probe calls = %d without a connection or a live pool, want 0", calls)
+	}
+}
+
 func TestProbesPausedOnCongestedLink(t *testing.T) {
 	calls := 0
 	lc, sch := newTestLifecycle(1, func(context.Context, *transportSlot) (float64, probeVerdict) {

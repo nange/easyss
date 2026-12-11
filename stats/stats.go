@@ -68,6 +68,7 @@ type stats struct {
 	h2Down        atomic.Int64
 	h3Rescue      atomic.Int64
 	h3RescueOK    atomic.Int64
+	h3RescueFail  atomic.Int64
 	h3Unsupported atomic.Int64
 	h2Recovered   atomic.Int64
 
@@ -128,6 +129,7 @@ func RecordTierRetiringSkipped()  { g.tierRetiringSkipped.Add(1) }
 func RecordH2Down()        { g.h2Down.Add(1) }
 func RecordH3Rescue()      { g.h3Rescue.Add(1) }
 func RecordH3RescueOK()    { g.h3RescueOK.Add(1) }
+func RecordH3RescueFail()  { g.h3RescueFail.Add(1) }
 func RecordH3Unsupported() { g.h3Unsupported.Add(1) }
 func RecordH2Recovered()   { g.h2Recovered.Add(1) }
 
@@ -254,6 +256,7 @@ var counters = []counter{
 	{&g.h2Down, func(s *Snapshot) *int64 { return &s.H2Down }},
 	{&g.h3Rescue, func(s *Snapshot) *int64 { return &s.H3Rescue }},
 	{&g.h3RescueOK, func(s *Snapshot) *int64 { return &s.H3RescueOK }},
+	{&g.h3RescueFail, func(s *Snapshot) *int64 { return &s.H3RescueFail }},
 	{&g.h3Unsupported, func(s *Snapshot) *int64 { return &s.H3Unsupported }},
 	{&g.h2Recovered, func(s *Snapshot) *int64 { return &s.H2Recovered }},
 	{&g.suspendDetected, func(s *Snapshot) *int64 { return &s.SuspendDetected }},
@@ -358,6 +361,7 @@ type TransportHealthStats struct {
 	H2Down        int64 `json:"h2_down,omitempty"`
 	H3Rescue      int64 `json:"h3_rescue,omitempty"`
 	H3RescueOK    int64 `json:"h3_rescue_ok,omitempty"`
+	H3RescueFail  int64 `json:"h3_rescue_fail,omitempty"`
 	H3Unsupported int64 `json:"h3_unsupported,omitempty"`
 	H2Recovered   int64 `json:"h2_recovered,omitempty"`
 

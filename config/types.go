@@ -51,6 +51,11 @@ const (
 	HTTP3StreamThresholdScale       = 8                // 每连接并发基准 = h2 阈值 × 8（无 HoL 的等效容量）
 	HTTP3RescueTimeout              = 6 * time.Second  // auto 救援时等待首个响应头的上限
 
+	// auto 救援失败的负反馈：连续失败达到阈值后暂停 h3。服务端没开 h3 或 UDP 被封锁时，
+	// h2 判死期间的每个请求都要白付一次握手超时；暂停到期后允许再试，成功一次即清零。
+	HTTP3RescueFailThreshold = 2
+	HTTP3RescueCooldown      = 60 * time.Second
+
 	DefaultServerPort = 443
 	DefaultSocksPort  = 4080
 

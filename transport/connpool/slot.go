@@ -159,6 +159,13 @@ func (s *transportSlot) connIdentity() *Conn {
 	return nil
 }
 
+// poolAlive 报告这一代是否还有可用连接。观测不到连接身份的适配器（h3）只有池粒度
+// 的信号，降级判定与复核必须退到它上面，否则这些路径对 h3 全是死代码。
+func (s *transportSlot) poolAlive() bool {
+	p := s.pool()
+	return p != nil && p.ConnAlive()
+}
+
 // advanceGeneration 把当前一代换成全新的空池，使下一条 Open 只能拨号。判死只关得掉底层
 // 连接，池何时把连接移出取决于标准库内部调度。
 func (s *transportSlot) advanceGeneration(gen *slotTransport) bool {

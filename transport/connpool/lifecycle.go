@@ -187,7 +187,7 @@ func (lc *slotLifecycle) armSuspects() (armed int) {
 		lc.sched.mu.RUnlock()
 
 		for _, s := range slots {
-			if s.connIdentity() != nil && !s.reverify.Swap(true) {
+			if (s.connIdentity() != nil || s.poolAlive()) && !s.reverify.Swap(true) {
 				armed++
 			}
 		}
@@ -329,8 +329,9 @@ func (lc *slotLifecycle) evaluateProbes(linkOK bool) {
 			if !s.suspected || s.degraded.Load() {
 				continue
 			}
-			if s.connIdentity() == nil {
-				// 被怀疑的连接已不在这一代：嫌疑失去对象，一并作废。
+			if s.connIdentity() == nil && !s.poolAlive() {
+				// 被怀疑的连接已不在这一代：嫌疑失去对象，一并作废。池还活着时必须继续：
+				// 观测不到连接身份的适配器（h3）没有别的降级判据。
 				s.resetProbeState()
 				continue
 			}
@@ -357,18 +358,19 @@ func probeCooldown(backoff int) time.Duration {
 // unsupported 累计两次才回退为仅被动检测：单次可能是服务端的瞬时故障。
 func (lc *slotLifecycle) probeSlot(idx int, s *transportSlot, now time.Time) {
 	conn := s.connIdentity()
-	if conn == nil {
+	if conn == nil && !s.poolAlive() {
 		s.resetProbeState()
 		return
 	}
+	gen := s.generation()
 
 	ctx, cancel := context.WithTimeout(context.Background(), config.ProbeTimeout)
 	defer cancel()
 
 	speed, verdict := lc.probeFunc(ctx, s)
 	stats.RecordSlotProbeGet()
-	if s.connIdentity() != conn {
-		// 探测期间换了连接：结论属于旧连接，不能记到新连接头上。
+	if s.generation() != gen || s.connIdentity() != conn {
+		// 探测期间换了连接或换代：结论属于旧对象，不能记到新对象头上。
 		s.resetProbeState()
 		return
 	}

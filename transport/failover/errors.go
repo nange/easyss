@@ -9,4 +9,6 @@ var (
 	errH2Unavailable = errors.New("failover: h2 transport is unavailable")
 	// errInvalidated 是代理层判定连接已死的信号。
 	errInvalidated = errors.New("failover: the stream reported its connection dead")
+	// errClosed 由关闭后的 Open 返回：关闭后再惰性建出的 h3 传输永远不会被回收。
+	errClosed = errors.New("failover: transport is closed")
 )

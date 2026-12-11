@@ -112,7 +112,8 @@ type TransportStats struct {
 	PriorityConnsStatus string `json:"priority_conns_status,omitempty"`
 	BulkConnsStatus     string `json:"bulk_conns_status,omitempty"`
 	// HTTP/3 传输：仅在 protocol=h3 或 auto 救援时为非零。H3State 取 standby（h3 池尚未建立）/
-	// active（h2 已判死、流量正在走 h3）/unsupported（服务端没有 h3）/off（没有 h3 能力）。
+	// active（h2 已判死、流量正在走 h3）/unsupported（服务端没有 h3）/cooling（连续救援失败后
+	// 暂停）/off（没有 h3 能力）。
 	H3Conns         int    `json:"h3_conns,omitempty"`
 	H3ActiveStreams int    `json:"h3_active_streams,omitempty"`
 	H3State         string `json:"h3_state,omitempty"`

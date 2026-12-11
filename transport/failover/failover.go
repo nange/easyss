@@ -51,6 +51,11 @@ type Transport struct {
 	h3Unsupported atomic.Bool
 	recovering    atomic.Bool
 	warnedH3      atomic.Bool
+
+	// h3Failures 是连续救援失败次数，达到阈值后按 h3CooldownUntil 暂停 h3：救援流的
+	// Open 只表示"流已交出"，握手失败在首写/等响应时才出现（见 observeRescue）。
+	h3Failures      atomic.Int32
+	h3CooldownUntil atomic.Int64
 }
 
 func New(cfg Config) *Transport {
@@ -68,6 +73,11 @@ func (t *Transport) closing() bool {
 }
 
 func (t *Transport) Open(ctx context.Context, req transport.OpenRequest) (transport.Stream, error) {
+	// 关闭后不再开流：并发的 Open 会惰性建出 h3 传输，而 Close 已经跑完，那个传输
+	// 与它的 UDP socket 永远不会被关闭。
+	if t.closing() {
+		return nil, errClosed
+	}
 	if t.h2Down.Load() {
 		return t.openSecondary(ctx, req, errH2Unavailable)
 	}
@@ -86,7 +96,12 @@ func (t *Transport) Open(ctx context.Context, req transport.OpenRequest) (transp
 }
 
 func (t *Transport) openSecondary(ctx context.Context, req transport.OpenRequest, cause error) (transport.Stream, error) {
-	if t.h3Unsupported.Load() {
+	if t.closing() {
+		return nil, errClosed
+	}
+	// 服务端明确没有 h3，或连续救援失败后的冷却期内：按 h2 不可用直接报错。继续尝试
+	// 会让每个请求都白等一次握手超时（最长 5s），负反馈的全部意义就在于此。
+	if t.h3Skipped() {
 		return nil, cause
 	}
 	secondary, err := t.secondaryTransport()
@@ -106,10 +121,9 @@ func (t *Transport) openSecondary(ctx context.Context, req transport.OpenRequest
 		t.markH3Unsupported(err)
 		return nil, cause
 	}
-	stats.RecordH3RescueOK()
 	// 这里不挂 onDead：某条 QUIC 连接死掉由连接池自己换代重拨，判成"服务端不支持 h3"
-	// 会让一次网络切换永久关掉救援路径。
-	return &watchStream{inner: stream}, nil
+	// 会让一次网络切换永久关掉救援路径。onRescue 只消费首个真实结果。
+	return &watchStream{inner: stream, onRescue: t.observeRescue}, nil
 }
 
 func (t *Transport) secondaryTransport() (transport.Transport, error) {
@@ -149,6 +163,35 @@ func (t *Transport) markH3Unsupported(cause error) {
 	}
 	stats.RecordH3Unsupported()
 	log.Warn("[TRANSPORT] h3 transport unavailable on this server, not retrying", "err", cause.Error())
+}
+
+// h3CoolingDown 报告连续救援失败后的暂停期是否还没过。
+func (t *Transport) h3CoolingDown() bool {
+	until := t.h3CooldownUntil.Load()
+	return until != 0 && time.Now().UnixNano() < until
+}
+
+func (t *Transport) h3Skipped() bool {
+	return t.h3Unsupported.Load() || t.h3CoolingDown()
+}
+
+// observeRescue 把救援流的首个结果变成 h3 的可用性信号：拿到响应即清零，连续失败
+// 达到阈值就暂停 h3。救援流的 Open 不等握手，没有这一层的话服务端没开 h3 或 UDP 被
+// 封锁时，负缓存永远不生效。
+func (t *Transport) observeRescue(ok bool) {
+	if ok {
+		t.h3Failures.Store(0)
+		stats.RecordH3RescueOK()
+		return
+	}
+	stats.RecordH3RescueFail()
+	if t.h3Failures.Add(1) < config.HTTP3RescueFailThreshold {
+		return
+	}
+	t.h3Failures.Store(0)
+	t.h3CooldownUntil.Store(time.Now().Add(config.HTTP3RescueCooldown).UnixNano())
+	log.Warn("[TRANSPORT] h3 rescue keeps failing, pausing h3",
+		"cooldown", config.HTTP3RescueCooldown)
 }
 
 // startRecovery 在 h2 判死期间按退避序列探测它是否恢复。退出与判死的竞态由
@@ -250,10 +293,17 @@ func (t *Transport) Stats() transport.TransportStats {
 	ts := t.cfg.Primary.Stats()
 	secondary := t.loadSecondary()
 	if secondary == nil {
-		// h3 池是惰性创建的：还没建就仍是待命状态，没有构建能力则明确报 off。
-		ts.H3State = "standby"
-		if t.cfg.BuildSecondary == nil {
+		// h3 池是惰性创建的：还没建就仍是待命状态。判死与冷却必须在提前返回之前判，
+		// 否则它们恰好发生在池没建出来的时候（构建立即失败、救援先失败）会被遮成 standby。
+		switch {
+		case t.h3Unsupported.Load():
+			ts.H3State = "unsupported"
+		case t.h3CoolingDown():
+			ts.H3State = "cooling"
+		case t.cfg.BuildSecondary == nil:
 			ts.H3State = "off"
+		default:
+			ts.H3State = "standby"
 		}
 		return ts
 	}
@@ -263,12 +313,23 @@ func (t *Transport) Stats() transport.TransportStats {
 	switch {
 	case t.h3Unsupported.Load():
 		ts.H3State = "unsupported"
+	case t.h3CoolingDown():
+		ts.H3State = "cooling"
 	case t.h2Down.Load():
 		ts.H3State = "active"
 	default:
 		ts.H3State = "standby"
 	}
 	return ts
+}
+
+// ServerAddr 实现 transport.ServerAddrDescriber：auto 的两条传输面向同一服务端，
+// 归因取主传输配置的地址即可。没有它，默认协议下握手失败日志的 server 字段恒为空。
+func (t *Transport) ServerAddr() string {
+	if d, ok := t.cfg.Primary.(transport.ServerAddrDescriber); ok {
+		return d.ServerAddr()
+	}
+	return ""
 }
 
 // watchStream 把底层流的失效信号转成降级判定：引擎在判死时调 InvalidateConn，读写错误里
@@ -281,8 +342,13 @@ type watchStream struct {
 	// 说明这一代连接根本建不起来；bootstrap 之后写失败属于流级收尾（目标先关、服务端
 	// handler 返回），是常规事件，判死会误伤整条传输。
 	onWriteError func(error)
+	// onRescue 只在 h3 救援流上设置：消费首个真实结果（是否拿到响应）给负反馈用。
+	onRescue func(ok bool)
 	// bootstrapped 由代理层在首记录冲刷完成后标记。
 	bootstrapped atomic.Bool
+	// rescueReported 让一条流只上报首个结果：代理层会对同一条流等两次响应（引导窗口
+	// 与判死前的收尾），第二次的结论属于同一条流。
+	rescueReported atomic.Bool
 }
 
 func (s *watchStream) Read(p []byte) (int, error) {
@@ -293,15 +359,36 @@ func (s *watchStream) Read(p []byte) (int, error) {
 
 func (s *watchStream) Write(p []byte) (int, error) {
 	n, err := s.inner.Write(p)
-	if err != nil && s.onWriteError != nil && !s.bootstrapped.Load() &&
-		!errors.Is(err, io.EOF) && !errors.Is(err, context.Canceled) {
+	if err != nil && !s.bootstrapped.Load() && !isStreamTeardown(err) {
+		// 服务端明确拒绝不是传输层失败：原样返回交给代理层分类。判死会永久关掉这条传输，
+		// 而恢复探测打的是同一个服务端，拒绝的原因不会自己消失。
+		if transport.IsHandshakeRejected(err) || transport.IsServerAnsweredWithPage(err) {
+			s.reportRescue(true)
+			return n, err
+		}
+		if s.onWriteError != nil {
+			s.onWriteError(err)
+		}
+		s.reportRescue(false)
 		// 首记录都写不出去，说明这一代连接建不起来。报成 io.ErrClosedPipe 让代理层换一条流
 		// 重试，而 h2 已判死，重试自然落到 h3。错误原文保留在包装里。
-		s.onWriteError(err)
 		return n, fmt.Errorf("%w: %w", io.ErrClosedPipe, err)
 	}
 	s.observe(err)
 	return n, err
+}
+
+// isStreamTeardown 报告写错误是否只是流在收尾（对端关闭、调用方取消），与连接可用性无关。
+func isStreamTeardown(err error) bool {
+	return errors.Is(err, io.EOF) || errors.Is(err, context.Canceled)
+}
+
+// reportRescue 上报救援流的首个结果；非救援流与重复调用都是空操作。
+func (s *watchStream) reportRescue(ok bool) {
+	if s.onRescue == nil || s.rescueReported.Swap(true) {
+		return
+	}
+	s.onRescue(ok)
 }
 
 func (s *watchStream) CloseWrite() error { return s.inner.CloseWrite() }
@@ -323,7 +410,15 @@ func (s *watchStream) AwaitResponse(ctx context.Context) error {
 	if !ok {
 		return nil
 	}
-	return awaiter.AwaitResponse(ctx)
+	err := awaiter.AwaitResponse(ctx)
+	switch {
+	case err == nil || transport.IsServerAnsweredWithPage(err):
+		// 拿到任何响应都证明救援通路可用：网页应答是配置问题，不是传输问题。
+		s.reportRescue(true)
+	case !transport.IsHandshakeRejected(err):
+		s.reportRescue(false)
+	}
+	return err
 }
 
 func (s *watchStream) ConnAlive(ctx context.Context) (alive, ok bool) {
@@ -356,6 +451,11 @@ func (s *watchStream) SlotDraining() bool {
 	}
 	return false
 }
+
+var (
+	_ transport.Transport           = (*Transport)(nil)
+	_ transport.ServerAddrDescriber = (*Transport)(nil)
+)
 
 var (
 	_ transport.Stream              = (*watchStream)(nil)
