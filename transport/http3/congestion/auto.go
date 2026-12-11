@@ -29,9 +29,11 @@ const (
 	autoUpgradeLoss       = 0.10 // 5% 丢包是常态，10% 以上才考虑固定速率
 	autoUpgradeMaxLoss    = 0.45
 	autoUpgradeHold       = 2 * time.Second
-	// 进入 Brutal 前要求目标不低于 BBR 实测能力的 80%，避免默认/配置目标远低于
-	// 链路能力时把连接钉在低速率上；估计为 0 时不拦截。
-	autoUpgradeTargetRatio = 0.8
+	// 进入 Brutal 前要求目标落在 BBR 实测能力的 80%~125% 内：低于下界会把连接
+	// 钉在低速率上，高于上界（如默认 30 Mbps 配到 10 Mbps 链路）会在丢包时超发；
+	// 估计为 0 时不拦截。
+	autoUpgradeTargetRatio    = 0.8
+	autoUpgradeMaxTargetRatio = 1.25
 
 	autoCongestionLoss = 0.45
 	autoCongestionHold = 3 * time.Second
@@ -122,6 +124,15 @@ func (a *autoSender) targetBelow(fraction float64) bool {
 	return float64(a.handle.TargetBPS()) < float64(estimate)*fraction
 }
 
+// targetAtMost 表示当前目标不高于 BBR 估计的 fraction；估计为 0 时不拦截。
+func (a *autoSender) targetAtMost(fraction float64) bool {
+	estimate := a.estimateBPS()
+	if estimate == 0 {
+		return true
+	}
+	return float64(a.handle.TargetBPS()) <= float64(estimate)*fraction
+}
+
 func (a *autoSender) active() quiccongestion.CongestionControl {
 	if a.mode == autoModeBrutal {
 		return a.brutal
@@ -201,7 +212,8 @@ func (a *autoSender) evaluate(now monotime.Time) {
 			lossRate > autoUpgradeLoss &&
 			lossRate <= autoUpgradeMaxLoss &&
 			!a.rttBloated(autoRTTHighFactor, autoRTTHighMargin) &&
-			a.targetAtLeast(autoUpgradeTargetRatio)
+			a.targetAtLeast(autoUpgradeTargetRatio) &&
+			a.targetAtMost(autoUpgradeMaxTargetRatio)
 		if !randomLoss {
 			a.upgradeSince = 0
 			return

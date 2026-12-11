@@ -47,9 +47,8 @@ func NormalizeH3BandwidthMbps(mbps uint64) uint64 {
 	return min(max(mbps, MinH3BandwidthMbps), MaxH3BandwidthMbps)
 }
 
-// NormalizeClientH3Bandwidth 在未配置时填入客户端默认带宽（30/50 Mbps），并夹取配置值。
-// DefaultClientH3BandwidthBPS / DefaultServerH3BandwidthBPS 返回按角色补齐后的默认带宽（bytes/sec），
-// 供 transport 构造层在本端未配置时使用。
+// DefaultClientH3BandwidthBPS / DefaultServerH3BandwidthBPS 返回按角色补齐后的默认带宽
+// （bytes/sec），供 transport 构造层在本端未配置时使用。
 func DefaultClientH3BandwidthBPS() (uint64, uint64) {
 	return MbpsToBPS(DefaultClientH3MaxTxMbps), MbpsToBPS(DefaultClientH3MaxRxMbps)
 }
@@ -82,6 +81,7 @@ func resolveH3BandwidthBPS(tx, rx uint64, defaults func() (uint64, uint64)) (uin
 	return tx, rx
 }
 
+// NormalizeClientH3Bandwidth 在未配置时填入客户端默认带宽（30/50 Mbps），并夹取配置值。
 func NormalizeClientH3Bandwidth(tx, rx uint64) (uint64, uint64) {
 	return normalizeH3Bandwidth(tx, DefaultClientH3MaxTxMbps), normalizeH3Bandwidth(rx, DefaultClientH3MaxRxMbps)
 }

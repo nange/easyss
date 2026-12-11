@@ -61,7 +61,7 @@ func New(cfg Config) (*Factory, error) {
 
 func (f *Factory) Mode() Mode { return f.cfg.Mode }
 
-// EffectiveMaxTxBPS 返回补齐默认值后的发送上限，供启动日志与测试使用。
+// EffectiveMaxTxBPS 返回控制器实际使用的发送目标：调用方解析并夹取后的值；bbr 模式为 0。
 func (f *Factory) EffectiveMaxTxBPS() uint64 { return f.cfg.MaxTxBPS }
 
 func (f *Factory) MaxRxBPS() uint64 { return f.cfg.MaxRxBPS }

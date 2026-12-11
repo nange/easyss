@@ -100,6 +100,21 @@ func TestAutoUpgradeBlockedBelowMeasuredBandwidth(t *testing.T) {
 	require.Equal(t, autoModeBrutal, allowed.currentMode(), "target close to measured bandwidth must upgrade")
 }
 
+func TestAutoUpgradeBlockedAboveMeasuredBandwidth(t *testing.T) {
+	t.Parallel()
+
+	a := newAutoSender(newHandle(config.MbpsToBPS(30)))
+	a.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
+	a.bbrEstimate = func() uint64 { return config.MbpsToBPS(10) }
+
+	t0 := monotime.Now()
+	fillLossSlots(a.brutal, t0, 88, 12)
+	a.evaluate(t0)
+	fillLossSlots(a.brutal, t0.Add(2*time.Second), 88, 12)
+	a.evaluate(t0.Add(2 * time.Second))
+	require.Equal(t, autoModeBBR, a.currentMode(), "30 Mbps target must not replace a measured 10 Mbps link")
+}
+
 func TestAutoRevertsWhenTargetFarBelowMeasured(t *testing.T) {
 	t.Parallel()
 
