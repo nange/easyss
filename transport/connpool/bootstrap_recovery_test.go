@@ -1,7 +1,8 @@
-package http2
+package connpool
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"io"
 	"net"
@@ -14,14 +15,12 @@ import (
 	"testing"
 	"time"
 
-	utls "github.com/refraction-networking/utls"
-
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/stats"
 	"github.com/nange/easyss/v3/transport"
 )
 
-func newRecoveryStream(t *testing.T) *http2Stream {
+func newRecoveryStream(t *testing.T) *poolStream {
 	t.Helper()
 	s, pr := newTestStream()
 	t.Cleanup(func() {
@@ -150,11 +149,11 @@ func TestHTTP2Stream_ConnAlive(t *testing.T) {
 	})
 
 	t.Run("no liveness function cannot judge", func(t *testing.T) {
-		s := &http2Stream{slot: newProbeSlot()}
+		s := &poolStream{slot: newProbeSlot()}
 		if alive, ok := s.ConnAlive(context.Background()); ok || alive {
 			t.Fatalf("ConnAlive = (%v, %v), want (false, false) without a prober", alive, ok)
 		}
-		empty := &http2Stream{}
+		empty := &poolStream{}
 		if alive, ok := empty.ConnAlive(context.Background()); ok || alive {
 			t.Fatalf("ConnAlive = (%v, %v), want (false, false) without a slot", alive, ok)
 		}
@@ -164,7 +163,7 @@ func TestHTTP2Stream_ConnAlive(t *testing.T) {
 		// 流还没提交到任何一代池上，没有对象可探测，只能如实报告"无法判定"。
 		slot := newProbeSlot()
 		prober := &slotProber{serverURL: "https://127.0.0.1:1", token: "unused"}
-		s := &http2Stream{slot: slot, liveness: prober.alive}
+		s := &poolStream{slot: slot, liveness: prober.alive}
 		if alive, ok := s.ConnAlive(context.Background()); ok || alive {
 			t.Fatalf("ConnAlive = (%v, %v), want (false, false) before the request is submitted", alive, ok)
 		}
@@ -181,16 +180,16 @@ func (c *countingConn) Close() error {
 	return nil
 }
 
-func newCountingSlot(conn net.Conn) (*transportSlot, *slotConn) {
-	slot := slotWithPool(&http.Transport{})
+func newCountingSlot(conn net.Conn) (*transportSlot, *Conn) {
+	slot := slotWithPool()
 	return slot, attachConn(slot, conn)
 }
 
 // livenessStream 的流已提交到槽位当前一代：判活探测的对象是流自己那一代。
 // "这一代没有连接就不探测"由 probe_test 覆盖，这里测的是探测结论。
-func livenessStream(slot *transportSlot, liveness func(context.Context, *slotTransport) (bool, bool)) *http2Stream {
+func livenessStream(slot *transportSlot, liveness func(context.Context, *slotTransport) (bool, bool)) *poolStream {
 	attachConn(slot, &countingConn{})
-	s := &http2Stream{slot: slot, liveness: liveness}
+	s := &poolStream{slot: slot, liveness: liveness}
 	if gen := slot.generation(); gen != nil {
 		s.gen.Store(gen)
 	}
@@ -203,9 +202,9 @@ func TestHTTP2Stream_InvalidateConnClosesExactlyOnce(t *testing.T) {
 	gen := slot.generation()
 
 	const streams = 8
-	streamsOnConn := make([]*http2Stream, 0, streams)
+	streamsOnConn := make([]*poolStream, 0, streams)
 	for range streams {
-		s := &http2Stream{slot: slot}
+		s := &poolStream{slot: slot}
 		s.gen.Store(gen)
 		s.conn.Store(sc)
 		streamsOnConn = append(streamsOnConn, s)
@@ -243,7 +242,7 @@ func TestHTTP2Stream_InvalidateConnDoesNotKillNewConnection(t *testing.T) {
 	}
 	healthySC := attachConn(slot, healthy)
 
-	s := &http2Stream{slot: slot}
+	s := &poolStream{slot: slot}
 	s.gen.Store(oldGen)
 	s.conn.Store(staleSC)
 	s.InvalidateConn()
@@ -270,7 +269,7 @@ func TestHTTP2Stream_InvalidateConnDoesNotKillSameGenerationReplacement(t *testi
 	dead := &countingConn{}
 	deadID := attachConn(slot, dead)
 
-	s := &http2Stream{slot: slot}
+	s := &poolStream{slot: slot}
 	s.gen.Store(gen)
 	s.conn.Store(deadID)
 
@@ -294,20 +293,20 @@ func TestHTTP2Stream_InvalidateConnDoesNotKillSameGenerationReplacement(t *testi
 }
 
 // 一次 RoundTrip 可能因 errClientConnUnusable 带未读 body 重试并再次触发 GotConn：记最后
-// 一条，失效才对着这条流真正承载的那条连接；非 *trackedConn 或 self 为空的回报不覆盖已有身份。
+// 一条，失效才对着这条流真正承载的那条连接；非 *trackedConnForTest 或 self 为空的回报不覆盖已有身份。
 func TestHTTP2Stream_NoteConnKeepsTheLastConnection(t *testing.T) {
-	first := &slotConn{}
-	second := &slotConn{}
+	first := NewConn(nil)
+	second := NewConn(nil)
 
-	s := &http2Stream{}
-	s.noteConn(httptrace.GotConnInfo{Conn: &trackedConn{self: first}})
-	s.noteConn(httptrace.GotConnInfo{Conn: &trackedConn{self: second}})
+	s := &poolStream{}
+	s.noteConn(httptrace.GotConnInfo{Conn: &trackedConnForTest{self: first}})
+	s.noteConn(httptrace.GotConnInfo{Conn: &trackedConnForTest{self: second}})
 	if got := s.conn.Load(); got != second {
 		t.Fatalf("identity = %p, want the connection of the last GotConn %p", got, second)
 	}
 
 	s.noteConn(httptrace.GotConnInfo{Conn: &countingConn{}})
-	s.noteConn(httptrace.GotConnInfo{Conn: &trackedConn{}})
+	s.noteConn(httptrace.GotConnInfo{Conn: &trackedConnForTest{}})
 	if got := s.conn.Load(); got != second {
 		t.Fatal("an unusable report must not overwrite the recorded identity")
 	}
@@ -323,10 +322,10 @@ func TestHTTP2Stream_InvalidateConnClosesRetriedConnection(t *testing.T) {
 	retried := &countingConn{}
 	retriedID := attachConn(slot, retried)
 
-	s := &http2Stream{slot: slot}
+	s := &poolStream{slot: slot}
 	s.gen.Store(gen)
-	s.noteConn(httptrace.GotConnInfo{Conn: &trackedConn{self: firstID}})
-	s.noteConn(httptrace.GotConnInfo{Conn: &trackedConn{self: retriedID}})
+	s.noteConn(httptrace.GotConnInfo{Conn: &trackedConnForTest{self: firstID}})
+	s.noteConn(httptrace.GotConnInfo{Conn: &trackedConnForTest{self: retriedID}})
 
 	s.InvalidateConn()
 
@@ -348,7 +347,7 @@ func TestHTTP2Stream_InvalidateConnWithoutIdentityIsNoOp(t *testing.T) {
 	slot, sc := newCountingSlot(conn)
 	gen := slot.generation()
 
-	s := &http2Stream{slot: slot} // gen 为 nil：请求还没提交
+	s := &poolStream{slot: slot} // gen 为 nil：请求还没提交
 	s.InvalidateConn()
 	if conn.closes.Load() != 0 {
 		t.Fatal("no connection may be closed before the request is submitted")
@@ -357,7 +356,7 @@ func TestHTTP2Stream_InvalidateConnWithoutIdentityIsNoOp(t *testing.T) {
 		t.Fatal("the connection identity must be untouched")
 	}
 
-	noConn := &http2Stream{slot: slot}
+	noConn := &poolStream{slot: slot}
 	noConn.gen.Store(gen)
 	noConn.InvalidateConn()
 	if conn.closes.Load() != 0 {
@@ -367,7 +366,7 @@ func TestHTTP2Stream_InvalidateConnWithoutIdentityIsNoOp(t *testing.T) {
 		t.Fatal("the generation and its connection must be untouched")
 	}
 
-	noSlot := &http2Stream{}
+	noSlot := &poolStream{}
 	noSlot.InvalidateConn()
 }
 
@@ -377,12 +376,12 @@ func TestTrackedConnCloseRetiresGeneration(t *testing.T) {
 
 	slot := slotWithGenFactory()
 	gen := slot.generation()
-	oldPool := slot.transport()
+	oldPool := slot.pool()
 	sc := attachConn(slot, conn)
 
-	tracked := &trackedConn{Conn: conn, gen: gen, self: sc}
+	tracked := &trackedConnForTest{Conn: conn, gen: gen, self: sc}
 	if err := tracked.Close(); err != nil {
-		t.Fatalf("trackedConn.Close: %v", err)
+		t.Fatalf("trackedConnForTest.Close: %v", err)
 	}
 
 	if got := conn.closes.Load(); got != 1 {
@@ -397,7 +396,7 @@ func TestTrackedConnCloseRetiresGeneration(t *testing.T) {
 	if slot.connIdentity() != nil {
 		t.Fatal("the new generation must start without a connection")
 	}
-	if slot.transport() == oldPool {
+	if slot.pool() == oldPool {
 		t.Fatal("the new generation must have its own pool")
 	}
 
@@ -442,7 +441,7 @@ func TestTrackedConnCloseRetiresBeforeClosing(t *testing.T) {
 
 	closed := make(chan struct{})
 	go func() {
-		_ = (&trackedConn{Conn: conn, gen: gen, self: sc}).Close()
+		_ = (&trackedConnForTest{Conn: conn, gen: gen, self: sc}).Close()
 		close(closed)
 	}()
 
@@ -455,7 +454,7 @@ func TestTrackedConnCloseRetiresBeforeClosing(t *testing.T) {
 	if slot.generation() == gen {
 		t.Fatal("the generation must be retired before the connection is closed")
 	}
-	if prev := gen.conn.Swap(&slotConn{c: &countingConn{}}); prev != nil {
+	if prev := gen.conn.Swap(NewConn(&countingConn{})); prev != nil {
 		t.Fatal("a dial completing during Close would still see the retired connection")
 	}
 
@@ -476,29 +475,29 @@ func TestTrackedConnCloseKeepsNewerGeneration(t *testing.T) {
 	oldGen := slot.generation()
 	oldSC := attachConn(slot, old)
 	newGen := slot.newGen()
-	newSC := &slotConn{c: newConn}
+	newSC := NewConn(newConn)
 	newGen.conn.Store(newSC)
 	slot.gen.Store(newGen)
 
-	tracked := &trackedConn{Conn: old, gen: oldGen, self: oldSC}
+	tracked := &trackedConnForTest{Conn: old, gen: oldGen, self: oldSC}
 	if err := tracked.Close(); err != nil {
-		t.Fatalf("trackedConn.Close: %v", err)
+		t.Fatalf("trackedConnForTest.Close: %v", err)
 	}
 
 	if got := old.closes.Load(); got != 1 {
 		t.Fatalf("old connection closed %d times, want 1", got)
 	}
 	if oldGen.conn.Load() != nil {
-		t.Fatal("trackedConn.Close must clear the pointer it owns")
+		t.Fatal("trackedConnForTest.Close must clear the pointer it owns")
 	}
 	if slot.generation() != newGen {
 		t.Fatal("a stale generation must not replace the current pool")
 	}
 	if newGen.conn.Load() != newSC {
-		t.Fatal("trackedConn.Close must not clear a newer generation's pointer")
+		t.Fatal("trackedConnForTest.Close must not clear a newer generation's pointer")
 	}
 
-	stale := &trackedConn{Conn: newConn, gen: oldGen, self: newSC}
+	stale := &trackedConnForTest{Conn: newConn, gen: oldGen, self: newSC}
 	_ = stale.Close()
 	if newGen.conn.Load() != newSC {
 		t.Fatal("a retired generation's identity must not clear the current connection")
@@ -532,7 +531,7 @@ func newRecoveryTransport(t *testing.T, serverURL, probeToken string) transport.
 	t.Helper()
 	tr, err := New(Config{
 		ServerURL:    serverURL,
-		TLSConfig:    &utls.Config{InsecureSkipVerify: true, NextProtos: config.NextProtos},
+		Factory:      realFactory{tlsCfg: &tls.Config{InsecureSkipVerify: true}},
 		MaxSlotCount: 1,
 		Timeouts:     config.Timeouts{Base: time.Second},
 		ProbeToken:   probeToken,
@@ -569,7 +568,7 @@ func TestHTTP2Transport_InvalidateConnForcesNewConnection(t *testing.T) {
 	}
 	inv, ok := first.(transport.ConnInvalidator)
 	if !ok {
-		t.Fatal("http2Stream must implement transport.ConnInvalidator")
+		t.Fatal("poolStream must implement transport.ConnInvalidator")
 	}
 	inv.InvalidateConn()
 	_ = first.Close()
@@ -616,11 +615,11 @@ func TestHTTP2Transport_AwaitAndLivenessWiring(t *testing.T) {
 	defer stream.Close() //nolint:errcheck
 
 	if _, ok := stream.(transport.ResponseAwaiter); !ok {
-		t.Fatal("http2Stream must implement transport.ResponseAwaiter")
+		t.Fatal("poolStream must implement transport.ResponseAwaiter")
 	}
 	cl, ok := stream.(transport.ConnLiveness)
 	if !ok {
-		t.Fatal("http2Stream must implement transport.ConnLiveness")
+		t.Fatal("poolStream must implement transport.ConnLiveness")
 	}
 	if alive, known := cl.ConnAlive(context.Background()); known || alive {
 		t.Fatalf("ConnAlive = (%v, %v), want (false, false) without a probe token", alive, known)
@@ -674,7 +673,7 @@ func (c *countingReadCloser) Close() error {
 
 var (
 	_ net.Conn = (*countingConn)(nil)
-	_ net.Conn = (*trackedConn)(nil)
+	_ net.Conn = (*trackedConnForTest)(nil)
 )
 
 // 判活探测与在飞流共享同一条连接：MaxConnsPerHost=1 时另拨一条会把死连接判成活，
@@ -726,7 +725,7 @@ func TestHTTP2Transport_LivenessSharesInflightConnection(t *testing.T) {
 
 	cl, ok := stream.(transport.ConnLiveness)
 	if !ok {
-		t.Fatal("http2Stream must implement transport.ConnLiveness")
+		t.Fatal("poolStream must implement transport.ConnLiveness")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
@@ -802,18 +801,20 @@ func TestHTTP2Transport_InvalidateConnReplacesPool(t *testing.T) {
 
 	var dials atomic.Int32
 	tr, err := New(Config{
-		ServerURL:    srv.URL,
-		TLSConfig:    &utls.Config{InsecureSkipVerify: true, NextProtos: config.NextProtos},
+		ServerURL: srv.URL,
+		Factory: realFactory{
+			tlsCfg: &tls.Config{InsecureSkipVerify: true},
+			dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				c, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+				if err != nil {
+					return nil, err
+				}
+				dials.Add(1)
+				return &laggingConn{Conn: c, release: release}, nil
+			},
+		},
 		MaxSlotCount: 1,
 		Timeouts:     config.Timeouts{Base: time.Second},
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			c, err := (&net.Dialer{}).DialContext(ctx, network, addr)
-			if err != nil {
-				return nil, err
-			}
-			dials.Add(1)
-			return &laggingConn{Conn: c, release: release}, nil
-		},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -844,7 +845,7 @@ func TestHTTP2Transport_InvalidateConnReplacesPool(t *testing.T) {
 
 	inv, ok := dead.(transport.ConnInvalidator)
 	if !ok {
-		t.Fatal("http2Stream must implement transport.ConnInvalidator")
+		t.Fatal("poolStream must implement transport.ConnInvalidator")
 	}
 	inv.InvalidateConn()
 	// 照生产判死路径调用 CloseIdle()，但它对这条已死的连接无能为力（上面还有流）。

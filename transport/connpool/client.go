@@ -1,23 +1,17 @@
-package http2
+package connpool
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
-	"fmt"
 	"io"
 	"mime"
-	"net"
 	"net/http"
 	"net/http/httptrace"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
-
-	utls "github.com/refraction-networking/utls"
 
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/log"
@@ -27,11 +21,18 @@ import (
 
 const maxGrowEvents = 16
 
-type http2Transport struct {
+// poolTransport 是协议无关的多路复用传输：分层调度若干连接池，每条代理流占用一条
+// HTTP 请求。具体协议（net/http 或 http3）由 Factory 注入。
+type poolTransport struct {
 	sched     *slotScheduler
 	lifecycle *slotLifecycle
 
 	serverURL string
+	userAgent string
+	protocol  string
+
+	// onResponse 观察每个响应头，调用方据此发现服务端能力（如 Alt-Svc 宣告 h3）。
+	onResponse func(*http.Response)
 
 	// liveness 在指定那一代连接上做存活探测（HEAD /v3/probe），供代理层区分连接已死与
 	// 服务端仍在解析目标域名。必须探测流自己那一代；未配置探测令牌时为 nil。
@@ -62,29 +63,33 @@ func isWebPageResponse(ct string) bool {
 	return false
 }
 
-// ServerAddr 实现 transport.ServerAddrDescriber：握手失败日志据此归因到具体服务器。
-func (t *http2Transport) ServerAddr() string { return t.serverURL }
-
+// Config 是引擎的全部输入：调度参数、超时与协议适配工厂。
 type Config struct {
+	Factory Factory
+	// ServerURL 是端点前缀（https://host:port），端点路径由请求携带。
 	ServerURL         string
-	TLSConfig         *utls.Config
 	MaxSlotCount      int
 	StreamThreshold   int
 	PrioritySlotRatio float64
-	// Timeouts 由调用方派生：Base 派生空闲与 h2 ping，Dial 是单次 TCP 拨号上限，
-	// IdleConn 是 net/http 的空闲连接阈值，ConnLifetime 是轮换前的最大存活时长。
+	// Timeouts 由调用方派生：Base 派生空闲与心跳，Dial 是单次拨号上限，
+	// IdleConn 是空闲连接阈值，ConnLifetime 是轮换前的最大存活时长。
 	// 零值只由 config.Timeouts.Normalize 填充。
 	Timeouts     config.Timeouts
 	ConnMaxBytes int64 // 轮换前连接在任一方向承载的最大字节数（0 表示默认值）
-	DialContext  func(ctx context.Context, network, addr string) (net.Conn, error)
 	// ProbeToken 是 /v3/probe 的能力令牌（由主密钥派生）；为空则禁用主动探测。
 	ProbeToken string
+	// UserAgent 由适配器提供（Chrome UA），握手请求必须与真实浏览器一致。
+	UserAgent string
+	// OnResponse 观察每个响应头；nil 表示不观察。
+	OnResponse func(*http.Response)
+	// Protocol 是适配器的协议标签（h2/h3）：Stats 据此把连接数填进对应的字段。
+	Protocol string
 }
 
-// New 构建传输层。nil 的 TLSConfig 会让 newSlot 克隆时 panic，直接拒绝。
+// New 构建传输层。Factory 为 nil 会让换代时拿到空池，直接拒绝。
 func New(cfg Config) (transport.Transport, error) {
-	if cfg.TLSConfig == nil {
-		return nil, errors.New("http2: TLSConfig is required")
+	if cfg.Factory == nil {
+		return nil, errors.New("connpool: Factory is required")
 	}
 
 	maxSlots := cfg.MaxSlotCount
@@ -110,11 +115,6 @@ func New(cfg Config) (transport.Transport, error) {
 
 	timeouts := cfg.Timeouts.Normalize()
 
-	dialCtx := cfg.DialContext
-	if dialCtx == nil {
-		dialCtx = defaultDialContext
-	}
-
 	connMaxBytes := cfg.ConnMaxBytes
 	if connMaxBytes <= 0 {
 		connMaxBytes = config.DefaultConnMaxBytes
@@ -124,7 +124,7 @@ func New(cfg Config) (transport.Transport, error) {
 
 	slots := make([]*transportSlot, maxSlots)
 	for i := range slots {
-		slots[i] = newSlot(cfg.TLSConfig, timeouts, dialCtx)
+		slots[i] = newSlot(cfg.Factory, timeouts)
 	}
 
 	sched := newScheduler(maxSlots, slots, threshold, prioritySlots)
@@ -138,11 +138,13 @@ func New(cfg Config) (transport.Transport, error) {
 		idleTimeout:  timeouts.IdleConn,
 		slowRTT:      slowRTT,
 	}
+	userAgent := cfg.UserAgent
 	var liveness func(ctx context.Context, gen *slotTransport) (alive, ok bool)
 	if cfg.ProbeToken != "" {
 		prober := &slotProber{
 			serverURL: cfg.ServerURL,
 			token:     cfg.ProbeToken,
+			userAgent: userAgent,
 			slowRTT:   slowRTT,
 		}
 		lc.probeFunc = prober.probe
@@ -150,136 +152,35 @@ func New(cfg Config) (transport.Transport, error) {
 		liveness = prober.alive
 	}
 
-	tr := &http2Transport{
-		sched:     sched,
-		lifecycle: lc,
-		serverURL: cfg.ServerURL,
-		liveness:  liveness,
-		slowRTT:   slowRTT,
-		ctx:       ctx,
-		cancel:    cancel,
+	tr := &poolTransport{
+		sched:      sched,
+		lifecycle:  lc,
+		serverURL:  cfg.ServerURL,
+		userAgent:  userAgent,
+		protocol:   cfg.Protocol,
+		onResponse: cfg.OnResponse,
+		liveness:   liveness,
+		slowRTT:    slowRTT,
+		ctx:        ctx,
+		cancel:     cancel,
 	}
 	go tr.lifecycle.run(ctx)
 	return tr, nil
 }
 
-func newSlot(utlsCfg *utls.Config, timeouts config.Timeouts, dialContext func(context.Context, string, string) (net.Conn, error)) *transportSlot {
-	if dialContext == nil {
-		dialContext = defaultDialContext
-	}
-
+func newSlot(factory Factory, timeouts config.Timeouts) *transportSlot {
 	slot := &transportSlot{}
 	// 工厂使判死与回收能换上配置相同的空池。
 	slot.newGen = func() *slotTransport {
-		gen := &slotTransport{slot: slot}
-		gen.tr = buildTransport(slot, gen, utlsCfg, timeouts, dialContext)
+		gen := &slotTransport{slot: slot, connLifetime: timeouts.ConnLifetime}
+		gen.pool = factory.NewPool(gen)
 		return gen
 	}
 	slot.gen.Store(slot.newGen())
 	return slot
 }
 
-// buildTransport 构建一代连接池（MaxConnsPerHost=1）及其拨号路径，并把连接写进
-// gen.conn 使身份与池同源。判死会重建一代，因此这里必须是纯配置。
-func buildTransport(slot *transportSlot, gen *slotTransport, utlsCfg *utls.Config, timeouts config.Timeouts, dialContext func(context.Context, string, string) (net.Conn, error)) *http.Transport {
-	protos := &http.Protocols{}
-	protos.SetHTTP2(true)
-	protos.SetUnencryptedHTTP2(true)
-
-	tr := &http.Transport{
-		TLSClientConfig: &tls.Config{
-			NextProtos: config.NextProtos,
-		},
-		Protocols: protos,
-		HTTP2: &http.HTTP2Config{
-			MaxReadFrameSize:              config.HTTP2ClientMaxReadFrameSize,
-			MaxReceiveBufferPerConnection: config.HTTP2ClientReceiveBufferPerConnection,
-			MaxReceiveBufferPerStream:     config.HTTP2ClientReceiveBufferPerStream,
-			MaxDecoderHeaderTableSize:     config.HTTP2ClientMaxDecoderHeaderTableSize,
-			SendPingTimeout:               2 * timeouts.Base,
-			PingTimeout:                   timeouts.Base / 3,
-			// 每条流的 shaper 写最终都排进这条连接唯一的写循环；没有上界的网络写
-			// 会让一个停住的对端把整条连接上的流和收尾路径一起钉住。
-			WriteByteTimeout: timeouts.Base,
-		},
-		ForceAttemptHTTP2:      true,
-		MaxConnsPerHost:        1,
-		IdleConnTimeout:        timeouts.IdleConn,
-		MaxResponseHeaderBytes: config.HTTP2ClientMaxResponseHeaderBytes,
-		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			// 拨号预算只包住 TCP 建连，TLS 握手由 ctx 约束。
-			dialCtx, cancel := context.WithTimeout(ctx, timeouts.Dial)
-			defer cancel()
-
-			tcpConn, err := dialContext(dialCtx, network, addr)
-			if err != nil {
-				return nil, err
-			}
-
-			ucfg := utlsCfg.Clone()
-			if ucfg.ServerName == "" {
-				host, _, err := net.SplitHostPort(addr)
-				if err == nil {
-					ucfg.ServerName = host
-				}
-			}
-
-			uconn := utls.UClient(tcpConn, ucfg, utls.HelloChrome_Auto)
-			if err := uconn.HandshakeContext(ctx); err != nil {
-				_ = tcpConn.Close()
-				return nil, err
-			}
-			if proto := uconn.ConnectionState().NegotiatedProtocol; proto != "h2" {
-				_ = uconn.Close()
-				return nil, fmt.Errorf("server negotiated %q, want h2", proto)
-			}
-			// 只有仍是当前一代时才重置轮换状态：新一代的轮换状态不能被迟到的拨号抹掉。
-			if slot.generation() == gen {
-				slot.resetConn(timeouts.ConnLifetime)
-			} else {
-				// 落在已回收的一代上，不参与健康循环与轮换，直到自身空闲超时。
-				log.Debug("[TRANSPORT] dial landed on a retired generation",
-					"slot", slot.idx)
-			}
-
-			// 用 Swap 而非 Store：归还非 nil 说明这一代已登记过连接——连接满流时
-			// net/http 会丢掉 persistConn 再拨一条，MaxConnsPerHost=1 挡不住。
-			sc := &slotConn{c: uconn}
-			if gen.conn.Swap(sc) != nil {
-				stats.RecordSecondConnInGeneration()
-				log.Warn("[TRANSPORT] second connection dialed in one generation",
-					"slot", slot.idx,
-					"active_streams", slot.active.Load())
-			}
-			return &trackedConn{Conn: uconn, gen: gen, self: sc}, nil
-		},
-	}
-	return tr
-}
-
-// trackedConn 是 DialTLSContext 返回给 net/http 的连接，转发关闭是它的契约。关闭即整代
-// 作废；清身份与换代走 CAS，因为 net/http 关闭的可能是一条早已被轮换掉的连接。
-type trackedConn struct {
-	net.Conn
-	gen  *slotTransport
-	self *slotConn
-}
-
-func (c *trackedConn) Close() error {
-	// 先换届再关：uTLS 的 Close 会先发 close_notify，对端不响应时最坏要等到写截止时间
-	// （5s）。这期间旧身份若还在，迟到的拨号会在同一代里再拨一条（second_conn_in_generation）。
-	c.gen.slot.retireGeneration(c.gen, c.self)
-	return c.Conn.Close()
-}
-
-func defaultDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
-	dialer := &net.Dialer{
-		KeepAlive: 30 * time.Second,
-	}
-	return dialer.DialContext(ctx, network, addr)
-}
-
-func (t *http2Transport) Open(ctx context.Context, req transport.OpenRequest) (transport.Stream, error) {
+func (t *poolTransport) Open(ctx context.Context, req transport.OpenRequest) (transport.Stream, error) {
 	if t.ctx.Err() != nil {
 		return nil, t.ctx.Err()
 	}
@@ -334,7 +235,7 @@ func (t *http2Transport) Open(ctx context.Context, req transport.OpenRequest) (t
 
 	pr, pw := io.Pipe()
 
-	var stream *http2Stream
+	var stream *poolStream
 	doneOnce := sync.OnceFunc(func() {
 		stopTransportCancel()
 		stopParentCancel()
@@ -346,20 +247,21 @@ func (t *http2Transport) Open(ctx context.Context, req transport.OpenRequest) (t
 		cancel()
 	})
 
-	stream = &http2Stream{
-		w:         pw,
-		respReady: make(chan struct{}),
-		cancel:    cancel,
-		done:      doneOnce,
-		slot:      slot,
-		liveness:  t.liveness,
-		slowRTT:   t.slowRTT,
-		startTime: time.Now(),
+	stream = &poolStream{
+		w:          pw,
+		respReady:  make(chan struct{}),
+		cancel:     cancel,
+		done:       doneOnce,
+		slot:       slot,
+		liveness:   t.liveness,
+		onResponse: t.onResponse,
+		slowRTT:    t.slowRTT,
+		startTime:  time.Now(),
 		// 请求身份只用于日志归因，不参与调度或协议决策。
 		endpoint: req.Endpoint,
 		target:   req.Target,
 	}
-	// 身份由 h2 在写出请求前经 GotConn 回报；没有它，失效只能按"这一代的当前连接"猜，
+	// 身份由适配器在写出请求前经 GotConn 回报；没有它，失效只能按"这一代的当前连接"猜，
 	// 同代重拨出的新连接会被连带关掉。
 	stream.trace.GotConn = stream.noteConn
 
@@ -377,7 +279,7 @@ func (t *http2Transport) Open(ctx context.Context, req transport.OpenRequest) (t
 		stats.RecordStreamClosed()
 		return nil, err
 	}
-	httpReq.Header.Set("User-Agent", chromeUserAgent())
+	httpReq.Header.Set("User-Agent", t.userAgent)
 	httpReq.Header.Set("Content-Type", "application/octet-stream")
 	httpReq.Header.Set("Cache-Control", "no-store")
 	if req.Salt != "" {
@@ -388,10 +290,13 @@ func (t *http2Transport) Open(ctx context.Context, req transport.OpenRequest) (t
 		// 池在提交这一刻取用；这条流落在哪条连接上由 trace 的 GotConn 单独记录。
 		gen := slot.generation()
 		stream.gen.Store(gen)
-		resp, err := gen.tr.RoundTrip(httpReq)
-		if err != nil {
+		if gen == nil {
+			err := errors.New("connpool: generation is not ready")
+			stream.deliver(roundTripResult{err: err})
 			_ = pw.CloseWithError(err)
+			return
 		}
+		resp, err := gen.pool.RoundTrip(httpReq)
 		// 拒绝的响应体是 fallback/错误页面而非加密记录，必须立即失败，否则记录
 		// 读取器会把页面误解析为加密数据。
 		if err == nil && resp.StatusCode != http.StatusOK {
@@ -399,7 +304,6 @@ func (t *http2Transport) Open(ctx context.Context, req transport.OpenRequest) (t
 			_ = resp.Body.Close()
 			resp = nil
 			err = rejectErr
-			_ = pw.CloseWithError(err)
 		}
 		// 200 也不一定是隧道流：首记录解不开时服务端回落的正是伪装首页。按响应头
 		// 提前判定，错误里才能带上"收到的是网页"这一事实。
@@ -408,9 +312,14 @@ func (t *http2Transport) Open(ctx context.Context, req transport.OpenRequest) (t
 			_ = resp.Body.Close()
 			resp = nil
 			err = pageErr
+		}
+		// 结果必须先落定再关管道：io.Pipe 的写方被 CloseWithError 唤醒时只会拿到
+		// ErrClosedPipe（只有读方带错误关闭时才回传那个错误），它要靠 rtErr 才能认出
+		// "这是服务端拒绝"。否则退回裸 ErrClosedPipe，被 failover 判成连接死亡。
+		stream.deliver(roundTripResult{resp: resp, err: err})
+		if err != nil {
 			_ = pw.CloseWithError(err)
 		}
-		stream.deliver(roundTripResult{resp: resp, err: err})
 	}()
 
 	return stream, nil
@@ -418,7 +327,7 @@ func (t *http2Transport) Open(ctx context.Context, req transport.OpenRequest) (t
 
 // reverifySlot 用一次 HEAD /v3/probe 复核带挂起嫌疑的槽位：时钟离差只产生嫌疑，判死
 // 必须由真实往返给出，假阳性只花一个 RTT。探测跑在 context.WithoutCancel 上。
-func (t *http2Transport) reverifySlot(ctx context.Context, slot *transportSlot) {
+func (t *poolTransport) reverifySlot(ctx context.Context, slot *transportSlot) {
 	slot.reverifyMu.Lock()
 	defer slot.reverifyMu.Unlock()
 	if !slot.reverify.Load() {
@@ -433,7 +342,7 @@ func (t *http2Transport) reverifySlot(ctx context.Context, slot *transportSlot) 
 	}
 	// 按开始复核时的身份 CAS 失效；HEAD 未必跑在它上面（同代可能已有两条连接，见 probe.alive）。
 	probed := gen.conn.Load()
-	if probed == nil {
+	if probed == nil && !gen.pool.ConnAlive() {
 		slot.reverify.Store(false)
 		return
 	}
@@ -457,12 +366,16 @@ func (t *http2Transport) reverifySlot(ctx context.Context, slot *transportSlot) 
 			"active_streams", slot.active.Load())
 		return
 	}
-	if slot.invalidateConnIf(gen, probed, "suspend reverify failed") {
+	if probed != nil && slot.invalidateConnIf(gen, probed, "suspend reverify failed") {
 		stats.RecordSuspendReverifyReplaced()
 		return
 	}
-	// 失效落空说明这一代已经不持有被探测的连接：池里拿不到能再预约一条流的连接时 net/http
-	// 就会重拨（流数到限、tooIdle、GOAWAY 后 MarkDead 都算，旧连接未必已死），新连接顶替了
+	if probed == nil && slot.invalidatePool(gen, "suspend reverify failed") {
+		stats.RecordSuspendReverifyReplaced()
+		return
+	}
+	// 失效落空说明这一代已经不持有被探测的连接：池里拿不到能再预约一条流的连接时就会
+	// 重拨（流数到限、tooIdle、GOAWAY 后 MarkDead 都算，旧连接未必已死），新连接顶替了
 	// 身份并应答了这次 HEAD，槽位已经自愈，换代只会把这条好连接关掉。
 	if cur := gen.conn.Load(); cur != nil && cur != probed {
 		log.Info("[TRANSPORT] suspend reverify: connection replaced during the probe",
@@ -485,7 +398,7 @@ func protoOfEndpoint(endpoint string) string {
 	return endpoint
 }
 
-func (t *http2Transport) recordGrowEvent(pool string, live int32, req transport.OpenRequest) {
+func (t *poolTransport) recordGrowEvent(pool string, live int32, req transport.OpenRequest) {
 	ev := transport.GrowEvent{
 		Time:     time.Now(),
 		Pool:     pool,
@@ -501,22 +414,30 @@ func (t *http2Transport) recordGrowEvent(pool string, live int32, req transport.
 	}
 }
 
-func (t *http2Transport) CloseIdle() {
+func (t *poolTransport) CloseIdle() {
 	// 槽位数组由 shrink/retire 在写锁下交换修改，必须持读锁遍历。
 	t.sched.mu.RLock()
 	for _, pool := range []*slotPool{t.sched.priority, t.sched.bulk} {
 		for _, s := range pool.slots {
-			s.transport().CloseIdleConnections()
+			if p := s.pool(); p != nil {
+				p.CloseIdleConnections()
+			}
 		}
 	}
 	t.sched.mu.RUnlock()
 
 	t.sched.mu.Lock()
-	defer t.sched.mu.Unlock()
-	t.sched.shrinkIdleLocked()
+	retired := t.sched.shrinkIdleLocked()
+	t.sched.mu.Unlock()
+	// 关闭必须在调度锁外：Pool.Close 会等 socket 关闭，占着锁会阻塞所有开流。
+	for _, gen := range retired {
+		if err := gen.pool.Close(); err != nil {
+			log.Debug("[TRANSPORT] pool close failed", "err", err)
+		}
+	}
 }
 
-func (t *http2Transport) Stats() transport.TransportStats {
+func (t *poolTransport) Stats() transport.TransportStats {
 	// 读锁保证快照一致：不加锁会渲染出多于 Conns 的条目。
 	t.sched.mu.RLock()
 	defer t.sched.mu.RUnlock()
@@ -543,6 +464,12 @@ func (t *http2Transport) Stats() transport.TransportStats {
 	}
 	ts.PriorityConnsStatus = slotStatusString(t.sched.priority, pLive)
 	ts.BulkConnsStatus = slotStatusString(t.sched.bulk, bLive)
+	if t.protocol == config.ProtocolH3 {
+		// h3 的连接与流单独计数：运维看到 H3Conns 才知道流量真的在 QUIC 上。
+		ts.H3Conns = ts.Conns
+		ts.H3ActiveStreams = ts.ActiveStreams
+		ts.H3State = "active"
+	}
 
 	t.growMu.Lock()
 	for _, v := range slices.Backward(t.growEvents) {
@@ -615,32 +542,27 @@ func slotStatusString(pool *slotPool, live int) string {
 	return b.String()
 }
 
-func (t *http2Transport) Close() error {
+func (t *poolTransport) Close() error {
 	t.cancel()
-	// shrink/retire 在写锁下交换删除槽位，遍历活跃区间必须持读锁。
+	// 必须遍历全部槽位而不是活跃区间：shrink/退役把槽位移出活跃区间后仍持有这一代的池。
+	// h3 的池带着 UDP socket 与 quic.Transport 的 goroutine，只有 Pool.Close 能回收它们
+	// （CloseIdleConnections 只关空闲连接）。
 	t.sched.mu.RLock()
+	defer t.sched.mu.RUnlock()
+	var err error
 	for _, pool := range []*slotPool{t.sched.priority, t.sched.bulk} {
-		live := int(pool.liveCount.Load())
-		for _, s := range pool.slots[:live] {
-			s.transport().CloseIdleConnections()
+		for _, s := range pool.slots {
+			if p := s.pool(); p != nil {
+				if cerr := p.Close(); cerr != nil && err == nil {
+					err = cerr
+				}
+			}
 		}
 	}
-	t.sched.mu.RUnlock()
-	return nil
+	return err
 }
 
-func chromeUserAgent() string {
-	ver := utls.HelloChrome_Auto.Version
-	switch runtime.GOOS {
-	case "windows":
-		return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" + ver + ".0.0.0 Safari/537.36"
-	case "darwin":
-		return "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" + ver + ".0.0.0 Safari/537.36"
-	case "android":
-		return "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" + ver + ".0.0.0 Mobile Safari/537.36"
-	default:
-		return "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" + ver + ".0.0.0 Safari/537.36"
-	}
-}
+var _ transport.Transport = (*poolTransport)(nil)
 
-var _ transport.Transport = (*http2Transport)(nil)
+// ServerAddr 实现 transport.ServerAddrDescriber：握手失败日志据此归因到具体服务器。
+func (t *poolTransport) ServerAddr() string { return t.serverURL }

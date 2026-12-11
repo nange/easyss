@@ -45,7 +45,7 @@ func main() {
 	flag.StringVar(&sc.Password, "k", "", "密码")
 	flag.StringVar(&sc.Method, "m", "", "加密方式（aes-256-gcm、chacha20-poly1305）")
 	flag.StringVar(&sc.ProxyRule, "proxy-rule", "", "代理规则（auto、reverse_auto、proxy、direct、auto_block）")
-	flag.StringVar(&cmdOutboundProto, "outbound-proto", "", "出站协议（native、h2）")
+	flag.StringVar(&cmdOutboundProto, "outbound-proto", "", "出站协议（auto、h2、h3）")
 	flag.IntVar(&sc.LocalPort, "l", 0, "本地 SOCKS5 端口")
 	flag.IntVar(&sc.Timeout, "t", 0, "超时秒数（限制在 15-60，所有派生超时的基准）")
 	flag.StringVar(&sc.LogLevel, "log-level", "", "日志级别（debug、info、warn、error）")

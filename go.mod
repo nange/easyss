@@ -13,6 +13,7 @@ replace github.com/gogpu/systray => github.com/nange/systray v0.3.0-easyss.2
 
 require (
 	github.com/Masterminds/semver/v3 v3.5.0
+	github.com/apernet/quic-go v0.65.1-0.20261109005002-2895f039137a
 	github.com/caddyserver/certmagic v0.25.6
 	github.com/coocood/freecache v1.2.7
 	github.com/gogpu/systray v0.3.0
@@ -200,6 +201,7 @@ require (
 	github.com/quasilyte/gogrep v0.5.0 // indirect
 	github.com/quasilyte/regex/syntax v0.0.0-20210819130434-b3f0c404a727 // indirect
 	github.com/quasilyte/stdinfo v0.0.0-20220114132959-f7386bf02567 // indirect
+	github.com/quic-go/qpack v0.6.0 // indirect
 	github.com/raeperd/recvcheck v0.3.2 // indirect
 	github.com/rivo/uniseg v0.4.7 // indirect
 	github.com/rogpeppe/go-internal v1.16.0 // indirect

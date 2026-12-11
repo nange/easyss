@@ -64,6 +64,14 @@ type stats struct {
 	// 上限时它会让出 MaxConnsPerHost 计数）。非 0 表示这一代发生过身份顶替，判死必须按流记下的
 	// GotConn 身份而不是这一代的当前身份（见 docs/architecture.md）。
 	secondConnInGeneration atomic.Int64
+	// HTTP/3 降级与救援：h2 判死、救援尝试与结果、服务端不支持 h3 的负缓存、h2 恢复。
+	h2Down        atomic.Int64
+	h3Rescue      atomic.Int64
+	h3RescueOK    atomic.Int64
+	h3RescueFail  atomic.Int64
+	h3Unsupported atomic.Int64
+	h2Recovered   atomic.Int64
+
 	// 挂起复核：识别只把槽位标记为待复核，结论由开流前的一次往返判活给出。
 	suspendDetected         atomic.Int64
 	suspendReverifyAlive    atomic.Int64
@@ -116,6 +124,14 @@ func RecordTierExpiring()         { g.tierExpiringScheduled.Add(1) }
 func RecordTierHeavy()            { g.tierHeavyScheduled.Add(1) }
 func RecordTierDegraded()         { g.tierDegradedScheduled.Add(1) }
 func RecordTierRetiringSkipped()  { g.tierRetiringSkipped.Add(1) }
+
+// HTTP/3 降级/救援计数：h2 判死只发生一次，救援与恢复是事件而不是样本。
+func RecordH2Down()        { g.h2Down.Add(1) }
+func RecordH3Rescue()      { g.h3Rescue.Add(1) }
+func RecordH3RescueOK()    { g.h3RescueOK.Add(1) }
+func RecordH3RescueFail()  { g.h3RescueFail.Add(1) }
+func RecordH3Unsupported() { g.h3Unsupported.Add(1) }
+func RecordH2Recovered()   { g.h2Recovered.Add(1) }
 
 func RecordSlotDegraded()        { g.slotDegraded.Add(1) }
 func RecordSlotRetiredDegraded() { g.slotRetiredDegraded.Add(1) }
@@ -237,6 +253,12 @@ var counters = []counter{
 	{&g.slotGrownPriority, func(s *Snapshot) *int64 { return &s.SlotGrownPriority }},
 	{&g.slotGrownBulk, func(s *Snapshot) *int64 { return &s.SlotGrownBulk }},
 	{&g.streamsDrained, func(s *Snapshot) *int64 { return &s.StreamsDrained }},
+	{&g.h2Down, func(s *Snapshot) *int64 { return &s.H2Down }},
+	{&g.h3Rescue, func(s *Snapshot) *int64 { return &s.H3Rescue }},
+	{&g.h3RescueOK, func(s *Snapshot) *int64 { return &s.H3RescueOK }},
+	{&g.h3RescueFail, func(s *Snapshot) *int64 { return &s.H3RescueFail }},
+	{&g.h3Unsupported, func(s *Snapshot) *int64 { return &s.H3Unsupported }},
+	{&g.h2Recovered, func(s *Snapshot) *int64 { return &s.H2Recovered }},
 	{&g.suspendDetected, func(s *Snapshot) *int64 { return &s.SuspendDetected }},
 	{&g.suspendReverifyAlive, func(s *Snapshot) *int64 { return &s.SuspendReverifyAlive }},
 	{&g.suspendReverifyReplaced, func(s *Snapshot) *int64 { return &s.SuspendReverifyReplaced }},
@@ -334,6 +356,14 @@ type TransportHealthStats struct {
 	SlotGrownPriority      int64 `json:"slot_grown_priority"`
 	SlotGrownBulk          int64 `json:"slot_grown_bulk"`
 	StreamsDrained         int64 `json:"streams_drained"`
+
+	// HTTP/3 降级与救援。
+	H2Down        int64 `json:"h2_down,omitempty"`
+	H3Rescue      int64 `json:"h3_rescue,omitempty"`
+	H3RescueOK    int64 `json:"h3_rescue_ok,omitempty"`
+	H3RescueFail  int64 `json:"h3_rescue_fail,omitempty"`
+	H3Unsupported int64 `json:"h3_unsupported,omitempty"`
+	H2Recovered   int64 `json:"h2_recovered,omitempty"`
 
 	SuspendDetected         int64 `json:"suspend_detected"`
 	SuspendReverifyAlive    int64 `json:"suspend_reverify_alive"`

@@ -1,0 +1,86 @@
+package http2
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	utls "github.com/refraction-networking/utls"
+
+	"github.com/nange/easyss/v3/config"
+	"github.com/nange/easyss/v3/transport"
+)
+
+// newH2TestServer 起一个只接受 h2 的测试服务端，并把每个请求的协议回报给测试。
+func newH2TestServer(t *testing.T) (*httptest.Server, <-chan string) {
+	t.Helper()
+	protoCh := make(chan string, 8)
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case protoCh <- r.Proto:
+		default:
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	srv.EnableHTTP2 = true
+	srv.Config.Protocols = &http.Protocols{}
+	srv.Config.Protocols.SetHTTP2(true)
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	return srv, protoCh
+}
+
+// 写记录在 shaper 的写锁内做网络写：没有写超时，一条阻塞的连接会把同连接上的
+// 所有流以及关闭路径一起钉住。
+func TestBuildTransportBoundsWriteStalls(t *testing.T) {
+	timeouts := config.Timeouts{Base: 42 * time.Second}.Normalize()
+
+	tr := buildTransport(nil, nil, timeouts, nil)
+	if tr.HTTP2 == nil {
+		t.Fatal("HTTP2 config must be set")
+	}
+	if got := tr.HTTP2.WriteByteTimeout; got != timeouts.Base {
+		t.Fatalf("WriteByteTimeout = %v, want %v", got, timeouts.Base)
+	}
+}
+
+// 适配器的拨号必须真的用 uTLS 并协商出 h2：这是 h2 路径唯一的指纹来源，重建连接池
+// 时（判死/轮换）必须保持同一套拨号参数。
+func TestUTLSDialNegotiatesHTTP2(t *testing.T) {
+	srv, protoCh := newH2TestServer(t)
+
+	tr, err := New(Config{
+		ServerURL: srv.URL,
+		TLSConfig: &utls.Config{
+			InsecureSkipVerify: true, //nolint:gosec // 测试服务器自签证书
+			NextProtos:         config.NextProtos,
+		},
+		Timeouts: config.Timeouts{Base: time.Second},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tr.Close() })
+
+	stream, err := tr.Open(context.Background(), transport.OpenRequest{
+		Endpoint:     config.EndpointTCP,
+		Salt:         "dGVzdHNhbHR0ZXN0c2FsdA",
+		HighPriority: true,
+		Target:       "example.com:443",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = stream.Close() })
+
+	select {
+	case got := <-protoCh:
+		if got != "HTTP/2.0" {
+			t.Fatalf("server saw %s, want HTTP/2.0", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the server never received the bootstrap request")
+	}
+}

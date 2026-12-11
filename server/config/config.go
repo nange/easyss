@@ -28,6 +28,9 @@ type TransportConfig struct {
 	H2RecvBufConn int `json:"h2_recv_buf_conn"`
 	// H2RecvBufStream 决定单条上传流的吞吐上限（≈ 窗口/RTT）。
 	H2RecvBufStream int `json:"h2_recv_buf_stream"`
+	// H3Enabled 开启 UDP 同端口的 HTTP/3（QUIC）监听。实验性：多一个可探测面，
+	// 且依赖服务器 UDP 可达，因此默认关闭。
+	H3Enabled bool `json:"h3_enabled"`
 }
 
 type FallbackConfig struct {
@@ -346,6 +349,7 @@ func ExampleConfig() FileConfig {
 			H2MaxFrameSize:  config.HTTP2ServerMaxReadFrameSize,
 			H2RecvBufConn:   config.HTTP2ServerReceiveBufferPerConnection,
 			H2RecvBufStream: config.HTTP2ServerReceiveBufferPerStream,
+			H3Enabled:       false,
 		},
 		Log: log.Config{
 			Level:    config.DefaultLogLevel,

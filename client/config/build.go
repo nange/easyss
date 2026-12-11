@@ -199,13 +199,22 @@ func jsonTunConfig(s string) (json.RawMessage, error) {
 	return raw, nil
 }
 
-func OutboundProtoToProtocol(proto string) (string, error) {
+// NormalizeProtocol 把配置里的出站协议归一化成 auto/h2/h3 三者之一。
+// native 与空值视为 auto（保持旧配置的行为：默认不做 h3）；quic 是 h3 的别名。
+func NormalizeProtocol(proto string) (string, error) {
 	switch proto {
-	case "", "native":
-		return config.DefaultProtocol, nil
-	case config.DefaultProtocol:
-		return config.DefaultProtocol, nil
+	case "", "native", config.ProtocolAuto:
+		return config.ProtocolAuto, nil
+	case config.ProtocolH2:
+		return config.ProtocolH2, nil
+	case "quic", config.ProtocolH3:
+		return config.ProtocolH3, nil
 	default:
-		return "", fmt.Errorf("invalid outbound_proto %q: valid values are empty, native, h2", proto)
+		return "", fmt.Errorf("invalid outbound_proto %q: valid values are auto, h2, h3", proto)
 	}
+}
+
+// OutboundProtoToProtocol 把简化模式的 outbound_proto 归一化，语义与完整模式一致。
+func OutboundProtoToProtocol(proto string) (string, error) {
+	return NormalizeProtocol(proto)
 }

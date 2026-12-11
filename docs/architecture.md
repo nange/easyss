@@ -21,7 +21,7 @@
 - **控制端点（`/tun`、`/stats`）要求回环来源且 `Host` 是回环 IP 字面量**（`HTTPProxyServer.isControlEndpointHost`，端口须与监听端口一致）：DNS rebinding 请求在 TCP 层就是回环，`RemoteAddr` 区分不出来，而页面改不了 `Host`。不要放宽成按域名匹配或去掉端口校验；监听地址不可用（零值构造、临时端口）时直接拒绝，`NewHTTPProxyServer` 也要求具体的 host:port。
 - **口令强度是配置层契约，分档只在 `config.CheckPassword`/`PasswordWeak` 一处实现**（`MinPasswordLen=8`、`WarnPasswordLen=16`，按字符数而非字节数计）：服务端 `FileConfig.validatePassword` 拒绝 <8 字符（空口令仍由 `DeriveMasterKey` 的 `ErrPasswordEmpty` 拒绝，客户端托盘按它做本地化提示），8-15 字符只在 `cmd/easyss-server` 启动时告警；客户端（`cmd/easyss`，mobile 未覆盖）同分档但只告警，闸门始终在服务端。服务端每次猜测只付 HKDF + 一次 AEAD（约 4µs），PBKDF2 只在启动时算一次，不要指望迭代数能节流在线猜测——长度是唯一长期有效的防线。示例（`ExampleConfig` 与 README）的 `password` 故意留空，任何能直接启动的占位值都会变成所有部署共用的公开口令。
 - **握手限流与失败惩罚**：每 IP 50/s（burst 100）只限制白耗解密 CPU 的暴力握手；失败惩罚只认 AEAD 失败（`crypto.ErrRecordAuthFailed`），超时与帧格式错误不计——它们在没有密钥时同样发生。惩罚降到 5/s（burst 10）、窗口 5 分钟且失败续期；成功握手无条件清零失败计数并立即解除惩罚（`RecordSuccess`），否则用户改对口令后会被自己的历史失败拖住。惩罚只作用于能代表单个客户端的公网来源（`defaultPenaltyEligible` 排除回环/私网/CGNAT，反代与运营商 NAT 后面整片用户共用一个 IP），CDN 回源的公网地址靠 `server.disable_failure_penalty` 关掉；`Penalize` 不得绕过 `ipHardCap` 建条目。
-- **握手失败的可见性**：服务端不能给未认证请求可区分的响应（见「回落对抗」），所以"口令配错"只能由客户端从响应形状推断：`transport/http2` 把 200 + `text/html` 转成 `ServerAnsweredWithPageError`，代理层把它与 404/405/408/429 一起归成 `proxy.HandshakeRejectKind`，按窗口限频记 Warn（首次失败与恢复各回调托盘一次，tooltip 优先于更新提示）。服务端只在来源刚进入惩罚期时记一条限频 Warn，响应本身不变。只按 `text/html` 判定是刻意的：头缺失或 `text/plain` 继续走原来的首读路径，避免把不转发 Content-Type 的中间设备当成配置错误。
+- **握手失败的可见性**：服务端不能给未认证请求可区分的响应（见「回落对抗」），所以"口令配错"只能由客户端从响应形状推断：`transport/connpool` 把 200 + `text/html` 转成 `ServerAnsweredWithPageError`（h2/h3 共用），代理层把它与 404/405/408/429 一起归成 `proxy.HandshakeRejectKind`，按窗口限频记 Warn（首次失败与恢复各回调托盘一次，tooltip 优先于更新提示）。服务端只在来源刚进入惩罚期时记一条限频 Warn，响应本身不变。只按 `text/html` 判定是刻意的：头缺失或 `text/plain` 继续走原来的首读路径，避免把不转发 Content-Type 的中间设备当成配置错误。
 - `tun_mtu`（完整 `local.tun_mtu`/简单同名，默认 1500，范围 [1280, 9000]）是设备与 netstack MTU 的唯一来源，归一化只在 `config.NormalizeTunMTU`。设备侧由创建脚本写入（第 9 个位置参数）；wintun 的 MTU 无法由 tun2socks 设置，只能靠 netsh；netstack MTU 小于设备 MTU 会静默丢弃超限包（UDP/ICMP/分片，TCP 因 MSS 通告不受影响）。Windows 上 `net.Interface.MTU` 取自 `IP_ADAPTER_ADDRESSES.Mtu`，跟的是 IPv6 接口的 NlMtu；未接管 IPv6 时脚本只设置 IPv4 的 NlMtu，wintun 适配器的 IPv6 NlMtu 停在驱动默认的 65535，所以核对 MTU 必须走 `client/tun.interfaceMTU`（读 IPv4 的 NlMtu），否则每次启动都会误报不一致。
 
 ## 关键架构要点
@@ -30,7 +30,15 @@
 
 基于标准库 HTTP/2（`http.HTTP2Config`，Go 1.26+，不依赖 `golang.org/x/net/http2`）：初始 1 条连接（`MaxConnsPerHost=1`），按需懒加载到 `conn_count_max`，least-active 调度；TLS 用 uTLS Chrome 指纹。
 
-**代 + 连接身份**：池与它拨出的连接打包成 `slotTransport{tr, conn}`，一代最多一条连接，连接关闭（`trackedConn.Close`）整代作废并把槽位换到新一代（`retireGeneration`/`advanceGeneration`）。但一代之内的身份会被顶替（见下条例外），所以流除了提交时的那一代（`http2Stream.gen`），还记录自己实际落在哪条连接上：`httptrace.GotConn` 在写出请求前回报，存进 `http2Stream.conn`。判死（`invalidateConnIf`）要求代与连接身份同时命中——按"这一代的当前身份"关，会把同代重拨出来的新连接一起关掉；没有身份（拨号阶段就失败、GotConn 没触发）则不失效。判活（`ConnAlive`）以代为粒度，探测无法指定连接。判死必须同时换池：net/http 没有关闭承载活跃流连接的 API，`CloseIdleConnections` 的收敛时机不可依赖。
+**h2 与 h3 共用同一套连接池引擎**（`transport/connpool`）：分层调度、懒加载扩容、heavy 流隔离、降级检测、连接轮换与挂起检测只实现一次，协议差异收敛在 `connpool.Pool`（`RoundTrip`/`CloseIdleConnections`/`Close`/`ConnAlive`）与 `connpool.Factory`（每槽位每代造一个池）。`transport/http2` 与 `transport/http3` 只是适配器；`transport/failover` 负责 auto 模式的选择与降级。
+
+**连接身份的可见性决定判死的粒度**：h2 经 `httptrace.GotConn` 拿到适配器登记的令牌，判死是"代 + 连接身份"双命中（见下条例外）；h3 的 `GotConn` 只回报一个用不了的假连接（`http3.fakeConn`：除地址外的方法直接 panic，也不实现 `connpool.IdentityConn`），身份不可观测，`InvalidateConn` 因此退化为代粒度——关掉整代的 `http3.Transport`（它每个 host:port 只维护一条 QUIC 连接），是否值得换代由 `Pool.ConnAlive` 决定。
+
+**h3 的参数归属**：QUIC 后端是 `github.com/apernet/quic-go`（hysteria 那条 fork 线），`quic.Config.ChromeParrot` 打开后由它统一提供 Chrome 的 ClientHello（uTLS）、transport parameters 线格式、Initial 包 chaos protection 与流控/空闲/包长取值——**这些参数不能在别处再设一遍**，设了也会被覆盖。客户端只剩两项可配：`KeepAlivePeriod`（15s，= Chrome 的 `kPingTimeoutSecs`，且只在连接上有活跃流时才发）与 `HandshakeIdleTimeout`（只约束握手本身）。auto 的判死延迟不在这里：`Open` 从不等响应头（响应头依赖调用方先写 bootstrap 记录，等它必然互锁），判死由代理层在 `awaitBootstrapResponse` 用判活确认连接已死后调 `InvalidateConn` 触发。0-RTT early data 关闭（bootstrap 请求可被重放放大成重复出站连接），只保留会话复用。服务端 TP 不需要伪装成 Chrome，因此 `max_incoming_streams` 可以、也必须放大到 256，否则一条连接只能承载 100 条代理流。
+
+**auto 的降级方向与浏览器相反**：浏览器默认 h3，本项目默认 h2，只有 h2 **传输层**失败（拨号失败、RST、GOAWAY、响应超时）才启用 h3；服务端明确拒绝（`HandshakeRejectedError`/`ServerAnsweredWithPageError`）与调用方取消都不触发切换——前者是配置问题，切协议只会丢掉诊断信息。h3 也失败时记"服务端不支持 h3"的进程内负缓存；救援流拿不到响应（服务端没开 h3、UDP 被封锁）时这个信号不会出现，改由救援流的首个结果计数，连续失败达 `HTTP3RescueFailThreshold` 后暂停 h3 一个 `HTTP3RescueCooldown`，同样避免每个请求都白等一次握手超时。
+
+**代 + 连接身份**：池与它拨出的连接打包成 `slotTransport{slot, pool, conn}`，一代最多一条连接，连接关闭（`trackedConn.Close`）整代作废并把槽位换到新一代（`retireGeneration`/`advanceGeneration`）。但一代之内的身份会被顶替（见下条例外），所以流除了提交时的那一代（`poolStream.gen`），还记录自己实际落在哪条连接上：`httptrace.GotConn` 在写出请求前回报，存进 `poolStream.conn`。判死（`invalidateConnIf`）要求代与连接身份同时命中——按"这一代的当前身份"关，会把同代重拨出来的新连接一起关掉；没有身份（拨号阶段就失败、或适配器回报的不是 `connpool.IdentityConn`）则不按连接失效，退到按代失效。判活（`ConnAlive`）以代为粒度，探测无法指定连接。判死必须同时换池：net/http 没有关闭承载活跃流连接的 API，`CloseIdleConnections` 的收敛时机不可依赖。
 
 例外：net/http 在连接达到服务端 `maxConcurrentStreams` 时会再拨一条（`MaxConnsPerHost=1` 挡不住）。服务端该上限固定 128、不可配，客户端用同一值判断"已满"。`HTTP2Config.StrictMaxConcurrentRequests` 在当前标准库会卡死，不能用（见 `slotTransport` 注释）。另一处是池里的连接不可再预约（流数到限见上句；以及挂起后 h2 按墙钟判 `tooIdle`、收到 GOAWAY 后 `MarkDead`、已关闭但尚未 `Close`）时，net/http 会在同一张池里重拨一条；新连接成为这一代的新身份（计 `second_conn_in_generation`），旧连接随后关闭时 `trackedConn.Close` 的身份 CAS 失败、不再换代，槽位绑定的是最近一次拨号登记的那条连接。
 
@@ -53,7 +61,7 @@ Bootstrap 用 AES-256-GCM 加密初始握手帧（含目标地址与方法协商
 
 **未认证失败必须共用同一张回退页**：缺 `x-es`、格式错误、首记录解密失败与 salt 重放都返回这张页面（重放因此与"没有密钥"逐字节一致），只有已被证明持有主密钥的拒绝（端点/方法/目标不匹配，404/405/400）或 nginx 对同类请求同样会给出的应答（停滞请求体 408、持续超限 429）才用真实状态码。真实状态码也必须按 nginx 默认错误页作答（`Server: nginx` + 最小 HTML）：空 body 或缺 `Server` 头本身就是单请求可识别的特征。salt 记录必须在首记录解出之后才写入，否则停滞请求体得到的 408 会让同一 salt 的第二次请求变成回退页。任何"同一请求第一次 200、第二次 400"式的状态机差异都能在两个请求内识别出服务端实现。
 
-自动生成模式对未知路径的 200/404 选择仍按 `Accept` 区分：客户端探测依赖"200 + 非 octet-stream"得出"服务端不支持探测"的永久结论，改成一律 404 需要同步改客户端（`transport/http2/probe.go`）。
+自动生成模式对未知路径的 200/404 选择仍按 `Accept` 区分：客户端探测依赖"200 + 非 octet-stream"得出"服务端不支持探测"的永久结论，改成一律 404 需要同步改客户端（`transport/connpool/probe.go`）。
 
 ### 5. 端点
 

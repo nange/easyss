@@ -1,4 +1,4 @@
-package http2
+package connpool
 
 import (
 	"context"
@@ -58,6 +58,7 @@ func probeSpeed(total, first int64, elapsed time.Duration) float64 {
 type slotProber struct {
 	serverURL string
 	token     string
+	userAgent string
 	// slowRTT 是所属传输层的慢路径 RTT 日志限流器，nil 表示不限流。
 	slowRTT *slowRTTLogLimiter
 }
@@ -66,11 +67,12 @@ type slotProber struct {
 // 响应（含 429、fallback 页面）都算活着；RoundTrip 报错或响应来自同代另拨的一条连接时判死，
 // 这一代已无连接时返回 ok=false。
 func (p *slotProber) alive(ctx context.Context, gen *slotTransport) (alive, ok bool) {
-	if gen == nil {
+	if gen == nil || gen.pool == nil {
 		return false, false
 	}
+	// 观测不到连接身份的适配器（h3）只有池粒度的活连接信号。
 	conn := gen.conn.Load()
-	if conn == nil {
+	if conn == nil && !gen.pool.ConnAlive() {
 		return false, false
 	}
 
@@ -80,10 +82,10 @@ func (p *slotProber) alive(ctx context.Context, gen *slotTransport) (alive, ok b
 	}
 	req.Header.Set("x-es", p.token)
 	req.Header.Set("Cache-Control", "no-store")
-	req.Header.Set("User-Agent", chromeUserAgent())
+	req.Header.Set("User-Agent", p.userAgent)
 
 	stats.RecordSlotProbeHead()
-	resp, err := gen.tr.RoundTrip(req)
+	resp, err := gen.pool.RoundTrip(req)
 	if err != nil {
 		return false, true
 	}
@@ -108,19 +110,22 @@ func (p *slotProber) probe(ctx context.Context, slot *transportSlot) (float64, p
 	}
 	req.Header.Set("x-es", p.token)
 	req.Header.Set("Cache-Control", "no-store")
-	req.Header.Set("User-Agent", chromeUserAgent())
+	req.Header.Set("User-Agent", p.userAgent)
 
 	// 发起前与 alive 同一条不变量：这一代已无连接时不得白拨一条——那会得出关于另一条连接的
 	// 吞吐结论，连接还会滞留在无人引用的池里。探测期间身份变了，结论由 probeSlot 丢弃。
 	gen := slot.generation()
-	if gen == nil || gen.conn.Load() == nil {
+	if gen == nil || gen.pool == nil {
+		return 0, probeInconclusive
+	}
+	if gen.conn.Load() == nil && !gen.pool.ConnAlive() {
 		return 0, probeInconclusive
 	}
 
 	// 必须在发起请求之前打点：客户端读循环与 RoundTrip 是并发的，连接上还有别的流时载荷
 	// 可能已被缓冲进管道，把基准放在 RoundTrip 之后只会量到微秒级的取块时间。
 	ttfbStart := time.Now()
-	resp, err := gen.tr.RoundTrip(req)
+	resp, err := gen.pool.RoundTrip(req)
 	if err != nil {
 		return 0, probeInconclusive
 	}

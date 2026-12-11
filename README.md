@@ -68,7 +68,7 @@ Easyss v3 支持两种配置模式，自动识别：
 | `bind_all` | 否 | false | 是否将监听端口绑定到所有本地 IP；开启时监听 `[::]`，系统代理与 TUN 等本机自用端点改用同族回环 `[::1]` 访问本地代理。**开启后请同时设置 `auth_username` 与 `auth_password`**：未启用鉴权时会打印安全警告（托盘版还会弹出系统通知），此时局域网内任何设备都能经它访问本机与内网服务 |
 | `auth_username` | 否 | 空 | 本地代理认证的用户名；与 `auth_password` 同时非空才启用，且只对非回环来源生效（同机自用路径免认证）。开启 `bind_all` 时局域网客户端需在代理软件里填写这组凭据 |
 | `auth_password` | 否 | 空 | 本地代理认证的密码；与 `auth_username` 需成对配置 |
-| `outbound_proto` | 否 | native | 出口协议，可选: `native`, `h2`（效果相同，均为 HTTP/2） |
+| `outbound_proto` | 否 | auto | 出口协议，可选: `auto`（默认：h2 优先，h2 不通时自动改用 h3 把流量救回来）、`h2`、`h3`（实验性，只用 QUIC、不回退，需服务端开启 `transport.h3_enabled`）；`native` 等同 `auto`，`quic` 等同 `h3` |
 | `log_level` | 否 | info | 日志级别，可选: `debug`, `info`, `warn`, `error` |
 | `log_file_path` | 否 | 空 | 日志文件路径，为空则输出到标准输出 |
 | `direct_file` | 否 | 空 | 自定义直连文件路径（IP/CIDR/域名/正则混写，每行一条，支持 `regexp:` 和 `*` 通配符） |
@@ -135,7 +135,7 @@ Easyss v3 支持两种配置模式，自动识别：
 | `local.disable_sys_proxy` | 否 | false | 是否不设置系统代理（headless 版默认会设置） |
 | `local.enable_forward_dns` | 否 | false | 是否在本机所有网卡的 53 端口提供 DNS 转发（供 LAN 设备使用）。仅路由器透明代理场景，需 `socks_port > 0` 才能启动；运行中 TUN 未生效时转发器对所有查询回 REFUSED；移动端（gomobile 绑定）不支持，配置后 `mobile.Start` 直接报错 |
 | `local.enable_tun2socks` | 否 | false | 是否启用 TUN 全局透明代理 |
-| `local.enable_quic` | 否 | false | 是否允许 QUIC（UDP 443）走代理 |
+| `local.enable_quic` | 否 | false | 是否允许**被代理的** QUIC（UDP 443）流量通过本地代理（关掉=丢弃发往 443 的 UDP，逼应用退回 TCP）。与传输层的 `transport.protocol` 无关：后者决定客户端到 Easyss 服务端之间用 h2 还是 h3 |
 | `local.tun_mtu` | 否 | 1500 | TUN 设备与 tun2socks 的 MTU，钳制到 [1280, 9000] |
 | `local.tun_config` | 否 | 空 | TUN 参数覆盖，目前仅支持 `{"device": "my-tun9"}` 自定义设备名（简化模式下是包含该对象的字符串）；未知键或类型不匹配会报错 |
 
@@ -162,7 +162,7 @@ Easyss v3 支持两种配置模式，自动识别：
 
 **高级参数（`transport` / `shaper`）：**
 
-传输层连接数、缓冲与流量整形参数均可配置，默认值适配绝大多数网络；完整字段与默认值见 `./easyss -show-config-example`。
+传输层连接数、缓冲与流量整形参数均可配置，默认值适配绝大多数网络；完整字段与默认值见 `./easyss -show-config-example`。其中 `transport.protocol`（`auto`/`h2`/`h3`）决定客户端到服务端的出站协议，简化模式里对应 `outbound_proto`。
 
 **`timeout`（默认 30，范围 15-60）：** 基础超时，TCP/UDP 空闲、出站拨号与 DNS 响应超时都由它派生。过小会让空闲连接被频繁误杀，过大则让半开连接长时间占用资源；连接轮换到期只影响新流，进行中的流不会被打断。
 
@@ -291,12 +291,15 @@ regexp:^.*\.youtube\..*$
 | `fallback.cdn_domains` | 否 | [] | 仅 URL 模式生效。需经代理中转的 CDN 域名列表，HTML/CSP 中这些域名的绝对 URL 会被重写为 `/__cdn__/<host>/...` |
 | `pprof_enabled` | 否 | false | 是否启用 pprof 调试服务（127.0.0.1:6060） |
 | `timeout` | 否 | 30 | 基础超时时间，秒，范围 15-60；各项空闲/拨号/DNS 超时都由它派生，语义同客户端 |
+| `transport.h3_enabled` | 否 | false | 在 `server.port` 的 **UDP** 上同时提供 HTTP/3（QUIC），并让 TCP 响应带上 `Alt-Svc: h3=":<port>"`。实验性：多一个可探测面且依赖服务器 UDP 可达，默认关闭 |
 
 > **自定义证书**：服务器在私有网络（无公网域名/IP）时可使用自签证书：配置 `server.cert_path` + `server.key_path`（必须成对）。证书 SAN 必须包含客户端要连接的地址，客户端需把 CA 证书填到 `servers[].ca_path`，`sn` 留空；`build/certs` 有 cfssl 示例。
 
 > **兼容性**：旧键 `server.domain` 等价于 `host`，`server.listen`（如 `:443`、`127.0.0.1:443`）会拆成 `port` 与可选的 `bind`；新旧键同时出现会报错。升级是单向兼容。
 
 > **窗口与调优**：服务端 HTTP/2 的 `transport.h2_max_frame_size`、`h2_recv_buf_conn` / `h2_recv_buf_stream`（连接级/流级上行窗口）与 `shaper.*`（流量整形）均可配置，默认值适配绝大多数网络，完整字段见 `-show-config-example`。上传速度上不去时可先调大上行窗口，**连接级窗口应 ≥ 流级窗口**；下载窗口由客户端决定，不可配。
+>
+> **HTTP/3（实验性）**：`transport.h3_enabled` 开启后服务端在同一端口的 UDP 上提供 QUIC。客户端 `outbound_proto` 选 `h3` 即只用 h3（失败不回退，便于验证），选 `auto`（默认）则 h2 优先、h2 传输层失败时才切到 h3 并在恢复后切回；h3 连续救援失败会暂停一个冷却期，避免每个请求都白等一次握手超时。h3 的 QUIC 握手由客户端库按 Chrome 的形态伪装（ClientHello、transport parameters、Initial 包），因此**客户端的接收窗口/并发流数/空闲超时不可配**（配了也会被覆盖）；0-RTT 关闭（请求可被重放），只保留会话复用。UDP 被封锁时选 `auto` 即可，选 `h3` 会直接连不上。
 
 > **fallback 示例**：
 >

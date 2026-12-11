@@ -1,4 +1,4 @@
-package http2
+package connpool
 
 import (
 	"context"
@@ -187,7 +187,7 @@ func (lc *slotLifecycle) armSuspects() (armed int) {
 		lc.sched.mu.RUnlock()
 
 		for _, s := range slots {
-			if s.connIdentity() != nil && !s.reverify.Swap(true) {
+			if (s.connIdentity() != nil || s.poolAlive()) && !s.reverify.Swap(true) {
 				armed++
 			}
 		}
@@ -329,8 +329,9 @@ func (lc *slotLifecycle) evaluateProbes(linkOK bool) {
 			if !s.suspected || s.degraded.Load() {
 				continue
 			}
-			if s.connIdentity() == nil {
-				// 被怀疑的连接已不在这一代：嫌疑失去对象，一并作废。
+			if s.connIdentity() == nil && !s.poolAlive() {
+				// 被怀疑的连接已不在这一代：嫌疑失去对象，一并作废。池还活着时必须继续：
+				// 观测不到连接身份的适配器（h3）没有别的降级判据。
 				s.resetProbeState()
 				continue
 			}
@@ -357,18 +358,19 @@ func probeCooldown(backoff int) time.Duration {
 // unsupported 累计两次才回退为仅被动检测：单次可能是服务端的瞬时故障。
 func (lc *slotLifecycle) probeSlot(idx int, s *transportSlot, now time.Time) {
 	conn := s.connIdentity()
-	if conn == nil {
+	if conn == nil && !s.poolAlive() {
 		s.resetProbeState()
 		return
 	}
+	gen := s.generation()
 
 	ctx, cancel := context.WithTimeout(context.Background(), config.ProbeTimeout)
 	defer cancel()
 
 	speed, verdict := lc.probeFunc(ctx, s)
 	stats.RecordSlotProbeGet()
-	if s.connIdentity() != conn {
-		// 探测期间换了连接：结论属于旧连接，不能记到新连接头上。
+	if s.generation() != gen || s.connIdentity() != conn {
+		// 探测期间换了连接或换代：结论属于旧对象，不能记到新对象头上。
 		s.resetProbeState()
 		return
 	}
@@ -411,7 +413,9 @@ func (lc *slotLifecycle) probeSlot(idx int, s *transportSlot, now time.Time) {
 func (lc *slotLifecycle) evaluateRotation(idx int, s *transportSlot) {
 	if s.expiring.Load() {
 		if s.active.Load() == 0 {
-			s.transport().CloseIdleConnections()
+			if p := s.pool(); p != nil {
+				p.CloseIdleConnections()
+			}
 			s.expiring.Store(false)
 			// 清零截止时间与字节数，否则 rotationDue 会因旧连接的状态每周期反复触发。
 			s.expireAt.Store(0)
@@ -450,9 +454,19 @@ func rotationLifetime(base time.Duration) time.Duration {
 }
 
 func (lc *slotLifecycle) retire(idx int, s *transportSlot) {
-	s.transport().CloseIdleConnections()
+	if p := s.pool(); p != nil {
+		p.CloseIdleConnections()
+	}
 	if !lc.sched.remove(s) {
 		return
+	}
+	// 退役的槽位留在预分配数组里等下次扩容，它这一代的池必须就地关掉：h3 的池带着
+	// UDP socket 与 quic.Transport 的收发 goroutine，等重新扩容或整体 Close 才回收
+	// 等于把它们挂在没人用的槽位上。
+	if gen := s.generation(); gen != nil && s.advanceGeneration(gen) {
+		if err := gen.pool.Close(); err != nil {
+			log.Debug("[TRANSPORT] pool close failed", "slot", idx, "err", err)
+		}
 	}
 	stats.RecordSlotRetiredDegraded()
 	log.Info("[TRANSPORT] slot retired (degraded)", "slot", idx)

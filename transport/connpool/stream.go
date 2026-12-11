@@ -1,4 +1,4 @@
-package http2
+package connpool
 
 import (
 	"context"
@@ -21,7 +21,7 @@ type roundTripResult struct {
 	err  error
 }
 
-type http2Stream struct {
+type poolStream struct {
 	w      *io.PipeWriter
 	cancel context.CancelFunc
 	done   func()
@@ -42,11 +42,14 @@ type http2Stream struct {
 	// gen 是本流提交请求时所用的那一代连接，由发起 RoundTrip 的 goroutine 在提交前写入。
 	gen atomic.Pointer[slotTransport]
 
-	// trace 由本流独占。h2 在写出请求之前触发 GotConn，因此这条流实际落在哪条连接上不靠
-	// 猜：同一代里 net/http 可能重拨并换掉身份，失效必须按它。
+	// trace 由本流独占。适配器在写出请求之前回报身份（h2 经 GotConn，h3 无身份可观测），
+	// 因此这条流实际落在哪条连接上不靠猜：同一代里可能重拨并换掉身份。
 	trace httptrace.ClientTrace
-	// conn 是 trace 记录的身份；nil 表示这条流从未拿到连接（拨号阶段就失败了）。
-	conn atomic.Pointer[slotConn]
+	// conn 是 trace 记录的身份；nil 表示这条流从未拿到连接，或适配器观测不到身份。
+	conn atomic.Pointer[Conn]
+
+	// onResponse 观察响应头（服务端能力发现），nil 表示不观察。
+	onResponse func(*http.Response)
 
 	// liveness 为 nil 时 ConnAlive 报无法判定。
 	liveness func(ctx context.Context, gen *slotTransport) (alive, ok bool)
@@ -78,7 +81,7 @@ const (
 )
 
 // 累计下载字节数：计入槽位（健康与轮换信号）和 heavy 检测器。
-func (s *http2Stream) trackRead(n int) {
+func (s *poolStream) trackRead(n int) {
 	if s.slot == nil || n <= 0 {
 		return
 	}
@@ -88,7 +91,7 @@ func (s *http2Stream) trackRead(n int) {
 }
 
 // 中间设备按任一方向的总字节数限速，上传密集的连接也必须触发轮换。
-func (s *http2Stream) trackWrite(n int) {
+func (s *poolStream) trackWrite(n int) {
 	if s.slot == nil || n <= 0 {
 		return
 	}
@@ -97,7 +100,7 @@ func (s *http2Stream) trackWrite(n int) {
 }
 
 // 首次够格时标记槽位：跨越快速大小阈值，或存活足够久且承载了慢速阈值。
-func (s *http2Stream) accumulate(n int) {
+func (s *poolStream) accumulate(n int) {
 	if s.slot == nil || n <= 0 {
 		return
 	}
@@ -119,7 +122,7 @@ func (s *http2Stream) accumulate(n int) {
 }
 
 // 每条流恰好释放一次槽位的 heavy 标记；它与 accumulate 可能并发。
-func (s *http2Stream) releaseHeavy() {
+func (s *poolStream) releaseHeavy() {
 	if s.slot == nil {
 		return
 	}
@@ -134,17 +137,17 @@ func (s *http2Stream) releaseHeavy() {
 	}
 }
 
-func (s *http2Stream) setRoundTripErr(err error) {
+func (s *poolStream) setRoundTripErr(err error) {
 	s.rtErrMu.Lock()
 	s.rtErr = err
 	s.rtErrMu.Unlock()
 }
 
-func (s *http2Stream) MarkBootstrapSent() {
+func (s *poolStream) MarkBootstrapSent() {
 	s.bootstrapSentAt.Store(time.Now().UnixNano())
 }
 
-func (s *http2Stream) Read(p []byte) (int, error) {
+func (s *poolStream) Read(p []byte) (int, error) {
 	// Close 会取消请求，使 RoundTrip 返回并落定结果。
 	if s.respReady != nil {
 		<-s.respReady
@@ -178,7 +181,7 @@ func (s *http2Stream) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func (s *http2Stream) Write(p []byte) (int, error) {
+func (s *poolStream) Write(p []byte) (int, error) {
 	n, err := s.w.Write(p)
 	if n > 0 {
 		s.trackWrite(n)
@@ -186,10 +189,7 @@ func (s *http2Stream) Write(p []byte) (int, error) {
 	if err != nil {
 		s.done()
 		if errors.Is(err, io.ErrClosedPipe) {
-			s.rtErrMu.Lock()
-			rtErr := s.rtErr
-			s.rtErrMu.Unlock()
-			if rtErr != nil {
+			if rtErr := s.awaitRoundTripErr(); rtErr != nil {
 				// 同时包裹两个错误，调用方仍能匹配 io.ErrClosedPipe 做重试决策。
 				return n, s.wrapRetired(fmt.Errorf("%w: %w", io.ErrClosedPipe, rtErr))
 			}
@@ -199,9 +199,30 @@ func (s *http2Stream) Write(p []byte) (int, error) {
 	return n, err
 }
 
-// 给连接代已作废的读写错误加上 transport.ErrConnRetired：判死与 net/http 自然回收都会换代，
+// writeErrSettleTimeout 是写方被管道关闭唤醒后等结果落定的上限。
+const writeErrSettleTimeout = 100 * time.Millisecond
+
+// awaitRoundTripErr 等结果落定后回读 RoundTrip 的错误。管道可能被两个地方关闭：我们自己的
+// CloseWithError（结果已先落定），以及 h2 传输层在非 2xx 响应到达时关闭请求体（结果还没
+// 落定）。写方在这两种情况下拿到的都是裸 ErrClosedPipe，没有结果就分不清"服务端拒绝"与
+// "连接坏了"。等待有界：RoundTrip 永远不返回时退回原错误。
+func (s *poolStream) awaitRoundTripErr() error {
+	if s.respReady != nil {
+		timer := time.NewTimer(writeErrSettleTimeout)
+		defer timer.Stop()
+		select {
+		case <-s.respReady:
+		case <-timer.C:
+		}
+	}
+	s.rtErrMu.Lock()
+	defer s.rtErrMu.Unlock()
+	return s.rtErr
+}
+
+// 给连接代已作废的读写错误加上 transport.ErrConnRetired：判死与池的自然回收都会换代，
 // 代不一致即说明这条流不可能再健康。io.EOF 是正常结束，不能包装。
-func (s *http2Stream) wrapRetired(err error) error {
+func (s *poolStream) wrapRetired(err error) error {
 	if err == nil || errors.Is(err, io.EOF) || errors.Is(err, transport.ErrConnRetired) {
 		return err
 	}
@@ -213,7 +234,10 @@ func (s *http2Stream) wrapRetired(err error) error {
 }
 
 // 流若已在上层被放弃，响应体不会有人读取，必须在这里关闭，避免遗留一条无人读取的流。
-func (s *http2Stream) deliver(res roundTripResult) {
+func (s *poolStream) deliver(res roundTripResult) {
+	if res.resp != nil && s.onResponse != nil {
+		s.onResponse(res.resp)
+	}
 	var body io.ReadCloser
 	if res.resp != nil {
 		body = res.resp.Body
@@ -248,14 +272,14 @@ func (s *http2Stream) deliver(res roundTripResult) {
 	s.readyOnce.Do(func() { close(s.respReady) })
 }
 
-func (s *http2Stream) roundTripErr() error {
+func (s *poolStream) roundTripErr() error {
 	s.rtErrMu.Lock()
 	defer s.rtErrMu.Unlock()
 	return s.wrapRetired(s.rtErr)
 }
 
 // 服务端以非 200 拒绝握手同样是结果已就绪，重试决策不应把它当作网络故障。
-func (s *http2Stream) AwaitResponse(ctx context.Context) error {
+func (s *poolStream) AwaitResponse(ctx context.Context) error {
 	if s.respReady == nil {
 		return nil
 	}
@@ -272,7 +296,7 @@ func (s *http2Stream) AwaitResponse(ctx context.Context) error {
 
 // ok=false 表示无法判定（未配置探测令牌或尚未提交）。探测以代为粒度：HEAD 可能落到同代
 // 的另一条连接（重拨出来的，或本来就在池里的旧连接），结论不一定对这条流的那条成立。
-func (s *http2Stream) ConnAlive(ctx context.Context) (alive, ok bool) {
+func (s *poolStream) ConnAlive(ctx context.Context) (alive, ok bool) {
 	if s.liveness == nil {
 		return false, false
 	}
@@ -283,37 +307,46 @@ func (s *http2Stream) ConnAlive(ctx context.Context) (alive, ok bool) {
 	return s.liveness(ctx, gen)
 }
 
-// GotConn 在写出请求前触发。一次 RoundTrip 可能因 errClientConnUnusable 带未读 body 重试并
-// 再次触发，记最后一条：那才是这条流实际承载在的那条连接。
-func (s *http2Stream) noteConn(info httptrace.GotConnInfo) {
-	if tc, ok := info.Conn.(*trackedConn); ok && tc.self != nil {
-		s.conn.Store(tc.self)
+// GotConn 在写出请求前触发。一次 RoundTrip 可能因 errClientConnUnusable 带未读 body
+// 重试并再次触发，记最后一条：那才是这条流实际承载在的那条连接。适配器回报的连接不是
+// connpool.IdentityConn 时（h3 给的是 http3 的假连接）不记身份，失效退化为池粒度。
+func (s *poolStream) noteConn(info httptrace.GotConnInfo) {
+	ic, ok := info.Conn.(IdentityConn)
+	if !ok {
+		return
+	}
+	if tok := ic.TransportConn(); tok != nil {
+		s.conn.Store(tok)
 	}
 }
 
 // 身份来自 GotConn，是本流最后一次尝试落到的连接：本流自己重试换到的连接会被关（那正是
-// 实际承载它的那条），其他流拨出的替代者不受影响。没有身份说明这条流从未拿到连接。
-func (s *http2Stream) InvalidateConn() {
+// 实际承载它的那条），其他流拨出的替代者不受影响。没有身份说明这条流从未拿到连接，或者
+// 适配器观测不到身份——那时整个池就是那一条连接，按代失效。
+func (s *poolStream) InvalidateConn() {
 	gen := s.gen.Load()
-	conn := s.conn.Load()
-	if s.slot == nil || gen == nil || conn == nil {
+	if s.slot == nil || gen == nil {
 		return
 	}
-	s.slot.invalidateConnIf(gen, conn, "stream dead")
+	if conn := s.conn.Load(); conn != nil {
+		s.slot.invalidateConnIf(gen, conn, "stream dead")
+		return
+	}
+	s.slot.invalidatePool(gen, "stream dead")
 }
 
-func (s *http2Stream) CloseWrite() error {
+func (s *poolStream) CloseWrite() error {
 	return s.w.Close()
 }
 
-func (s *http2Stream) Close() error {
+func (s *poolStream) Close() error {
 	defer s.done()
 	s.cancel()
 	_ = s.w.Close()
 
 	s.mu.Lock()
 	s.closed = true
-	// 结果已交付但无人读取（判死重试、上层取消）时关闭它，避免遗留 HTTP/2 流；
+	// 结果已交付但无人读取（判死重试、上层取消）时关闭它，避免遗留一条 HTTP 流；
 	// 结果迟到的情形由 deliver 处理。
 	r := s.r
 	s.r = nil
@@ -329,14 +362,14 @@ func (s *http2Stream) Close() error {
 }
 
 var (
-	_ transport.Stream          = (*http2Stream)(nil)
-	_ transport.ResponseAwaiter = (*http2Stream)(nil)
-	_ transport.ConnLiveness    = (*http2Stream)(nil)
-	_ transport.ConnInvalidator = (*http2Stream)(nil)
+	_ transport.Stream          = (*poolStream)(nil)
+	_ transport.ResponseAwaiter = (*poolStream)(nil)
+	_ transport.ConnLiveness    = (*poolStream)(nil)
+	_ transport.ConnInvalidator = (*poolStream)(nil)
 )
 
 // 代理层据此用 relay.BidirectionalWithDrain 提前关闭空闲流，使 keep-alive 与半关闭连接
 // 无法推迟轮换。
-func (s *http2Stream) SlotDraining() bool {
+func (s *poolStream) SlotDraining() bool {
 	return s.slot != nil && (s.slot.expiring.Load() || s.slot.degraded.Load())
 }

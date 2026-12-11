@@ -40,7 +40,10 @@ server/handler/                     TCP/UDP/ICMP 请求处理 + fallback 伪装�
 server/handler/assets/fallback/     fallback 模板/CSS/内容（//go:embed：template.html + themes.json + content.json）
 server/nextproxy/                   上游 SOCKS5 代理（动态 IP/域名学习）
 transport/                          传输层抽象：Transport/Stream 接口
-transport/http2/                    HTTP/2 传输实现（uTLS Chrome 指纹，least-active 槽位调度，懒加载扩容；代/连接不变量见 docs/architecture.md）
+transport/connpool/                协议无关连接池引擎（分层调度/懒加载扩容/heavy 流隔离/降级检测/连接轮换/挂起检测）
+transport/http2/                    HTTP/2 适配器（uTLS Chrome 指纹；代/连接不变量见 docs/architecture.md）
+transport/http3/                    HTTP/3 适配器（apernet/quic-go，ChromeParrot，实验性）
+transport/failover/                 出站协议选择与 auto 降级（h2 不通才切 h3，恢复后切回）
 protocol/                           应用帧协议：HANDSHAKE/DATA/DATAGRAM/FIN/RST/PADDING/COVER 编解码
 crypto/                             加密层：PBKDF2 KDF + HKDF key 派生 + 计数器 nonce AEAD（两阶段）
 shaper/                             流量整形：分桶 padding + cover traffic 注入 + 批处理

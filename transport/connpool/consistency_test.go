@@ -1,4 +1,4 @@
-package http2
+package connpool
 
 import (
 	"strconv"
@@ -39,8 +39,12 @@ func TestStatsConnsStatusConsistencyUnderShrink(t *testing.T) {
 			default:
 			}
 			sch.mu.Lock()
-			sch.shrinkIdleLocked()
+			retired := sch.shrinkIdleLocked()
 			sch.mu.Unlock()
+			// 契约：返回的池必须在锁外关闭（生产路径是 Pool.Close，这里只有占位槽位）。
+			for _, gen := range retired {
+				_ = gen.pool.Close()
+			}
 			// 像新流到达那样重新生长。
 			sch.grow(false)
 		}
@@ -125,7 +129,7 @@ func TestGrowEventRingOrderAndCap(t *testing.T) {
 	for i := range slots {
 		slots[i] = &transportSlot{idx: i}
 	}
-	tr := &http2Transport{sched: newScheduler(4, slots, 4, 2)}
+	tr := &poolTransport{sched: newScheduler(4, slots, 4, 2)}
 
 	for i := range maxGrowEvents + 4 {
 		tr.recordGrowEvent("bulk", int32(i), transport.OpenRequest{
@@ -159,7 +163,7 @@ func TestGrowEventRingConcurrent(t *testing.T) {
 	for i := range slots {
 		slots[i] = &transportSlot{idx: i}
 	}
-	tr := &http2Transport{sched: newScheduler(4, slots, 4, 2)}
+	tr := &poolTransport{sched: newScheduler(4, slots, 4, 2)}
 
 	done := make(chan struct{})
 	var wg sync.WaitGroup

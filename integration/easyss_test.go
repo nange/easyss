@@ -322,10 +322,28 @@ type testHarness struct {
 	cleanupOnce sync.Once
 }
 
+// harnessOptions 是 harness 的变体选择：零值与引入 h3 之前的行为完全一致。
+type harnessOptions struct {
+	// h3Server 让服务端在同一端口上再开 UDP 的 HTTP/3（并给 TCP 响应加 Alt-Svc）。
+	h3Server bool
+	// protocol 是客户端出站协议；空值等同 "h2"。
+	protocol string
+}
+
 func newTestHarness(t *testing.T) *testHarness {
+	t.Helper()
+	return newTestHarnessWith(t, harnessOptions{})
+}
+
+func newTestHarnessWith(t *testing.T, opts harnessOptions) *testHarness {
 	t.Helper()
 
 	h := &testHarness{}
+
+	outboundProto := opts.protocol
+	if outboundProto == "" {
+		outboundProto = "h2"
+	}
 
 	// 端口以预留方式占住直到组件即将绑定：同一台机器上本包的其他运行实例不会互相争抢，
 	// 端口被占用时必须明显失败，而不是被误认为启动缓慢。
@@ -368,6 +386,7 @@ func newTestHarness(t *testing.T) *testHarness {
 			CertPath: h.certPath,
 			KeyPath:  h.keyPath,
 		},
+		Transport: serverconfig.TransportConfig{H3Enabled: opts.h3Server},
 	}
 
 	srv, err := server.New(serverCfg)
@@ -407,7 +426,7 @@ func newTestHarness(t *testing.T) *testHarness {
 			IPV6Rule:  "disable",
 		},
 		Transport: clientconfig.TransportConfig{
-			Protocol:     "h2",
+			Protocol:     outboundProto,
 			ConnCountMax: 4,
 		},
 		Shaper: shaper.Config{
@@ -779,4 +798,56 @@ func TestWaitForReadyRejectsForeignListener(t *testing.T) {
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "did not answer its protocol probe")
+}
+
+// h3 是实验性传输：这条用例串起"客户端只用 h3、服务端同端口开 UDP"的完整链路——
+// QUIC 握手、应用层帧、服务端 handler 与回程都走 UDP。目标必须是公网地址：服务端按设计
+// 拒绝拨号私网/回环目标（SSRF 防护），本机目标只能走直连，覆盖不到隧道。
+func TestH3EndToEnd(t *testing.T) {
+	h := newTestHarnessWith(t, harnessOptions{h3Server: true, protocol: "h3"})
+
+	client := &http.Client{
+		Transport: &http.Transport{
+			DialContext:         socks5DialFunc(t, h.socksAddr),
+			TLSHandshakeTimeout: 30 * time.Second,
+			MaxConnsPerHost:     1,
+		},
+		Timeout: 60 * time.Second,
+	}
+	t.Cleanup(client.CloseIdleConnections)
+
+	body, status := fetchExternalURL(t, client)
+	require.Equal(t, http.StatusOK, status)
+	require.Greater(t, len(body), 100)
+	t.Logf("h3 proxy response: %d bytes", len(body))
+
+	// 该模式下客户端只有 h3 传输，因此 h3 连接数就是"流量确实落在 QUIC 上"的黑盒证据。
+	require.Positive(t, h.cli.Transport().Stats().H3Conns, "the request must be carried over QUIC")
+}
+
+// auto 是新的默认协议：h2 正常时不得回退、也不得在任何路径上等响应头——Open 一旦阻塞，
+// 代理层的 bootstrap（写记录 → 等响应头）就会与它互相等待，每个请求都会空等超时。
+func TestAutoModeEndToEnd(t *testing.T) {
+	h := newTestHarnessWith(t, harnessOptions{h3Server: true, protocol: "auto"})
+
+	client := &http.Client{
+		Transport: &http.Transport{
+			DialContext:         socks5DialFunc(t, h.socksAddr),
+			TLSHandshakeTimeout: 30 * time.Second,
+			MaxConnsPerHost:     1,
+		},
+		Timeout: 60 * time.Second,
+	}
+	t.Cleanup(client.CloseIdleConnections)
+
+	start := time.Now()
+	body, status := fetchExternalURL(t, client)
+	elapsed := time.Since(start)
+	require.Equal(t, http.StatusOK, status)
+	require.Greater(t, len(body), 100)
+	// 正常路径必须是 h2：h3 只在 h2 判死时才启用。
+	stats := h.cli.Transport().Stats()
+	require.Zero(t, stats.H3Conns, "auto must keep h2 while it works")
+	require.Equal(t, "standby", stats.H3State)
+	require.Less(t, elapsed, 30*time.Second, "the request must not stall on the failover path")
 }

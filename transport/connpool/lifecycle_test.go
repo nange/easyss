@@ -1,8 +1,7 @@
-package http2
+package connpool
 
 import (
 	"context"
-	"net/http"
 	"testing"
 	"time"
 
@@ -17,7 +16,7 @@ func TestEvaluateSlotHealth(t *testing.T) {
 	lc := &slotLifecycle{probeUnsupported: true}
 
 	newHeavySlot := func() *transportSlot {
-		s := slotWithPool(&http.Transport{})
+		s := slotWithPool()
 		s.heavy.Store(1)
 		return s
 	}
@@ -81,7 +80,7 @@ func TestEvaluateSlotHealth(t *testing.T) {
 	})
 
 	t.Run("slots without heavy streams never degrade", func(t *testing.T) {
-		s := slotWithPool(&http.Transport{})
+		s := slotWithPool()
 		for range config.DegradedPersistCycles + 2 {
 			lowThroughput(s)
 		}
@@ -126,7 +125,7 @@ func TestEvaluateSlotHealth(t *testing.T) {
 func newTestLifecycle(n int, probe func(context.Context, *transportSlot) (float64, probeVerdict)) (*slotLifecycle, *slotScheduler) {
 	slots := make([]*transportSlot, n)
 	for i := range slots {
-		slots[i] = probeSlotWithPool(&http.Transport{})
+		slots[i] = probeSlotWithPool()
 	}
 	sch := &slotScheduler{
 		priority: &slotPool{
@@ -135,7 +134,7 @@ func newTestLifecycle(n int, probe func(context.Context, *transportSlot) (float6
 			base:     8,
 		},
 		bulk: &slotPool{
-			slots:    []*transportSlot{probeSlotWithPool(&http.Transport{})},
+			slots:    []*transportSlot{probeSlotWithPool()},
 			maxSlots: 1,
 			base:     16,
 		},
@@ -153,7 +152,7 @@ func TestSuspicionInsteadOfDirectMark(t *testing.T) {
 	lc := &slotLifecycle{probeFunc: func(context.Context, *transportSlot) (float64, probeVerdict) {
 		return 0, probeInconclusive
 	}}
-	s := slotWithPool(&http.Transport{})
+	s := slotWithPool()
 	s.heavy.Store(1)
 
 	low := func() {
@@ -187,7 +186,7 @@ func TestNoProbeFuncFallsBackToPassive(t *testing.T) {
 	interval := config.HealthCheckInterval
 	// 未配置探测函数（例如没有探测令牌）：被动采样器保持传统的直接标记。
 	lc := &slotLifecycle{}
-	s := slotWithPool(&http.Transport{})
+	s := slotWithPool()
 	s.heavy.Store(1)
 
 	lc.evaluateSlotHealth(0, s, interval, true) // 基线重置
@@ -275,7 +274,7 @@ func TestProbeResultDroppedWhenConnectionChangesDuringProbe(t *testing.T) {
 	lc, sch := newTestLifecycle(1, nil)
 	s := sch.priority.slots[0]
 	lc.probeFunc = func(context.Context, *transportSlot) (float64, probeVerdict) {
-		s.gen.Store(&slotTransport{slot: s, tr: &http.Transport{}})
+		s.gen.Store(&slotTransport{slot: s, pool: stubPool{}})
 		attachConn(s, &countingConn{})
 		return 10 * 1024 * 1024, probeFast
 	}
@@ -375,7 +374,7 @@ func TestProbeStateDroppedOnConnectionReplacement(t *testing.T) {
 	s.lastProbeAt = time.Now()
 
 	// 旧连接被回收（换代），下一个开流立刻重拨。
-	s.gen.Store(&slotTransport{slot: s, tr: &http.Transport{}})
+	s.gen.Store(&slotTransport{slot: s, pool: stubPool{}})
 	attachConn(s, &countingConn{})
 
 	lc.evaluateSlotHealth(0, s, interval, true)
@@ -604,6 +603,48 @@ func TestProbeSkippedWithoutConnection(t *testing.T) {
 	}
 }
 
+// 观测不到连接身份的适配器（h3）只能按池粒度降级：池还活着时探测必须执行，否则这条槽位
+// 永远不会被判成 degraded，半死的 QUIC 连接只能等轮换。
+func TestProbeRunsForPoolLevelSlot(t *testing.T) {
+	calls := 0
+	lc, sch := newTestLifecycle(1, func(context.Context, *transportSlot) (float64, probeVerdict) {
+		calls++
+		return 10 * 1024, probeSlow
+	})
+	s := sch.priority.slots[0]
+	// 这一代没有连接身份，只有"池里有活连接"：h3 适配器观测不到 httptrace 的身份。
+	s.gen.Store(&slotTransport{slot: s, pool: stubPool{alive: true}})
+	s.suspected = true
+	s.probeLowCycles = config.ProbeConfirmCycles - 1
+
+	lc.evaluateProbes(true)
+
+	if calls != 1 {
+		t.Fatalf("probe calls = %d, want 1", calls)
+	}
+	if !s.degraded.Load() {
+		t.Fatal("a slow pool-level slot must be marked degraded")
+	}
+}
+
+// 池里也没有活连接时仍然不得探测：那时结论会属于一条不存在的连接。
+func TestProbeStillSkippedWithoutPoolOrConn(t *testing.T) {
+	calls := 0
+	lc, sch := newTestLifecycle(1, func(context.Context, *transportSlot) (float64, probeVerdict) {
+		calls++
+		return 0, probeInconclusive
+	})
+	s := sch.priority.slots[0]
+	s.gen.Store(&slotTransport{slot: s, pool: stubPool{alive: false}})
+	s.suspected = true
+
+	lc.evaluateProbes(true)
+
+	if calls != 0 {
+		t.Fatalf("probe calls = %d without a connection or a live pool, want 0", calls)
+	}
+}
+
 func TestProbesPausedOnCongestedLink(t *testing.T) {
 	calls := 0
 	lc, sch := newTestLifecycle(1, func(context.Context, *transportSlot) (float64, probeVerdict) {
@@ -685,7 +726,7 @@ func TestRotationLifetimeJitter(t *testing.T) {
 func TestEvaluateRotation(t *testing.T) {
 	t.Run("marks expiring and completes rotation when idle", func(t *testing.T) {
 		lc := &slotLifecycle{connLifetime: time.Minute}
-		s := slotWithPool(&http.Transport{})
+		s := slotWithPool()
 		s.expireAt.Store(time.Now().Add(-2 * time.Minute).UnixNano())
 		s.connBytes.Store(1024)
 		s.active.Store(1)
@@ -717,7 +758,7 @@ func TestEvaluateRotation(t *testing.T) {
 
 	t.Run("fresh connection not expiring", func(t *testing.T) {
 		lc := &slotLifecycle{connLifetime: time.Hour}
-		s := slotWithPool(&http.Transport{})
+		s := slotWithPool()
 		s.expireAt.Store(time.Now().Add(time.Hour).UnixNano())
 		lc.evaluateRotation(0, s)
 		if s.expiring.Load() {

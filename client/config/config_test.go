@@ -41,8 +41,8 @@ func TestApplyDefaultsLocalPorts(t *testing.T) {
 	if cfg.Timeout != config.DefaultTimeout {
 		t.Errorf("Timeout = %d, want %d", cfg.Timeout, config.DefaultTimeout)
 	}
-	if cfg.Transport.Protocol != "h2" {
-		t.Errorf("Protocol = %q, want h2", cfg.Transport.Protocol)
+	if cfg.Transport.Protocol != config.DefaultProtocol {
+		t.Errorf("Protocol = %q, want %q", cfg.Transport.Protocol, config.DefaultProtocol)
 	}
 	if cfg.Routing.ProxyRule != "auto" {
 		t.Errorf("ProxyRule = %q, want auto", cfg.Routing.ProxyRule)
@@ -842,9 +842,12 @@ func TestOutboundProtoToProtocol(t *testing.T) {
 		want    string
 		wantErr bool
 	}{
-		{"", "h2", false},
-		{"native", "h2", false},
-		{"h2", "h2", false},
+		{"", config.ProtocolAuto, false},
+		{"native", config.ProtocolAuto, false},
+		{"auto", config.ProtocolAuto, false},
+		{"h2", config.ProtocolH2, false},
+		{"h3", config.ProtocolH3, false},
+		{"quic", config.ProtocolH3, false},
 		{"invalid", "", true},
 		{"H2", "", true}, // 大小写敏感
 	}
@@ -1091,7 +1094,7 @@ func TestApplyDefaults(t *testing.T) {
 		if cfg.Timeout != config.DefaultTimeout {
 			t.Errorf("Timeout = %d", cfg.Timeout)
 		}
-		if cfg.Transport.Protocol != "h2" {
+		if cfg.Transport.Protocol != config.DefaultProtocol {
 			t.Errorf("Protocol = %q", cfg.Transport.Protocol)
 		}
 		if cfg.Transport.ConnCountMax != config.DefaultConnCountMax {

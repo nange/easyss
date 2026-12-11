@@ -1,7 +1,6 @@
-package http2
+package connpool
 
 import (
-	"net/http"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -67,7 +66,7 @@ func newTwoPoolScheduler(pSpecs, bSpecs [][2]int32) *slotScheduler {
 // 而不是索引空槽位数组。
 func TestSchedulerSingleSlot(t *testing.T) {
 	slots := make([]*transportSlot, 1)
-	slots[0] = slotWithPool(&http.Transport{})
+	slots[0] = slotWithPool()
 	sch := newScheduler(1, slots, 4, 1)
 
 	if sch.bulk.maxSlots != 0 || len(sch.bulk.slots) != 0 {
@@ -979,9 +978,9 @@ func TestGrowResetsRevivedSlotState(t *testing.T) {
 }
 
 func TestRemoveShrinksLiveCountAndLocatesPool(t *testing.T) {
-	s0 := slotWithPool(&http.Transport{})
+	s0 := slotWithPool()
 	s0.active.Store(1)
-	s1 := slotWithPool(&http.Transport{})
+	s1 := slotWithPool()
 	s1.degraded.Store(true)
 	sch := newScheduler(2, []*transportSlot{s0, s1}, 4, 1) // priority 1, bulk 1
 	sch.priority.liveCount.Store(1)
