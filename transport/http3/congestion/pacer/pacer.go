@@ -43,9 +43,7 @@ func (p *Pacer) Budget(now monotime.Time) quiccongestion.ByteCount {
 		return p.maxBurstSize()
 	}
 	budget := p.budgetAtLastSent + p.getBandwidth()*quiccongestion.ByteCount(now.Sub(p.lastSentTime).Nanoseconds())/1_000_000_000
-	if budget < 0 {
-		budget = 1<<62 - 1
-	}
+	budget = max(budget, 0)
 	return min(p.maxBurstSize(), budget)
 }
 

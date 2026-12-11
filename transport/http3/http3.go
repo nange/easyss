@@ -69,7 +69,8 @@ func New(cfg Config) (transport.Transport, error) {
 	txBPS, rxBPS := config.ResolveClientH3BandwidthBPS(cfg.MaxTxBPS, cfg.MaxRxBPS)
 	if mode, modeErr := config.NormalizeH3Congestion(cfg.Congestion); modeErr == nil && mode == config.H3CongestionBrutal &&
 		(cfg.MaxTxBPS == 0 || cfg.MaxRxBPS == 0) {
-		log.Warn("[TRANSPORT] h3 congestion brutal without explicit bandwidth, using client defaults",
+		log.Warn("[TRANSPORT] h3 congestion brutal: unset bandwidth filled with client defaults",
+			"defaulted_tx", cfg.MaxTxBPS == 0, "defaulted_rx", cfg.MaxRxBPS == 0,
 			"tx_bps", txBPS, "rx_bps", rxBPS)
 	}
 	cc, err := congestion.New(congestion.Config{

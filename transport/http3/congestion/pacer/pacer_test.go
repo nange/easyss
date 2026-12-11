@@ -25,3 +25,13 @@ func TestPacerBudgetAndSend(t *testing.T) {
 	require.Positive(t, p.TimeUntilSend())
 	require.Greater(t, p.Budget(now.Add(2*time.Second)), p.Budget(now))
 }
+
+func TestPacerBudgetNeverNegative(t *testing.T) {
+	t.Parallel()
+
+	now := monotime.Now()
+	p := New(func() quiccongestion.ByteCount { return 100_000 })
+	p.lastSentTime = now
+	p.budgetAtLastSent = -1
+	require.Zero(t, p.Budget(now))
+}

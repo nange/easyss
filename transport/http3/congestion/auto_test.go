@@ -115,6 +115,23 @@ func TestAutoRevertsWhenTargetFarBelowMeasured(t *testing.T) {
 	require.Equal(t, autoModeBBR, a.currentMode())
 }
 
+func TestAutoKeepsBrutalWhenPeerLimitsTarget(t *testing.T) {
+	t.Parallel()
+
+	a := newAutoSender(newHandle(config.MbpsToBPS(100)))
+	a.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
+	a.mode = autoModeBrutal
+	a.handle.SetPeerBPS(config.MbpsToBPS(10))
+	a.bbrEstimate = func() uint64 { return config.MbpsToBPS(100) }
+
+	start := monotime.Now()
+	a.evaluate(start)
+	require.False(t, a.handle.LocalBinds())
+	require.True(t, a.lowTargetSince.IsZero(), "peer-limited target must not look like local misconfiguration")
+	a.evaluate(start.Add(10 * time.Second))
+	require.Equal(t, autoModeBrutal, a.currentMode(), "peer-limited target must stay on brutal")
+}
+
 func TestAutoRevertsAtFivePercentLoss(t *testing.T) {
 	t.Parallel()
 

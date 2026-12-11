@@ -59,6 +59,21 @@ func TestHandleTargetBPS(t *testing.T) {
 	require.Zero(t, newHandle(0).TargetBPS())
 }
 
+func TestHandleLocalBinds(t *testing.T) {
+	t.Parallel()
+
+	h := newHandle(config.MbpsToBPS(50))
+	require.True(t, h.LocalBinds(), "no peer declaration: local max binds")
+
+	h.SetPeerBPS(config.MbpsToBPS(20))
+	require.False(t, h.LocalBinds(), "smaller peer declaration binds the target")
+
+	h.SetPeerBPS(config.MbpsToBPS(80))
+	require.True(t, h.LocalBinds(), "peer above local max does not bind")
+
+	require.True(t, newHandle(0).LocalBinds())
+}
+
 func TestParseBPSClamps(t *testing.T) {
 	t.Parallel()
 

@@ -40,14 +40,16 @@ const (
 	autoRecoverLoss = 0.05
 	autoRecoverHold = 10 * time.Second
 
-	// 已在 Brutal 时，目标低于 BBR 实测的一半并持续 10s 就回 BBR，兜住对端
-	// x-es-tx 把目标压到极低的情况。
+	// 已在 Brutal 时，本端目标配得远低于实测能力并持续 10s 就回 BBR；对端声明的
+	// x-es-rx 更小时属于协商结果，不触发该回退。
 	autoTargetLowRatio = 0.5
 	autoTargetLowHold  = 10 * time.Second
 
 	autoIdleSamples = brutalMinSamples
-	autoIdleLoss    = 0.04
-	autoIdleHold    = 15 * time.Second
+	// idle 分支只看少于 brutalMinSamples 个样本的窗口，丢包率粒度粗；4% 比 recover
+	// 的 5% 更严，避免稀疏流量把量化噪声当成链路已恢复。
+	autoIdleLoss = 0.04
+	autoIdleHold = 15 * time.Second
 
 	autoCooldown = 12 * time.Second
 
@@ -107,8 +109,12 @@ func (a *autoSender) targetAtLeast(fraction float64) bool {
 	return float64(a.handle.TargetBPS()) >= float64(estimate)*fraction
 }
 
-// targetBelow 表示当前 Brutal 目标低于 BBR 估计的 fraction；估计为 0 时恒为 false。
+// targetBelow 表示当前 Brutal 目标低于 BBR 估计的 fraction；仅在目标由本端上限决定时
+// 才视为异常，对端声明更小时属于协商结果。估计为 0 时恒为 false。
 func (a *autoSender) targetBelow(fraction float64) bool {
+	if !a.handle.LocalBinds() {
+		return false
+	}
 	estimate := a.estimateBPS()
 	if estimate == 0 {
 		return false

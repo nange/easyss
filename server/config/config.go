@@ -260,7 +260,8 @@ func applyDefaults(fc *FileConfig) {
 	rawTx, rawRx := fc.Transport.H3MaxTxMbps, fc.Transport.H3MaxRxMbps
 	fc.Transport.H3MaxTxMbps, fc.Transport.H3MaxRxMbps = config.NormalizeServerH3Bandwidth(rawTx, rawRx)
 	if fc.Transport.H3Congestion == config.H3CongestionBrutal && (rawTx == 0 || rawRx == 0) {
-		log.Warn("[CONFIG] transport.h3_congestion=brutal without explicit bandwidth, using server defaults",
+		log.Warn("[CONFIG] h3 congestion brutal: unset bandwidth filled with server defaults",
+			"defaulted_tx", rawTx == 0, "defaulted_rx", rawRx == 0,
 			"tx_mbps", fc.Transport.H3MaxTxMbps, "rx_mbps", fc.Transport.H3MaxRxMbps)
 	}
 }

@@ -296,7 +296,8 @@ func applyDefaults(c *ClientConfig) {
 	rawTx, rawRx := c.Transport.H3MaxTxMbps, c.Transport.H3MaxRxMbps
 	c.Transport.H3MaxTxMbps, c.Transport.H3MaxRxMbps = config.NormalizeClientH3Bandwidth(rawTx, rawRx)
 	if c.Transport.H3Congestion == config.H3CongestionBrutal && (rawTx == 0 || rawRx == 0) {
-		log.Warn("[CONFIG] transport.h3_congestion=brutal without explicit bandwidth, using client defaults",
+		log.Warn("[CONFIG] h3 congestion brutal: unset bandwidth filled with client defaults",
+			"defaulted_tx", rawTx == 0, "defaulted_rx", rawRx == 0,
 			"tx_mbps", c.Transport.H3MaxTxMbps, "rx_mbps", c.Transport.H3MaxRxMbps)
 	}
 	if c.Transport.ConnCountMax <= 0 {

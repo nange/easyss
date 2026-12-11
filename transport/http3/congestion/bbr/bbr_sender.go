@@ -636,10 +636,11 @@ func (b *bbrSender) bandwidthEstimate() Bandwidth {
 	return b.maxBandwidth.GetBest()
 }
 
-// BandwidthEstimateBPS returns the current pacing estimate in bytes per second.
-// auto uses it to avoid switching to a fixed-rate Brutal target that is far below measured capacity.
+// BandwidthEstimateBPS returns the current bandwidth estimate in bytes per second.
+// It uses the max-bandwidth filter, not PacingRate: pacing applies a gain (2.885 in
+// startup, 0.346 in drain, 0.75-1.25 in ProbeBW) that would skew auto's ratio checks.
 func (b *bbrSender) BandwidthEstimateBPS() uint64 {
-	return uint64(b.bandwidthForPacer())
+	return uint64(b.bandwidthEstimate() / BytesPerSecond)
 }
 
 func (b *bbrSender) bandwidthForPacer() congestion.ByteCount {

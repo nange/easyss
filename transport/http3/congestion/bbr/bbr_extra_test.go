@@ -10,7 +10,8 @@ func TestBandwidthEstimateBPS(t *testing.T) {
 	t.Parallel()
 
 	b := NewBbrSender(DefaultClock{}, 1200, ProfileStandard)
-	b.pacingRate = Bandwidth(8_000_000) // 8 Mbit/s
+	b.maxBandwidth.Update(Bandwidth(8_000_000), b.roundTripCount) // 8 Mbit/s
+	b.pacingRate = Bandwidth(80_000_000)                          // must not leak into the estimate
 	require.Equal(t, uint64(1_000_000), b.BandwidthEstimateBPS())
 }
 
