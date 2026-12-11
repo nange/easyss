@@ -35,7 +35,9 @@ type transportSlot struct {
 
 	active atomic.Int32
 	heavy  atomic.Int32 // 活跃 heavy 流数量
-
+	// idleMu 把 active 与 idleSince 配成原子对：首条流清零、最后一条流记时空闲，
+	// 避免并发开合留下“有活跃流但 idleSince 非零”的窗口。
+	idleMu sync.Mutex
 	// 连接进入空闲（active==0）的墙钟时刻（unix 纳秒；0 表示有活跃流或尚未登记）。
 	// 对端同样按墙钟判断空闲，睡眠跳变会让空闲连接立刻越过空闲阈值。
 	idleSince atomic.Int64
@@ -125,7 +127,32 @@ func (s *transportSlot) resetRotation() {
 func (s *transportSlot) resetConn(connLifetime time.Duration) {
 	s.resetRotation()
 	s.expireAt.Store(time.Now().Add(rotationLifetime(connLifetime)).UnixNano())
-	s.idleSince.Store(time.Now().UnixNano())
+	s.markConnRegistered()
+}
+
+func (s *transportSlot) acquireStream() {
+	s.idleMu.Lock()
+	if s.active.Add(1) == 1 {
+		s.idleSince.Store(0)
+	}
+	s.idleMu.Unlock()
+}
+
+func (s *transportSlot) releaseStream() {
+	s.idleMu.Lock()
+	if s.active.Add(-1) == 0 {
+		s.idleSince.Store(time.Now().UnixNano())
+	}
+	s.idleMu.Unlock()
+}
+
+// markConnRegistered 在新连接登记时启动空闲计时；有活跃流时由 acquireStream 清零。
+func (s *transportSlot) markConnRegistered() {
+	s.idleMu.Lock()
+	if s.active.Load() == 0 {
+		s.idleSince.Store(time.Now().UnixNano())
+	}
+	s.idleMu.Unlock()
 }
 
 // idleFor 返回当前连接已空闲的墙钟时长；0 表示有活跃流或尚未登记连接。用墙钟而不是单调钟：

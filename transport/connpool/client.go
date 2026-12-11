@@ -211,9 +211,7 @@ func (t *poolTransport) Open(ctx context.Context, req transport.OpenRequest) (tr
 
 	t.sched.mu.RLock()
 	slot := t.sched.pick(req.HighPriority)
-	if slot.active.Add(1) == 1 {
-		slot.idleSince.Store(0)
-	}
+	slot.acquireStream()
 	if req.HighPriority {
 		stats.RecordStreamOpenedPriority()
 	} else {
@@ -240,9 +238,7 @@ func (t *poolTransport) Open(ctx context.Context, req transport.OpenRequest) (tr
 		stopTransportCancel()
 		stopParentCancel()
 		stream.releaseHeavy()
-		if slot.active.Add(-1) == 0 {
-			slot.idleSince.Store(time.Now().UnixNano())
-		}
+		slot.releaseStream()
 		stats.RecordStreamClosed()
 		cancel()
 	})
@@ -273,9 +269,7 @@ func (t *poolTransport) Open(ctx context.Context, req transport.OpenRequest) (tr
 		stopParentCancel()
 		pw.Close() //nolint:errcheck
 		cancel()
-		if slot.active.Add(-1) == 0 {
-			slot.idleSince.Store(time.Now().UnixNano())
-		}
+		slot.releaseStream()
 		stats.RecordStreamClosed()
 		return nil, err
 	}
