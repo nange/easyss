@@ -111,6 +111,10 @@ type TransportStats struct {
 	// PriorityConnsStatus 是 priority 池逐连接状态摘要，元素形如 "<index>:<active>:<status>"。
 	PriorityConnsStatus string `json:"priority_conns_status,omitempty"`
 	BulkConnsStatus     string `json:"bulk_conns_status,omitempty"`
+	// HTTP/3 传输：仅在 protocol=h3 或 auto 救援时为非零。H3State 取 up/down/off/unsupported。
+	H3Conns         int    `json:"h3_conns,omitempty"`
+	H3ActiveStreams int    `json:"h3_active_streams,omitempty"`
+	H3State         string `json:"h3_state,omitempty"`
 	// GrowEvents 是最近的槽位增长事件，最新在前，使连接数的突然跳升可以归因到触发它的流量。
 	GrowEvents []GrowEvent `json:"recent_grow_events,omitempty"`
 }

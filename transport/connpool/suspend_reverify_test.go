@@ -1,8 +1,7 @@
-package http2
+package connpool
 
 import (
 	"context"
-	"net/http"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -149,7 +148,7 @@ func TestSuspendRetiresIdleConnPastH2Timeout(t *testing.T) {
 		t.Helper()
 		lc, sch := newTestLifecycle(1, probe)
 		s := sch.priority.slots[0]
-		s.newGen = func() *slotTransport { return &slotTransport{slot: s, tr: &http.Transport{}} }
+		s.newGen = func() *slotTransport { return &slotTransport{slot: s, pool: stubPool{}} }
 		gen := s.generation()
 		conn := &countingConn{}
 		attachConn(s, conn)
@@ -220,9 +219,9 @@ func TestSuspendRetiresIdleConnPastH2Timeout(t *testing.T) {
 func TestSlotIdleSinceTracksStreams(t *testing.T) {
 	srv, _ := newH2Server(t)
 	tr := newRecoveryTransport(t, srv.URL, "")
-	htr, ok := tr.(*http2Transport)
+	htr, ok := tr.(*poolTransport)
 	if !ok {
-		t.Fatalf("transport type = %T, want *http2Transport", tr)
+		t.Fatalf("transport type = %T, want *poolTransport", tr)
 	}
 	slot := htr.sched.priority.slots[0]
 
@@ -487,7 +486,7 @@ func TestReverifySlotDecisions(t *testing.T) {
 			slot.reverify.Store(true)
 
 			var calls atomic.Int32
-			tr := &http2Transport{}
+			tr := &poolTransport{}
 			if tt.liveness != nil {
 				tr.liveness = func(ctx context.Context, gen *slotTransport) (bool, bool) {
 					calls.Add(1)
@@ -520,8 +519,8 @@ func TestReverifySlotKeepsConnectionReplacedDuringProbe(t *testing.T) {
 	gen := slot.generation()
 
 	replacement := &countingConn{}
-	var replacementID *slotConn
-	tr := &http2Transport{liveness: func(_ context.Context, g *slotTransport) (bool, bool) {
+	var replacementID *Conn
+	tr := &poolTransport{liveness: func(_ context.Context, g *slotTransport) (bool, bool) {
 		if g != gen {
 			t.Fatalf("liveness probed %p, want the generation reverifySlot captured", g)
 		}
@@ -558,7 +557,7 @@ func TestReverifySlotCanceledCallerKeepsSuspicion(t *testing.T) {
 	slot.reverify.Store(true)
 
 	var calls atomic.Int32
-	tr := &http2Transport{
+	tr := &poolTransport{
 		liveness: func(context.Context, *slotTransport) (bool, bool) {
 			calls.Add(1)
 			return false, true // 若被调用就会判死
@@ -590,7 +589,7 @@ func TestReverifySlotDetachesProbeFromCallerCancellation(t *testing.T) {
 
 	probeStarted := make(chan struct{})
 	verdict := make(chan bool, 1)
-	tr := &http2Transport{
+	tr := &poolTransport{
 		liveness: func(ctx context.Context, _ *slotTransport) (bool, bool) {
 			close(probeStarted)
 			verdict <- ctx.Err() == nil // 探测自己看到的上下文
@@ -622,7 +621,7 @@ func TestReverifySlotDetachesProbeFromCallerCancellation(t *testing.T) {
 func TestMaybeSuspendArmsFromTheOpenPath(t *testing.T) {
 	srv, conns := newH2Server(t)
 	tr := newRecoveryTransport(t, srv.URL, "dGVzdHRva2Vu")
-	htr := tr.(*http2Transport)
+	htr := tr.(*poolTransport)
 	slot := htr.sched.priority.slots[0]
 
 	open := func() transport.Stream {
@@ -701,9 +700,9 @@ func TestMaybeSuspendArmsFromTheOpenPath(t *testing.T) {
 func TestHTTP2Transport_ReverifyKeepsLiveConnection(t *testing.T) {
 	srv, conns := newH2Server(t)
 	tr := newRecoveryTransport(t, srv.URL, "dGVzdHRva2Vu")
-	htr, ok := tr.(*http2Transport)
+	htr, ok := tr.(*poolTransport)
 	if !ok {
-		t.Fatalf("transport type = %T, want *http2Transport", tr)
+		t.Fatalf("transport type = %T, want *poolTransport", tr)
 	}
 	if htr.liveness == nil {
 		t.Fatal("a probe token must wire the liveness probe")
@@ -764,7 +763,7 @@ func TestHTTP2Transport_ReverifyKeepsLiveConnection(t *testing.T) {
 func TestHTTP2Transport_ReverifyReplacesUnreachableConnection(t *testing.T) {
 	srv, conns := newH2Server(t)
 	tr := newRecoveryTransport(t, srv.URL, "dGVzdHRva2Vu")
-	htr := tr.(*http2Transport)
+	htr := tr.(*poolTransport)
 
 	var probes atomic.Int32
 	htr.liveness = func(context.Context, *slotTransport) (bool, bool) {

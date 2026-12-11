@@ -1,14 +1,13 @@
-package http2
+package connpool
 
 import (
 	"context"
+	"crypto/tls"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
-
-	utls "github.com/refraction-networking/utls"
 
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/transport"
@@ -26,17 +25,14 @@ func TestUTLSDialUsesHTTP2(t *testing.T) {
 	srv.StartTLS()
 	t.Cleanup(srv.Close)
 
-	slot := newSlot(&utls.Config{
-		InsecureSkipVerify: true,
-		NextProtos:         config.NextProtos,
-	}, config.NewTimeouts(time.Second), nil)
-	t.Cleanup(slot.transport().CloseIdleConnections)
+	slot := newSlot(realFactory{tlsCfg: &tls.Config{InsecureSkipVerify: true}}, config.NewTimeouts(time.Second))
+	t.Cleanup(slot.pool().CloseIdleConnections)
 
 	req, err := http.NewRequest(http.MethodPost, srv.URL, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp, err := slot.transport().RoundTrip(req)
+	resp, err := slot.pool().RoundTrip(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,11 +59,8 @@ func TestHTTP2Transport_Non200StatusIsRejected(t *testing.T) {
 
 	tr, err := New(Config{
 		ServerURL: srv.URL,
-		TLSConfig: &utls.Config{
-			InsecureSkipVerify: true,
-			NextProtos:         config.NextProtos,
-		},
-		Timeouts: config.Timeouts{Base: time.Second},
+		Factory:   realFactory{tlsCfg: &tls.Config{InsecureSkipVerify: true}},
+		Timeouts:  config.Timeouts{Base: time.Second},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -109,11 +102,8 @@ func TestHTTP2Transport_200StatusReadsBody(t *testing.T) {
 
 	tr, err := New(Config{
 		ServerURL: srv.URL,
-		TLSConfig: &utls.Config{
-			InsecureSkipVerify: true,
-			NextProtos:         config.NextProtos,
-		},
-		Timeouts: config.Timeouts{Base: time.Second},
+		Factory:   realFactory{tlsCfg: &tls.Config{InsecureSkipVerify: true}},
+		Timeouts:  config.Timeouts{Base: time.Second},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -155,11 +145,8 @@ func TestHTTP2Transport_200PageIsRejected(t *testing.T) {
 
 	tr, err := New(Config{
 		ServerURL: srv.URL,
-		TLSConfig: &utls.Config{
-			InsecureSkipVerify: true,
-			NextProtos:         config.NextProtos,
-		},
-		Timeouts: config.Timeouts{Base: time.Second},
+		Factory:   realFactory{tlsCfg: &tls.Config{InsecureSkipVerify: true}},
+		Timeouts:  config.Timeouts{Base: time.Second},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -207,70 +194,6 @@ func TestIsWebPageResponse(t *testing.T) {
 // GotConn 是流的连接身份来源：它必须在本传输上触发，回报的 self 就是这一代登记的身份，
 // 复用同一连接的流拿到同一个身份。标准库若不再把 DialTLSContext 的返回值原样交回，
 // 这条测试会先失败，而不是让失效静默退化成空操作。
-func TestHTTP2Stream_ConnIdentityComesFromGotConn(t *testing.T) {
-	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("hello"))
-	}))
-	srv.EnableHTTP2 = true
-	srv.Config.Protocols = &http.Protocols{}
-	srv.Config.Protocols.SetHTTP2(true)
-	srv.StartTLS()
-	t.Cleanup(srv.Close)
-
-	tr, err := New(Config{
-		ServerURL:    srv.URL,
-		TLSConfig:    &utls.Config{InsecureSkipVerify: true, NextProtos: config.NextProtos},
-		MaxSlotCount: 1,
-		Timeouts:     config.Timeouts{Base: time.Second},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = tr.Close() })
-
-	open := func() *http2Stream {
-		s, err := tr.Open(context.Background(), transport.OpenRequest{
-			Endpoint:     config.EndpointTCP,
-			Salt:         "dGVzdHNhbHR0ZXN0c2FsdA",
-			HighPriority: true,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := io.ReadFull(s, make([]byte, 5)); err != nil {
-			t.Fatal(err)
-		}
-		stream, ok := s.(*http2Stream)
-		if !ok {
-			t.Fatalf("Open returned %T, want *http2Stream", s)
-		}
-		t.Cleanup(func() { _ = stream.Close() })
-		return stream
-	}
-
-	first := open()
-	firstID := first.conn.Load()
-	if firstID == nil {
-		t.Fatal("the first stream must record the connection reported by GotConn")
-	}
-	firstGen := first.gen.Load()
-	if firstGen == nil {
-		t.Fatal("the stream must record the generation it was submitted on")
-	}
-	if got := firstGen.conn.Load(); got != firstID {
-		t.Fatalf("stream identity %p is not the generation's registered connection %p", firstID, got)
-	}
-
-	second := open()
-	if got := second.gen.Load(); got != firstGen {
-		t.Fatal("the second stream must reuse the same generation")
-	}
-	if got := second.conn.Load(); got != firstID {
-		t.Fatalf("reused stream identity = %p, want the same connection %p", got, firstID)
-	}
-}
-
 // TestHTTP2Transport_GrowEventAttribution 验证槽位扩容归因于触发它的请求：
 // 全新 transport 上的首次 Open 激活 priority 池（首次激活 2 个槽位），
 // 并恰好记录一条携带该请求 endpoint 与 target 的 GrowEvent；
@@ -289,11 +212,8 @@ func TestHTTP2Transport_GrowEventAttribution(t *testing.T) {
 
 	tr, err := New(Config{
 		ServerURL: srv.URL,
-		TLSConfig: &utls.Config{
-			InsecureSkipVerify: true,
-			NextProtos:         config.NextProtos,
-		},
-		Timeouts: config.Timeouts{Base: time.Second},
+		Factory:   realFactory{tlsCfg: &tls.Config{InsecureSkipVerify: true}},
+		Timeouts:  config.Timeouts{Base: time.Second},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -346,7 +266,7 @@ func TestTrackReadMarksSlotHeavy(t *testing.T) {
 	// 快路径：大传输一旦越过累计大小阈值即被标记。
 	t.Run("fast large transfer marks at size threshold", func(t *testing.T) {
 		slot := &transportSlot{}
-		stream := &http2Stream{slot: slot, startTime: time.Now()}
+		stream := &poolStream{slot: slot, startTime: time.Now()}
 
 		// 低于快阈值且对慢路径而言太年轻：不标记。
 		stream.trackRead(config.HeavyStreamThresholdBytes - 1)
@@ -386,7 +306,7 @@ func TestTrackReadMarksSlotHeavy(t *testing.T) {
 	// 因此流存活足够久之后也必须被标记。
 	t.Run("slow transfer marks after min age", func(t *testing.T) {
 		slot := &transportSlot{}
-		stream := &http2Stream{
+		stream := &poolStream{
 			slot:      slot,
 			startTime: time.Now().Add(-config.HeavyStreamMinAge - time.Second),
 		}
@@ -407,7 +327,7 @@ func TestTrackReadMarksSlotHeavy(t *testing.T) {
 	// 低于快阈值且年轻的流不得被标记。
 	t.Run("young stream below fast threshold not marked", func(t *testing.T) {
 		slot := &transportSlot{}
-		stream := &http2Stream{slot: slot, startTime: time.Now()}
+		stream := &poolStream{slot: slot, startTime: time.Now()}
 
 		stream.trackRead(config.HeavyStreamSlowThresholdBytes)
 		if slot.heavy.Load() != 0 {
@@ -417,7 +337,7 @@ func TestTrackReadMarksSlotHeavy(t *testing.T) {
 
 	// nil 槽位是无操作（例如测试构造的流）。
 	t.Run("nil slot no-op", func(t *testing.T) {
-		noSlot := &http2Stream{}
+		noSlot := &poolStream{}
 		noSlot.trackRead(config.HeavyStreamThresholdBytes)
 		if noSlot.heavyState.Load() != heavyIdle {
 			t.Fatal("nil slot must not be marked heavy")
@@ -428,7 +348,7 @@ func TestTrackReadMarksSlotHeavy(t *testing.T) {
 	// 之后的传输也不得泄漏它。
 	t.Run("release before marking never increments", func(t *testing.T) {
 		slot := &transportSlot{}
-		stream := &http2Stream{slot: slot, startTime: time.Now()}
+		stream := &poolStream{slot: slot, startTime: time.Now()}
 		stream.releaseHeavy()
 		stream.trackRead(config.HeavyStreamThresholdBytes)
 		if slot.heavy.Load() != 0 {

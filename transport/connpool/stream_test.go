@@ -1,4 +1,4 @@
-package http2
+package connpool
 
 import (
 	"errors"
@@ -13,9 +13,9 @@ import (
 	"github.com/nange/easyss/v3/transport"
 )
 
-func newTestStream() (*http2Stream, *io.PipeReader) {
+func newTestStream() (*poolStream, *io.PipeReader) {
 	pr, pw := io.Pipe()
-	s := &http2Stream{
+	s := &poolStream{
 		w:         pw,
 		respReady: make(chan struct{}),
 		cancel:    func() {},
@@ -157,7 +157,7 @@ func TestHTTP2Stream_TrackWriteNilSlotNoOp(t *testing.T) {
 // 到达的成功响应会贡献一个纯路径 RTT 样本（bootstrap 记录刷出 ->
 // 响应头到达），而从未盖章的流保持静默。
 func TestHTTP2Stream_RecordsPathRTTOnResponse(t *testing.T) {
-	newStream := func() *http2Stream {
+	newStream := func() *poolStream {
 		s, pr := newTestStream()
 		_ = pr
 		return s
@@ -239,7 +239,7 @@ func TestHTTP2Stream_SlotDraining(t *testing.T) {
 	}
 
 	// 没有槽位的流不得 panic，也永不排空。
-	ns := &http2Stream{}
+	ns := &poolStream{}
 	if ns.SlotDraining() {
 		t.Fatal("nil slot must not report draining")
 	}
@@ -251,7 +251,7 @@ func TestHTTP2Stream_SlotDraining(t *testing.T) {
 func TestHTTP2StreamWrapRetired(t *testing.T) {
 	slot := slotWithGenFactory()
 	gen := slot.generation()
-	s := &http2Stream{slot: slot}
+	s := &poolStream{slot: slot}
 	s.gen.Store(gen)
 
 	raw := errors.New("read: client connection lost")

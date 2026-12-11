@@ -1,0 +1,242 @@
+package http3
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/apernet/quic-go"
+	"github.com/apernet/quic-go/http3"
+	utls "github.com/refraction-networking/utls"
+
+	"github.com/nange/easyss/v3/config"
+	"github.com/nange/easyss/v3/transport"
+	"github.com/nange/easyss/v3/transport/connpool"
+)
+
+// Config 是 h3 适配器的输入：调度参数交给 connpool，这里只管 QUIC 与拨号。
+type Config struct {
+	ServerURL         string
+	TLSConfig         *tls.Config
+	MaxSlotCount      int
+	StreamThreshold   int
+	PrioritySlotRatio float64
+	Timeouts          config.Timeouts
+	ConnMaxBytes      int64
+	ProbeToken        string
+	OnResponse        func(*http.Response)
+	// ListenPacket 造一个已绑定物理网卡的未连接 UDP socket（TUN 模式下必须绑定，
+	// 否则包会回环进隧道）。nil 时用 net.ListenPacket。
+	ListenPacket func(network, addr string) (net.PacketConn, error)
+	// ResolveAddrs 返回服务端的 UDP 地址候选（预解析优先）。nil 时解析 ServerURL。
+	ResolveAddrs func(ctx context.Context) ([]*net.UDPAddr, error)
+}
+
+// New 构建 HTTP/3 传输。每个槽位一条 QUIC 连接，流复用见 connpool。
+func New(cfg Config) (transport.Transport, error) {
+	if cfg.TLSConfig == nil {
+		return nil, errors.New("http3: TLSConfig is required")
+	}
+	timeouts := cfg.Timeouts.Normalize()
+
+	slots := min(max(cfg.MaxSlotCount, 1), config.HTTP3MaxSlotCap)
+
+	threshold := cfg.StreamThreshold
+	if threshold < 1 {
+		threshold = config.DefaultStreamThreshold
+	}
+	// QUIC 没有 TCP 队头阻塞：同一连接承担的数量级更高，按比例放大基准。
+	threshold *= config.HTTP3StreamThresholdScale
+	if threshold > config.MaxStreamThreshold {
+		threshold = config.MaxStreamThreshold
+	}
+
+	f := &factory{cfg: cfg, timeouts: timeouts}
+	return connpool.New(connpool.Config{
+		Factory:           f,
+		ServerURL:         cfg.ServerURL,
+		MaxSlotCount:      slots,
+		StreamThreshold:   threshold,
+		PrioritySlotRatio: cfg.PrioritySlotRatio,
+		Timeouts:          timeouts,
+		ConnMaxBytes:      cfg.ConnMaxBytes,
+		ProbeToken:        cfg.ProbeToken,
+		UserAgent:         chromeUserAgent(),
+		OnResponse:        cfg.OnResponse,
+		Protocol:          config.ProtocolH3,
+	})
+}
+
+// chromeUserAgent 让握手请求的 HTTP 头与 h2 路径一致：QUIC 的 ClientHello 与 transport
+// parameters 由 ChromeParrot 负责，版本号必须与 uTLS 用的 Chrome 版本同源，否则两条路径
+// 会自报不同的浏览器版本。
+func chromeUserAgent() string {
+	ver := utls.HelloChrome_Auto.Version
+	return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" + ver + ".0.0.0 Safari/537.36"
+}
+
+type factory struct {
+	cfg      Config
+	timeouts config.Timeouts
+}
+
+func (f *factory) NewPool(g connpool.Gen) connpool.Pool {
+	p := &quicPool{g: g, cfg: f.cfg, timeouts: f.timeouts}
+	p.tr = &http3.Transport{
+		TLSClientConfig: f.cfg.TLSConfig,
+		QUICConfig: &quic.Config{
+			// ChromeParrot 会覆盖窗口/流数/空闲/包长，并改用 uTLS 的 Chrome ClientHello；
+			// 它不覆盖 KeepAlivePeriod 与握手超时，只有这两项必须自己给。
+			ChromeParrot:         true,
+			KeepAlivePeriod:      config.HTTP3KeepAlivePeriod,
+			HandshakeIdleTimeout: handshakeTimeout(f.timeouts.Dial),
+		},
+		MaxResponseHeaderBytes: config.HTTP2ClientMaxResponseHeaderBytes,
+		Dial: func(ctx context.Context, addr string, tlsCfg *tls.Config, quicCfg *quic.Config) (*quic.Conn, error) {
+			return p.dial(ctx, addr, tlsCfg, quicCfg)
+		},
+	}
+	return p
+}
+
+func handshakeTimeout(dial time.Duration) time.Duration {
+	if dial <= 0 || dial > config.HTTP3HandshakeTimeoutMax {
+		return config.HTTP3HandshakeTimeoutMax
+	}
+	return dial
+}
+
+// quicPool 是一代 QUIC 连接：一个 http3.Transport（每 host 一条连接）加它用的 UDP socket。
+type quicPool struct {
+	g        connpool.Gen
+	cfg      Config
+	timeouts config.Timeouts
+	tr       *http3.Transport
+
+	mu   sync.Mutex
+	udp  *quic.Transport
+	pc   net.PacketConn
+	conn *quic.Conn
+}
+
+func (p *quicPool) RoundTrip(req *http.Request) (*http.Response, error) { return p.tr.RoundTrip(req) }
+func (p *quicPool) CloseIdleConnections()                               { p.tr.CloseIdleConnections() }
+
+func (p *quicPool) Close() error {
+	err := p.tr.Close()
+	p.closeSocket()
+	return err
+}
+
+// ConnAlive 报告这一代是否还有可用的 QUIC 连接：h3 没有 GotConn 身份可回报，判活因此
+// 退化为池粒度。
+func (p *quicPool) ConnAlive() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.conn != nil && p.conn.Context().Err() == nil
+}
+
+func (p *quicPool) closeSocket() {
+	p.mu.Lock()
+	qt, pc := p.udp, p.pc
+	p.udp, p.pc, p.conn = nil, nil, nil
+	p.mu.Unlock()
+	if qt != nil {
+		_ = qt.Close()
+	}
+	if pc != nil {
+		_ = pc.Close()
+	}
+}
+
+// dial 是 http3.Transport 的拨号钩子：每个候选地址一个 UDP socket，失败立刻回收，
+// 保证 UDP 文件描述符不随重拨泄漏。
+func (p *quicPool) dial(ctx context.Context, addr string, tlsCfg *tls.Config, quicCfg *quic.Config) (*quic.Conn, error) {
+	addrs, err := p.serverAddrs(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	var lastErr error
+	for _, ua := range addrs {
+		if ctx.Err() != nil {
+			break
+		}
+		network := "udp4"
+		if ua.IP != nil && ua.IP.To4() == nil {
+			network = "udp6"
+		}
+		pc, err := p.listenPacket(network, ua)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		qt := &quic.Transport{Conn: pc}
+		conn, err := qt.Dial(ctx, ua, tlsCfg, quicCfg)
+		if err != nil {
+			_ = qt.Close()
+			_ = pc.Close()
+			lastErr = err
+			continue
+		}
+		p.install(qt, pc, conn)
+		return conn, nil
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("http3: no usable address for %s", addr)
+	}
+	return nil, lastErr
+}
+
+func (p *quicPool) install(qt *quic.Transport, pc net.PacketConn, conn *quic.Conn) {
+	p.mu.Lock()
+	oldQT, oldPC := p.udp, p.pc
+	p.udp, p.pc, p.conn = qt, pc, conn
+	p.mu.Unlock()
+	// 同一代内的重拨（连接静默死亡后 http3.Transport 会自己重来）必须换掉旧 socket。
+	if oldQT != nil {
+		_ = oldQT.Close()
+	}
+	if oldPC != nil {
+		_ = oldPC.Close()
+	}
+}
+
+// listenPacket 造 QUIC 用的未连接 UDP socket。回环目标必须绕开绑定物理网卡的拨号器：
+// Windows 上带 IP_UNICAST_IF 的 socket 对 127.0.0.1 sendto 直接报 WSAEADDRNOTAVAIL，
+// 而回环流量本来也不会进 TUN，无需绑定。
+func (p *quicPool) listenPacket(network string, dst *net.UDPAddr) (net.PacketConn, error) {
+	if dst == nil || !dst.IP.IsLoopback() {
+		if p.cfg.ListenPacket != nil {
+			return p.cfg.ListenPacket(network, ":0")
+		}
+	}
+	lc := net.ListenConfig{}
+	return lc.ListenPacket(context.Background(), network, ":0")
+}
+
+func (p *quicPool) serverAddrs(ctx context.Context) ([]*net.UDPAddr, error) {
+	if p.cfg.ResolveAddrs != nil {
+		return p.cfg.ResolveAddrs(ctx)
+	}
+	u, err := url.Parse(p.cfg.ServerURL)
+	if err != nil {
+		return nil, err
+	}
+	port, err := strconv.Atoi(u.Port())
+	if err != nil {
+		return nil, err
+	}
+	ua, err := net.ResolveUDPAddr("udp", net.JoinHostPort(u.Hostname(), strconv.Itoa(port)))
+	if err != nil {
+		return nil, err
+	}
+	return []*net.UDPAddr{ua}, nil
+}

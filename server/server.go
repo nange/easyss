@@ -18,6 +18,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/apernet/quic-go"
+	"github.com/apernet/quic-go/http3"
 	"github.com/caddyserver/certmagic"
 	"github.com/mholt/acmez/v3/acme"
 	"github.com/nange/easyss/v3/config"
@@ -36,9 +38,12 @@ type Server struct {
 	// mu 串行化启动发布与关闭：Shutdown 可能与 Start 并发。
 	mu         sync.Mutex
 	httpServer *http.Server
-	certCache  *certmagic.Cache
-	statsDone  chan struct{}
-	stopped    bool
+	// h3 的 Server.Serve 不拥有传入的 conn，端口释放只能靠 Shutdown 自己关 h3Conn。
+	http3Server *http3.Server
+	h3Conn      net.PacketConn
+	certCache   *certmagic.Cache
+	statsDone   chan struct{}
+	stopped     bool
 }
 
 // acmeProfileShortLived 只为 IP 标识符而设：LE 的 IP 地址证书必须是短生命周期证书，
@@ -383,13 +388,53 @@ func (s *Server) Start() error {
 
 	srv := buildHTTPServer(cfg, tlsConfig, s.mux, timeout)
 
+	var (
+		h3srv   *http3.Server
+		udpConn net.PacketConn
+	)
+	if cfg.Transport.H3Enabled {
+		// 与 TCP 共用一个端口号；h3 侧挂裸 mux，Alt-Svc 只加在 TCP 响应上。
+		altPort := srvCfg.Port
+		if altPort == 0 {
+			altPort = config.DefaultServerPort
+		}
+		srv.Handler = altSvcHandler{next: s.mux, port: altPort}
+
+		udpAddr, err := net.ResolveUDPAddr("udp", srvCfg.ListenAddr())
+		if err != nil {
+			return fmt.Errorf("resolve h3 address %s: %w", srvCfg.ListenAddr(), err)
+		}
+		// 配置说开却绑不上就启动失败：静默降级会让人以为 h3 已经生效。
+		conn, err := net.ListenUDP("udp", udpAddr)
+		if err != nil {
+			return fmt.Errorf("listen udp %s: %w", srvCfg.ListenAddr(), err)
+		}
+		udpConn = conn
+		// TLSConfig 原样交给 http3.Server：它自行克隆并把 ALPN 换成 h3，TCP 侧的 ALPN 不受影响。
+		h3srv = &http3.Server{
+			Handler:        s.mux,
+			TLSConfig:      tlsConfig,
+			MaxHeaderBytes: config.ServerMaxHeaderBytes,
+			IdleTimeout:    8 * timeout,
+			QUICConfig: &quic.Config{
+				MaxIdleTimeout:     config.HTTP3ServerMaxIdleTimeout,
+				MaxIncomingStreams: config.HTTP3ServerMaxConcurrentStreams,
+			},
+		}
+	}
+
 	statsDone := make(chan struct{})
 	s.mu.Lock()
 	if s.stopped {
 		s.mu.Unlock()
+		if udpConn != nil {
+			_ = udpConn.Close()
+		}
 		return http.ErrServerClosed
 	}
 	s.httpServer = srv
+	s.http3Server = h3srv
+	s.h3Conn = udpConn
 	s.certCache = certCache
 	s.statsDone = statsDone
 	committed = true
@@ -397,6 +442,10 @@ func (s *Server) Start() error {
 
 	ln, err := listenTCP(srvCfg.ListenAddr())
 	if err != nil {
+		// UDP 端口此时已归 Server 所有，但 h3 的 Serve 还没起，Shutdown 未必会被调用。
+		if udpConn != nil {
+			_ = udpConn.Close()
+		}
 		return fmt.Errorf("listen %s: %w", srvCfg.ListenAddr(), err)
 	}
 
@@ -410,6 +459,16 @@ func (s *Server) Start() error {
 		"h2_recv_buf_stream", srv.HTTP2.MaxReceiveBufferPerStream,
 		"h2_recv_buf_conn", srv.HTTP2.MaxReceiveBufferPerConnection,
 		"h2_max_concurrent_streams", srv.HTTP2.MaxConcurrentStreams)
+
+	if h3srv != nil {
+		log.Info("[SERVER] listening (h3)", "addr", udpConn.LocalAddr().String(), "max_concurrent_streams", config.HTTP3ServerMaxConcurrentStreams, "idle_timeout", config.HTTP3ServerMaxIdleTimeout)
+		go func() {
+			// h3 失败不连坐 TCP：同端口的 TCP 伪装与代理必须继续服务。
+			if err := h3srv.Serve(udpConn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Error("[SERVER] h3 serve stopped", "err", err)
+			}
+		}()
+	}
 
 	go s.statsLoop(statsDone)
 	return srv.ServeTLS(ln, "", "")
@@ -469,6 +528,17 @@ func effectiveH2(v, def int) int {
 	return v
 }
 
+// altSvcHandler 把 TCP 响应指到同端口的 h3；h3 侧直接用裸 mux，避免 h3 响应自己声明自己。
+type altSvcHandler struct {
+	next http.Handler
+	port int
+}
+
+func (h altSvcHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Alt-Svc", fmt.Sprintf(`h3=":%d"; ma=86400`, h.port))
+	h.next.ServeHTTP(w, r)
+}
+
 func (s *Server) Shutdown(ctx context.Context) error {
 	log.Info("[SERVER] shutting down")
 
@@ -479,7 +549,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	}
 	s.stopped = true
 	httpServer, certCache, statsDone := s.httpServer, s.certCache, s.statsDone
+	h3srv, h3Conn := s.http3Server, s.h3Conn
 	s.httpServer, s.certCache, s.statsDone = nil, nil, nil
+	s.http3Server, s.h3Conn = nil, nil
 	s.mu.Unlock()
 
 	if statsDone != nil {
@@ -487,6 +559,13 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	}
 	if certCache != nil {
 		certCache.Stop()
+	}
+	// 先关 h3 Server 再关 UDP socket：socket 由本进程持有，Server 关闭不会释放它。
+	if h3srv != nil {
+		_ = h3srv.Close()
+	}
+	if h3Conn != nil {
+		_ = h3Conn.Close()
 	}
 	if httpServer != nil {
 		return httpServer.Shutdown(ctx)

@@ -3,7 +3,18 @@ package config
 import "time"
 
 // NextProtos 必须与真实 Chrome 的 ALPN 列表和顺序一致。
+// h3 只走 UDP，ALPN 由 quic-go 的 http3 设为 "h3"，绝不能混进这条 TCP 列表。
 var NextProtos = []string{"h2", "http/1.1"}
+
+// H3ProbeBackoff 是 auto 模式下 h2 判死后探测它恢复的退避序列：序列用完后停在最后一项。
+var H3ProbeBackoff = []time.Duration{
+	10 * time.Second,
+	20 * time.Second,
+	40 * time.Second,
+	80 * time.Second,
+	160 * time.Second,
+	300 * time.Second,
+}
 
 const (
 	DefaultTimeout         = 30
@@ -30,6 +41,16 @@ const (
 	// 关闭：否则 keep-alive 与半关闭流会钉住活跃计数，把轮换推迟到整个中继空闲超时。
 	ExpiringStreamDrainIdle = 30 * time.Second
 
+	// HTTP3 相关取值。客户端接收窗口/流数/空闲/包长由 ChromeParrot 固定（见
+	// transport/http3），这里只保留 parrot 不覆盖的项与服务端自己的上限。
+	HTTP3ServerMaxConcurrentStreams = 256              // 服务端 max_incoming_streams：一条 QUIC 连接可承载的代理流
+	HTTP3ServerMaxIdleTimeout       = 60 * time.Second // 客户端 15s 心跳的两倍余量
+	HTTP3KeepAlivePeriod            = 15 * time.Second // = Chrome kPingTimeoutSecs
+	HTTP3HandshakeTimeoutMax        = 5 * time.Second  // 握手判定上限，决定 auto 救援的判定延迟
+	HTTP3MaxSlotCap                 = 3                // QUIC 连接数上限：单连接已无队头阻塞
+	HTTP3StreamThresholdScale       = 8                // 每连接并发基准 = h2 阈值 × 8（无 HoL 的等效容量）
+	HTTP3RescueTimeout              = 6 * time.Second  // auto 救援时等待首个响应头的上限
+
 	DefaultServerPort = 443
 	DefaultSocksPort  = 4080
 
@@ -37,7 +58,13 @@ const (
 	// client/config.normalizeHTTPPort 一处实现。
 	DefaultHTTPPortOffset = 1000
 
-	DefaultProtocol          = "h2"
+	// DefaultProtocol 是客户端出站协议的默认值。auto 在 h2 不通时才尝试 h3，
+	// h3 因此不被任何默认路径使用。可选值为 auto / h2 / h3。
+	DefaultProtocol = "auto"
+	// ProtocolAuto/ProtocolH2/ProtocolH3 是 config.Transport.Protocol 的全部合法取值。
+	ProtocolAuto             = "auto"
+	ProtocolH2               = "h2"
+	ProtocolH3               = "h3"
 	DefaultMethod            = "aes-256-gcm"
 	DefaultPrioritySlotRatio = 0.4
 	DefaultCoverBudgetRatio  = 0.03

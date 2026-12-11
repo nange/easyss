@@ -1,4 +1,4 @@
-package http2
+package connpool
 
 import (
 	"context"
@@ -337,7 +337,7 @@ func TestSlotProberAliveWithoutConnectionCannotJudge(t *testing.T) {
 	prober := &slotProber{serverURL: ts.URL, token: token}
 
 	var dials atomic.Int32
-	gen := &slotTransport{tr: &http.Transport{
+	gen := &slotTransport{pool: &realPool{t: &http.Transport{
 		TLSClientConfig:   &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // 测试服务器证书
 		ForceAttemptHTTP2: true,
 		MaxConnsPerHost:   1,
@@ -345,7 +345,7 @@ func TestSlotProberAliveWithoutConnectionCannotJudge(t *testing.T) {
 			dials.Add(1)
 			return (&net.Dialer{}).DialContext(ctx, network, addr)
 		},
-	}}
+	}}}
 	// gen.conn 保持为空：这一代的连接已经不在了。
 
 	alive, ok := prober.alive(context.Background(), gen)
@@ -370,7 +370,7 @@ func TestSlotProberAliveRejectsResponseFromAnotherConnection(t *testing.T) {
 
 	var dials atomic.Int32
 	gen := &slotTransport{}
-	gen.tr = &http.Transport{
+	gen.pool = &realPool{t: &http.Transport{
 		TLSClientConfig:   &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // 测试服务器证书
 		ForceAttemptHTTP2: true,
 		MaxConnsPerHost:   1,
@@ -378,13 +378,13 @@ func TestSlotProberAliveRejectsResponseFromAnotherConnection(t *testing.T) {
 			dials.Add(1)
 			c, err := (&net.Dialer{}).DialContext(ctx, network, addr)
 			if err == nil {
-				// 生产里 DialTLSContext 会登记新连接的身份：这里模拟同一代被换上了另一条连接。
-				gen.conn.Store(&slotConn{c: c})
+				// 生产里适配器会登记新连接的身份：这里模拟同一代被换上了另一条连接。
+				gen.conn.Store(NewConn(c))
 			}
 			return c, err
 		},
-	}
-	gen.conn.Store(&slotConn{c: &countingConn{}})
+	}}
+	gen.conn.Store(NewConn(&countingConn{}))
 
 	alive, ok := prober.alive(context.Background(), gen)
 	if !ok || alive {

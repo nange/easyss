@@ -19,8 +19,12 @@ import (
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/crypto"
 	"github.com/nange/easyss/v3/log"
+	utls "github.com/refraction-networking/utls"
+
 	"github.com/nange/easyss/v3/transport"
+	"github.com/nange/easyss/v3/transport/failover"
 	"github.com/nange/easyss/v3/transport/http2"
+	"github.com/nange/easyss/v3/transport/http3"
 	"github.com/nange/easyss/v3/util"
 	"github.com/xjasonlyu/tun2socks/v2/dialer"
 )
@@ -308,31 +312,131 @@ func New(cfg *clientconfig.ClientConfig) (*Client, error) {
 		return nil, fmt.Errorf("probe token: %w", err)
 	}
 
-	tr, err := http2.New(http2.Config{
-		ServerURL:         cfg.ServerURL(),
-		TLSConfig:         tlsCfg,
-		MaxSlotCount:      cfg.Transport.ConnCountMax,
-		StreamThreshold:   cfg.Transport.StreamThreshold,
-		PrioritySlotRatio: cfg.Transport.PrioritySlotRatio,
-		Timeouts:          config.NewTimeouts(cfg.TimeoutDuration()),
-		ConnMaxBytes:      cfg.Transport.ConnMaxBytes,
-		ProbeToken:        probeToken,
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			return client.dialWithConfig(ctx, network, addr)
-		},
-	})
+	tr, err := client.newTransport(tlsCfg, probeToken)
 	if err != nil {
 		return nil, err
 	}
 
 	client.transport = tr
 
-	log.Info("[CLIENT] transport initialized", "server_url", cfg.ServerURL(), "max_slots", cfg.Transport.ConnCountMax, "stream_threshold", cfg.Transport.StreamThreshold, "server_addr", cfg.DefaultServerAddr(), "direct_iface", directIface, "elapsed_ms", time.Since(start).Milliseconds())
+	log.Info("[CLIENT] transport initialized", "server_url", cfg.ServerURL(), "proto", cfg.Transport.Protocol, "max_slots", cfg.Transport.ConnCountMax, "stream_threshold", cfg.Transport.StreamThreshold, "server_addr", cfg.DefaultServerAddr(), "direct_iface", directIface, "elapsed_ms", time.Since(start).Milliseconds())
 
 	go client.closeIdleLoop()
 	go client.dialerRefreshLoop()
 
 	return client, nil
+}
+
+// newTransport 按 transport.protocol 组装出站传输：
+//   - h2：只用 h2（与引入 h3 之前完全一致）
+//   - h3：只用 h3，失败不回落（实验性开关，便于验证与压测）
+//   - auto：h2 优先，h2 传输层失败时才启用 h3 救援，h2 恢复后自动切回
+//
+// h3 池在 auto 的常规路径上是惰性创建的，不占 UDP socket。
+func (c *Client) newTransport(utlsCfg *utls.Config, probeToken string) (transport.Transport, error) {
+	mode, err := clientconfig.NormalizeProtocol(c.cfg.Transport.Protocol)
+	if err != nil {
+		return nil, err
+	}
+	timeouts := config.NewTimeouts(c.cfg.TimeoutDuration())
+
+	newH2 := func() (transport.Transport, error) {
+		return http2.New(http2.Config{
+			ServerURL:         c.cfg.ServerURL(),
+			TLSConfig:         utlsCfg,
+			MaxSlotCount:      c.cfg.Transport.ConnCountMax,
+			StreamThreshold:   c.cfg.Transport.StreamThreshold,
+			PrioritySlotRatio: c.cfg.Transport.PrioritySlotRatio,
+			Timeouts:          timeouts,
+			ConnMaxBytes:      c.cfg.Transport.ConnMaxBytes,
+			ProbeToken:        probeToken,
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				return c.dialWithConfig(ctx, network, addr)
+			},
+		})
+	}
+	newH3 := func() (transport.Transport, error) {
+		tlsCfg := c.cfg.TLSConfig()
+		if tlsCfg == nil {
+			return nil, errors.New("http3: no server configured")
+		}
+		return http3.New(http3.Config{
+			ServerURL:         c.cfg.ServerURL(),
+			TLSConfig:         tlsCfg,
+			MaxSlotCount:      c.cfg.Transport.ConnCountMax,
+			StreamThreshold:   c.cfg.Transport.StreamThreshold,
+			PrioritySlotRatio: c.cfg.Transport.PrioritySlotRatio,
+			Timeouts:          timeouts,
+			ConnMaxBytes:      c.cfg.Transport.ConnMaxBytes,
+			ProbeToken:        probeToken,
+			ListenPacket:      c.listenPacketBound,
+			ResolveAddrs:      c.serverUDPAddrs,
+		})
+	}
+
+	switch mode {
+	case config.ProtocolH3:
+		return newH3()
+	case config.ProtocolH2:
+		return newH2()
+	}
+
+	primary, err := newH2()
+	if err != nil {
+		return nil, err
+	}
+	return failover.New(failover.Config{
+		Mode:           failover.ModeAuto,
+		Primary:        primary,
+		BuildSecondary: newH3,
+		ProbeEndpoint:  config.EndpointProbe,
+		ProbeToken:     probeToken,
+		RescueTimeout:  config.HTTP3RescueTimeout,
+	}), nil
+}
+
+// listenPacketBound 造 QUIC 用的未连接 UDP socket：必须走直连拨号器，TUN 模式下才绑定在
+// 物理网卡上；network 必须显式是 udp4/udp6，双栈 "udp" 匹配不到任何绑定分支。
+func (c *Client) listenPacketBound(network, addr string) (net.PacketConn, error) {
+	if c.router.ShouldIPV6Disable() && network == "udp" {
+		network = "udp4"
+	}
+	if d := c.dialer.Load(); d != nil {
+		return d.ListenPacket(network, addr)
+	}
+	var lc net.ListenConfig
+	return lc.ListenPacket(context.Background(), network, addr)
+}
+
+// serverUDPAddrs 返回服务端的 UDP 地址候选：预解析结果优先（DNS pinning），全部失败时
+// 返回单个需要系统解析的地址，由拨号阶段自己解析。
+func (c *Client) serverUDPAddrs(ctx context.Context) ([]*net.UDPAddr, error) {
+	srv := c.cfg.DefaultServer()
+	if srv == nil {
+		return nil, errors.New("no server configured")
+	}
+	port := srv.Port
+	if port == 0 {
+		port = config.DefaultServerPort
+	}
+	if ips := c.serverDialIPs(srv.Host); len(ips) > 0 {
+		addrs := make([]*net.UDPAddr, 0, len(ips))
+		for _, ip := range ips {
+			parsed := net.ParseIP(ip)
+			if parsed == nil {
+				continue
+			}
+			addrs = append(addrs, &net.UDPAddr{IP: parsed, Port: port})
+		}
+		if len(addrs) > 0 {
+			return addrs, nil
+		}
+	}
+	ua, err := net.ResolveUDPAddr("udp", net.JoinHostPort(srv.Host, fmt.Sprint(port)))
+	if err != nil {
+		return nil, err
+	}
+	return []*net.UDPAddr{ua}, nil
 }
 
 // 有预解析地址时优先拨字面 IP（DNS pinning），TLS 校验仍用原域名；TUN 模式走绑定接口的拨号器。

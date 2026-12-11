@@ -30,6 +30,14 @@
 
 基于标准库 HTTP/2（`http.HTTP2Config`，Go 1.26+，不依赖 `golang.org/x/net/http2`）：初始 1 条连接（`MaxConnsPerHost=1`），按需懒加载到 `conn_count_max`，least-active 调度；TLS 用 uTLS Chrome 指纹。
 
+**h2 与 h3 共用同一套连接池引擎**（`transport/connpool`）：分层调度、懒加载扩容、heavy 流隔离、降级检测、连接轮换与挂起检测只实现一次，协议差异收敛在 `connpool.Pool`（`RoundTrip`/`CloseIdleConnections`/`Close`/`ConnAlive`）与 `connpool.Factory`（每槽位每代造一个池）。`transport/http2` 与 `transport/http3` 只是适配器；`transport/failover` 负责 auto 模式的选择与降级。
+
+**连接身份的可见性决定判死的粒度**：h2 经 `httptrace.GotConn` 拿到适配器登记的令牌，判死是"代 + 连接身份"双命中（见下条例外）；h3 的 `GotConn` 只回报一个不可用的假连接，身份不可观测，`InvalidateConn` 因此退化为代粒度——关掉整代的 `http3.Transport`（它每个 host:port 只维护一条 QUIC 连接），是否值得换代由 `Pool.ConnAlive` 决定。
+
+**h3 的参数归属**：QUIC 后端是 `github.com/apernet/quic-go`（hysteria 那条 fork 线），`quic.Config.ChromeParrot` 打开后由它统一提供 Chrome 的 ClientHello（uTLS）、transport parameters 线格式、Initial 包 chaos protection 与流控/空闲/包长取值——**这些参数不能在别处再设一遍**，设了也会被覆盖。客户端只剩两项可配：`KeepAlivePeriod`（15s，= Chrome 的 `kPingTimeoutSecs`，且只在连接上有活跃流时才发）与 `HandshakeIdleTimeout`（决定 auto 救援的判定延迟）。0-RTT early data 关闭（bootstrap 请求可被重放放大成重复出站连接），只保留会话复用。服务端 TP 不需要伪装成 Chrome，因此 `max_incoming_streams` 可以、也必须放大到 256，否则一条连接只能承载 100 条代理流。
+
+**auto 的降级方向与浏览器相反**：浏览器默认 h3，本项目默认 h2，只有 h2 **传输层**失败（拨号失败、RST、GOAWAY、响应超时）才启用 h3；服务端明确拒绝（`HandshakeRejectedError`/`ServerAnsweredWithPageError`）与调用方取消都不触发切换——前者是配置问题，切协议只会丢掉诊断信息。h3 也失败时记"服务端不支持 h3"的进程内负缓存，避免每个请求都白等一次握手超时。
+
 **代 + 连接身份**：池与它拨出的连接打包成 `slotTransport{tr, conn}`，一代最多一条连接，连接关闭（`trackedConn.Close`）整代作废并把槽位换到新一代（`retireGeneration`/`advanceGeneration`）。但一代之内的身份会被顶替（见下条例外），所以流除了提交时的那一代（`http2Stream.gen`），还记录自己实际落在哪条连接上：`httptrace.GotConn` 在写出请求前回报，存进 `http2Stream.conn`。判死（`invalidateConnIf`）要求代与连接身份同时命中——按"这一代的当前身份"关，会把同代重拨出来的新连接一起关掉；没有身份（拨号阶段就失败、GotConn 没触发）则不失效。判活（`ConnAlive`）以代为粒度，探测无法指定连接。判死必须同时换池：net/http 没有关闭承载活跃流连接的 API，`CloseIdleConnections` 的收敛时机不可依赖。
 
 例外：net/http 在连接达到服务端 `maxConcurrentStreams` 时会再拨一条（`MaxConnsPerHost=1` 挡不住）。服务端该上限固定 128、不可配，客户端用同一值判断"已满"。`HTTP2Config.StrictMaxConcurrentRequests` 在当前标准库会卡死，不能用（见 `slotTransport` 注释）。另一处是池里的连接不可再预约（流数到限见上句；以及挂起后 h2 按墙钟判 `tooIdle`、收到 GOAWAY 后 `MarkDead`、已关闭但尚未 `Close`）时，net/http 会在同一张池里重拨一条；新连接成为这一代的新身份（计 `second_conn_in_generation`），旧连接随后关闭时 `trackedConn.Close` 的身份 CAS 失败、不再换代，槽位绑定的是最近一次拨号登记的那条连接。

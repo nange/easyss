@@ -1,8 +1,9 @@
-package http2
+package connpool
 
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"io"
 	"log/slog"
 	"net/http"
@@ -12,8 +13,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	utls "github.com/refraction-networking/utls"
 
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/log"
@@ -374,11 +373,8 @@ func TestHTTP2Transport_SlowBootstrapLogsRequestIdentity(t *testing.T) {
 
 	tr, err := New(Config{
 		ServerURL: srv.URL,
-		TLSConfig: &utls.Config{
-			InsecureSkipVerify: true,
-			NextProtos:         config.NextProtos,
-		},
-		Timeouts: config.Timeouts{Base: 5 * time.Second},
+		Factory:   realFactory{tlsCfg: &tls.Config{InsecureSkipVerify: true}},
+		Timeouts:  config.Timeouts{Base: 5 * time.Second},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -428,9 +424,9 @@ func TestHTTP2Transport_SlowBootstrapLogsRequestIdentity(t *testing.T) {
 
 	// New -> Open -> 流：整条链路上必须是同一个限流器实例，否则请求侧的样本
 	// 不受配额约束（限流就只覆盖了探测路径），健康循环的兜底冲刷也交代不了它们。
-	h2, ok := tr.(*http2Transport)
+	h2, ok := tr.(*poolTransport)
 	if !ok {
-		t.Fatal("New must return *http2Transport")
+		t.Fatal("New must return *poolTransport")
 	}
 	if h2.slowRTT == nil {
 		t.Fatal("New did not configure the slow RTT limiter")
@@ -446,11 +442,8 @@ func TestHTTP2Transport_SlowBootstrapLogsRequestIdentity(t *testing.T) {
 		fastSrv := newSlowHeaderServer(t, 0)
 		fastTr, err := New(Config{
 			ServerURL: fastSrv.URL,
-			TLSConfig: &utls.Config{
-				InsecureSkipVerify: true,
-				NextProtos:         config.NextProtos,
-			},
-			Timeouts: config.Timeouts{Base: 5 * time.Second},
+			Factory:   realFactory{tlsCfg: &tls.Config{InsecureSkipVerify: true}},
+			Timeouts:  config.Timeouts{Base: 5 * time.Second},
 		})
 		if err != nil {
 			t.Fatal(err)

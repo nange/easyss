@@ -2,6 +2,7 @@ package config
 
 import (
 	"bytes"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
 	"fmt"
@@ -182,33 +183,59 @@ func (c *ClientConfig) UTLSConfig() *utls.Config {
 		return nil
 	}
 
-	sni := srv.SNI
-	if sni == "" {
-		sni = srv.Host
-	}
-
 	utlsCfg := &utls.Config{
-		ServerName: sni,
+		ServerName: serverSNI(srv),
 		NextProtos: config.NextProtos,
 	}
-
-	if srv.CAPath != "" {
-		pool, err := x509.SystemCertPool()
-		if err != nil || pool == nil {
-			pool = x509.NewCertPool()
-		}
-		pem, err := os.ReadFile(srv.CAPath)
-		if err != nil {
-			log.Warn("[CONFIG] load custom CA", "file", srv.CAPath, "err", err)
-		} else if !pool.AppendCertsFromPEM(pem) {
-			log.Warn("[CONFIG] load custom CA: no valid PEM certs", "file", srv.CAPath)
-		} else {
-			utlsCfg.RootCAs = pool
-			log.Info("[CONFIG] loaded custom CA", "file", srv.CAPath)
-		}
+	if pool := c.rootCAs(srv); pool != nil {
+		utlsCfg.RootCAs = pool
 	}
-
 	return utlsCfg
+}
+
+// TLSConfig 是 h3（QUIC）用的标准库 TLS 配置。QUIC 无法注入 uTLS，QUIC 层的指纹由
+// ChromeParrot 负责，因此这里只需要证书校验与会话复用。CA 装载与 UTLSConfig 共用一份实现。
+func (c *ClientConfig) TLSConfig() *tls.Config {
+	srv := c.DefaultServer()
+	if srv == nil {
+		return nil
+	}
+	return &tls.Config{
+		ServerName: serverSNI(srv),
+		NextProtos: []string{"h3"},
+		RootCAs:    c.rootCAs(srv),
+		// 会话复用省一次完整密钥交换；不开 0-RTT（请求可被重放）。
+		ClientSessionCache: tls.NewLRUClientSessionCache(64),
+	}
+}
+
+func serverSNI(srv *ServerProfile) string {
+	if srv.SNI != "" {
+		return srv.SNI
+	}
+	return srv.Host
+}
+
+// rootCAs 在配置了 ca_path 时返回系统根证书池加自定义 CA；未配置时返回 nil（用系统默认）。
+func (c *ClientConfig) rootCAs(srv *ServerProfile) *x509.CertPool {
+	if srv.CAPath == "" {
+		return nil
+	}
+	pool, err := x509.SystemCertPool()
+	if err != nil || pool == nil {
+		pool = x509.NewCertPool()
+	}
+	pem, err := os.ReadFile(srv.CAPath)
+	if err != nil {
+		log.Warn("[CONFIG] load custom CA", "file", srv.CAPath, "err", err)
+		return nil
+	}
+	if !pool.AppendCertsFromPEM(pem) {
+		log.Warn("[CONFIG] load custom CA: no valid PEM certs", "file", srv.CAPath)
+		return nil
+	}
+	log.Info("[CONFIG] loaded custom CA", "file", srv.CAPath)
+	return pool
 }
 
 func LoadConfig(path string) (*ClientConfig, error) {
@@ -253,8 +280,9 @@ func applyDefaults(c *ClientConfig) {
 	// MTU 与 timeout 同理：它同时作用于 TUN 设备与 netstack，两者不一致会造成静默丢包。
 	c.Local.TunMTU = config.NormalizeTunMTU(c.Local.TunMTU)
 	normalizeHTTPPort(c)
-	if c.Transport.Protocol == "" {
-		c.Transport.Protocol = config.DefaultProtocol
+	// 协议取值在加载期就归一化：消费方只认 auto/h2/h3，不再各自判空值。
+	if proto, err := NormalizeProtocol(c.Transport.Protocol); err == nil {
+		c.Transport.Protocol = proto
 	}
 	if c.Transport.ConnCountMax <= 0 {
 		c.Transport.ConnCountMax = config.DefaultConnCountMax

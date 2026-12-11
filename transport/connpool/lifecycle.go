@@ -1,4 +1,4 @@
-package http2
+package connpool
 
 import (
 	"context"
@@ -411,7 +411,9 @@ func (lc *slotLifecycle) probeSlot(idx int, s *transportSlot, now time.Time) {
 func (lc *slotLifecycle) evaluateRotation(idx int, s *transportSlot) {
 	if s.expiring.Load() {
 		if s.active.Load() == 0 {
-			s.transport().CloseIdleConnections()
+			if p := s.pool(); p != nil {
+				p.CloseIdleConnections()
+			}
 			s.expiring.Store(false)
 			// 清零截止时间与字节数，否则 rotationDue 会因旧连接的状态每周期反复触发。
 			s.expireAt.Store(0)
@@ -450,7 +452,9 @@ func rotationLifetime(base time.Duration) time.Duration {
 }
 
 func (lc *slotLifecycle) retire(idx int, s *transportSlot) {
-	s.transport().CloseIdleConnections()
+	if p := s.pool(); p != nil {
+		p.CloseIdleConnections()
+	}
 	if !lc.sched.remove(s) {
 		return
 	}
