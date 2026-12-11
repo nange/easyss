@@ -9,7 +9,7 @@ godebug multipathtcp=0
 // nange/systray 是 gogpu/systray 的分支：修复了上游 issue #39
 //（上下文菜单打开期间 SetMenu 重建菜单会把点击派发到另一个菜单项的回调）。
 // 详见 https://github.com/gogpu/systray/issues/39。
-replace github.com/gogpu/systray => github.com/nange/systray v0.3.0-easyss.1
+replace github.com/gogpu/systray => github.com/nange/systray v0.3.0-easyss.2
 
 require (
 	github.com/Masterminds/semver/v3 v3.5.0
@@ -156,7 +156,7 @@ require (
 	github.com/karamaru-alpha/copyloopvar v1.2.2 // indirect
 	github.com/kisielk/errcheck v1.30.0 // indirect
 	github.com/kkHAIKE/contextcheck v1.1.6 // indirect
-	github.com/klauspost/compress v1.20.1 // indirect
+	github.com/klauspost/compress v1.20.5 // indirect
 	github.com/klauspost/cpuid/v2 v2.4.0 // indirect
 	github.com/kulti/thelper v0.7.1 // indirect
 	github.com/kunwardeep/paralleltest v1.0.17 // indirect
