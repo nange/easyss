@@ -80,7 +80,8 @@ func (b *brutalSender) HasPacingBudget(now monotime.Time) bool {
 }
 
 func (b *brutalSender) OnPacketSent(sentTime monotime.Time, bytesInFlight quiccongestion.ByteCount, _ quiccongestion.PacketNumber, bytes quiccongestion.ByteCount, _ bool) {
-	b.inflight = bytesInFlight + bytes
+	// fork 的 SentPacket 先把本包计入 bytesInFlight 再回调，入参已经含本包。
+	b.inflight = bytesInFlight
 	b.pacer.SentPacket(sentTime, bytes)
 }
 
@@ -146,9 +147,7 @@ func (b *brutalSender) OnCongestionEventEx(priorInFlight quiccongestion.ByteCoun
 	}
 	b.updateAckRate(currentTimestamp)
 	b.inflight = inflightAfter(priorInFlight, ackedPackets, lostPackets)
-	if b.obs != nil {
-		b.obs.store(b.sample())
-	}
+	b.obs.storeSampled(eventTime, b.sample)
 }
 
 // sample 把当前状态压成快照；丢包率与 ackRate 补偿使用同一个 5 秒槽位。

@@ -30,6 +30,7 @@ func TestSnapshotReportsModeAndTarget(t *testing.T) {
 	b := fb.NewConn().Snapshot()
 	require.Equal(t, "bbr", b.Active)
 	require.Zero(t, b.TargetBPS, "bbr has no send target")
+	require.True(t, b.LocalBinds, "bbr has no target, so nothing can bind it")
 }
 
 func TestSnapshotTracksSwitches(t *testing.T) {
@@ -47,6 +48,40 @@ func TestSnapshotTracksSwitches(t *testing.T) {
 	require.Equal(t, "brutal", s.Active)
 	require.Equal(t, uint64(1), s.Switches)
 	require.Equal(t, "random_loss", s.LastReason)
+}
+
+// fork 的 SentPacket 先把本包计入 bytesInFlight 再回调：快照必须原样记录，不能再加一次。
+func TestSnapshotInflightMatchesForkAccounting(t *testing.T) {
+	t.Parallel()
+
+	now := monotime.Now()
+	b := newBrutalSender(newHandle(config.MbpsToBPS(30)), brutalAutoMinAckRate, &observation{})
+	b.OnPacketSent(now, 2400, 1, 1200, true)
+	require.Equal(t, int64(2400), b.sample().Inflight, "bytesInFlight already includes the packet being sent")
+
+	b.OnCongestionEventEx(2400, now, []quiccongestion.AckedPacketInfo{
+		{PacketNumber: 1, BytesAcked: 1200, ReceivedTime: now},
+	}, nil)
+	require.Equal(t, int64(1200), b.sample().Inflight, "acked bytes leave bytesInFlight")
+}
+
+// 采样按最小间隔丢弃中间事件：消费端是 2s 一次的 /stats，热路径不该每条 ACK 都算快照。
+func TestObservationSamplingInterval(t *testing.T) {
+	t.Parallel()
+
+	o := &observation{}
+	calls := 0
+	sample := func() Snapshot { calls++; return Snapshot{Samples: uint64(calls)} }
+
+	start := monotime.Now()
+	o.storeSampled(start, sample)
+	o.storeSampled(start.Add(10*time.Millisecond), sample)
+	require.Equal(t, 1, calls, "events inside the interval must not recompute")
+	require.Equal(t, uint64(1), o.load().Samples)
+
+	o.storeSampled(start.Add(sampleInterval+time.Millisecond), sample)
+	require.Equal(t, 2, calls)
+	require.Equal(t, uint64(2), o.load().Samples)
 }
 
 // 事件驱动的采样：丢包窗口与样本数必须进快照，否则 auto 的切换在 /stats 里无法解释。

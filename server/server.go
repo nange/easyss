@@ -435,9 +435,9 @@ func (s *Server) Start() error {
 			ConnContext: func(ctx context.Context, conn *quic.Conn) context.Context {
 				c := cc.NewConn()
 				c.Install(conn)
-				// 服务端没有 /stats，每条连接落一条：至少能从日志看出算法与本端目标。
+				// 握手完成即可触发，此时还没做首记录认证：用 Debug，认证后的路径才是 INFO。
 				snap := c.Snapshot()
-				log.Info("[SERVER] h3 connection congestion",
+				log.Debug("[SERVER] h3 connection congestion",
 					"remote", conn.RemoteAddr().String(),
 					"mode", snap.Mode,
 					"active", snap.Active,

@@ -127,9 +127,10 @@ type TransportStats struct {
 // 与对端声明、算法内部状态（实测带宽/pacing/窗口/在飞）、链路信号（丢包/RTT）与切换记录。
 // 速率单位一律是 bytes/sec，RTT 是毫秒。
 type CongestionStats struct {
-	Mode          string  `json:"mode"`
-	Active        string  `json:"active"`
-	TargetBPS     uint64  `json:"target_bps"`
+	Mode   string `json:"mode"`
+	Active string `json:"active"`
+	// TargetBPS 是当前发送目标；bbr 没有目标（缺省），brutal/auto 恒为正。
+	TargetBPS     uint64  `json:"target_bps,omitempty"`
 	PeerBPS       uint64  `json:"peer_bps,omitempty"`
 	LocalBinds    bool    `json:"local_binds"`
 	EstimateBPS   uint64  `json:"estimate_bps,omitempty"`

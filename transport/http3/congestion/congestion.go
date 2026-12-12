@@ -121,6 +121,9 @@ func (c *Conn) Snapshot() Snapshot {
 	s.Mode = string(c.cfg.Mode)
 	if h := c.handle; h != nil {
 		s.TargetBPS, s.PeerBPS, s.LocalBinds = h.TargetBPS(), h.PeerBPS(), h.LocalBinds()
+	} else {
+		// bbr 没有发送目标：与 Handle.LocalBinds 对 maxTxBPS == 0 的语义一致，恒为真。
+		s.LocalBinds = true
 	}
 	return s
 }

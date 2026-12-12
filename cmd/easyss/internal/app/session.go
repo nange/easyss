@@ -511,11 +511,11 @@ func h3StatsAttrs(snap stats.Snapshot) []any {
 	if cc == nil || snap.H3Conns == 0 {
 		return nil
 	}
-	attrs := []any{
-		"h3_cc", cc.Active,
-		"h3_target_mbps", config.BPSToMbps(cc.TargetBPS),
+	attrs := []any{"h3_cc", cc.Active}
+	// bbr 没有发送目标，brutal 没有实测带宽：这两处的 0 都会被读成真实读数，缺省更好。
+	if cc.TargetBPS > 0 {
+		attrs = append(attrs, "h3_target_mbps", config.BPSToMbps(cc.TargetBPS))
 	}
-	// brutal 没有实测带宽，0 会被读成"链路只测出 0"。
 	if cc.EstimateBPS > 0 {
 		attrs = append(attrs, "h3_est_mbps", config.BPSToMbps(cc.EstimateBPS))
 	}

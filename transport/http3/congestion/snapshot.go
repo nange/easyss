@@ -50,12 +50,37 @@ type bbrMetrics interface {
 	PacingRate() bbr.Bandwidth
 }
 
+// sampleInterval 是采样最小间隔：消费端是 2s 一次的 /stats，热路径没必要每个拥塞事件都
+// 算一遍 RTT/窗口/带宽。切换直接 store，绕过它。
+const sampleInterval = 250 * time.Millisecond
+
 // observation 保存最近一次采样与切换计数，是快照唯一的跨 goroutine 交接点。
 type observation struct {
-	mu       sync.Mutex
-	last     Snapshot
-	switches uint64
-	reason   string
+	mu        sync.Mutex
+	last      Snapshot
+	switches  uint64
+	reason    string
+	sampledAt monotime.Time
+	sampled   bool
+}
+
+// storeSampled 按最小间隔采样；调用方必须在控制器的事件 goroutine 上。
+func (o *observation) storeSampled(now monotime.Time, sample func() Snapshot) {
+	if o == nil {
+		return
+	}
+	o.mu.Lock()
+	stale := o.sampled && now.Sub(o.sampledAt) < sampleInterval
+	o.mu.Unlock()
+	if stale {
+		return
+	}
+	s := sample()
+	o.mu.Lock()
+	o.last = s
+	o.sampledAt = now
+	o.sampled = true
+	o.mu.Unlock()
 }
 
 func (o *observation) store(s Snapshot) {
@@ -156,10 +181,12 @@ func (w *bbrLossWindow) rate(nowSec int64) (float64, uint64) {
 // bbrSampler 把 bbr 控制器包一层：bbr 的类型未导出，指标只能在安装侧记录。
 type bbrSampler struct {
 	quiccongestion.CongestionControlEx
-	obs      *observation
-	rtt      quiccongestion.RTTStatsProvider
-	inflight quiccongestion.ByteCount
-	loss     bbrLossWindow
+	obs         *observation
+	rtt         quiccongestion.RTTStatsProvider
+	inflight    quiccongestion.ByteCount
+	loss        bbrLossWindow
+	lossPct     float64
+	lossSamples uint64
 }
 
 func newBBRSampler(inner quiccongestion.CongestionControlEx, obs *observation) *bbrSampler {
@@ -172,26 +199,27 @@ func (b *bbrSampler) SetRTTStatsProvider(provider quiccongestion.RTTStatsProvide
 }
 
 func (b *bbrSampler) OnPacketSent(sentTime monotime.Time, bytesInFlight quiccongestion.ByteCount, packetNumber quiccongestion.PacketNumber, bytes quiccongestion.ByteCount, isRetransmittable bool) {
-	b.inflight = bytesInFlight + bytes
+	// fork 的 SentPacket 先把本包计入 bytesInFlight 再回调，入参已经含本包。
+	b.inflight = bytesInFlight
 	b.CongestionControlEx.OnPacketSent(sentTime, bytesInFlight, packetNumber, bytes, isRetransmittable)
 }
 
 func (b *bbrSampler) OnCongestionEventEx(priorInFlight quiccongestion.ByteCount, eventTime monotime.Time, ackedPackets []quiccongestion.AckedPacketInfo, lostPackets []quiccongestion.LostPacketInfo) {
 	b.CongestionControlEx.OnCongestionEventEx(priorInFlight, eventTime, ackedPackets, lostPackets)
 	b.inflight = inflightAfter(priorInFlight, ackedPackets, lostPackets)
-	b.obs.store(b.sampleAt(eventTime, len(ackedPackets), len(lostPackets)))
+	// 窗口计数每个事件都要记：按采样间隔丢弃会让丢包率少算。
+	b.lossPct, b.lossSamples = b.loss.observe(eventTime, len(ackedPackets), len(lostPackets))
+	b.obs.storeSampled(eventTime, b.sample)
 }
 
 func (b *bbrSampler) sample() Snapshot {
-	return b.sampleAt(monotime.Now(), 0, 0)
-}
-
-func (b *bbrSampler) sampleAt(eventTime monotime.Time, acked, lost int) Snapshot {
 	s := Snapshot{
 		Active:    string(ModeBBR),
 		Cwnd:      int64(b.GetCongestionWindow()),
 		Inflight:  int64(b.inflight),
 		SlowStart: b.InSlowStart(),
+		LossPct:   b.lossPct,
+		Samples:   b.lossSamples,
 	}
 	if b.rtt != nil {
 		s.SRTT, s.MinRTT = b.rtt.SmoothedRTT(), b.rtt.MinRTT()
@@ -203,6 +231,5 @@ func (b *bbrSampler) sampleAt(eventTime monotime.Time, acked, lost int) Snapshot
 			s.PacingBPS = pacingBPS(m)
 		}
 	}
-	s.LossPct, s.Samples = b.loss.observe(eventTime, acked, lost)
 	return s
 }

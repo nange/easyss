@@ -500,20 +500,26 @@ func (t *poolTransport) Stats() transport.TransportStats {
 	return ts
 }
 
-// h3CongestionStats 取第一个报了快照的存活槽位。h3 至多两个槽位（轮换期间新老并存），
-// 报哪一个都不改变结论，取靠前的更稳定。
+// h3CongestionStats 取第一个报了快照的存活槽位，优先非到期槽位：轮换排空期间到期槽位仍
+// 留在数组前部，真正在跑的是尾部的继任者，而老连接上挂一条长流就能把这个窗口拖到分钟级。
 func (t *poolTransport) h3CongestionStats() *transport.CongestionStats {
-	for _, live := range t.sched.LiveSlots() {
-		pool := live.Slot.pool()
-		if pool == nil {
-			continue
-		}
-		reporter, ok := pool.(CongestionReporter)
-		if !ok {
-			continue
-		}
-		if cs, ok := reporter.CongestionStats(); ok {
-			return &cs
+	live := t.sched.LiveSlots()
+	for _, skipExpiring := range []bool{true, false} {
+		for _, slot := range live {
+			if skipExpiring && slot.Slot.expiring.Load() {
+				continue
+			}
+			pool := slot.Slot.pool()
+			if pool == nil {
+				continue
+			}
+			reporter, ok := pool.(CongestionReporter)
+			if !ok {
+				continue
+			}
+			if cs, ok := reporter.CongestionStats(); ok {
+				return &cs
+			}
 		}
 	}
 	return nil

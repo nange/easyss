@@ -160,7 +160,8 @@ func (a *autoSender) HasPacingBudget(now monotime.Time) bool {
 }
 
 func (a *autoSender) OnPacketSent(sentTime monotime.Time, bytesInFlight quiccongestion.ByteCount, packetNumber quiccongestion.PacketNumber, bytes quiccongestion.ByteCount, isRetransmittable bool) {
-	a.inflight = bytesInFlight + bytes
+	// fork 的 SentPacket 先把本包计入 bytesInFlight 再回调，入参已经含本包。
+	a.inflight = bytesInFlight
 	a.bbr.OnPacketSent(sentTime, bytesInFlight, packetNumber, bytes, isRetransmittable)
 	a.brutal.OnPacketSent(sentTime, bytesInFlight, packetNumber, bytes, isRetransmittable)
 }
@@ -206,9 +207,7 @@ func (a *autoSender) OnCongestionEventEx(priorInFlight quiccongestion.ByteCount,
 	a.brutal.OnCongestionEventEx(priorInFlight, eventTime, ackedPackets, lostPackets)
 	a.inflight = inflightAfter(priorInFlight, ackedPackets, lostPackets)
 	a.evaluate(eventTime)
-	if a.obs != nil {
-		a.obs.store(a.sample())
-	}
+	a.obs.storeSampled(eventTime, a.sample)
 }
 
 func (a *autoSender) evaluate(now monotime.Time) {
