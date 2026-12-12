@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nange/easyss/v3/config"
+	"github.com/nange/easyss/v3/transport"
 )
 
 // h3SpyPool 记录关闭次数，并让测试控制"这一代还有没有可用的连接"。
@@ -16,6 +17,9 @@ type h3SpyPool struct {
 	closes     atomic.Int32
 	idleCloses atomic.Int32
 	alive      atomic.Bool
+	// cc/hasCC 让测试控制这个池上报的拥塞快照。
+	cc    transport.CongestionStats
+	hasCC bool
 }
 
 func (p *h3SpyPool) RoundTrip(*http.Request) (*http.Response, error) {
@@ -24,15 +28,32 @@ func (p *h3SpyPool) RoundTrip(*http.Request) (*http.Response, error) {
 func (p *h3SpyPool) CloseIdleConnections() { p.idleCloses.Add(1) }
 func (p *h3SpyPool) Close() error          { p.closes.Add(1); return nil }
 func (p *h3SpyPool) ConnAlive() bool       { return p.alive.Load() }
+func (p *h3SpyPool) CongestionStats() (transport.CongestionStats, bool) {
+	return p.cc, p.hasCC
+}
 
 type h3SpyFactory struct {
 	mu    sync.Mutex
 	pools []*h3SpyPool
+	cc    *transport.CongestionStats
+}
+
+// setCongestion 让这一代及之后创建的池上报这份快照。
+func (f *h3SpyFactory) setCongestion(cs *transport.CongestionStats) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cc = cs
+	for _, p := range f.pools {
+		p.cc, p.hasCC = *cs, true
+	}
 }
 
 func (f *h3SpyFactory) NewPool(Gen) Pool {
 	p := &h3SpyPool{}
 	f.mu.Lock()
+	if f.cc != nil {
+		p.cc, p.hasCC = *f.cc, true
+	}
 	f.pools = append(f.pools, p)
 	f.mu.Unlock()
 	return p

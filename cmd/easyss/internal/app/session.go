@@ -13,6 +13,7 @@ import (
 	"github.com/nange/easyss/v3/client/router"
 	"github.com/nange/easyss/v3/client/tun"
 	"github.com/nange/easyss/v3/cmd/easyss/internal/tunhelper"
+	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/log"
 	"github.com/nange/easyss/v3/pprof"
 	"github.com/nange/easyss/v3/runner"
@@ -457,7 +458,7 @@ func (s *session) logStatsOnce() {
 	}
 	snap := stats.Collect()
 	snap.TransportStats = core.Client.Transport().Stats()
-	log.Info("[STATS]",
+	attrs := []any{
 		"uptime", snap.Uptime().Round(time.Second),
 		"conns", snap.Conns,
 		"priority_conns", snap.PriorityConns,
@@ -498,5 +499,25 @@ func (s *session) logStatsOnce() {
 		"slot_grown_bulk", snap.SlotGrownBulk,
 		"slot_grown_h3", snap.SlotGrownH3,
 		"conn_rotated", snap.ConnRotated,
-	)
+	}
+	attrs = append(attrs, h3StatsAttrs(snap)...)
+	log.Info("[STATS]", attrs...)
+}
+
+// h3StatsAttrs 只在实际有 QUIC 连接时补最关键的两三个字段（实测带宽只在有值时出现）：
+// h2-only 部署的周期日志保持原样，窗口/丢包/RTT 等细节留在 /stats 里。
+func h3StatsAttrs(snap stats.Snapshot) []any {
+	cc := snap.H3Congestion
+	if cc == nil || snap.H3Conns == 0 {
+		return nil
+	}
+	attrs := []any{
+		"h3_cc", cc.Active,
+		"h3_target_mbps", config.BPSToMbps(cc.TargetBPS),
+	}
+	// brutal 没有实测带宽，0 会被读成"链路只测出 0"。
+	if cc.EstimateBPS > 0 {
+		attrs = append(attrs, "h3_est_mbps", config.BPSToMbps(cc.EstimateBPS))
+	}
+	return attrs
 }

@@ -435,6 +435,13 @@ func (s *Server) Start() error {
 			ConnContext: func(ctx context.Context, conn *quic.Conn) context.Context {
 				c := cc.NewConn()
 				c.Install(conn)
+				// 服务端没有 /stats，每条连接落一条：至少能从日志看出算法与本端目标。
+				snap := c.Snapshot()
+				log.Info("[SERVER] h3 connection congestion",
+					"remote", conn.RemoteAddr().String(),
+					"mode", snap.Mode,
+					"active", snap.Active,
+					"target_mbps", config.BPSToMbps(snap.TargetBPS))
 				return h3congestion.WithNegotiator(ctx, c)
 			},
 			QUICConfig: &quic.Config{

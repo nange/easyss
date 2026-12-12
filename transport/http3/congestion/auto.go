@@ -6,7 +6,9 @@ import (
 	quiccongestion "github.com/apernet/quic-go/congestion"
 	"github.com/apernet/quic-go/monotime"
 
+	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/log"
+	"github.com/nange/easyss/v3/stats"
 	"github.com/nange/easyss/v3/transport/http3/congestion/bbr"
 )
 
@@ -71,6 +73,8 @@ type autoSender struct {
 	handle      *Handle
 	rttStats    quiccongestion.RTTStatsProvider
 	mode        autoMode
+	obs         *observation
+	inflight    quiccongestion.ByteCount
 
 	upgradeSince    monotime.Time
 	congestionSince monotime.Time
@@ -82,13 +86,14 @@ type autoSender struct {
 
 var _ quiccongestion.CongestionControlEx = (*autoSender)(nil)
 
-func newAutoSender(handle *Handle) *autoSender {
+func newAutoSender(handle *Handle, obs *observation) *autoSender {
 	b := bbr.NewBbrSender(bbr.DefaultClock{}, quiccongestion.InitialPacketSize, bbr.ProfileStandard)
 	return &autoSender{
 		bbr:         b,
 		bbrEstimate: b.BandwidthEstimateBPS,
-		brutal:      newBrutalSender(handle, brutalAutoMinAckRate),
+		brutal:      newBrutalSender(handle, brutalAutoMinAckRate, nil),
 		handle:      handle,
+		obs:         obs,
 	}
 }
 
@@ -155,6 +160,7 @@ func (a *autoSender) HasPacingBudget(now monotime.Time) bool {
 }
 
 func (a *autoSender) OnPacketSent(sentTime monotime.Time, bytesInFlight quiccongestion.ByteCount, packetNumber quiccongestion.PacketNumber, bytes quiccongestion.ByteCount, isRetransmittable bool) {
+	a.inflight = bytesInFlight + bytes
 	a.bbr.OnPacketSent(sentTime, bytesInFlight, packetNumber, bytes, isRetransmittable)
 	a.brutal.OnPacketSent(sentTime, bytesInFlight, packetNumber, bytes, isRetransmittable)
 }
@@ -198,7 +204,11 @@ func (a *autoSender) GetCongestionWindow() quiccongestion.ByteCount {
 func (a *autoSender) OnCongestionEventEx(priorInFlight quiccongestion.ByteCount, eventTime monotime.Time, ackedPackets []quiccongestion.AckedPacketInfo, lostPackets []quiccongestion.LostPacketInfo) {
 	a.bbr.OnCongestionEventEx(priorInFlight, eventTime, ackedPackets, lostPackets)
 	a.brutal.OnCongestionEventEx(priorInFlight, eventTime, ackedPackets, lostPackets)
+	a.inflight = inflightAfter(priorInFlight, ackedPackets, lostPackets)
 	a.evaluate(eventTime)
+	if a.obs != nil {
+		a.obs.store(a.sample())
+	}
 }
 
 func (a *autoSender) evaluate(now monotime.Time) {
@@ -296,6 +306,14 @@ func (a *autoSender) switchMode(now monotime.Time, to autoMode, reason string, l
 	from := a.mode
 	a.mode = to
 	a.lastSwitch = now
+	a.obs.recordSwitch(reason)
+	// 立刻刷新一次：否则在下一个 ACK 之前，/stats 会继续显示旧的活跃算法。
+	a.obs.store(a.sample())
+	if to == autoModeBrutal {
+		stats.RecordH3CCSwitchToBrutal()
+	} else {
+		stats.RecordH3CCSwitchToBBR()
+	}
 	a.upgradeSince = 0
 	a.congestionSince = 0
 	a.recoverSince = 0
@@ -315,5 +333,31 @@ func (a *autoSender) switchMode(now monotime.Time, to autoMode, reason string, l
 		"samples", samples,
 		"srtt_ms", srtt.Milliseconds(),
 		"min_rtt_ms", minRTT.Milliseconds(),
+		"target_mbps", config.BPSToMbps(a.handle.TargetBPS()),
+		"estimate_mbps", config.BPSToMbps(a.estimateBPS()),
+		"cwnd_kb", a.active().GetCongestionWindow()>>10,
 	)
+}
+
+// sample 把当前状态压成快照。窗口内的丢包率与切换判定同源（brutal 的 5 秒槽位）。
+func (a *autoSender) sample() Snapshot {
+	active := a.active()
+	s := Snapshot{
+		Active:    a.mode.String(),
+		Cwnd:      int64(active.GetCongestionWindow()),
+		Inflight:  int64(a.inflight),
+		SlowStart: active.InSlowStart(),
+	}
+	if a.rttStats != nil {
+		s.SRTT, s.MinRTT = a.rttStats.SmoothedRTT(), a.rttStats.MinRTT()
+	}
+	s.LossPct, s.Samples = a.brutal.lossStats(monotime.Now())
+	if m, ok := a.bbr.(bbrMetrics); ok {
+		s.EstimateBPS = a.estimateBPS()
+		// bbr 的 PacingRate 需要 minRTT；控制器还没有 RTT 统计时会空指针。
+		if a.rttStats != nil {
+			s.PacingBPS = pacingBPS(m)
+		}
+	}
+	return s
 }

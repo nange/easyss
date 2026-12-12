@@ -30,7 +30,7 @@ func TestBrutalCongestionWindowAndLoss(t *testing.T) {
 	t.Parallel()
 
 	h := newHandle(config.MbpsToBPS(50))
-	b := newBrutalSender(h, brutalExplicitMinAckRate)
+	b := newBrutalSender(h, brutalExplicitMinAckRate, nil)
 	b.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
 	b.SetMaxDatagramSize(1200)
 
@@ -72,7 +72,7 @@ func TestBrutalClampsLossCompensation(t *testing.T) {
 	t.Parallel()
 
 	h := newHandle(config.MbpsToBPS(50))
-	b := newBrutalSender(h, brutalExplicitMinAckRate)
+	b := newBrutalSender(h, brutalExplicitMinAckRate, nil)
 	b.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
 	b.SetMaxDatagramSize(1200)
 
@@ -86,7 +86,7 @@ func TestBrutalAutoMinAckRate(t *testing.T) {
 	t.Parallel()
 
 	h := newHandle(config.MbpsToBPS(50))
-	b := newBrutalSender(h, brutalAutoMinAckRate)
+	b := newBrutalSender(h, brutalAutoMinAckRate, nil)
 	b.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
 	b.SetMaxDatagramSize(1200)
 	b.OnCongestionEventEx(0, monotime.Now(), make([]quiccongestion.AckedPacketInfo, 20), make([]quiccongestion.LostPacketInfo, 80))

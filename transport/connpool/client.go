@@ -489,6 +489,7 @@ func (t *poolTransport) Stats() transport.TransportStats {
 		ts.H3Conns = ts.Conns
 		ts.H3ActiveStreams = ts.ActiveStreams
 		ts.H3State = "active"
+		ts.H3Congestion = t.h3CongestionStats()
 	}
 
 	t.growMu.Lock()
@@ -497,6 +498,25 @@ func (t *poolTransport) Stats() transport.TransportStats {
 	}
 	t.growMu.Unlock()
 	return ts
+}
+
+// h3CongestionStats 取第一个报了快照的存活槽位。h3 至多两个槽位（轮换期间新老并存），
+// 报哪一个都不改变结论，取靠前的更稳定。
+func (t *poolTransport) h3CongestionStats() *transport.CongestionStats {
+	for _, live := range t.sched.LiveSlots() {
+		pool := live.Slot.pool()
+		if pool == nil {
+			continue
+		}
+		reporter, ok := pool.(CongestionReporter)
+		if !ok {
+			continue
+		}
+		if cs, ok := reporter.CongestionStats(); ok {
+			return &cs
+		}
+	}
+	return nil
 }
 
 func (t *poolTransport) Close() error {

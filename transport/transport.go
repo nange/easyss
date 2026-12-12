@@ -117,8 +117,32 @@ type TransportStats struct {
 	H3Conns         int    `json:"h3_conns,omitempty"`
 	H3ActiveStreams int    `json:"h3_active_streams,omitempty"`
 	H3State         string `json:"h3_state,omitempty"`
+	// H3Congestion 是当前存活 QUIC 连接上拥塞控制器的时点快照，h3 没建连接时为 nil。
+	H3Congestion *CongestionStats `json:"h3_congestion,omitempty"`
 	// GrowEvents 是最近的槽位增长事件，最新在前，使连接数的突然跳升可以归因到触发它的流量。
 	GrowEvents []GrowEvent `json:"recent_grow_events,omitempty"`
+}
+
+// CongestionStats 是一条 QUIC 连接上拥塞控制器的时点快照：模式与当前活跃算法、发送目标
+// 与对端声明、算法内部状态（实测带宽/pacing/窗口/在飞）、链路信号（丢包/RTT）与切换记录。
+// 速率单位一律是 bytes/sec，RTT 是毫秒。
+type CongestionStats struct {
+	Mode          string  `json:"mode"`
+	Active        string  `json:"active"`
+	TargetBPS     uint64  `json:"target_bps"`
+	PeerBPS       uint64  `json:"peer_bps,omitempty"`
+	LocalBinds    bool    `json:"local_binds"`
+	EstimateBPS   uint64  `json:"estimate_bps,omitempty"`
+	PacingBPS     uint64  `json:"pacing_bps,omitempty"`
+	CwndBytes     int64   `json:"cwnd_bytes,omitempty"`
+	InflightBytes int64   `json:"inflight_bytes,omitempty"`
+	SlowStart     bool    `json:"slow_start,omitempty"`
+	LossPct       float64 `json:"loss_pct"`
+	LossSamples   uint64  `json:"loss_samples,omitempty"`
+	SRTTMs        float64 `json:"srtt_ms,omitempty"`
+	MinRTTMs      float64 `json:"min_rtt_ms,omitempty"`
+	Switches      uint64  `json:"switches,omitempty"`
+	LastReason    string  `json:"last_reason,omitempty"`
 }
 
 // GrowEvent 是一次槽位增长：哪个池、增长后的存活槽位数、原因与触发它的请求。h2 由请求
