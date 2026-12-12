@@ -496,6 +496,7 @@ func (s *session) logStatsOnce() {
 		"slot_probe_slow", snap.SlotProbeSlow,
 		"slot_grown_priority", snap.SlotGrownPriority,
 		"slot_grown_bulk", snap.SlotGrownBulk,
+		"slot_grown_h3", snap.SlotGrownH3,
 		"conn_rotated", snap.ConnRotated,
 	)
 }

@@ -95,11 +95,17 @@ func (s *h3Scheduler) armDeadlinesLocked(now time.Time) {
 	}
 	for i := range s.live {
 		sl := s.slots[i]
-		if sl.expireAt.Load() != 0 || !sl.poolAlive() {
+		if !sl.poolAlive() {
+			// 连接不在了（还没拨通，或被空闲回收/静默断开）：轮换时钟随之作废，重拨出来的
+			// 新连接重新起算，不会继承旧连接的截止时间。
+			sl.expireAt.Store(0)
 			continue
 		}
-		// 两个预算共用同一个 epoch：同代内静默重拨会换掉底层连接，旧连接累计的字节数不能
-		// 算到新连接头上，否则新连接可能刚建好就越过字节预算。
+		if sl.expireAt.Load() != 0 {
+			continue
+		}
+		// 两个预算共用同一个 epoch：跟随时钟一起清空这一代的字节数，同代内重拨换掉底层
+		// 连接后，旧连接累计的字节不能算到新连接头上。
 		sl.connBytes.Store(0)
 		sl.expireAt.Store(now.Add(rotationLifetime(s.rot.connLifetime)).UnixNano())
 	}

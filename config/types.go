@@ -48,12 +48,12 @@ const (
 	// 15MB 时每流约 30KB 在途，再翻倍到 1024 会压到 15KB 以内。
 	HTTP3ServerMaxConcurrentStreams = 512
 	HTTP3ServerMaxIdleTimeout       = 60 * time.Second // 客户端 15s 心跳的两倍余量
-	// 服务端连接级接收窗口，只影响上传方向（下载窗口由客户端 ChromeParrot 固定）。库会按
-	// 消费速度自动把窗口增长到上限，但 512 条流共享一个窗口时默认 15MB 偏小。
-	HTTP3ServerInitialConnRecvWindow = 8 << 20
-	HTTP3ServerMaxConnRecvWindow     = 32 << 20
-	HTTP3KeepAlivePeriod             = 15 * time.Second // = Chrome kPingTimeoutSecs
-	HTTP3HandshakeTimeoutMax         = 5 * time.Second  // 握手判定上限，决定 auto 救援的判定延迟
+	// 服务端连接级接收窗口上限，只影响上传方向（下载窗口由客户端 ChromeParrot 固定）。
+	// 默认 15MB 在高 BDP 链路上偏小；初始额度刻意留在库默认（3MB）：初始值是"应用还没消费
+	// 时对端可以占住的缓冲"，抬它只会放大未认证连接的滞留面，流量收益由自动调窗负责。
+	HTTP3ServerMaxConnRecvWindow = 32 << 20
+	HTTP3KeepAlivePeriod         = 15 * time.Second // = Chrome kPingTimeoutSecs
+	HTTP3HandshakeTimeoutMax     = 5 * time.Second  // 握手判定上限，决定 auto 救援的判定延迟
 	// HTTP3ConnMaxBytes 是 h3 每条连接的字节轮换预算（双向累计）。远大于 h2 的
 	// DefaultConnMaxBytes：h3 常态只有一条连接，每次轮换都要重握手并让新连接重新爬坡，
 	// 摊到同一字节预算上的代价比 h2 的单槽位高得多。

@@ -151,11 +151,14 @@ func NewH3(cfg Config) (transport.Transport, error) {
 	// h3 按时间或字节预算轮换：字节预算远大于 h2（连接少、每次轮换都要重握手），时间预算
 	// 兜住"长连接但低流量"这一类。
 	timeouts, _ := normalizeShared(cfg)
+	slowRTT := newSlowRTTLogLimiter()
+	// canReverify 与真实判活能力同源：错开推导就会在改探测条件时各自漂移。
+	liveness, _ := newProber(cfg, slowRTT)
 	sched := newH3Scheduler(
 		newSlots(cfg.Factory, timeouts, h3MaxSlots),
 		config.HTTP3PerConnStreamBaseline,
 		rotator{connLifetime: timeouts.ConnLifetime, connMaxBytes: config.HTTP3ConnMaxBytes},
-		cfg.ProbeToken != "")
+		liveness != nil)
 	log.Info("[TRANSPORT] pool configured",
 		"protocol", cfg.Protocol,
 		"slots", h3MaxSlots,
@@ -164,8 +167,6 @@ func NewH3(cfg Config) (transport.Transport, error) {
 		"conn_lifetime", timeouts.ConnLifetime,
 		"conn_max_bytes", config.HTTP3ConnMaxBytes)
 
-	slowRTT := newSlowRTTLogLimiter()
-	liveness, _ := newProber(cfg, slowRTT)
 	tr := newPoolTransport(cfg, sched, liveness, slowRTT)
 	// h3 的生长发生在调度器内部（Acquire/Tick），只有回调才能进最近的增长事件。
 	sched.onGrow = tr.recordSchedGrow

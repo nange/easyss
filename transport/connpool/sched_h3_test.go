@@ -136,8 +136,9 @@ func TestH3GrowOnCrowding(t *testing.T) {
 
 // 到期后标记 expiring 并生长替身：新流绕开老槽位，老槽位才能在排空后被移除。
 func TestH3RotationGrowsSuccessor(t *testing.T) {
-	sched, _ := newH3Fixture(t, 8)
+	sched, f := newH3Fixture(t, 8)
 	first := sched.slots[0]
+	f.pool(0).alive.Store(true)
 	expireNow(first)
 
 	sched.Tick(time.Now(), time.Second)
@@ -158,8 +159,10 @@ func TestH3RotationGrowsSuccessor(t *testing.T) {
 
 // 至多一个槽位处于 expiring：前一个还在排空时，本轮推迟轮换。
 func TestH3OneExpiringAtMost(t *testing.T) {
-	sched, _ := newH3Fixture(t, 8)
+	sched, f := newH3Fixture(t, 8)
 	first := sched.slots[0]
+	f.pool(0).alive.Store(true)
+	f.pool(1).alive.Store(true)
 
 	// 先让槽位上有在飞流，否则到期槽位会被下一个 tick 立刻排空。
 	busy := sched.Acquire(true)
@@ -185,6 +188,7 @@ func TestH3OneExpiringAtMost(t *testing.T) {
 // 排空后的到期槽位被移除，并把它那一代的池关掉（含 UDP socket）。
 func TestH3DrainedSlotIsRemovedAndPoolClosed(t *testing.T) {
 	sched, f := newH3Fixture(t, 8)
+	f.pool(0).alive.Store(true)
 	expireNow(sched.slots[0])
 	sched.Tick(time.Now(), time.Second)
 	if sched.live != 2 {
@@ -295,6 +299,29 @@ func TestH3ArmingClockResetsByteEpoch(t *testing.T) {
 	}
 }
 
+// 连接被空闲回收后重新拨号：新连接重新起算，不继承旧连接的截止时间。
+func TestH3ReconnectRestartsClock(t *testing.T) {
+	sched, f := newH3Fixture(t, 8)
+	base := time.Now()
+	f.pool(0).alive.Store(true)
+	sched.Tick(base, time.Second) // 起算时钟
+
+	f.pool(0).alive.Store(false)                 // 空闲回收：连接没了
+	sched.Tick(base.Add(time.Hour), time.Second) // 时钟作废，不算轮换
+	if sched.slots[0].expiring.Load() {
+		t.Fatal("a closed connection must not expire the slot")
+	}
+	if got := sched.slots[0].expireAt.Load(); got != 0 {
+		t.Fatalf("stale deadline after the connection went away: %d", got)
+	}
+
+	f.pool(0).alive.Store(true) // 重拨成功
+	sched.Tick(base.Add(time.Hour), time.Second)
+	if got := sched.slots[0].expireAt.Load(); got <= base.Add(time.Hour).UnixNano() {
+		t.Fatalf("the redialed connection must restart the rotation clock, got %d", got)
+	}
+}
+
 // 没拨通的槽位不起算轮换时钟：否则一条还没建起来的连接会被反复"换掉"。
 func TestH3NoRotationWithoutConn(t *testing.T) {
 	sched, _ := newH3Fixture(t, 8)
@@ -325,7 +352,8 @@ func TestH3SuspendRequiresProbeToken(t *testing.T) {
 
 // 排空期间不能收回承接方：否则到期槽位无处可去，新流会被迫回到它上面。
 func TestH3CloseIdleKeepsSuccessorWhileDraining(t *testing.T) {
-	sched, _ := newH3Fixture(t, 8)
+	sched, f := newH3Fixture(t, 8)
+	f.pool(0).alive.Store(true)
 	busy := sched.Acquire(true)
 	defer busy.releaseStream()
 	expireNow(sched.slots[0])

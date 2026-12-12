@@ -19,11 +19,7 @@ func TestH3StreamBudget(t *testing.T) {
 	if HTTP3ConnMaxBytes <= DefaultConnMaxBytes {
 		t.Errorf("h3 byte budget %d must exceed the h2 default %d", HTTP3ConnMaxBytes, DefaultConnMaxBytes)
 	}
-	if HTTP3ServerInitialConnRecvWindow >= HTTP3ServerMaxConnRecvWindow {
-		t.Errorf("initial connection window %d must be below the max %d",
-			HTTP3ServerInitialConnRecvWindow, HTTP3ServerMaxConnRecvWindow)
-	}
-	// 库的自动调窗只增长到上限；上限留在默认 15MB 时 512 条流平摊下来每流不足 30KB。
+	// 库的自动调窗只增长到上限；上限留在默认 15MB 时，高 BDP 链路会被这个上限卡住。
 	if HTTP3ServerMaxConnRecvWindow <= 15<<20 {
 		t.Errorf("max connection window %d must exceed the library default (15MB)", HTTP3ServerMaxConnRecvWindow)
 	}
