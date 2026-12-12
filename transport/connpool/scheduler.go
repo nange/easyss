@@ -27,7 +27,8 @@ type Scheduler interface {
 	Stats() SchedStats
 	// LiveSlots 返回存活槽位快照。
 	LiveSlots() []LiveSlot
-	// Slots 返回全部预分配槽位。
+	// Slots 返回全部预分配槽位的快照：实现必须在自己的锁内拷贝，调用方会与其他调度
+	// 操作（收缩/生长/移除）并发。
 	Slots() []*transportSlot
 }
 
@@ -60,9 +61,12 @@ func closePools(retired []*slotTransport) {
 	}
 }
 
-// armSuspects 把所有仍有连接信号的槽位标记为待复核。未配置探测令牌时调用方不得进来：
-// 没有复核手段却留下嫌疑，等于按嫌疑判死。
-func armSuspects(live []LiveSlot) (armed int) {
+// armSuspects 把所有仍有连接信号的槽位标记为待复核。canReverify 为假时不标记：没有
+// 复核手段却留下嫌疑，等于按嫌疑判死。
+func armSuspects(live []LiveSlot, canReverify bool) (armed int) {
+	if !canReverify {
+		return 0
+	}
 	for _, ls := range live {
 		s := ls.Slot
 		if (s.connIdentity() != nil || s.poolAlive()) && !s.reverify.Swap(true) {

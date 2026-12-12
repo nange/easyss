@@ -573,6 +573,8 @@ func (s *h2Scheduler) LiveSlots() []LiveSlot {
 
 // Slots 实现 Scheduler。
 func (s *h2Scheduler) Slots() []*transportSlot {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	out := make([]*transportSlot, 0, len(s.priority.slots)+len(s.bulk.slots))
 	out = append(out, s.priority.slots...)
 	return append(out, s.bulk.slots...)

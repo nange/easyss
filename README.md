@@ -172,7 +172,7 @@ Easyss v3 支持两种配置模式，自动识别：
 | `transport.conn_count_max` | 否 | 15 | **仅 h2**：连接池最大槽位数，夹取到 [2, 64]。h3 不读它——h3 常态一条 QUIC 连接、峰值两条 |
 | `transport.stream_threshold` | 否 | 4 | **仅 h2**：单连接承载的流数阈值（重流按 4 倍计），达到后触发扩容；上限 64。h3 的并发依据是固定常量 128（`HTTP3PerConnStreamBaseline`） |
 | `transport.priority_slot_ratio` | 否 | 0.4 | **仅 h2**：优先池槽位比例，有效范围 (0, 1]；非法值回落到默认 0.4。h3 不区分 priority/bulk |
-| `transport.conn_max_bytes` | 否 | 256 MiB | 单个连接承载的字节上限，达到后轮换新连接；0 表示使用默认值 268435456 |
+| `transport.conn_max_bytes` | 否 | 256 MiB | **仅 h2**：单个连接承载的字节上限，到上限且连接空闲时轮换；0 表示使用默认值 268435456。h3 只按时间轮换，不读它 |
 | `transport.h3_congestion` | 否 | auto | 仅 h3 生效，可选: `auto`（默认）、`bbr`（只用 BBR）、`brutal`（固定速率） |
 | `transport.h3_max_tx_mbps` | 否 | 30 | 仅 h3；**每条 QUIC 连接**的发送目标，不是传输总量也不是硬上限。BBR 不读它，`brutal` 才按它固定发；未配置时客户端默认 30 Mbps |
 | `transport.h3_max_rx_mbps` | 否 | 50 | 仅 h3；**每条 QUIC 连接**的接收目标，未配置时客户端默认 50 Mbps，并通过 `x-es-rx` 声明给对端。它不是强制限速，影响对端 Brutal/auto 的目标 |

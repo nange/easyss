@@ -364,7 +364,6 @@ func (c *Client) newTransport(utlsCfg *utls.Config, probeToken string) (transpor
 			ServerURL:    c.cfg.ServerURL(),
 			TLSConfig:    tlsCfg,
 			Timeouts:     timeouts,
-			ConnMaxBytes: c.cfg.Transport.ConnMaxBytes,
 			ProbeToken:   probeToken,
 			Congestion:   c.cfg.Transport.H3Congestion,
 			MaxTxBPS:     config.MbpsToBPS(c.cfg.Transport.H3MaxTxMbps),

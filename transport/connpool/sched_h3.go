@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/nange/easyss/v3/log"
+	"github.com/nange/easyss/v3/stats"
 )
 
 // h3 的连接形状固定：一个池、常态一个槽位、至多两个。第二个槽位只在两种情况下出现——
@@ -18,14 +19,21 @@ type h3Scheduler struct {
 	live    int
 	rot     rotator
 	crowdAt int32
+	// canReverify 表示引擎配置了探测令牌；没有复核手段时不得按嫌疑标记槽位。
+	canReverify bool
+	// onGrow 把调度器内部的生长事件回传给引擎记账；nil 表示不记账。
+	onGrow func(live int, reason string)
 }
 
-func newH3Scheduler(slots []*transportSlot, crowdAt int32, rot rotator) *h3Scheduler {
+func newH3Scheduler(slots []*transportSlot, crowdAt int32, rot rotator, canReverify bool) *h3Scheduler {
+	if len(slots) == 0 {
+		panic("connpool: h3 scheduler needs at least one slot")
+	}
 	slots = slots[:min(len(slots), h3MaxSlots)]
 	for i, s := range slots {
 		s.idx = i
 	}
-	return &h3Scheduler{slots: slots, live: 1, rot: rot, crowdAt: crowdAt}
+	return &h3Scheduler{slots: slots, live: 1, rot: rot, crowdAt: crowdAt, canReverify: canReverify}
 }
 
 // Acquire 实现 Scheduler：所有未到期槽位都吃满基准时才为容量再拨一条。
@@ -72,14 +80,31 @@ func (s *h3Scheduler) CloseIdle() []*slotTransport {
 func (s *h3Scheduler) Tick(now time.Time, _ time.Duration) {
 	s.mu.Lock()
 	retired := s.drainLocked()
+	s.armDeadlinesLocked(now)
 	s.rotateLocked(now)
 	s.mu.Unlock()
 	closePools(retired)
 }
 
+// armDeadlinesLocked 给"已经拨通、还没起算轮换时钟"的槽位盖上截止时间。h3 观测不到连接
+// 身份（适配器不登记身份、GotConn 只回一个假连接），时钟只能按池的存活信号起算，这也是
+// h3 轮换唯一的触发器。
+func (s *h3Scheduler) armDeadlinesLocked(now time.Time) {
+	if s.rot.connLifetime <= 0 {
+		return
+	}
+	for i := range s.live {
+		sl := s.slots[i]
+		if sl.expireAt.Load() != 0 || !sl.poolAlive() {
+			continue
+		}
+		sl.expireAt.Store(now.Add(rotationLifetime(s.rot.connLifetime)).UnixNano())
+	}
+}
+
 // OnSuspend 实现 Scheduler：h3 只标记待复核，不退役连接。
 func (s *h3Scheduler) OnSuspend(_ time.Time) (armed, retired int) {
-	return armSuspects(s.LiveSlots()), 0
+	return armSuspects(s.LiveSlots(), s.canReverify), 0
 }
 
 // Stats 实现 Scheduler。h3 不区分池：全部数字填 priority，bulk 留零。
@@ -110,7 +135,13 @@ func (s *h3Scheduler) LiveSlots() []LiveSlot {
 }
 
 // Slots 实现 Scheduler。
-func (s *h3Scheduler) Slots() []*transportSlot { return s.slots }
+func (s *h3Scheduler) Slots() []*transportSlot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]*transportSlot, len(s.slots))
+	copy(out, s.slots)
+	return out
+}
 
 // crowdedLocked 报告是否值得为容量再拨一条连接：没有到期槽位，且每条在跑的都吃满基准。
 func (s *h3Scheduler) crowdedLocked() bool {
@@ -182,6 +213,10 @@ func (s *h3Scheduler) growLocked(reason string) {
 	sl := s.slots[s.live]
 	sl.resetRotation()
 	s.live++
+	stats.RecordSlotGrownH3()
+	if s.onGrow != nil {
+		s.onGrow(s.live, reason)
+	}
 	log.Info("[TRANSPORT] h3 slot grown", "reason", reason, "slot", sl.idx, "live", s.live)
 }
 
@@ -239,11 +274,15 @@ func (s *h3Scheduler) expiringLocked() bool {
 
 // rotateInPlaceLocked 换代并复位连接作用域状态：位置不变，等于原地换一条新连接。
 func (s *h3Scheduler) rotateInPlaceLocked(sl *transportSlot) []*slotTransport {
+	retiring := sl.expiring.Load()
 	var retired []*slotTransport
 	if gen := sl.generation(); gen != nil && sl.advanceGeneration(gen) {
 		retired = append(retired, gen)
 	}
 	sl.resetRotation()
+	if retiring {
+		stats.RecordConnRotated()
+	}
 	return retired
 }
 

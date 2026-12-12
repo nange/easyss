@@ -41,10 +41,7 @@ func (lc *h2Health) onSuspend(now time.Time) (armed, retired int) {
 		ls.Slot.lastHeavy = 0
 	}
 	retired = lc.retireIdlePastH2Timeout(now)
-	if lc.probeFunc == nil {
-		return 0, retired
-	}
-	return armSuspects(lc.sched.LiveSlots()), retired
+	return armSuspects(lc.sched.LiveSlots(), lc.probeFunc != nil), retired
 }
 
 // retireIdlePastH2Timeout 退役"h2 已经不会复用"的空闲连接：net/http 用墙钟算 tooIdle，

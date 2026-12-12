@@ -70,8 +70,9 @@ type Config struct {
 	// Timeouts 由调用方派生：Base 派生空闲与心跳，Dial 是单次拨号上限，
 	// IdleConn 是空闲连接阈值，ConnLifetime 是轮换前的最大存活时长。
 	// 零值只由 config.Timeouts.Normalize 填充。
-	Timeouts     config.Timeouts
-	ConnMaxBytes int64 // 轮换前连接在任一方向承载的最大字节数（0 表示默认值）
+	Timeouts config.Timeouts
+	// ConnMaxBytes 是 h2 的字节轮换预算（0 表示默认值）；h3 只按时间轮换，不读它。
+	ConnMaxBytes int64
 	// ProbeToken 是 /v3/probe 的能力令牌（由主密钥派生）；为空则禁用主动探测。
 	ProbeToken string
 	// UserAgent 由适配器提供（Chrome UA），握手请求必须与真实浏览器一致。
@@ -147,12 +148,13 @@ func NewH3(cfg Config) (transport.Transport, error) {
 		return nil, errors.New("connpool: Factory is required")
 	}
 
-	timeouts, _ := normalizeShared(cfg)
 	// h3 只按时间轮换：QUIC 连接自己已按 RTT/丢包自适应，按字节换连接只会牺牲爬坡。
+	timeouts, _ := normalizeShared(cfg)
 	sched := newH3Scheduler(
 		newSlots(cfg.Factory, timeouts, h3MaxSlots),
 		config.HTTP3PerConnStreamBaseline,
-		rotator{connLifetime: timeouts.ConnLifetime})
+		rotator{connLifetime: timeouts.ConnLifetime},
+		cfg.ProbeToken != "")
 	log.Info("[TRANSPORT] pool configured",
 		"protocol", cfg.Protocol,
 		"slots", h3MaxSlots,
@@ -163,6 +165,8 @@ func NewH3(cfg Config) (transport.Transport, error) {
 	slowRTT := newSlowRTTLogLimiter()
 	liveness, _ := newProber(cfg, slowRTT)
 	tr := newPoolTransport(cfg, sched, liveness, slowRTT)
+	// h3 的生长发生在调度器内部（Acquire/Tick），只有回调才能进最近的增长事件。
+	sched.onGrow = tr.recordSchedGrow
 	go tr.runHealth(tr.ctx)
 	return tr, nil
 }
@@ -437,13 +441,22 @@ func protoOfEndpoint(endpoint string) string {
 }
 
 func (t *poolTransport) recordGrowEvent(pool string, live int32, req transport.OpenRequest) {
-	ev := transport.GrowEvent{
-		Time:     time.Now(),
+	t.appendGrowEvent(transport.GrowEvent{
 		Pool:     pool,
 		Live:     int(live),
 		Endpoint: req.Endpoint,
 		Target:   req.Target,
-	}
+	})
+}
+
+// recordSchedGrow 记录调度器内部发生的生长（h3 的 crowding / rotation）：没有触发请求，
+// 只有原因与增长后的存活槽位数。
+func (t *poolTransport) recordSchedGrow(live int, reason string) {
+	t.appendGrowEvent(transport.GrowEvent{Pool: t.protocol, Live: live, Reason: reason})
+}
+
+func (t *poolTransport) appendGrowEvent(ev transport.GrowEvent) {
+	ev.Time = time.Now()
 	t.growMu.Lock()
 	defer t.growMu.Unlock()
 	t.growEvents = append(t.growEvents, ev)

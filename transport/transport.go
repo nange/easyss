@@ -121,11 +121,13 @@ type TransportStats struct {
 	GrowEvents []GrowEvent `json:"recent_grow_events,omitempty"`
 }
 
-// GrowEvent 是一次槽位增长：哪个池、增长后的存活槽位数与触发它的请求。
+// GrowEvent 是一次槽位增长：哪个池、增长后的存活槽位数、原因与触发它的请求。h2 由请求
+// 触发（Endpoint/Target 有值），h3 由拥挤或轮换触发（只有 Reason）。
 type GrowEvent struct {
 	Time     time.Time `json:"time"`
-	Pool     string    `json:"pool"` // "priority" 或 "bulk"
+	Pool     string    `json:"pool"` // "priority"/"bulk"（h2）或 "h3"
 	Live     int       `json:"live"` // 增长后的存活槽位数
+	Reason   string    `json:"reason,omitempty"`
 	Endpoint string    `json:"endpoint"`
 	Target   string    `json:"target"`
 }

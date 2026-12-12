@@ -56,9 +56,15 @@ func (f *h3SpyFactory) closed() int {
 
 func newH3Fixture(t *testing.T, crowdAt int32) (*h3Scheduler, *h3SpyFactory) {
 	t.Helper()
+	return newH3FixtureWithProbe(t, crowdAt, true)
+}
+
+// newH3FixtureWithProbe 的 canReverify 模拟"引擎是否配置了探测令牌"。
+func newH3FixtureWithProbe(t *testing.T, crowdAt int32, canReverify bool) (*h3Scheduler, *h3SpyFactory) {
+	t.Helper()
 	f := &h3SpyFactory{}
 	slots := newSlots(f, config.Timeouts{Base: time.Second}.Normalize(), h3MaxSlots)
-	return newH3Scheduler(slots, crowdAt, rotator{connLifetime: time.Minute}), f
+	return newH3Scheduler(slots, crowdAt, rotator{connLifetime: time.Minute}, canReverify), f
 }
 
 func expireNow(s *transportSlot) {
@@ -226,6 +232,55 @@ func TestH3CloseIdleSkipsActiveSlot(t *testing.T) {
 	}
 	if got := f.pool(0).idleCloses.Load(); got != 0 {
 		t.Errorf("CloseIdleConnections calls on an active slot = %d, want 0", got)
+	}
+}
+
+// 轮换时钟只能按池的存活信号起算：h3 观测不到连接身份，没有 RegisterConn 这条写入路径。
+func TestH3RotationFromPoolLiveness(t *testing.T) {
+	sched, f := newH3Fixture(t, 8)
+	base := time.Now()
+	f.pool(0).alive.Store(true)
+
+	sched.Tick(base, time.Second)
+	if sched.slots[0].expireAt.Load() == 0 {
+		t.Fatal("a live pool must start the rotation clock on its own")
+	}
+
+	// 抖动最多 +30%：推进到 2 倍生命周期就一定到期。
+	sched.Tick(base.Add(2*time.Minute), time.Second)
+	if !sched.slots[0].expiring.Load() {
+		t.Fatal("a slot past its lifetime must be marked expiring")
+	}
+	if sched.live != 2 {
+		t.Fatalf("live slots = %d after rotation, want a successor", sched.live)
+	}
+}
+
+// 没拨通的槽位不起算轮换时钟：否则一条还没建起来的连接会被反复"换掉"。
+func TestH3NoRotationWithoutConn(t *testing.T) {
+	sched, _ := newH3Fixture(t, 8)
+	base := time.Now()
+
+	sched.Tick(base, time.Second)
+	sched.Tick(base.Add(time.Hour), time.Second)
+
+	if sched.slots[0].expiring.Load() {
+		t.Fatal("a slot without a connection must not expire")
+	}
+	if sched.live != 1 {
+		t.Fatalf("live slots = %d, want 1", sched.live)
+	}
+}
+
+// 没有探测令牌时不得按嫌疑标记槽位：没有复核手段的嫌疑等于按嫌疑判死。
+func TestH3SuspendRequiresProbeToken(t *testing.T) {
+	sched, f := newH3FixtureWithProbe(t, 8, false)
+	f.pool(0).alive.Store(true)
+
+	sched.OnSuspend(time.Now())
+
+	if sched.slots[0].reverify.Load() {
+		t.Fatal("a slot must not be armed without any way to reverify")
 	}
 }
 

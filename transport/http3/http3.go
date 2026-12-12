@@ -27,12 +27,11 @@ import (
 
 // Config 是 h3 适配器的输入：调度参数交给 connpool，这里只管 QUIC 与拨号。
 type Config struct {
-	ServerURL    string
-	TLSConfig    *tls.Config
-	Timeouts     config.Timeouts
-	ConnMaxBytes int64
-	ProbeToken   string
-	OnResponse   func(*http.Response)
+	ServerURL  string
+	TLSConfig  *tls.Config
+	Timeouts   config.Timeouts
+	ProbeToken string
+	OnResponse func(*http.Response)
 	// Congestion 是 h3 拥塞控制模式（auto/bbr/brutal，空值按 auto）。MaxTxBPS/MaxRxBPS
 	// 是每条 QUIC 连接的发送/接收目标（bytes/sec），不是整个传输的总量；多条连接会叠加。
 	// 0 表示未配置，客户端按 30/50 Mbps 补齐。
@@ -67,15 +66,15 @@ func New(cfg Config) (transport.Transport, error) {
 	log.Info("[TRANSPORT] h3 congestion control", "mode", cc.Mode(), "max_tx_mbps", config.BPSToMbps(cc.EffectiveMaxTxBPS()), "max_rx_mbps", config.BPSToMbps(cc.MaxRxBPS()))
 
 	f := &factory{cfg: cfg, timeouts: timeouts, cc: cc}
+	// h3 没有字节轮换预算：ConnMaxBytes 在这里不参与调度。
 	return connpool.NewH3(connpool.Config{
-		Factory:      f,
-		ServerURL:    cfg.ServerURL,
-		Timeouts:     timeouts,
-		ConnMaxBytes: cfg.ConnMaxBytes,
-		ProbeToken:   cfg.ProbeToken,
-		UserAgent:    chromeUserAgent(),
-		OnResponse:   cfg.OnResponse,
-		Protocol:     config.ProtocolH3,
+		Factory:    f,
+		ServerURL:  cfg.ServerURL,
+		Timeouts:   timeouts,
+		ProbeToken: cfg.ProbeToken,
+		UserAgent:  chromeUserAgent(),
+		OnResponse: cfg.OnResponse,
+		Protocol:   config.ProtocolH3,
 	})
 }
 
