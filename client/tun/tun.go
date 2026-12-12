@@ -18,6 +18,7 @@ import (
 	"github.com/nange/easyss/v3/log"
 	"github.com/nange/easyss/v3/util"
 	"github.com/xjasonlyu/tun2socks/v2/engine"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
 const (
@@ -35,8 +36,8 @@ type platform struct {
 	closeDev    func(*Manager) error
 	saveDNS     func(*Manager) error
 	restoreDNS  func(*Manager) error
-	engineStart func() error
-	engineStop  func(string)
+	engineStart func(*Manager) error
+	engineStop  func(*Manager, string)
 	settle      func()
 	// ifaceMTU 返回接口实际生效的 MTU；Windows 上 net.Interface.MTU 并不是它（见 ifacemtu_windows.go）。
 	ifaceMTU func(string) (int, error)
@@ -48,8 +49,8 @@ func defaultPlatform() platform {
 		closeDev:    func(m *Manager) error { return m.closeTunDevAndDelIPRoute() },
 		saveDNS:     func(m *Manager) error { return m.saveAndSetDNSStep() },
 		restoreDNS:  func(m *Manager) error { return m.restoreDNSStep() },
-		engineStart: func() error { return engine.Start() },
-		engineStop:  func(reason string) { stopEngine(reason) },
+		engineStart: func(m *Manager) error { return m.startEngineStack() },
+		engineStop:  func(m *Manager, reason string) { m.stopEngineStack(reason) },
 		settle:      func() { time.Sleep(500 * time.Millisecond) },
 		ifaceMTU:    interfaceMTU,
 	}
@@ -107,6 +108,16 @@ type Manager struct {
 	deviceUp   bool // 创建脚本可能已装上东西（失败时也可能是 true）
 	dnsTouched bool // 系统 DNS 已被本进程改动
 	tornDown   bool // teardown 已执行（关脚本与恢复 DNS 只能做一次）
+
+	// fd 路径自己组的 netstack（见 engine_stack.go）；非 fd 路径为 nil，仍走上游单例。
+	engineKey   *engine.Key
+	engineStack *stack.Stack
+	engineLink  stack.LinkEndpoint
+	engineFile  *os.File
+	engineWatch *watchedDevice
+
+	// 引擎读侧失效的上报点，由上层注册；回调在独立 goroutine 上执行。
+	onEngineFailure func(*Manager, error)
 
 	// 整个 Stop 串行化：并发的第二个 Stop 必须等第一次拆除完成，否则调用方会以为 TUN 已经停了。
 	stopMu sync.Mutex
@@ -383,15 +394,17 @@ func (m *Manager) prepareEngine(device string) (*engine.Key, error) {
 	return key, nil
 }
 
-// startEngine 把 key 插入引擎并启动；失败时 engine.Stop 是唯一能关闭已打开设备的路径。
+// startEngine 保存 key 并交给平台启动；失败时 engine.Stop 是唯一能关闭已打开设备的路径。
 func (m *Manager) startEngine(key *engine.Key) error {
-	engine.Insert(key)
+	m.mu.Lock()
+	m.engineKey = key
+	m.mu.Unlock()
 
 	// 上游 engine.Start 返回错误而不是 log.Fatalf，失败时它可能已打开 TUN 设备。
-	if err := m.plat.engineStart(); err != nil {
+	if err := m.plat.engineStart(m); err != nil {
 		// validateEngineKey 已放行，因此失败必然发生在 parseDevice 或其之后：fd 已被引擎接管，
 		// 而 tun2socks 的失败路径不清理，关闭权只在这里的 engine.Stop。
-		m.plat.engineStop(ReasonStartFailed.String())
+		m.plat.engineStop(m, ReasonStartFailed.String())
 		return fmt.Errorf("tun: start engine: %w", err)
 	}
 	m.mu.Lock()

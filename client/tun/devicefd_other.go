@@ -6,3 +6,5 @@ package tun
 // 这两个定义只是让 Manager 的跨平台代码保持同一形状。
 
 func closeRawDeviceFD(int) error { return ErrNotFDPath }
+
+func ensureNonblockFD(int) error { return ErrNotFDPath }

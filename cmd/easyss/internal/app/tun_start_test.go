@@ -2,6 +2,7 @@ package app
 
 import (
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,6 +19,7 @@ type stubAppUI struct {
 	tunFailures chan error
 	notices     chan string
 	domainReady chan string
+	tunChecked  atomic.Bool
 }
 
 func newStubAppUI() *stubAppUI {
@@ -28,13 +30,13 @@ func newStubAppUI() *stubAppUI {
 	}
 }
 
-func (s *stubAppUI) tunStartFailed(err error)      { s.tunFailures <- err }
-func (s *stubAppUI) notify(msg string)             { s.notices <- msg }
-func (s *stubAppUI) serverDomainReady(msg string)  { s.domainReady <- msg }
-func (s *stubAppUI) handshakeRejected(kind string) {}
-func (s *stubAppUI) handshakeRecovered()           {}
-func (s *stubAppUI) browserProxyEnabled() bool     { return false }
-func (s *stubAppUI) setTunMenuChecked(bool)        {}
+func (s *stubAppUI) tunStartFailed(err error)       { s.tunFailures <- err }
+func (s *stubAppUI) notify(msg string)              { s.notices <- msg }
+func (s *stubAppUI) serverDomainReady(msg string)   { s.domainReady <- msg }
+func (s *stubAppUI) handshakeRejected(kind string)  {}
+func (s *stubAppUI) handshakeRecovered()            {}
+func (s *stubAppUI) browserProxyEnabled() bool      { return false }
+func (s *stubAppUI) setTunMenuChecked(checked bool) { s.tunChecked.Store(checked) }
 
 // fakeDomainReadiness 是 serverDomainReadiness 的测试替身：cmd 包内无法构造
 // 带可用通道的 *runner.Core（字段不可导出）。

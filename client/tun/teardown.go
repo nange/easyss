@@ -83,7 +83,7 @@ func (m *Manager) teardown(reason TeardownReason, owner Owner) error {
 	// 必须先停引擎再碰设备与路由：iproute2 删不掉仍附着在 fd 上的设备，会报
 	// "device or resource busy" 并留下接口与路由。
 	if engineUp {
-		m.plat.engineStop(reason.String())
+		m.plat.engineStop(m, reason.String())
 	}
 
 	if owner != OwnerLocal {
