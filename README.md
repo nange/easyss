@@ -170,8 +170,8 @@ Easyss v3 支持两种配置模式，自动识别：
 | --- | --- | --- | --- |
 | `transport.protocol` | 否 | auto | 客户端到服务端的出站协议，可选: `auto`（默认：h2 优先，h2 传输层不通时改用 h3 救回流量）、`h2`、`h3`（实验性，只用 QUIC、不回退，需服务端开启 `transport.h3_enabled`）。简化模式对应 `outbound_proto` |
 | `transport.conn_count_max` | 否 | 15 | 连接池最大槽位数，夹取到 [2, 64]；h2 按此扩容，h3 实际连接数上限固定为 3（`HTTP3MaxSlotCap`），与 h2 的槽位数无关 |
-| `transport.stream_threshold` | 否 | 4 | 单连接承载的流数阈值，达到后触发扩容；上限 64。h3 内部按 ×8 放大后再夹到 64 |
-| `transport.priority_slot_ratio` | 否 | 0.4 | 优先池槽位比例，有效范围 (0, 1]；非法值回落到默认 0.4 |
+| `transport.stream_threshold` | 否 | 4 | 单连接承载的流数阈值（重流按 4 倍计），达到后触发扩容；上限 64。h3 内部按 ×16 放大后再夹到 128（`HTTP3MaxStreamThreshold`） |
+| `transport.priority_slot_ratio` | 否 | 0.4 | 优先池槽位比例，有效范围 (0, 1]；非法值回落到默认 0.4。**仅 h2 生效**：h3 固定 priority 2 / bulk 1，且冷启动只建 1 条 |
 | `transport.conn_max_bytes` | 否 | 256 MiB | 单个连接承载的字节上限，达到后轮换新连接；0 表示使用默认值 268435456 |
 | `transport.h3_congestion` | 否 | auto | 仅 h3 生效，可选: `auto`（默认）、`bbr`（只用 BBR）、`brutal`（固定速率） |
 | `transport.h3_max_tx_mbps` | 否 | 30 | 仅 h3；**每条 QUIC 连接**的发送目标，不是传输总量也不是硬上限。BBR 不读它，`brutal` 才按它固定发；未配置时客户端默认 30 Mbps |

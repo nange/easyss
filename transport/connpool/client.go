@@ -71,6 +71,12 @@ type Config struct {
 	MaxSlotCount      int
 	StreamThreshold   int
 	PrioritySlotRatio float64
+	// PrioritySlots 显式指定 priority 池的槽位数；0 表示按 PrioritySlotRatio 推导。
+	PrioritySlots int
+	// InitialSlots 是池从空激活时一次起的槽位数；0 按 2。h3 传 1：首条流只建一条连接。
+	InitialSlots int
+	// MaxStreamThreshold 覆盖每连接并发基准的上限；0 表示 config.MaxStreamThreshold。
+	MaxStreamThreshold int
 	// Timeouts 由调用方派生：Base 派生空闲与心跳，Dial 是单次拨号上限，
 	// IdleConn 是空闲连接阈值，ConnLifetime 是轮换前的最大存活时长。
 	// 零值只由 config.Timeouts.Normalize 填充。
@@ -103,15 +109,29 @@ func New(cfg Config) (transport.Transport, error) {
 	if threshold < 1 {
 		threshold = 8
 	}
-	if threshold > config.MaxStreamThreshold {
-		threshold = config.MaxStreamThreshold
+	maxThreshold := cfg.MaxStreamThreshold
+	if maxThreshold <= 0 {
+		maxThreshold = config.MaxStreamThreshold
+	}
+	if int(threshold) > maxThreshold {
+		threshold = int32(maxThreshold)
 	}
 
-	ratio := cfg.PrioritySlotRatio
-	if ratio <= 0 || ratio > 1 {
-		ratio = config.DefaultPrioritySlotRatio
+	prioritySlots := cfg.PrioritySlots
+	if prioritySlots <= 0 {
+		ratio := cfg.PrioritySlotRatio
+		if ratio <= 0 || ratio > 1 {
+			ratio = config.DefaultPrioritySlotRatio
+		}
+		prioritySlots = int(float64(maxSlots) * ratio)
 	}
-	prioritySlots := min(max(int(float64(maxSlots)*ratio), 1), maxSlots)
+	prioritySlots = min(max(prioritySlots, 1), maxSlots)
+
+	initialSlots := cfg.InitialSlots
+	if initialSlots <= 0 {
+		initialSlots = 2
+	}
+	initialSlots = min(initialSlots, maxSlots)
 
 	timeouts := cfg.Timeouts.Normalize()
 
@@ -127,7 +147,15 @@ func New(cfg Config) (transport.Transport, error) {
 		slots[i] = newSlot(cfg.Factory, timeouts)
 	}
 
-	sched := newScheduler(maxSlots, slots, threshold, prioritySlots)
+	sched := newScheduler(maxSlots, slots, threshold, prioritySlots, initialSlots)
+	// 生效值必须落日志：启动行打的是配置原值，h3 还要过槽位上限与基准缩放。
+	log.Info("[TRANSPORT] pool configured",
+		"protocol", cfg.Protocol,
+		"slots", maxSlots,
+		"priority_slots", sched.priority.maxSlots,
+		"bulk_slots", sched.bulk.maxSlots,
+		"stream_threshold", threshold,
+		"initial_slots", initialSlots)
 
 	slowRTT := newSlowRTTLogLimiter()
 

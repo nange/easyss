@@ -21,10 +21,12 @@ type slotPool struct {
 	liveCount atomic.Int32
 	maxSlots  int
 	base      int32 // 该池的压力基数（threshold，bulk 池为 2x）
+	// initialSlots 是池从空激活时一次起的槽位数：h2 默认 2 条，h3 只起 1 条。
+	initialSlots int
 }
 
 // 每个池从 0 重新编号自己的槽位，因此 idx 只在池内有意义。
-func newScheduler(maxSlots int, slots []*transportSlot, threshold int32, prioritySlots int) *slotScheduler {
+func newScheduler(maxSlots int, slots []*transportSlot, threshold int32, prioritySlots, initialSlots int) *slotScheduler {
 	pMax := max(min(prioritySlots, maxSlots), 1)
 	bMax := maxSlots - pMax
 	if bMax < 1 {
@@ -45,14 +47,16 @@ func newScheduler(maxSlots int, slots []*transportSlot, threshold int32, priorit
 	}
 	return &slotScheduler{
 		priority: &slotPool{
-			slots:    slots[:pMax],
-			maxSlots: pMax,
-			base:     threshold,
+			slots:        slots[:pMax],
+			maxSlots:     pMax,
+			base:         threshold,
+			initialSlots: min(initialSlots, pMax),
 		},
 		bulk: &slotPool{
-			slots:    slots[pMax:],
-			maxSlots: bMax,
-			base:     threshold * 2,
+			slots:        slots[pMax:],
+			maxSlots:     bMax,
+			base:         threshold * 2,
+			initialSlots: min(initialSlots, bMax),
 		},
 	}
 }
@@ -373,11 +377,14 @@ func (s *slotScheduler) grow(highPriority bool) (*slotPool, int32) {
 	}
 	// shrink/retire 交换删除时不清标记，重新激活的槽位会带着上一条连接的 expiring/degraded
 	// 与逾期截止时间，激活前必须清零。
-	if live == 0 && target.maxSlots >= 2 {
-		target.slots[live].resetRotation()
-		target.slots[live+1].resetRotation()
-		target.liveCount.Add(2)
-		return target, 2
+	if live == 0 {
+		if n := min(target.initialSlots, target.maxSlots); n > 1 {
+			for i := range n {
+				target.slots[i].resetRotation()
+			}
+			target.liveCount.Add(int32(n))
+			return target, int32(n)
+		}
 	}
 	target.slots[live].resetRotation()
 	target.liveCount.Add(1)

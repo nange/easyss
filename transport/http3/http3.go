@@ -27,15 +27,14 @@ import (
 
 // Config 是 h3 适配器的输入：调度参数交给 connpool，这里只管 QUIC 与拨号。
 type Config struct {
-	ServerURL         string
-	TLSConfig         *tls.Config
-	MaxSlotCount      int
-	StreamThreshold   int
-	PrioritySlotRatio float64
-	Timeouts          config.Timeouts
-	ConnMaxBytes      int64
-	ProbeToken        string
-	OnResponse        func(*http.Response)
+	ServerURL       string
+	TLSConfig       *tls.Config
+	MaxSlotCount    int
+	StreamThreshold int
+	Timeouts        config.Timeouts
+	ConnMaxBytes    int64
+	ProbeToken      string
+	OnResponse      func(*http.Response)
 	// Congestion 是 h3 拥塞控制模式（auto/bbr/brutal，空值按 auto）。MaxTxBPS/MaxRxBPS
 	// 是每条 QUIC 连接的发送/接收目标（bytes/sec），不是整个传输的总量；多条连接会叠加。
 	// 0 表示未配置，客户端按 30/50 Mbps 补齐。
@@ -62,11 +61,9 @@ func New(cfg Config) (transport.Transport, error) {
 	if threshold < 1 {
 		threshold = config.DefaultStreamThreshold
 	}
-	// QUIC 没有 TCP 队头阻塞：同一连接承担的数量级更高，按比例放大基准。
+	// QUIC 没有 TCP 队头阻塞：同一连接承担的数量级更高，按比例放大基准。上限不在这里夹：
+	// connpool 按 MaxStreamThreshold 统一收口，同一上限写两处只会让其中一处永不生效。
 	threshold *= config.HTTP3StreamThresholdScale
-	if threshold > config.MaxStreamThreshold {
-		threshold = config.MaxStreamThreshold
-	}
 
 	txBPS, rxBPS := config.ResolveClientH3BandwidthBPS(cfg.MaxTxBPS, cfg.MaxRxBPS)
 	// 写回解析后的默认值：RoundTrip 用它发 x-es-rx，避免控制器目标与请求头两份真相。
@@ -83,17 +80,19 @@ func New(cfg Config) (transport.Transport, error) {
 
 	f := &factory{cfg: cfg, timeouts: timeouts, cc: cc}
 	return connpool.New(connpool.Config{
-		Factory:           f,
-		ServerURL:         cfg.ServerURL,
-		MaxSlotCount:      slots,
-		StreamThreshold:   threshold,
-		PrioritySlotRatio: cfg.PrioritySlotRatio,
-		Timeouts:          timeouts,
-		ConnMaxBytes:      cfg.ConnMaxBytes,
-		ProbeToken:        cfg.ProbeToken,
-		UserAgent:         chromeUserAgent(),
-		OnResponse:        cfg.OnResponse,
-		Protocol:          config.ProtocolH3,
+		Factory:            f,
+		ServerURL:          cfg.ServerURL,
+		MaxSlotCount:       slots,
+		StreamThreshold:    threshold,
+		PrioritySlots:      config.HTTP3PrioritySlots,
+		InitialSlots:       1,
+		MaxStreamThreshold: config.HTTP3MaxStreamThreshold,
+		Timeouts:           timeouts,
+		ConnMaxBytes:       cfg.ConnMaxBytes,
+		ProbeToken:         cfg.ProbeToken,
+		UserAgent:          chromeUserAgent(),
+		OnResponse:         cfg.OnResponse,
+		Protocol:           config.ProtocolH3,
 	})
 }
 
