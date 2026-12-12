@@ -41,9 +41,8 @@ func TestSendFaultBreaker_BackoffGrowsThenCaps(t *testing.T) {
 	b := &sendFaultBreaker{base: 10 * time.Millisecond, max: 35 * time.Millisecond}
 	want := []time.Duration{10, 20, 35, 35, 35}
 	for i, w := range want {
-		b.streak = i + 1
-		if got := b.backoffLocked(); got != w*time.Millisecond {
-			t.Errorf("streak %d: backoff = %v, want %v", i+1, got, w*time.Millisecond)
+		if got := b.backoffLocked(i + 1); got != w*time.Millisecond {
+			t.Errorf("tier %d: backoff = %v, want %v", i+1, got, w*time.Millisecond)
 		}
 	}
 }
@@ -71,11 +70,21 @@ func TestSendFaultBreaker_NilReceiverIsNoOp(t *testing.T) {
 	b.clear()
 }
 
-// 升档按窗口：同一波里再多的失败也只算一档，否则 18 条流同时失败会把窗口一步顶到上限。
-func TestSendFaultBreaker_EscalatesPerWindow(t *testing.T) {
-	const base, max = 100 * time.Millisecond, time.Second
-	b := &sendFaultBreaker{base: base, max: max}
+// 孤立失败只等首档：随便一条流失败就整客户端停 1s 是不可接受的。
+func TestSendFaultBreaker_IsolatedFailureStaysAtFirstTier(t *testing.T) {
+	b := &sendFaultBreaker{base: 100 * time.Millisecond, max: time.Second}
+	if !b.arm() {
+		t.Fatal("first failure must open a window")
+	}
+	if d := time.Until(b.until); d > 200*time.Millisecond {
+		t.Errorf("window = %v, want the first tier", d)
+	}
+}
 
+// 同一波里的并发失败是严重度信号：窗口内第 5 条失败就把窗口抬到上限——单条流的重试预算
+// 只有一次，它最终等多久完全由这个窗口决定。
+func TestSendFaultBreaker_BurstExtendsCurrentWindow(t *testing.T) {
+	b := &sendFaultBreaker{base: 100 * time.Millisecond, max: time.Second}
 	if !b.arm() {
 		t.Fatal("first failure must open a window")
 	}
@@ -84,16 +93,34 @@ func TestSendFaultBreaker_EscalatesPerWindow(t *testing.T) {
 			t.Fatal("a failure inside the window must not report a fresh window")
 		}
 	}
-	if d := time.Until(b.until); d > 2*base {
-		t.Errorf("window = %v, want the first tier ~%v (escalation must not follow the failure count)", d, base)
+	if d := time.Until(b.until); d < 700*time.Millisecond {
+		t.Errorf("window = %v, want it extended towards the cap by the burst", d)
+	}
+}
+
+// 窗口在等待期间被延长后，已经在等的流要重算剩余时长，而不是按第一次读到的时长就醒来。
+func TestSendFaultBreaker_WaitRechecksExtendedWindow(t *testing.T) {
+	b := &sendFaultBreaker{base: 50 * time.Millisecond, max: time.Second}
+	b.arm()
+
+	returned := make(chan time.Duration, 1)
+	start := time.Now()
+	go func() {
+		_ = b.wait(context.Background())
+		returned <- time.Since(start)
+	}()
+	time.Sleep(10 * time.Millisecond)
+	for range 3 {
+		b.arm() // 同一波里的后续失败，把窗口延长到 400ms 档
 	}
 
-	time.Sleep(2*base + 10*time.Millisecond)
-	if !b.arm() {
-		t.Fatal("a failure after the window expired must open a new window")
-	}
-	if d := time.Until(b.until); d < base+base/2 || d > 4*base {
-		t.Errorf("window = %v, want the second tier ~%v", d, 2*base)
+	select {
+	case elapsed := <-returned:
+		if elapsed < 250*time.Millisecond {
+			t.Errorf("wait returned after %v, want it to recheck the extended window", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("wait did not return")
 	}
 }
 

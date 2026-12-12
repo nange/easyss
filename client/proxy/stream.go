@@ -211,7 +211,7 @@ func (h *StreamHandler) openAndBootstrap(ctx context.Context, req streamRequest)
 		if err := bootstrapWriter.WriteRecord(plaintext); err != nil {
 			stream.Close() //nolint:errcheck
 			lastErr = fmt.Errorf("write handshake: %w", err)
-			// 本机发不出去（10055/ENOBUFS）：连接已被传输层判死，按代失效就够，整池 CloseIdle
+			// 本机发不出去（10055/ENOBUFS）：连接已被传输层判死，优先按代失效——整池 CloseIdle
 			// 会把同一次抖动里其他还活着的空闲槽位一起换掉，而每次重拨都要再造一个 UDP socket。
 			if isLocalSendResourceError(err) {
 				// 不支持按代失效的传输只能退回全局回收，否则这次重拨会拿回同一条死连接。
@@ -246,7 +246,7 @@ func (h *StreamHandler) openAndBootstrap(ctx context.Context, req streamRequest)
 			return nil, lastErr
 		}
 		bootstrapWriter.Flush()
-		// 写成功说明本机又能发了：下一次抖动从小退避重新起步。
+		// 写成功说明本机又能发了：复位退避并放行还在等窗口的流。
 		h.sendFault.clear()
 
 		// 服务端在拨号源站之前就应答，传输层据此记录纯 client<->server 路径的 RTT。

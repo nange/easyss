@@ -281,19 +281,110 @@ func TestOpenAndBootstrap_ConcurrentLocalSendFaultSharesOneWindow(t *testing.T) 
 	}
 }
 
-// 升档按窗口而不是按失败条数：一波 16 条流同时失败只该落在第一档，而不是一步顶到上限。
-func TestOpenAndBootstrap_ConcurrentLocalSendFaultStaysAtFirstTier(t *testing.T) {
+// 同一波里的并发失败要抬高档位：重试预算只有一次，重试等多久完全由窗口决定，窗口停在
+// 首档（20ms）就等于放弃这次抖动里的所有请求。
+func TestOpenAndBootstrap_ConcurrentLocalSendFaultExtendsWindow(t *testing.T) {
 	const streams = 16
-	const base = 20 * time.Millisecond
 	tr := newSendFaultBurstTransport(streams)
-	h := newSendFaultTestHandlerWith(tr, base, time.Second)
+	h := newSendFaultTestHandlerWith(tr, 20*time.Millisecond, 200*time.Millisecond)
 
 	elapsed := runBootstrapBurst(t, h, tr, streams)
 
-	if elapsed > 500*time.Millisecond {
-		t.Errorf("burst recovered after %v, want the first tier (~%v) and not the %v cap", elapsed, base, time.Second)
+	if elapsed < 150*time.Millisecond {
+		t.Errorf("burst recovered after %v, want the window extended past the first tier", elapsed)
 	}
 	if opens, _ := tr.counts(); opens != 2*streams {
 		t.Errorf("Open calls = %d, want %d", opens, 2*streams)
+	}
+}
+
+// sendFaultOutageTransport 让第一波 Open 卡同一栅栏（保证同一毫秒失败），故障窗口内的
+// Open 一律返回写失败的流，窗口结束后才恢复——模拟实测那种"抖 ~150ms 就结束"的停顿。
+type sendFaultOutageTransport struct {
+	mu        sync.Mutex
+	opens     int
+	wave      int
+	arrived   int
+	released  chan struct{}
+	release   func()
+	outageEnd time.Time
+}
+
+func newSendFaultOutageTransport(wave int, outage time.Duration) *sendFaultOutageTransport {
+	t := &sendFaultOutageTransport{
+		wave:      wave,
+		released:  make(chan struct{}),
+		outageEnd: time.Now().Add(outage),
+	}
+	t.release = sync.OnceFunc(func() { close(t.released) })
+	return t
+}
+
+func (t *sendFaultOutageTransport) Open(context.Context, transport.OpenRequest) (transport.Stream, error) {
+	t.mu.Lock()
+	t.opens++
+	blocking := t.arrived < t.wave
+	if blocking {
+		t.arrived++
+		if t.arrived == t.wave {
+			t.release()
+		}
+	}
+	released := t.released
+	t.mu.Unlock()
+	if blocking {
+		<-released
+	}
+	if time.Now().Before(t.outageEnd) {
+		return failingBootstrapStream(), nil
+	}
+	return &awaitableStream{}, nil
+}
+
+func (t *sendFaultOutageTransport) CloseIdle() {}
+
+func (t *sendFaultOutageTransport) Stats() transport.TransportStats {
+	return transport.TransportStats{}
+}
+func (t *sendFaultOutageTransport) Close() error { return nil }
+
+func (t *sendFaultOutageTransport) openCount() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.opens
+}
+
+// 重试必须落在抖动结束之后：窗口若停在首档，重拨就在过渡期里再失败一次，用户的 CONNECT
+// 就永远好不了（openAndBootstrap 是最后一层，没有更高层的重试）。
+func TestOpenAndBootstrap_SendFaultOutlastsShortOutage(t *testing.T) {
+	const streams = 8
+	const outage = 150 * time.Millisecond
+	tr := newSendFaultOutageTransport(streams, outage)
+	h := newSendFaultTestHandlerWith(tr, 30*time.Millisecond, time.Second)
+
+	var wg sync.WaitGroup
+	errs := make(chan error, streams)
+	for range streams {
+		wg.Go(func() {
+			bs, err := h.openAndBootstrap(context.Background(), testTCPRequest("example.com:443"))
+			if err == nil {
+				bs.stream.Close() //nolint:errcheck
+			}
+			errs <- err
+		})
+	}
+	wg.Wait()
+	close(errs)
+	failed := 0
+	for err := range errs {
+		if err != nil {
+			failed++
+		}
+	}
+	if failed != 0 {
+		t.Fatalf("%d/%d streams failed across a %v outage, want all to recover", failed, streams, outage)
+	}
+	if got := tr.openCount(); got != 2*streams {
+		t.Errorf("Open calls = %d, want %d (one retry per stream)", got, 2*streams)
 	}
 }
