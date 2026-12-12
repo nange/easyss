@@ -64,7 +64,7 @@ func (np *NextProxy) LoadProxyFile(proxyFile string) error {
 		return nil
 	}
 
-	set, parseErrs, err := rule.ParseFile(proxyFile, rule.Options{AllowComments: true})
+	set, parseErrs, err := rule.ParseFile(proxyFile)
 	if err != nil {
 		return err
 	}
