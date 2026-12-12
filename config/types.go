@@ -43,13 +43,20 @@ const (
 
 	// HTTP3 相关取值。客户端接收窗口/流数/空闲/包长由 ChromeParrot 固定（见
 	// transport/http3），这里只保留 parrot 不覆盖的项与服务端自己的上限。
-	HTTP3ServerMaxConcurrentStreams = 256              // 服务端 max_incoming_streams：一条 QUIC 连接可承载的代理流
+	// HTTP3ServerMaxConcurrentStreams 是服务端 max_incoming_streams：一条 QUIC 连接能承载的
+	// 代理流数。512 是"每流摊到的连接窗口"与"两个槽位合计容量"的折中——默认连接窗口上限
+	// 15MB 时每流约 30KB 在途，再翻倍到 1024 会压到 15KB 以内。
+	HTTP3ServerMaxConcurrentStreams = 512
 	HTTP3ServerMaxIdleTimeout       = 60 * time.Second // 客户端 15s 心跳的两倍余量
-	HTTP3KeepAlivePeriod            = 15 * time.Second // = Chrome kPingTimeoutSecs
-	HTTP3HandshakeTimeoutMax        = 5 * time.Second  // 握手判定上限，决定 auto 救援的判定延迟
+	// 服务端连接级接收窗口，只影响上传方向（下载窗口由客户端 ChromeParrot 固定）。库会按
+	// 消费速度自动把窗口增长到上限，但 512 条流共享一个窗口时默认 15MB 偏小。
+	HTTP3ServerInitialConnRecvWindow = 8 << 20
+	HTTP3ServerMaxConnRecvWindow     = 32 << 20
+	HTTP3KeepAlivePeriod             = 15 * time.Second // = Chrome kPingTimeoutSecs
+	HTTP3HandshakeTimeoutMax         = 5 * time.Second  // 握手判定上限，决定 auto 救援的判定延迟
 	// HTTP3PerConnStreamBaseline 是 h3 单连接的在飞流基准：到它才为容量拨第二条连接。
-	// 取服务端 max_incoming_streams 的一半，让满负荷的槽位仍有承接余量。
-	HTTP3PerConnStreamBaseline = 128
+	// 取服务端上限的 1/4：第二条连接是为了早一步拿到第二个拥塞窗口，不必等容量打满。
+	HTTP3PerConnStreamBaseline = HTTP3ServerMaxConcurrentStreams / 4
 	HTTP3RescueTimeout         = 6 * time.Second // auto 救援时等待首个响应头的上限
 
 	// auto 救援失败的负反馈：连续失败达到阈值后暂停 h3。服务端没开 h3 或 UDP 被封锁时，
