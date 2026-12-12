@@ -299,6 +299,18 @@ func TestH3ArmingClockResetsByteEpoch(t *testing.T) {
 	}
 }
 
+// 轮换时钟必须存在：字节 epoch 与它共用起算点，没有时间预算就没有 epoch 可对齐。
+func TestH3SchedulerRequiresPositiveLifetime(t *testing.T) {
+	defer func() {
+		if recover() == nil {
+			t.Fatal("a zero conn lifetime must be rejected at construction")
+		}
+	}()
+	f := &h3SpyFactory{}
+	slots := newSlots(f, config.Timeouts{Base: time.Second}.Normalize(), h3MaxSlots)
+	newH3Scheduler(slots, 8, rotator{connMaxBytes: config.HTTP3ConnMaxBytes}, true)
+}
+
 // 连接被空闲回收后重新拨号：新连接重新起算，不继承旧连接的截止时间。
 func TestH3ReconnectRestartsClock(t *testing.T) {
 	sched, f := newH3Fixture(t, 8)

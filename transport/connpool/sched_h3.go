@@ -29,6 +29,11 @@ func newH3Scheduler(slots []*transportSlot, crowdAt int32, rot rotator, canRever
 	if len(slots) == 0 {
 		panic("connpool: h3 scheduler needs at least one slot")
 	}
+	// 轮换时钟与字节 epoch 共用同一个起算点，时间预算不能缺席：Timeouts.Normalize 已经
+	// 保证 ConnLifetime 为正，这里只把契约钉在构造器上。
+	if rot.connLifetime <= 0 {
+		panic("connpool: h3 rotation needs a positive conn lifetime")
+	}
 	slots = slots[:min(len(slots), h3MaxSlots)]
 	for i, s := range slots {
 		s.idx = i
@@ -90,9 +95,6 @@ func (s *h3Scheduler) Tick(now time.Time, _ time.Duration) {
 // 身份（适配器不登记身份、GotConn 只回一个假连接），时钟只能按池的存活信号起算，这也是
 // h3 轮换唯一的触发器。
 func (s *h3Scheduler) armDeadlinesLocked(now time.Time) {
-	if s.rot.connLifetime <= 0 {
-		return
-	}
 	for i := range s.live {
 		sl := s.slots[i]
 		if !sl.poolAlive() {
