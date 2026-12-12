@@ -43,6 +43,8 @@ type StreamHandler struct {
 	drainIdle time.Duration
 	// rejector 把配置类握手失败折叠成限频日志，并在首次失败/恢复时通知观察者。
 	rejector handshakeRejector
+	// sendFault 把本机发送资源瞬断折叠成一次短暂停；nil 表示不启用（测试里裸构造的 handler）。
+	sendFault *sendFaultBreaker
 }
 
 func NewStreamHandler(tr transport.Transport, masterKey []byte, shaperCfg shaper.Config, timeouts config.Timeouts) *StreamHandler {
@@ -51,6 +53,7 @@ func NewStreamHandler(tr transport.Transport, masterKey []byte, shaperCfg shaper
 		masterKey:         masterKey,
 		shaperCfg:         shaperCfg,
 		streamIdleTimeout: timeouts.Normalize().StreamIdle,
+		sendFault:         newSendFaultBreaker(),
 	}
 }
 
@@ -169,7 +172,13 @@ func (h *StreamHandler) openAndBootstrap(ctx context.Context, req streamRequest)
 	}
 
 	var lastErr error
+	faultRetries := 0
 	for attempt := 1; attempt <= bootstrapMaxAttempts; attempt++ {
+		// 上一次撞上的是本机发送资源枯竭：先等熔断窗结束再拨。同一次抖动里几十条流各自立刻
+		// 重拨，只会把系统恢复前的这段时间全部换成新 socket。
+		if err := h.sendFault.wait(ctx); err != nil {
+			return nil, err
+		}
 		salt, err := crypto.GenerateSalt()
 		if err != nil {
 			return nil, fmt.Errorf("generate salt: %w", err)
@@ -201,6 +210,23 @@ func (h *StreamHandler) openAndBootstrap(ctx context.Context, req streamRequest)
 		if err := bootstrapWriter.WriteRecord(plaintext); err != nil {
 			stream.Close() //nolint:errcheck
 			lastErr = fmt.Errorf("write handshake: %w", err)
+			// 本机发不出去（10055/ENOBUFS）：连接已被传输层判死，按代失效就够，整池 CloseIdle
+			// 会把同一次抖动里其他还活着的空闲槽位一起换掉，而每次重拨都要再造一个 UDP socket。
+			if isLocalSendResourceError(err) {
+				invalidateDeadStream(stream)
+				if ctx.Err() != nil {
+					return nil, lastErr
+				}
+				if h.sendFault.arm() {
+					log.Warn("[STREAM] local send buffer exhausted, holding new opens",
+						"target", req.target, "err", err)
+				}
+				faultRetries++
+				if faultRetries > sendFaultRetries {
+					return nil, lastErr
+				}
+				continue
+			}
 			// 管道被关闭说明连接在写入阶段就坏了，只有这一种写入错误值得换连接重试。上层已取消
 			// 时同样不重试：取消不是判死，也不该顺手丢弃连接池。
 			if attempt < bootstrapMaxAttempts && errors.Is(err, io.ErrClosedPipe) && ctx.Err() == nil {
@@ -215,6 +241,8 @@ func (h *StreamHandler) openAndBootstrap(ctx context.Context, req streamRequest)
 			return nil, lastErr
 		}
 		bootstrapWriter.Flush()
+		// 写成功说明本机又能发了：下一次抖动从小退避重新起步。
+		h.sendFault.clear()
 
 		// 服务端在拨号源站之前就应答，传输层据此记录纯 client<->server 路径的 RTT。
 		if m, ok := stream.(transport.BootstrapSentMarker); ok {
@@ -631,7 +659,7 @@ func isTransientStreamError(err error) bool {
 		transport.IsServerAnsweredWithPage(err) {
 		return true
 	}
-	if errors.Is(err, transport.ErrConnRetired) {
+	if errors.Is(err, transport.ErrConnRetired) || isLocalSendResourceError(err) {
 		return true
 	}
 	if err == nil {
