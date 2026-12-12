@@ -4,8 +4,12 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"net/http"
+	"os/exec"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -51,7 +55,7 @@ func TestAltSvcAdvertisedOverTCP(t *testing.T) {
 // 运行；h3Conn 由 Start 在锁下发布，看到它非空才说明 UDP 已经绑定。
 func startH3TestServer(t *testing.T) (*Server, int) {
 	t.Helper()
-	port := freeDualPort(t)
+	port, hold := reserveDualPort(t)
 	certPath, keyPath := writeSelfSignedCert(t)
 	srv, err := New(&serverconfig.FileConfig{
 		Timeout: 5,
@@ -66,6 +70,8 @@ func startH3TestServer(t *testing.T) (*Server, int) {
 	})
 	require.NoError(t, err)
 
+	// 预留保持到 Start 前一行：提前放会让并行跑的其他包抢走同一号端口。
+	hold.release()
 	startDone := make(chan error, 1)
 	go func() { startDone <- srv.Start() }()
 	t.Cleanup(func() {
@@ -99,26 +105,118 @@ func startH3TestServer(t *testing.T) (*Server, int) {
 	return srv, port
 }
 
-// freeDualPort 找一个 TCP 与 UDP 都能绑的端口：配置里只有一个 port 字段，
-// 两个监听面必须同号。
-func freeDualPort(t *testing.T) int {
+// 用例端口窗口刻意落在各平台动态端口段（Linux 32768+、macOS/Windows 49152+）之下：
+// 交给内核挑号会落进 Hyper-V/WinNAT 的预留段，UDP 侧直接报 bind 拒绝访问。
+// 不得与 integration 的 server 窗口（32000-32699）重叠：go test ./... 下两包并行。
+const (
+	h3TestPortBase  = 31000
+	h3TestPortSpan  = 1000
+	kernelPortTries = 5
+)
+
+// dualPortHold 以保持监听的方式占住 TCP 与 UDP 两侧，直到 Server 即将绑定。
+type dualPortHold struct {
+	tcp net.Listener
+	udp net.PacketConn
+}
+
+// release 幂等：正常路径在派发 Start 前同步调用，用例中途失败时由 Cleanup 兜底。
+func (h *dualPortHold) release() {
+	if h.udp != nil {
+		_ = h.udp.Close()
+		h.udp = nil
+	}
+	if h.tcp != nil {
+		_ = h.tcp.Close()
+		h.tcp = nil
+	}
+}
+
+// reserveDualPort 找一个 TCP 与 UDP 都能绑的端口：配置里只有一个 port 字段，
+// 两个监听面必须同号；窗口整段被系统预留段盖住时回落到内核挑号。
+func reserveDualPort(t *testing.T) (int, *dualPortHold) {
 	t.Helper()
-	for range 20 {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
+
+	port, hold, lastErr := scanWindowDualPort()
+	if lastErr == nil {
+		t.Cleanup(hold.release)
+		return port, hold
+	}
+	for range kernelPortTries {
+		port, hold, err := kernelDualPort()
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		t.Cleanup(hold.release)
+		return port, hold
+	}
+	t.Fatalf("no loopback port free on both tcp and udp in [%d, %d) nor from the kernel, last error: %v%s",
+		h3TestPortBase, h3TestPortBase+h3TestPortSpan, lastErr, excludedPortRanges())
+	return 0, nil
+}
+
+// scanWindowDualPort 从随机起点扫一遍窗口。
+func scanWindowDualPort() (int, *dualPortHold, error) {
+	start := h3TestPortBase + rand.IntN(h3TestPortSpan)
+	var lastErr error
+	for i := range h3TestPortSpan {
+		port := h3TestPortBase + (start-h3TestPortBase+i)%h3TestPortSpan
+		hold, err := bindDualPort(port)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		return port, hold, nil
+	}
+	return 0, nil, lastErr
+}
+
+// kernelDualPort 让内核挑一次号，并在同一次监听里补上 UDP 侧：端口全程不脱手，
+// 免得 Close 与重绑之间被抢，或被内核把同一个号再发一次。
+func kernelDualPort() (int, *dualPortHold, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, nil, err
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	pc, err := net.ListenPacket("udp", fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		_ = ln.Close()
+		return 0, nil, err
+	}
+	return port, &dualPortHold{tcp: ln, udp: pc}, nil
+}
+
+// excludedPortRanges 在 Windows 上附带系统预留段，让下次失败自解释；其他平台返回空串。
+func excludedPortRanges() string {
+	if runtime.GOOS != "windows" {
+		return ""
+	}
+	var parts []string
+	for _, proto := range []string{"udp", "tcp"} {
+		out, err := exec.Command("netsh", "interface", "ipv4", "show", "excludedportrange", "protocol="+proto).CombinedOutput()
 		if err != nil {
 			continue
 		}
-		port := ln.Addr().(*net.TCPAddr).Port
-		pc, udpErr := net.ListenPacket("udp", fmt.Sprintf("127.0.0.1:%d", port))
-		_ = ln.Close()
-		if udpErr != nil {
-			continue
-		}
-		_ = pc.Close()
-		return port
+		parts = append(parts, fmt.Sprintf("\n\nnetsh excludedportrange protocol=%s:\n%s", proto, out))
 	}
-	t.Fatal("no port is free for both tcp and udp")
-	return 0
+	return strings.Join(parts, "")
+}
+
+// bindDualPort 任一侧不可用时返回错误且不留下已占用的 socket，由调用方换下一个候选。
+func bindDualPort(port int) (*dualPortHold, error) {
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	pc, err := net.ListenPacket("udp", addr)
+	if err != nil {
+		_ = ln.Close()
+		return nil, err
+	}
+	return &dualPortHold{tcp: ln, udp: pc}, nil
 }
 
 // getWithRetry 容忍启动窗口：Start 在后台线程里发布监听面，首次请求可能落在发布之前。

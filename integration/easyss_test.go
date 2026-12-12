@@ -10,9 +10,12 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -83,6 +86,14 @@ const (
 const (
 	socks5PortBase = 20000
 	socks5PortSpan = 10000
+
+	// v3 server 在 h3 开启时同一端口要同时绑 TCP 与 UDP，因此单独占一段；与 socks5 段、
+	// server 包的 h3 窗口（31000-31999，见 server/h3_test.go）都不得重叠：三处会并行跑。
+	serverPortBase = 32000
+	serverPortSpan = 700
+
+	// kernelPortTries 是窗口整段不可用时回落到内核挑号的尝试次数。
+	kernelPortTries = 5
 )
 
 var testExternalURLs = []string{
@@ -127,7 +138,7 @@ func loopbackAddr(port int) string {
 // 挑完就放会让并行跑的其他包抢走同一端口，端口撞车最终以莫名的 EOF 收场。
 type portReservation struct {
 	listener net.Listener
-	packet   net.PacketConn // 仅 SOCKS5 预留需要：同一端口的 UDP 侧
+	packet   net.PacketConn // 双栈预留的 UDP 侧：socks5 入口与 h3 server 都需要
 }
 
 func reserveTCPPort(t *testing.T) (int, *portReservation) {
@@ -146,18 +157,42 @@ func reserveTCPPort(t *testing.T) (int, *portReservation) {
 func reserveSocks5Port(t *testing.T) (int, *portReservation) {
 	t.Helper()
 
-	return reserveSocks5PortAt(t, socks5PortBase+rand.IntN(socks5PortSpan))
+	return reserveWindowOrKernel(t, socks5PortBase, socks5PortSpan, socks5PortBase+rand.IntN(socks5PortSpan))
 }
 
-// reserveSocks5PortAt 显式换端口逐个尝试，而不是反复用 ":0" 让内核挑：
-// 内核会把刚释放的端口原样再发一次，某一侧恰好不可用的候选会让重试循环原地打转。
-func reserveSocks5PortAt(t *testing.T, start int) (int, *portReservation) {
+// reserveDualPort 给 v3 server 挑端口：h3 开启时它在同一端口上绑 TCP 与 UDP，
+// 只验 TCP 侧会让 Start 以 UDP bind 失败告终。
+func reserveDualPort(t *testing.T) (int, *portReservation) {
 	t.Helper()
 
-	var lastErr error
-	for i := range socks5PortSpan {
-		port := socks5PortBase + (start-socks5PortBase+i)%socks5PortSpan
-		r, err := tryReserveSocks5Port(loopbackAddr(port))
+	return reserveWindowOrKernel(t, serverPortBase, serverPortSpan, serverPortBase+rand.IntN(serverPortSpan))
+}
+
+// reserveDualPortAt 只扫窗口、扫完即失败：供必须留在窗口内的用例断言扫描范围。
+func reserveDualPortAt(t *testing.T, base, span, start int) (int, *portReservation) {
+	t.Helper()
+
+	port, r, err := scanDualPort(base, span, start)
+	if err != nil {
+		t.Fatalf("no loopback port free on both tcp and udp in [%d, %d), last error: %v",
+			base, base+span, err)
+	}
+	t.Cleanup(func() { r.release() })
+	return port, r
+}
+
+// reserveWindowOrKernel 先扫窗口；整段被系统预留段盖住时回落到内核挑号，
+// 免得把一个偶发失败换成了窗口内必现失败。
+func reserveWindowOrKernel(t *testing.T, base, span, start int) (int, *portReservation) {
+	t.Helper()
+
+	port, r, lastErr := scanDualPort(base, span, start)
+	if lastErr == nil {
+		t.Cleanup(func() { r.release() })
+		return port, r
+	}
+	for range kernelPortTries {
+		port, r, err := kernelDualPort()
 		if err != nil {
 			lastErr = err
 			continue
@@ -165,13 +200,62 @@ func reserveSocks5PortAt(t *testing.T, start int) (int, *portReservation) {
 		t.Cleanup(func() { r.release() })
 		return port, r
 	}
-	t.Fatalf("no loopback port free on both tcp and udp in [%d, %d), last error: %v",
-		socks5PortBase, socks5PortBase+socks5PortSpan, lastErr)
+	t.Fatalf("no loopback port free on both tcp and udp in [%d, %d) nor from the kernel, last error: %v%s",
+		base, base+span, lastErr, excludedPortRanges())
 	return 0, nil
 }
 
+// scanDualPort 从 start 起在窗口内逐个尝试；start 允许落在窗口外，先归一再取模，
+// 否则负数取模会把扫描带出窗口。
+func scanDualPort(base, span, start int) (int, *portReservation, error) {
+	start = base + ((start-base)%span+span)%span
+	var lastErr error
+	for i := range span {
+		port := base + (start-base+i)%span
+		r, err := tryReserveDualPort(loopbackAddr(port))
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		return port, r, nil
+	}
+	return 0, nil, lastErr
+}
+
+// kernelDualPort 让内核挑一次号，并在同一次监听里补上 UDP 侧：端口全程不脱手，
+// 免得 Close 与重绑之间被抢，或被内核把同一个号再发一次。
+func kernelDualPort() (int, *portReservation, error) {
+	l, err := net.Listen("tcp", testServerAddr+":0")
+	if err != nil {
+		return 0, nil, err
+	}
+	port := l.Addr().(*net.TCPAddr).Port
+	pc, err := net.ListenPacket("udp", loopbackAddr(port))
+	if err != nil {
+		_ = l.Close()
+		return 0, nil, err
+	}
+	return port, &portReservation{listener: l, packet: pc}, nil
+}
+
+// excludedPortRanges 在 Windows 上附带系统预留段，让下次失败自解释；其他平台返回空串。
+func excludedPortRanges() string {
+	if runtime.GOOS != "windows" {
+		return ""
+	}
+	var parts []string
+	for _, proto := range []string{"udp", "tcp"} {
+		out, err := exec.Command("netsh", "interface", "ipv4", "show", "excludedportrange", "protocol="+proto).CombinedOutput()
+		if err != nil {
+			continue
+		}
+		parts = append(parts, fmt.Sprintf("\n\nnetsh excludedportrange protocol=%s:\n%s", proto, out))
+	}
+	return strings.Join(parts, "")
+}
+
 // 任一侧不可用时返回错误且不留下已占用的 socket，由调用方换下一个候选端口。
-func tryReserveSocks5Port(addr string) (*portReservation, error) {
+func tryReserveDualPort(addr string) (*portReservation, error) {
 	l, err := net.Listen("tcp", addr)
 	if err != nil {
 		return nil, err
@@ -351,7 +435,7 @@ func newTestHarnessWith(t *testing.T, opts harnessOptions) *testHarness {
 
 	// 端口以预留方式占住直到组件即将绑定：同一台机器上本包的其他运行实例不会互相争抢，
 	// 端口被占用时必须明显失败，而不是被误认为启动缓慢。
-	serverPort, serverRes := reserveTCPPort(t)
+	serverPort, serverRes := reserveDualPort(t)
 	socksPort, socksRes := reserveSocks5Port(t)
 	httpPort, httpRes := reserveTCPPort(t)
 	// 三份预留同时保持监听，内核不可能复用同一端口；断言是廉价的防线。
@@ -727,7 +811,7 @@ func TestReserveSocks5PortSkipsBlockedCandidate(t *testing.T) {
 	blocked, blockedPC := blockedSocks5Candidate(t)
 	t.Cleanup(func() { _ = blockedPC.Close() })
 
-	port, r := reserveSocks5PortAt(t, blocked)
+	port, r := reserveDualPortAt(t, socks5PortBase, socks5PortSpan, blocked)
 	t.Cleanup(func() { r.release() })
 
 	if port == blocked {
