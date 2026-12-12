@@ -39,9 +39,10 @@ func (f idleCountFactory) NewPool(Gen) Pool { return &idleCountPool{release: f.r
 
 func activeSlotPool(t *testing.T, pt *poolTransport) *idleCountPool {
 	t.Helper()
-	pt.sched.mu.RLock()
-	defer pt.sched.mu.RUnlock()
-	for _, pool := range []*slotPool{pt.sched.priority, pt.sched.bulk} {
+	sched := h2Sched(t, pt)
+	sched.mu.RLock()
+	defer sched.mu.RUnlock()
+	for _, pool := range []*slotPool{sched.priority, sched.bulk} {
 		for _, s := range pool.slots {
 			if s == nil || s.active.Load() == 0 {
 				continue
@@ -61,7 +62,7 @@ func activeSlotPool(t *testing.T, pt *poolTransport) *idleCountPool {
 // 承载流式响应体的连接会被整条关掉，同连接的所有流一起断（适配器侧另有 inflight 守卫）。
 func TestCloseIdleSkipsSlotsWithActiveStreams(t *testing.T) {
 	f := idleCountFactory{release: make(chan struct{})}
-	tr, err := New(Config{
+	tr, err := NewH2(H2Config{
 		Factory:         f,
 		ServerURL:       "https://example.com",
 		MaxSlotCount:    2,

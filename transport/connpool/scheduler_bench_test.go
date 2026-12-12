@@ -13,12 +13,12 @@ const (
 
 // benchScheduler 返回 15 槽位调度器（6 priority / 9 bulk，threshold 4，与客户端默认一致）：
 // 接近 base 的健康槽位，加每个池各一个 heavy、expiring、degraded 与 retiring 槽位。
-func benchScheduler() *slotScheduler {
+func benchScheduler() *h2Scheduler {
 	slots := make([]*transportSlot, 15)
 	for i := range slots {
 		slots[i] = &transportSlot{idx: i}
 	}
-	sch := newScheduler(15, slots, 4, 6, 2)
+	sch := newH2Scheduler(15, slots, 4, 6)
 	sch.priority.liveCount.Store(6)
 	sch.bulk.liveCount.Store(9)
 
@@ -51,7 +51,7 @@ func benchScheduler() *slotScheduler {
 
 // pickSaturation 把池推到给定的压力状态：level0 健康槽位低于 base；level1 健康槽位正好在 base，
 // 分层搜索要遍历 expiring/heavy/degraded 各层；saturated 每层都达容量，走无上限的 leastActive fallback。
-func pickSaturation(sch *slotScheduler, mode string) {
+func pickSaturation(sch *h2Scheduler, mode string) {
 	switch mode {
 	case "level1":
 		sch.priority.slots[0].active.Store(4)

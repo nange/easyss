@@ -169,15 +169,15 @@ Easyss v3 支持两种配置模式，自动识别：
 | 参数 | 必填 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `transport.protocol` | 否 | auto | 客户端到服务端的出站协议，可选: `auto`（默认：h2 优先，h2 传输层不通时改用 h3 救回流量）、`h2`、`h3`（实验性，只用 QUIC、不回退，需服务端开启 `transport.h3_enabled`）。简化模式对应 `outbound_proto` |
-| `transport.conn_count_max` | 否 | 15 | 连接池最大槽位数，夹取到 [2, 64]；h2 按此扩容，h3 实际连接数上限固定为 3（`HTTP3MaxSlotCap`），与 h2 的槽位数无关 |
-| `transport.stream_threshold` | 否 | 4 | 单连接承载的流数阈值（重流按 4 倍计），达到后触发扩容；上限 64。h3 内部按 ×16 放大后再夹到 128（`HTTP3MaxStreamThreshold`） |
-| `transport.priority_slot_ratio` | 否 | 0.4 | 优先池槽位比例，有效范围 (0, 1]；非法值回落到默认 0.4。**仅 h2 生效**：h3 固定 priority 2 / bulk 1，且冷启动只建 1 条 |
+| `transport.conn_count_max` | 否 | 15 | **仅 h2**：连接池最大槽位数，夹取到 [2, 64]。h3 不读它——h3 常态一条 QUIC 连接、峰值两条 |
+| `transport.stream_threshold` | 否 | 4 | **仅 h2**：单连接承载的流数阈值（重流按 4 倍计），达到后触发扩容；上限 64。h3 的并发依据是固定常量 128（`HTTP3PerConnStreamBaseline`） |
+| `transport.priority_slot_ratio` | 否 | 0.4 | **仅 h2**：优先池槽位比例，有效范围 (0, 1]；非法值回落到默认 0.4。h3 不区分 priority/bulk |
 | `transport.conn_max_bytes` | 否 | 256 MiB | 单个连接承载的字节上限，达到后轮换新连接；0 表示使用默认值 268435456 |
 | `transport.h3_congestion` | 否 | auto | 仅 h3 生效，可选: `auto`（默认）、`bbr`（只用 BBR）、`brutal`（固定速率） |
 | `transport.h3_max_tx_mbps` | 否 | 30 | 仅 h3；**每条 QUIC 连接**的发送目标，不是传输总量也不是硬上限。BBR 不读它，`brutal` 才按它固定发；未配置时客户端默认 30 Mbps |
 | `transport.h3_max_rx_mbps` | 否 | 50 | 仅 h3；**每条 QUIC 连接**的接收目标，未配置时客户端默认 50 Mbps，并通过 `x-es-rx` 声明给对端。它不是强制限速，影响对端 Brutal/auto 的目标 |
 
-**h3 拥塞控制**：`transport.h3_congestion` 选择 `auto`（默认）、`bbr`（只用 BBR）或 `brutal`（固定速率）。`transport.h3_max_tx_mbps` / `h3_max_rx_mbps` 是**每条 QUIC 连接**的目标：h3 槽位上限 `HTTP3MaxSlotCap`（=3），与 h2 的 `conn_count_max` 无关，多条连接的目标会叠加；它不是硬上限，BBR 不受它限速，显式 `brutal` 才按它固定发。未配置时客户端按 30/50 Mbps、服务端按 50/50 Mbps 补齐；`brutal` 未显式配置带宽时会使用默认值并打 WARN。auto 在 >10% 丢包且 RTT 稳定时升级 Brutal，要求目标在 BBR 实测的 80%~125% 之间；丢包回落到 5% 会回 BBR；目标低于实测 50% 持续 10s 也会回 BBR，但仅当目标由本端 `h3_max_tx_mbps` 约束（对端 `h3_max_rx_mbps` 更小时保持 Brutal）。这些字段只影响 h3，h2 不使用。
+**h3 拥塞控制**：`transport.h3_congestion` 选择 `auto`（默认）、`bbr`（只用 BBR）或 `brutal`（固定速率）。`transport.h3_max_tx_mbps` / `h3_max_rx_mbps` 是**每条 QUIC 连接**的目标：h3 连接数上限固定为 2，与 h2 的 `conn_count_max` 无关，多条连接的目标会叠加；它不是硬上限，BBR 不受它限速，显式 `brutal` 才按它固定发。未配置时客户端按 30/50 Mbps、服务端按 50/50 Mbps 补齐；`brutal` 未显式配置带宽时会使用默认值并打 WARN。auto 在 >10% 丢包且 RTT 稳定时升级 Brutal，要求目标在 BBR 实测的 80%~125% 之间；丢包回落到 5% 会回 BBR；目标低于实测 50% 持续 10s 也会回 BBR，但仅当目标由本端 `h3_max_tx_mbps` 约束（对端 `h3_max_rx_mbps` 更小时保持 Brutal）。这些字段只影响 h3，h2 不使用。
 
 **`timeout`（默认 30，范围 15-60）：** 基础超时，TCP/UDP 空闲、出站拨号与 DNS 响应超时都由它派生。过小会让空闲连接被频繁误杀，过大则让半开连接长时间占用资源；连接轮换到期只影响新流，进行中的流不会被打断。
 

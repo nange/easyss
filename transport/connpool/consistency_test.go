@@ -19,7 +19,7 @@ func TestStatsConnsStatusConsistencyUnderShrink(t *testing.T) {
 	for i := range slots {
 		slots[i] = &transportSlot{idx: i}
 	}
-	sch := newScheduler(6, slots, 2, 1, 2)
+	sch := newH2Scheduler(6, slots, 2, 1)
 	sch.priority.liveCount.Store(1)
 	sch.bulk.liveCount.Store(5)
 
@@ -61,12 +61,9 @@ func TestStatsConnsStatusConsistencyUnderShrink(t *testing.T) {
 			// 在调度器读锁下渲染，与生产 Stats() 快照完全一致：
 			// shrink/grow 在写锁下交换删除槽位，不加锁的渲染会与
 			// 数组交换产生竞争。
-			sch.mu.RLock()
-			pLive := int(sch.priority.liveCount.Load())
-			bLive := int(sch.bulk.liveCount.Load())
-			pStr := slotStatusString(sch.priority, pLive)
-			bStr := slotStatusString(sch.bulk, bLive)
-			sch.mu.RUnlock()
+			st := sch.Stats()
+			pLive, pStr := st.Priority.Live, st.Priority.Status
+			bLive, bStr := st.Bulk.Live, st.Bulk.Status
 			pIdxs := parseIndices(pStr)
 			bIdxs := parseIndices(bStr)
 			if len(pIdxs) > pLive {
@@ -129,7 +126,7 @@ func TestGrowEventRingOrderAndCap(t *testing.T) {
 	for i := range slots {
 		slots[i] = &transportSlot{idx: i}
 	}
-	tr := &poolTransport{sched: newScheduler(4, slots, 4, 2, 2)}
+	tr := &poolTransport{sched: newH2Scheduler(4, slots, 4, 2)}
 
 	for i := range maxGrowEvents + 4 {
 		tr.recordGrowEvent("bulk", int32(i), transport.OpenRequest{
@@ -163,7 +160,7 @@ func TestGrowEventRingConcurrent(t *testing.T) {
 	for i := range slots {
 		slots[i] = &transportSlot{idx: i}
 	}
-	tr := &poolTransport{sched: newScheduler(4, slots, 4, 2, 2)}
+	tr := &poolTransport{sched: newH2Scheduler(4, slots, 4, 2)}
 
 	done := make(chan struct{})
 	var wg sync.WaitGroup

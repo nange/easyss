@@ -68,6 +68,12 @@ func suspendIn(t *testing.T, s *suspendSampler, d time.Duration) {
 	}
 }
 
+// suspendDriver 把挂起处理接到一个只有采样器与调度器的引擎上：测试用它注入挂起事件。
+func suspendDriver(lc *h2Health) *poolTransport {
+	lc.sched.health = lc
+	return &poolTransport{sched: lc.sched}
+}
+
 // TestObserveSuspendCountsOncePerSuspension 固定"一次挂起恰好一次武装与记账"：迟到的
 // 观测不会重复记账或重新武装槽位，并发采样只有 CAS 的赢家拿到离差。
 func TestObserveSuspendCountsOncePerSuspension(t *testing.T) {
@@ -75,10 +81,11 @@ func TestObserveSuspendCountsOncePerSuspension(t *testing.T) {
 
 	t.Run("sequential observers", func(t *testing.T) {
 		lc, conns := suspectLifecycle(t, 2, probe)
+		pt := suspendDriver(lc)
 		stats.ResetCounters()
 
-		suspendIn(t, &lc.suspend, 20*time.Minute)
-		lc.observeSuspend(time.Now()) // 醒来后第一个开流
+		suspendIn(t, &pt.suspend, 20*time.Minute)
+		pt.observeSuspend(time.Now()) // 醒来后第一个开流
 
 		if got := stats.Collect().SuspendDetected; got != 1 {
 			t.Fatalf("suspend_detected = %d, want 1", got)
@@ -94,7 +101,7 @@ func TestObserveSuspendCountsOncePerSuspension(t *testing.T) {
 		}
 
 		// 健康循环的第一个 tick（≤5s 后）观测同一次挂起。
-		lc.observeSuspend(time.Now().Add(3 * time.Second))
+		pt.observeSuspend(time.Now().Add(3 * time.Second))
 
 		if got := stats.Collect().SuspendDetected; got != 1 {
 			t.Fatalf("suspend_detected = %d after a late observation, want 1", got)
@@ -108,12 +115,13 @@ func TestObserveSuspendCountsOncePerSuspension(t *testing.T) {
 
 	t.Run("concurrent observers", func(t *testing.T) {
 		lc, _ := suspectLifecycle(t, 2, probe)
+		pt := suspendDriver(lc)
 		stats.ResetCounters()
 
-		suspendIn(t, &lc.suspend, 20*time.Minute)
+		suspendIn(t, &pt.suspend, 20*time.Minute)
 		var wg sync.WaitGroup
 		for range 8 {
-			wg.Go(func() { lc.observeSuspend(time.Now()) })
+			wg.Go(func() { pt.observeSuspend(time.Now()) })
 		}
 		wg.Wait()
 
@@ -124,14 +132,15 @@ func TestObserveSuspendCountsOncePerSuspension(t *testing.T) {
 
 	t.Run("a second suspension is counted again", func(t *testing.T) {
 		lc, _ := suspectLifecycle(t, 2, probe)
+		pt := suspendDriver(lc)
 		stats.ResetCounters()
 
-		suspendIn(t, &lc.suspend, 20*time.Minute)
-		lc.observeSuspend(time.Now())
-		lc.observeSuspend(time.Now().Add(3 * time.Second)) // 同一次挂起的迟到观测
+		suspendIn(t, &pt.suspend, 20*time.Minute)
+		pt.observeSuspend(time.Now())
+		pt.observeSuspend(time.Now().Add(3 * time.Second)) // 同一次挂起的迟到观测
 
-		suspendIn(t, &lc.suspend, 20*time.Minute) // 又睡了一觉
-		lc.observeSuspend(time.Now())
+		suspendIn(t, &pt.suspend, 20*time.Minute) // 又睡了一觉
+		pt.observeSuspend(time.Now())
 
 		if got := stats.Collect().SuspendDetected; got != 2 {
 			t.Fatalf("suspend_detected = %d, want 2 (one per suspension)", got)
@@ -144,7 +153,7 @@ func TestObserveSuspendCountsOncePerSuspension(t *testing.T) {
 func TestSuspendRetiresIdleConnPastH2Timeout(t *testing.T) {
 	probe := func(context.Context, *transportSlot) (float64, probeVerdict) { return 0, probeInconclusive }
 
-	newIdleSlot := func(t *testing.T, idleFor time.Duration) (*slotLifecycle, *transportSlot, *slotTransport, *countingConn) {
+	newIdleSlot := func(t *testing.T, idleFor time.Duration) (*h2Health, *transportSlot, *slotTransport, *countingConn) {
 		t.Helper()
 		lc, sch := newTestLifecycle(1, probe)
 		s := sch.priority.slots[0]
@@ -160,7 +169,7 @@ func TestSuspendRetiresIdleConnPastH2Timeout(t *testing.T) {
 	t.Run("idle past the threshold is retired", func(t *testing.T) {
 		lc, s, gen, conn := newIdleSlot(t, 2*time.Minute)
 
-		lc.reportSuspend(2 * time.Minute)
+		lc.onSuspend(time.Now())
 
 		if s.generation() == gen {
 			t.Fatal("an idle connection past the h2 idle timeout must be retired")
@@ -180,7 +189,7 @@ func TestSuspendRetiresIdleConnPastH2Timeout(t *testing.T) {
 		lc, s, gen, conn := newIdleSlot(t, 2*time.Minute)
 		s.active.Store(1)
 
-		lc.reportSuspend(2 * time.Minute)
+		lc.onSuspend(time.Now())
 
 		if s.generation() != gen || conn.closes.Load() != 0 {
 			t.Fatal("a connection with an active stream must not be retired")
@@ -193,7 +202,7 @@ func TestSuspendRetiresIdleConnPastH2Timeout(t *testing.T) {
 	t.Run("recently idle connection stays for reverify", func(t *testing.T) {
 		lc, s, gen, conn := newIdleSlot(t, time.Second)
 
-		lc.reportSuspend(time.Minute)
+		lc.onSuspend(time.Now())
 
 		if s.generation() != gen || conn.closes.Load() != 0 {
 			t.Fatal("a recently idle connection must not be retired")
@@ -207,7 +216,7 @@ func TestSuspendRetiresIdleConnPastH2Timeout(t *testing.T) {
 		lc, s, gen, _ := newIdleSlot(t, 2*time.Minute)
 		lc.probeFunc = nil
 
-		lc.reportSuspend(2 * time.Minute)
+		lc.onSuspend(time.Now())
 
 		if s.generation() == gen {
 			t.Fatal("the idle sweep must not depend on a probe token")
@@ -223,7 +232,7 @@ func TestSlotIdleSinceTracksStreams(t *testing.T) {
 	if !ok {
 		t.Fatalf("transport type = %T, want *poolTransport", tr)
 	}
-	slot := htr.sched.priority.slots[0]
+	slot := h2Sched(t, htr).priority.slots[0]
 
 	stream, err := tr.Open(context.Background(), transport.OpenRequest{
 		Endpoint:     config.EndpointTCP,
@@ -253,7 +262,7 @@ func TestSlotIdleSinceTracksStreams(t *testing.T) {
 
 // suspectLifecycle 构建一个带连接的槽位集合：priority 池 n 个、bulk 池 1 个，
 // 全部处于活跃状态且各有一条可观测关闭次数的连接。
-func suspectLifecycle(t *testing.T, n int, probe func(context.Context, *transportSlot) (float64, probeVerdict)) (*slotLifecycle, []*countingConn) {
+func suspectLifecycle(t *testing.T, n int, probe func(context.Context, *transportSlot) (float64, probeVerdict)) (*h2Health, []*countingConn) {
 	t.Helper()
 	lc, sch := newTestLifecycle(n, probe)
 	sch.bulk.liveCount.Store(1)
@@ -282,28 +291,22 @@ func TestSuspendMarksSuspectsWithoutClosing(t *testing.T) {
 		return 0, probeInconclusive // 不会被调用：识别到挂起只做标记
 	})
 
-	suspendIn(t, &lc.suspend, 20*time.Minute)
-	lc.observeSuspend(time.Now())
+	pt := suspendDriver(lc)
+	suspendIn(t, &pt.suspend, 20*time.Minute)
+	pt.observeSuspend(time.Now())
 
 	for i, s := range append([]*transportSlot{lc.sched.priority.slots[0], lc.sched.priority.slots[1]}, lc.sched.bulk.slots[0]) {
 		if !s.reverify.Load() {
 			t.Fatalf("slot %d: expected a reverify mark", i)
 		}
-		if s.lastHeavy == 0 {
-			t.Fatalf("slot %d: lastHeavy already zero, the reset below would be vacuous", i)
+		// 同一次处理里重置采样基线：挂起期间的"零吞吐"不会被喂给降级检测。
+		if s.lastHeavy != 0 {
+			t.Fatalf("slot %d: lastHeavy = %d, want the sampling baseline reset", i, s.lastHeavy)
 		}
 	}
 	for i, c := range conns {
 		if got := c.closes.Load(); got != 0 {
 			t.Fatalf("connection %d closed %d times on a suspicion, want 0", i, got)
-		}
-	}
-
-	// 健康循环消费挂起事件并重置吞吐采样基线（挂起期间的零吞吐不是降级证据）。
-	lc.resetSamplingOnSuspend()
-	for i, s := range append([]*transportSlot{lc.sched.priority.slots[0], lc.sched.priority.slots[1]}, lc.sched.bulk.slots[0]) {
-		if s.lastHeavy != 0 {
-			t.Fatalf("slot %d: lastHeavy = %d, want the sampling baseline reset", i, s.lastHeavy)
 		}
 	}
 }
@@ -314,24 +317,22 @@ func TestSuspendMarksSuspectsWithoutClosing(t *testing.T) {
 func TestSuspendWithoutProbeTokenDoesNotMark(t *testing.T) {
 	lc, conns := suspectLifecycle(t, 1, nil)
 
-	suspendIn(t, &lc.suspend, 20*time.Minute)
-	lc.observeSuspend(time.Now())
+	pt := suspendDriver(lc)
+	suspendIn(t, &pt.suspend, 20*time.Minute)
+	pt.observeSuspend(time.Now())
 
 	for i, s := range lc.sched.priority.slots {
 		if s.reverify.Load() {
 			t.Fatalf("slot %d: marked without any way to reverify", i)
 		}
+		// 采样基线仍然要重置：挂起记账与是否有判活手段无关。
+		if s.lastHeavy != 0 {
+			t.Fatalf("slot %d: lastHeavy = %d, want the sampling baseline reset", i, s.lastHeavy)
+		}
 	}
 	for i, c := range conns {
 		if got := c.closes.Load(); got != 0 {
 			t.Fatalf("connection %d closed %d times, want 0", i, got)
-		}
-	}
-
-	lc.resetSamplingOnSuspend()
-	for i, s := range lc.sched.priority.slots {
-		if s.lastHeavy != 0 {
-			t.Fatalf("slot %d: lastHeavy = %d, want the sampling baseline reset", i, s.lastHeavy)
 		}
 	}
 }
@@ -622,7 +623,7 @@ func TestMaybeSuspendArmsFromTheOpenPath(t *testing.T) {
 	srv, conns := newH2Server(t)
 	tr := newRecoveryTransport(t, srv.URL, "dGVzdHRva2Vu")
 	htr := tr.(*poolTransport)
-	slot := htr.sched.priority.slots[0]
+	slot := h2Sched(t, htr).priority.slots[0]
 
 	open := func() transport.Stream {
 		t.Helper()
@@ -651,9 +652,9 @@ func TestMaybeSuspendArmsFromTheOpenPath(t *testing.T) {
 
 	// 伪造挂起：把共享基线放到"墙钟比单调钟早 20 分钟"的位置——这正是挂起在采样器
 	// 里留下的形状，下一次采样就会量到约 20 分钟的离差。
-	suspendIn(t, &htr.lifecycle.suspend, 20*time.Minute)
+	suspendIn(t, &htr.suspend, 20*time.Minute)
 
-	htr.lifecycle.observeSuspend(time.Now())
+	htr.observeSuspend(time.Now())
 	if !slot.reverify.Load() {
 		t.Fatal("the open path must arm the suspect slot by itself")
 	}
@@ -663,7 +664,7 @@ func TestMaybeSuspendArmsFromTheOpenPath(t *testing.T) {
 
 	// 采样基线已被推进：紧接着的第二次采样（健康循环的第一个 tick 也是这样）
 	// 量到的是"两次采样之间"，不再重复记账。
-	htr.lifecycle.observeSuspend(time.Now().Add(3 * time.Second))
+	htr.observeSuspend(time.Now().Add(3 * time.Second))
 	if got := stats.Collect().SuspendDetected; got != 1 {
 		t.Fatalf("suspend_detected = %d after a late observation, want 1", got)
 	}
@@ -708,7 +709,7 @@ func TestHTTP2Transport_ReverifyKeepsLiveConnection(t *testing.T) {
 		t.Fatal("a probe token must wire the liveness probe")
 	}
 
-	slot := htr.sched.priority.slots[0]
+	slot := h2Sched(t, htr).priority.slots[0]
 
 	open := func() transport.Stream {
 		t.Helper()
@@ -771,7 +772,7 @@ func TestHTTP2Transport_ReverifyReplacesUnreachableConnection(t *testing.T) {
 		return false, true // 连接不再能往返
 	}
 
-	slot := htr.sched.priority.slots[0]
+	slot := h2Sched(t, htr).priority.slots[0]
 
 	open := func() transport.Stream {
 		t.Helper()

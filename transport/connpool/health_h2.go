@@ -2,8 +2,6 @@ package connpool
 
 import (
 	"context"
-	"math/rand/v2"
-	"sync/atomic"
 	"time"
 
 	"github.com/nange/easyss/v3/config"
@@ -11,9 +9,9 @@ import (
 	"github.com/nange/easyss/v3/stats"
 )
 
-// slotLifecycle 驱动每个槽位的健康评估与连接轮换。
-type slotLifecycle struct {
-	sched        *slotScheduler
+// h2Health 驱动每个槽位的健康评估与连接轮换。
+type h2Health struct {
+	sched        *h2Scheduler
 	connLifetime time.Duration
 	connMaxBytes int64
 	// net/http 的空闲连接阈值（墙钟口径）：挂起跳变后，空闲超过它的连接会被 h2 判成
@@ -29,128 +27,29 @@ type slotLifecycle struct {
 	probeUnsupported bool // 服务端不提供 /v3/probe：回退为仅被动检测
 	unsupportedCount int  // 已观察到的 unsupported 结论次数
 
-	// suspend 由健康循环与开流路径共享，只经 observeSuspend 访问："一次挂起只记账一次"
-	// 因此是结构性保证，第二个采样者量到的区间里没有挂起。
-	suspend suspendSampler
-	// 识别到挂起时递增，健康循环据此重置吞吐基线：挂起期间的零吞吐不是降级证据。
-	suspendEvents atomic.Int64
-	// 健康循环已消费到的事件号，仅由该 goroutine 访问。
-	samplingEpoch int64
 }
 
-func (lc *slotLifecycle) run(ctx context.Context) {
-	interval := config.HealthCheckInterval
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ticker.C:
-			lc.observeSuspend(time.Now())
-			lc.resetSamplingOnSuspend()
-			lc.evaluate(interval)
-			// 突发后没有新样本触发窗口滚动，被压掉的最后一批只能靠这里交代。
-			lc.slowRTT.flushDue(time.Now())
-		case <-ctx.Done():
-			return
-		}
+// tick 是一个健康周期：降级评估、轮换与探测。
+func (lc *h2Health) tick(interval time.Duration) {
+	lc.evaluate(interval)
+}
+
+// onSuspend 处理一次系统挂起：先重置吞吐采样基线（挂起期间的零吞吐不是降级证据），
+// 再退役越过 h2 空闲阈值的空闲连接，最后把仍有连接信号的槽位标记为待复核。
+func (lc *h2Health) onSuspend(now time.Time) (armed, retired int) {
+	for _, ls := range lc.sched.LiveSlots() {
+		ls.Slot.lastHeavy = 0
 	}
-}
-
-// suspendOrigin 必须由 time.Now() 产生：time.Time.Sub 只在两边都带单调读数时才走单调钟，
-// 用零值会让 suspendOffset 恒为零，检测静默失效。
-var suspendOrigin = time.Now()
-
-// suspendOffset 返回一次采样的标量：墙钟 UnixNano 减相对 suspendOrigin 的单调读数。只存这一个
-// 标量：分开存会在并发采样时撕裂出负离差。
-func suspendOffset(now time.Time) int64 {
-	return now.Round(0).UnixNano() - now.Sub(suspendOrigin).Nanoseconds()
-}
-
-// suspendBaselineUnset 取零值：真实的 suspendOffset 是 1e18 量级的正数，不会落到 0。
-const suspendBaselineUnset = 0
-
-// suspendSampler 用"墙钟推进 − 单调钟推进"的离差识别挂起：Go 的单调钟在系统睡眠、VM 暂停
-// 时冻结，墙钟照走；用 ticker 的实到间隔测不到。判据有假阳性，调用方绝不能据此判死在飞流，
-// 只能退役已越过 h2 空闲阈值、不可能再被复用的空闲连接。
-type suspendSampler struct {
-	baseline atomic.Int64
-}
-
-func (s *suspendSampler) sample(now time.Time) (divergence time.Duration, ok bool) {
-	return s.sampleOffset(suspendOffset(now))
-}
-
-func (s *suspendSampler) sampleOffset(offset int64) (divergence time.Duration, ok bool) {
-	for {
-		prev := s.baseline.Load()
-		if prev == suspendBaselineUnset {
-			if s.baseline.CompareAndSwap(prev, offset) {
-				return 0, false
-			}
-			continue
-		}
-		if !s.baseline.CompareAndSwap(prev, offset) {
-			continue // 另一个采样者先认领了这次推进
-		}
-		return time.Duration(offset - prev), true
+	retired = lc.retireIdlePastH2Timeout(now)
+	if lc.probeFunc == nil {
+		return 0, retired
 	}
-}
-
-func (lc *slotLifecycle) observeSuspend(now time.Time) {
-	divergence, ok := lc.suspend.sample(now)
-	if !ok || divergence < config.SuspendDivergenceThreshold {
-		return
-	}
-	lc.suspendEvents.Add(1)
-	lc.reportSuspend(divergence)
-}
-
-// 复用 lastHeavy 的语义：清零后下一次采样只重置基线、不产生结论。
-func (lc *slotLifecycle) resetSamplingOnSuspend() {
-	events := lc.suspendEvents.Load()
-	if events == lc.samplingEpoch {
-		return
-	}
-	lc.samplingEpoch = events
-
-	for _, pool := range []*slotPool{lc.sched.priority, lc.sched.bulk} {
-		lc.sched.mu.RLock()
-		live := int(pool.liveCount.Load())
-		slots := make([]*transportSlot, live)
-		copy(slots, pool.slots[:live])
-		lc.sched.mu.RUnlock()
-
-		for _, s := range slots {
-			s.lastHeavy = 0
-		}
-	}
-}
-
-func (lc *slotLifecycle) reportSuspend(divergence time.Duration) {
-	stats.RecordSuspendDetected()
-
-	retired := lc.retireIdlePastH2Timeout(time.Now())
-	armed := lc.armSuspects()
-	if armed > 0 {
-		log.Info("[TRANSPORT] suspend detected, slots marked for reverify",
-			"divergence", divergence.Round(time.Second),
-			"suspects", armed,
-			"retired_idle", retired)
-		return
-	}
-	if retired > 0 {
-		log.Info("[TRANSPORT] suspend detected, idle connections retired",
-			"divergence", divergence.Round(time.Second),
-			"retired_idle", retired)
-		return
-	}
-	log.Debug("[TRANSPORT] suspend detected, no slot armed",
-		"divergence", divergence.Round(time.Second))
+	return armSuspects(lc.sched.LiveSlots()), retired
 }
 
 // retireIdlePastH2Timeout 退役"h2 已经不会复用"的空闲连接：net/http 用墙钟算 tooIdle，
 // 睡眠跳变会让休眠前就空闲的连接越过阈值。留到开流时，它只会让同一代里再拨一条。
-func (lc *slotLifecycle) retireIdlePastH2Timeout(now time.Time) (retired int) {
+func (lc *h2Health) retireIdlePastH2Timeout(now time.Time) (retired int) {
 	if lc.idleTimeout <= 0 {
 		return 0
 	}
@@ -174,28 +73,7 @@ func (lc *slotLifecycle) retireIdlePastH2Timeout(now time.Time) (retired int) {
 	return retired
 }
 
-// 未配置探测令牌时不标记：没有复核手段却留下嫌疑，等于按嫌疑判死。
-func (lc *slotLifecycle) armSuspects() (armed int) {
-	if lc.probeFunc == nil {
-		return 0
-	}
-	for _, pool := range []*slotPool{lc.sched.priority, lc.sched.bulk} {
-		lc.sched.mu.RLock()
-		live := int(pool.liveCount.Load())
-		slots := make([]*transportSlot, live)
-		copy(slots, pool.slots[:live])
-		lc.sched.mu.RUnlock()
-
-		for _, s := range slots {
-			if (s.connIdentity() != nil || s.poolAlive()) && !s.reverify.Swap(true) {
-				armed++
-			}
-		}
-	}
-	return armed
-}
-
-func (lc *slotLifecycle) evaluate(interval time.Duration) {
+func (lc *h2Health) evaluate(interval time.Duration) {
 	// 拥塞链路上每条连接都慢，标记或退役只会增加握手抖动，因此降级检测以健康的 RTT 为前提；
 	// 轮换与 RTT 无关，始终执行。
 	linkOK := stats.Collect().AvgRTT() <= config.DegradedMaxRTT
@@ -240,7 +118,7 @@ func (s *transportSlot) clearProbeProgress() {
 	s.probeBackoff = 0
 }
 
-func (lc *slotLifecycle) evaluateSlotHealth(idx int, s *transportSlot, interval time.Duration, linkOK bool) {
+func (lc *h2Health) evaluateSlotHealth(idx int, s *transportSlot, interval time.Duration, linkOK bool) {
 	if s.probeStateStale() {
 		s.resetProbeState()
 	}
@@ -307,7 +185,7 @@ func (lc *slotLifecycle) evaluateSlotHealth(idx int, s *transportSlot, interval 
 	}
 }
 
-func (lc *slotLifecycle) evaluateProbes(linkOK bool) {
+func (lc *h2Health) evaluateProbes(linkOK bool) {
 	if !linkOK || lc.probeUnsupported || lc.probeFunc == nil {
 		return
 	}
@@ -356,7 +234,7 @@ func probeCooldown(backoff int) time.Duration {
 }
 
 // unsupported 累计两次才回退为仅被动检测：单次可能是服务端的瞬时故障。
-func (lc *slotLifecycle) probeSlot(idx int, s *transportSlot, now time.Time) {
+func (lc *h2Health) probeSlot(idx int, s *transportSlot, now time.Time) {
 	conn := s.connIdentity()
 	if conn == nil && !s.poolAlive() {
 		s.resetProbeState()
@@ -410,7 +288,7 @@ func (lc *slotLifecycle) probeSlot(idx int, s *transportSlot, now time.Time) {
 }
 
 // 标记 expiring 后只在 idle 时收尾，绝不打断在飞流。
-func (lc *slotLifecycle) evaluateRotation(idx int, s *transportSlot) {
+func (lc *h2Health) evaluateRotation(idx int, s *transportSlot) {
 	if s.expiring.Load() {
 		if s.active.Load() == 0 {
 			if p := s.pool(); p != nil {
@@ -431,29 +309,11 @@ func (lc *slotLifecycle) evaluateRotation(idx int, s *transportSlot) {
 	}
 }
 
-func (lc *slotLifecycle) rotationDue(s *transportSlot, now time.Time) bool {
-	if lc.connLifetime > 0 {
-		if expireAt := s.expireAt.Load(); expireAt > 0 && now.UnixNano() >= expireAt {
-			return true
-		}
-	}
-	if lc.connMaxBytes > 0 && s.connBytes.Load() >= lc.connMaxBytes {
-		return true
-	}
-	return false
+func (lc *h2Health) rotationDue(s *transportSlot, now time.Time) bool {
+	return rotator{connLifetime: lc.connLifetime, connMaxBytes: lc.connMaxBytes}.due(s, now)
 }
 
-// 加 ±30% 抖动：同时拨号的槽位因此在不同周期过期，轮换与 TLS 握手不会聚成可被指纹
-// 识别的突发。
-func rotationLifetime(base time.Duration) time.Duration {
-	span := int64(base) * 3 / 10
-	if span <= 0 {
-		return base
-	}
-	return base - time.Duration(span) + time.Duration(rand.Int64N(2*span+1))
-}
-
-func (lc *slotLifecycle) retire(idx int, s *transportSlot) {
+func (lc *h2Health) retire(idx int, s *transportSlot) {
 	if p := s.pool(); p != nil {
 		p.CloseIdleConnections()
 	}

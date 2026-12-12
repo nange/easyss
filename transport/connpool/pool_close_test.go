@@ -40,7 +40,7 @@ func (f *closeTrackFactory) NewPool(Gen) Pool {
 // 与 quic.Transport 的收发 goroutine，挂在没人使用的槽位上是净泄漏。
 func TestCloseIdleClosesPoolsOfShrunkSlots(t *testing.T) {
 	f := &closeTrackFactory{}
-	tr, err := New(Config{Factory: f, ServerURL: "https://example.com", MaxSlotCount: 2, StreamThreshold: 1})
+	tr, err := NewH2(H2Config{Factory: f, ServerURL: "https://example.com", MaxSlotCount: 2, StreamThreshold: 1})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -48,9 +48,10 @@ func TestCloseIdleClosesPoolsOfShrunkSlots(t *testing.T) {
 
 	tr.CloseIdle()
 
-	pt.sched.mu.RLock()
-	live := int(pt.sched.priority.liveCount.Load() + pt.sched.bulk.liveCount.Load())
-	pt.sched.mu.RUnlock()
+	sched := h2Sched(t, pt)
+	sched.mu.RLock()
+	live := int(sched.priority.liveCount.Load() + sched.bulk.liveCount.Load())
+	sched.mu.RUnlock()
 	if live != 0 {
 		t.Fatalf("live slots = %d after shrinking every idle slot, want 0", live)
 	}
@@ -63,7 +64,7 @@ func TestCloseIdleClosesPoolsOfShrunkSlots(t *testing.T) {
 // Close 必须关掉每个槽位的当前一代，包括不在活跃区间里的槽位。
 func TestTransportCloseClosesEveryPool(t *testing.T) {
 	f := &closeTrackFactory{}
-	tr, err := New(Config{Factory: f, ServerURL: "https://example.com", MaxSlotCount: 2, StreamThreshold: 1})
+	tr, err := NewH2(H2Config{Factory: f, ServerURL: "https://example.com", MaxSlotCount: 2, StreamThreshold: 1})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}

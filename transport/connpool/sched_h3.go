@@ -1,0 +1,262 @@
+package connpool
+
+import (
+	"sync"
+	"time"
+
+	"github.com/nange/easyss/v3/log"
+)
+
+// h3 的连接形状固定：一个池、常态一个槽位、至多两个。第二个槽位只在两种情况下出现——
+// 到期的槽位需要一个替身才能排空，或单条连接的在飞流吃满基准。h3 不区分 priority/bulk：
+// QUIC 的多路复用让同一连接承载所有流量，用第二条连接只为换掉旧连接或扩并发。
+const h3MaxSlots = 2
+
+type h3Scheduler struct {
+	mu      sync.Mutex
+	slots   []*transportSlot
+	live    int
+	rot     rotator
+	crowdAt int32
+}
+
+func newH3Scheduler(slots []*transportSlot, crowdAt int32, rot rotator) *h3Scheduler {
+	slots = slots[:min(len(slots), h3MaxSlots)]
+	for i, s := range slots {
+		s.idx = i
+	}
+	return &h3Scheduler{slots: slots, live: 1, rot: rot, crowdAt: crowdAt}
+}
+
+// Acquire 实现 Scheduler：所有未到期槽位都吃满基准时才为容量再拨一条。
+func (s *h3Scheduler) Acquire(_ bool) *transportSlot {
+	s.mu.Lock()
+	if s.crowdedLocked() {
+		s.growLocked("crowding")
+	}
+	slot := s.pickLocked()
+	slot.acquireStream()
+	s.mu.Unlock()
+	return slot
+}
+
+// Grow 实现 Scheduler：h3 的形状变化都在 Acquire/Tick 内部完成。
+func (s *h3Scheduler) Grow(bool) (string, int32) { return "", 0 }
+
+// CloseIdle 实现 Scheduler。
+func (s *h3Scheduler) CloseIdle() []*slotTransport {
+	s.mu.Lock()
+	idle := make([]*transportSlot, 0, s.live)
+	for i := range s.live {
+		if s.slots[i].active.Load() == 0 {
+			idle = append(idle, s.slots[i])
+		}
+	}
+	s.mu.Unlock()
+
+	// 关连接不能持锁：Pool.CloseIdleConnections 会等传输层收尾。
+	for _, sl := range idle {
+		if p := sl.pool(); p != nil {
+			p.CloseIdleConnections()
+		}
+	}
+
+	s.mu.Lock()
+	retired := s.drainLocked()
+	retired = append(retired, s.shrinkIdleLocked()...)
+	s.mu.Unlock()
+	return retired
+}
+
+// Tick 实现 Scheduler：只做排空与时间轮换，没有健康评估。
+func (s *h3Scheduler) Tick(now time.Time, _ time.Duration) {
+	s.mu.Lock()
+	retired := s.drainLocked()
+	s.rotateLocked(now)
+	s.mu.Unlock()
+	closePools(retired)
+}
+
+// OnSuspend 实现 Scheduler：h3 只标记待复核，不退役连接。
+func (s *h3Scheduler) OnSuspend(_ time.Time) (armed, retired int) {
+	return armSuspects(s.LiveSlots()), 0
+}
+
+// Stats 实现 Scheduler。h3 不区分池：全部数字填 priority，bulk 留零。
+func (s *h3Scheduler) Stats() SchedStats {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	live := make([]*transportSlot, s.live)
+	copy(live, s.slots[:s.live])
+	st := PoolStats{Live: s.live, Status: slotStatusString(live)}
+	for _, sl := range live {
+		if sl.poolAlive() {
+			st.Conns++
+		}
+		st.Active += int(sl.active.Load())
+	}
+	return SchedStats{Priority: st}
+}
+
+// LiveSlots 实现 Scheduler。
+func (s *h3Scheduler) LiveSlots() []LiveSlot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]LiveSlot, 0, s.live)
+	for _, sl := range s.slots[:s.live] {
+		out = append(out, LiveSlot{Pool: "h3", Slot: sl})
+	}
+	return out
+}
+
+// Slots 实现 Scheduler。
+func (s *h3Scheduler) Slots() []*transportSlot { return s.slots }
+
+// crowdedLocked 报告是否值得为容量再拨一条连接：没有到期槽位，且每条在跑的都吃满基准。
+func (s *h3Scheduler) crowdedLocked() bool {
+	if s.live >= len(s.slots) {
+		return false
+	}
+	for i := range s.live {
+		sl := s.slots[i]
+		if sl.expiring.Load() || sl.active.Load() < s.crowdAt {
+			return false
+		}
+	}
+	return true
+}
+
+// pickLocked 选未到期且最清闲的槽位；替身还没建好时退回在飞最少的一个，开流永不失败。
+func (s *h3Scheduler) pickLocked() *transportSlot {
+	var best *transportSlot
+	var bestActive int32
+	for i := range s.live {
+		sl := s.slots[i]
+		if sl.expiring.Load() {
+			continue
+		}
+		if a := sl.active.Load(); best == nil || a < bestActive {
+			best, bestActive = sl, a
+		}
+	}
+	if best != nil {
+		return best
+	}
+	for i := range s.live {
+		sl := s.slots[i]
+		if a := sl.active.Load(); best == nil || a < bestActive {
+			best, bestActive = sl, a
+		}
+	}
+	return best
+}
+
+// rotateLocked 按时间到期：标记 expiring 让新流绕开，再给它一个替身，使老连接能在
+// 没有在飞流时被排空。至多一个槽位处于 expiring，否则排空会失去承接方。
+func (s *h3Scheduler) rotateLocked(now time.Time) {
+	for i := range s.live {
+		if s.slots[i].expiring.Load() {
+			return // 已有到期槽位在排空：本轮推迟
+		}
+	}
+	for i := range s.live {
+		sl := s.slots[i]
+		if !s.rot.due(sl, now) {
+			continue
+		}
+		sl.expiring.Store(true)
+		log.Info("[TRANSPORT] h3 slot expiring",
+			"slot", sl.idx,
+			"active_streams", sl.active.Load())
+		if s.live < len(s.slots) {
+			s.growLocked("rotation")
+		}
+		return
+	}
+}
+
+func (s *h3Scheduler) growLocked(reason string) {
+	if s.live >= len(s.slots) {
+		return
+	}
+	sl := s.slots[s.live]
+	sl.resetRotation()
+	s.live++
+	log.Info("[TRANSPORT] h3 slot grown", "reason", reason, "slot", sl.idx, "live", s.live)
+}
+
+// drainLocked 移除已排空的到期槽位，返回被换下的代。最后一个槽位不能移除——开流必须
+// 永远有落点，它原地换代。
+func (s *h3Scheduler) drainLocked() []*slotTransport {
+	var retired []*slotTransport
+	i := 0
+	for i < s.live {
+		sl := s.slots[i]
+		if !sl.expiring.Load() || sl.active.Load() != 0 {
+			i++
+			continue
+		}
+		if s.live == 1 {
+			retired = append(retired, s.rotateInPlaceLocked(sl)...)
+			i++
+			continue
+		}
+		retired = append(retired, s.dropLocked(i)...)
+	}
+	return retired
+}
+
+// shrinkIdleLocked 移除空闲的非到期槽位：容量回落后不该留着第二条连接。有槽位在排空时
+// 一个也不收回——另一个是它唯一的承接方。
+func (s *h3Scheduler) shrinkIdleLocked() []*slotTransport {
+	var retired []*slotTransport
+	for s.live > 1 && !s.expiringLocked() {
+		dropped := false
+		for i := range s.live {
+			sl := s.slots[i]
+			if sl.expiring.Load() || sl.active.Load() != 0 {
+				continue
+			}
+			retired = append(retired, s.dropLocked(i)...)
+			dropped = true
+			break
+		}
+		if !dropped {
+			break
+		}
+	}
+	return retired
+}
+
+func (s *h3Scheduler) expiringLocked() bool {
+	for i := range s.live {
+		if s.slots[i].expiring.Load() {
+			return true
+		}
+	}
+	return false
+}
+
+// rotateInPlaceLocked 换代并复位连接作用域状态：位置不变，等于原地换一条新连接。
+func (s *h3Scheduler) rotateInPlaceLocked(sl *transportSlot) []*slotTransport {
+	var retired []*slotTransport
+	if gen := sl.generation(); gen != nil && sl.advanceGeneration(gen) {
+		retired = append(retired, gen)
+	}
+	sl.resetRotation()
+	return retired
+}
+
+// dropLocked 把位置 i 的槽位移出活跃区间，槽位对象留在数组里等下次生长。调用方必须保证
+// 该槽位已无在飞流，且移除后仍有其它存活槽位。
+func (s *h3Scheduler) dropLocked(i int) []*slotTransport {
+	sl := s.slots[i]
+	retired := s.rotateInPlaceLocked(sl)
+	last := s.live - 1
+	if i != last {
+		s.slots[i], s.slots[last] = s.slots[last], s.slots[i]
+	}
+	s.live--
+	log.Info("[TRANSPORT] h3 slot dropped", "slot", sl.idx, "live", s.live)
+	return retired
+}

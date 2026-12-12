@@ -13,7 +13,7 @@ func TestEvaluateSlotHealth(t *testing.T) {
 	interval := config.HealthCheckInterval
 	// 传统模式（probeUnsupported）：被动采样器直接标记 degraded，
 	// 与探测功能出现之前的行为一致。
-	lc := &slotLifecycle{probeUnsupported: true}
+	lc := &h2Health{probeUnsupported: true}
 
 	newHeavySlot := func() *transportSlot {
 		s := slotWithPool()
@@ -122,12 +122,12 @@ func TestEvaluateSlotHealth(t *testing.T) {
 // newTestLifecycle 在 n 个存活槽位上构建生命周期，并给定探测函数（nil 表示禁用探测）。
 // 全部 n 个槽位都位于 priority 池（bulk 池保持为空），因此测试以 priority.slots[i] 访问它们。
 // 槽位带占位连接身份（探测在这一代无连接时不拨号）；无连接的情形见 TestProbeSkippedWithoutConnection。
-func newTestLifecycle(n int, probe func(context.Context, *transportSlot) (float64, probeVerdict)) (*slotLifecycle, *slotScheduler) {
+func newTestLifecycle(n int, probe func(context.Context, *transportSlot) (float64, probeVerdict)) (*h2Health, *h2Scheduler) {
 	slots := make([]*transportSlot, n)
 	for i := range slots {
 		slots[i] = probeSlotWithPool()
 	}
-	sch := &slotScheduler{
+	sch := &h2Scheduler{
 		priority: &slotPool{
 			slots:    slots,
 			maxSlots: n,
@@ -140,7 +140,7 @@ func newTestLifecycle(n int, probe func(context.Context, *transportSlot) (float6
 		},
 	}
 	sch.priority.liveCount.Store(int32(n))
-	lc := &slotLifecycle{sched: sch, probeFunc: probe}
+	lc := &h2Health{sched: sch, probeFunc: probe}
 	return lc, sch
 }
 
@@ -149,7 +149,7 @@ func TestSuspicionInsteadOfDirectMark(t *testing.T) {
 	// 探测模式：配置了探测函数，因此被动低速只产生嫌疑；
 	// degraded 标记由探测确认。（这里的假探测函数不会被调用——
 	// 只有被动采样器在运行。）
-	lc := &slotLifecycle{probeFunc: func(context.Context, *transportSlot) (float64, probeVerdict) {
+	lc := &h2Health{probeFunc: func(context.Context, *transportSlot) (float64, probeVerdict) {
 		return 0, probeInconclusive
 	}}
 	s := slotWithPool()
@@ -185,7 +185,7 @@ func TestSuspicionInsteadOfDirectMark(t *testing.T) {
 func TestNoProbeFuncFallsBackToPassive(t *testing.T) {
 	interval := config.HealthCheckInterval
 	// 未配置探测函数（例如没有探测令牌）：被动采样器保持传统的直接标记。
-	lc := &slotLifecycle{}
+	lc := &h2Health{}
 	s := slotWithPool()
 	s.heavy.Store(1)
 
@@ -674,7 +674,7 @@ func TestProbesDisabledWithoutProbeFunc(t *testing.T) {
 func TestRotationDue(t *testing.T) {
 	now := time.Now()
 	t.Run("lifetime exceeded", func(t *testing.T) {
-		lc := &slotLifecycle{connLifetime: time.Minute}
+		lc := &h2Health{connLifetime: time.Minute}
 		s := &transportSlot{}
 		s.expireAt.Store(now.Add(-2 * time.Minute).UnixNano())
 		if !lc.rotationDue(s, now) {
@@ -683,7 +683,7 @@ func TestRotationDue(t *testing.T) {
 	})
 
 	t.Run("bytes exceeded", func(t *testing.T) {
-		lc := &slotLifecycle{connLifetime: time.Hour, connMaxBytes: 1024}
+		lc := &h2Health{connLifetime: time.Hour, connMaxBytes: 1024}
 		s := &transportSlot{}
 		s.expireAt.Store(now.Add(time.Hour).UnixNano())
 		s.connBytes.Store(2048)
@@ -693,7 +693,7 @@ func TestRotationDue(t *testing.T) {
 	})
 
 	t.Run("fresh connection not due", func(t *testing.T) {
-		lc := &slotLifecycle{connLifetime: time.Minute, connMaxBytes: 1024}
+		lc := &h2Health{connLifetime: time.Minute, connMaxBytes: 1024}
 		s := &transportSlot{}
 		s.expireAt.Store(now.Add(time.Minute).UnixNano())
 		s.connBytes.Store(512)
@@ -703,7 +703,7 @@ func TestRotationDue(t *testing.T) {
 	})
 
 	t.Run("never dialed slot not due by age", func(t *testing.T) {
-		lc := &slotLifecycle{connLifetime: time.Minute}
+		lc := &h2Health{connLifetime: time.Minute}
 		s := &transportSlot{}
 		if lc.rotationDue(s, now) {
 			t.Fatal("undialed slot must not rotate")
@@ -725,7 +725,7 @@ func TestRotationLifetimeJitter(t *testing.T) {
 
 func TestEvaluateRotation(t *testing.T) {
 	t.Run("marks expiring and completes rotation when idle", func(t *testing.T) {
-		lc := &slotLifecycle{connLifetime: time.Minute}
+		lc := &h2Health{connLifetime: time.Minute}
 		s := slotWithPool()
 		s.expireAt.Store(time.Now().Add(-2 * time.Minute).UnixNano())
 		s.connBytes.Store(1024)
@@ -757,7 +757,7 @@ func TestEvaluateRotation(t *testing.T) {
 	})
 
 	t.Run("fresh connection not expiring", func(t *testing.T) {
-		lc := &slotLifecycle{connLifetime: time.Hour}
+		lc := &h2Health{connLifetime: time.Hour}
 		s := slotWithPool()
 		s.expireAt.Store(time.Now().Add(time.Hour).UnixNano())
 		lc.evaluateRotation(0, s)
@@ -795,7 +795,7 @@ func TestResetRotationClearsMarks(t *testing.T) {
 		t.Fatalf("expireAt = %d, want 0 (no connection yet)", s.expireAt.Load())
 	}
 	// 没有连接的槽位绝不能被判为过期。
-	lc := &slotLifecycle{connLifetime: time.Minute}
+	lc := &h2Health{connLifetime: time.Minute}
 	if lc.rotationDue(s, time.Now()) {
 		t.Fatal("slot without a connection must not be due for rotation")
 	}
