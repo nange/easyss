@@ -19,7 +19,7 @@ func TestStatsConnsStatusConsistencyUnderShrink(t *testing.T) {
 	for i := range slots {
 		slots[i] = &transportSlot{idx: i}
 	}
-	sch := newScheduler(6, slots, 2, 1)
+	sch := newScheduler(6, slots, 2, 1, 2)
 	sch.priority.liveCount.Store(1)
 	sch.bulk.liveCount.Store(5)
 
@@ -129,7 +129,7 @@ func TestGrowEventRingOrderAndCap(t *testing.T) {
 	for i := range slots {
 		slots[i] = &transportSlot{idx: i}
 	}
-	tr := &poolTransport{sched: newScheduler(4, slots, 4, 2)}
+	tr := &poolTransport{sched: newScheduler(4, slots, 4, 2, 2)}
 
 	for i := range maxGrowEvents + 4 {
 		tr.recordGrowEvent("bulk", int32(i), transport.OpenRequest{
@@ -163,7 +163,7 @@ func TestGrowEventRingConcurrent(t *testing.T) {
 	for i := range slots {
 		slots[i] = &transportSlot{idx: i}
 	}
-	tr := &poolTransport{sched: newScheduler(4, slots, 4, 2)}
+	tr := &poolTransport{sched: newScheduler(4, slots, 4, 2, 2)}
 
 	done := make(chan struct{})
 	var wg sync.WaitGroup

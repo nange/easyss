@@ -56,7 +56,7 @@ func newTwoPoolScheduler(pSpecs, bSpecs [][2]int32) *slotScheduler {
 		sl.heavy.Store(s[1])
 		all = append(all, sl)
 	}
-	sch := newScheduler(len(all), all, 4, len(pSpecs))
+	sch := newScheduler(len(all), all, 4, len(pSpecs), 2)
 	sch.priority.liveCount.Store(int32(len(pSpecs)))
 	sch.bulk.liveCount.Store(int32(len(bSpecs)))
 	return sch
@@ -67,7 +67,7 @@ func newTwoPoolScheduler(pSpecs, bSpecs [][2]int32) *slotScheduler {
 func TestSchedulerSingleSlot(t *testing.T) {
 	slots := make([]*transportSlot, 1)
 	slots[0] = slotWithPool()
-	sch := newScheduler(1, slots, 4, 1)
+	sch := newScheduler(1, slots, 4, 1, 2)
 
 	if sch.bulk.maxSlots != 0 || len(sch.bulk.slots) != 0 {
 		t.Fatalf("bulk pool must be empty for maxSlots=1, got maxSlots=%d slots=%d",
@@ -625,7 +625,7 @@ func newGrowTestScheduler(maxSlots, prioritySlots, pLive, bLive int) *slotSchedu
 	for i := range slots {
 		slots[i] = &transportSlot{idx: i}
 	}
-	sch := newScheduler(maxSlots, slots, 4, prioritySlots)
+	sch := newScheduler(maxSlots, slots, 4, prioritySlots, 2)
 	sch.priority.liveCount.Store(int32(pLive))
 	sch.bulk.liveCount.Store(int32(bLive))
 	return sch
@@ -982,7 +982,7 @@ func TestRemoveShrinksLiveCountAndLocatesPool(t *testing.T) {
 	s0.active.Store(1)
 	s1 := slotWithPool()
 	s1.degraded.Store(true)
-	sch := newScheduler(2, []*transportSlot{s0, s1}, 4, 1) // priority 1, bulk 1
+	sch := newScheduler(2, []*transportSlot{s0, s1}, 4, 1, 2) // priority 1, bulk 1
 	sch.priority.liveCount.Store(1)
 	sch.bulk.liveCount.Store(1)
 

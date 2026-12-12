@@ -319,7 +319,7 @@ func New(cfg *clientconfig.ClientConfig) (*Client, error) {
 
 	client.transport = tr
 
-	log.Info("[CLIENT] transport initialized", "server_url", cfg.ServerURL(), "proto", cfg.Transport.Protocol, "max_slots", cfg.Transport.ConnCountMax, "stream_threshold", cfg.Transport.StreamThreshold, "server_addr", cfg.DefaultServerAddr(), "direct_iface", directIface, "h3_congestion", cfg.Transport.H3Congestion, "h3_max_tx_mbps", cfg.Transport.H3MaxTxMbps, "h3_max_rx_mbps", cfg.Transport.H3MaxRxMbps, "elapsed_ms", time.Since(start).Milliseconds())
+	log.Info("[CLIENT] transport initialized", "server_url", cfg.ServerURL(), "proto", cfg.Transport.Protocol, "cfg_max_slots", cfg.Transport.ConnCountMax, "cfg_stream_threshold", cfg.Transport.StreamThreshold, "server_addr", cfg.DefaultServerAddr(), "direct_iface", directIface, "h3_congestion", cfg.Transport.H3Congestion, "h3_max_tx_mbps", cfg.Transport.H3MaxTxMbps, "h3_max_rx_mbps", cfg.Transport.H3MaxRxMbps, "elapsed_ms", time.Since(start).Milliseconds())
 
 	go client.closeIdleLoop()
 	go client.dialerRefreshLoop()
@@ -361,19 +361,18 @@ func (c *Client) newTransport(utlsCfg *utls.Config, probeToken string) (transpor
 			return nil, errors.New("http3: no server configured")
 		}
 		return http3.New(http3.Config{
-			ServerURL:         c.cfg.ServerURL(),
-			TLSConfig:         tlsCfg,
-			MaxSlotCount:      c.cfg.Transport.ConnCountMax,
-			StreamThreshold:   c.cfg.Transport.StreamThreshold,
-			PrioritySlotRatio: c.cfg.Transport.PrioritySlotRatio,
-			Timeouts:          timeouts,
-			ConnMaxBytes:      c.cfg.Transport.ConnMaxBytes,
-			ProbeToken:        probeToken,
-			Congestion:        c.cfg.Transport.H3Congestion,
-			MaxTxBPS:          config.MbpsToBPS(c.cfg.Transport.H3MaxTxMbps),
-			MaxRxBPS:          config.MbpsToBPS(c.cfg.Transport.H3MaxRxMbps),
-			ListenPacket:      c.listenPacketBound,
-			ResolveAddrs:      c.serverUDPAddrs,
+			ServerURL:       c.cfg.ServerURL(),
+			TLSConfig:       tlsCfg,
+			MaxSlotCount:    c.cfg.Transport.ConnCountMax,
+			StreamThreshold: c.cfg.Transport.StreamThreshold,
+			Timeouts:        timeouts,
+			ConnMaxBytes:    c.cfg.Transport.ConnMaxBytes,
+			ProbeToken:      probeToken,
+			Congestion:      c.cfg.Transport.H3Congestion,
+			MaxTxBPS:        config.MbpsToBPS(c.cfg.Transport.H3MaxTxMbps),
+			MaxRxBPS:        config.MbpsToBPS(c.cfg.Transport.H3MaxRxMbps),
+			ListenPacket:    c.listenPacketBound,
+			ResolveAddrs:    c.serverUDPAddrs,
 		})
 	}
 

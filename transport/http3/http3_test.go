@@ -81,7 +81,10 @@ func TestOpenAndRoundTrip(t *testing.T) {
 			InsecureSkipVerify: true, //nolint:gosec // 测试服务器自签证书
 			NextProtos:         []string{"h3"},
 		},
-		Timeouts: config.Timeouts{Base: 3 * time.Second},
+		// 生产默认 conn_count_max=15，h3 侧再被 HTTP3MaxSlotCap 夹到 3：priority 2 / bulk 1。
+		MaxSlotCount:    15,
+		StreamThreshold: config.DefaultStreamThreshold,
+		Timeouts:        config.Timeouts{Base: 3 * time.Second},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -116,6 +119,10 @@ func TestOpenAndRoundTrip(t *testing.T) {
 	}
 	if string(body) != "pong" {
 		t.Fatalf("body = %q, want pong", body)
+	}
+	// h3 冷启动只建一条连接：饱和信号才扩第二条。
+	if got := tr.Stats().PriorityConns; got != 1 {
+		t.Errorf("priority conns = %d, want 1 (h3 cold start activates a single slot)", got)
 	}
 }
 

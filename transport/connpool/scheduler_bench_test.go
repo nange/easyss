@@ -18,7 +18,7 @@ func benchScheduler() *slotScheduler {
 	for i := range slots {
 		slots[i] = &transportSlot{idx: i}
 	}
-	sch := newScheduler(15, slots, 4, 6)
+	sch := newScheduler(15, slots, 4, 6, 2)
 	sch.priority.liveCount.Store(6)
 	sch.bulk.liveCount.Store(9)
 

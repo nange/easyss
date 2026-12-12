@@ -48,7 +48,9 @@ const (
 	HTTP3KeepAlivePeriod            = 15 * time.Second // = Chrome kPingTimeoutSecs
 	HTTP3HandshakeTimeoutMax        = 5 * time.Second  // 握手判定上限，决定 auto 救援的判定延迟
 	HTTP3MaxSlotCap                 = 3                // QUIC 连接数上限：单连接已无队头阻塞
-	HTTP3StreamThresholdScale       = 8                // 每连接并发基准 = h2 阈值 × 8（无 HoL 的等效容量）
+	HTTP3PrioritySlots              = 2                // 交互流槽位上限；冷启动只建 1 条，饱和后才扩到 2
+	HTTP3StreamThresholdScale       = 16               // 每连接并发基准 = h2 阈值 × 16（无 HoL 的等效容量）
+	HTTP3MaxStreamThreshold         = 128              // 每连接基准上限：服务端 256 条流，留一半给重流隔离与轮换
 	HTTP3RescueTimeout              = 6 * time.Second  // auto 救援时等待首个响应头的上限
 
 	// auto 救援失败的负反馈：连续失败达到阈值后暂停 h3。服务端没开 h3 或 UDP 被封锁时，
