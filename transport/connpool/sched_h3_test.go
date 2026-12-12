@@ -64,7 +64,10 @@ func newH3FixtureWithProbe(t *testing.T, crowdAt int32, canReverify bool) (*h3Sc
 	t.Helper()
 	f := &h3SpyFactory{}
 	slots := newSlots(f, config.Timeouts{Base: time.Second}.Normalize(), h3MaxSlots)
-	return newH3Scheduler(slots, crowdAt, rotator{connLifetime: time.Minute}, canReverify), f
+	return newH3Scheduler(slots, crowdAt, rotator{
+		connLifetime: time.Minute,
+		connMaxBytes: config.HTTP3ConnMaxBytes,
+	}, canReverify), f
 }
 
 func expireNow(s *transportSlot) {
@@ -253,6 +256,42 @@ func TestH3RotationFromPoolLiveness(t *testing.T) {
 	}
 	if sched.live != 2 {
 		t.Fatalf("live slots = %d after rotation, want a successor", sched.live)
+	}
+}
+
+// 字节预算与时间预算互补：重度传输的连接不必等到时间到期，就能把新流引到继任槽位。
+func TestH3ByteBudgetTriggersRotation(t *testing.T) {
+	sched, f := newH3Fixture(t, 8)
+	f.pool(0).alive.Store(true)
+	sched.Tick(time.Now(), time.Second) // 起算时钟，同时清空字节 epoch
+
+	sched.slots[0].connBytes.Store(config.HTTP3ConnMaxBytes)
+	sched.Tick(time.Now(), time.Second)
+
+	if !sched.slots[0].expiring.Load() {
+		t.Fatal("a connection past the byte budget must be marked expiring")
+	}
+	if sched.live != 2 {
+		t.Fatalf("live slots = %d, want a successor", sched.live)
+	}
+}
+
+// 两个预算共用一个 epoch：起算轮换时钟时清掉旧连接累计的字节数。
+func TestH3ArmingClockResetsByteEpoch(t *testing.T) {
+	sched, f := newH3Fixture(t, 8)
+	f.pool(0).alive.Store(true)
+	sched.slots[0].connBytes.Store(128 << 20)
+
+	sched.Tick(time.Now(), time.Second)
+
+	if got := sched.slots[0].connBytes.Load(); got != 0 {
+		t.Fatalf("byte epoch = %d after arming the clock, want 0", got)
+	}
+	if sched.slots[0].expireAt.Load() == 0 {
+		t.Fatal("the rotation clock must be armed")
+	}
+	if sched.slots[0].expiring.Load() {
+		t.Fatal("128 MiB is below the budget: the slot must not expire")
 	}
 }
 

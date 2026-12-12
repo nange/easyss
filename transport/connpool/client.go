@@ -148,19 +148,21 @@ func NewH3(cfg Config) (transport.Transport, error) {
 		return nil, errors.New("connpool: Factory is required")
 	}
 
-	// h3 只按时间轮换：QUIC 连接自己已按 RTT/丢包自适应，按字节换连接只会牺牲爬坡。
+	// h3 按时间或字节预算轮换：字节预算远大于 h2（连接少、每次轮换都要重握手），时间预算
+	// 兜住"长连接但低流量"这一类。
 	timeouts, _ := normalizeShared(cfg)
 	sched := newH3Scheduler(
 		newSlots(cfg.Factory, timeouts, h3MaxSlots),
 		config.HTTP3PerConnStreamBaseline,
-		rotator{connLifetime: timeouts.ConnLifetime},
+		rotator{connLifetime: timeouts.ConnLifetime, connMaxBytes: config.HTTP3ConnMaxBytes},
 		cfg.ProbeToken != "")
 	log.Info("[TRANSPORT] pool configured",
 		"protocol", cfg.Protocol,
 		"slots", h3MaxSlots,
 		"cold_start_slots", 1,
 		"crowd_at", config.HTTP3PerConnStreamBaseline,
-		"conn_lifetime", timeouts.ConnLifetime)
+		"conn_lifetime", timeouts.ConnLifetime,
+		"conn_max_bytes", config.HTTP3ConnMaxBytes)
 
 	slowRTT := newSlowRTTLogLimiter()
 	liveness, _ := newProber(cfg, slowRTT)

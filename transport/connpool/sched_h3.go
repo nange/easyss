@@ -98,6 +98,9 @@ func (s *h3Scheduler) armDeadlinesLocked(now time.Time) {
 		if sl.expireAt.Load() != 0 || !sl.poolAlive() {
 			continue
 		}
+		// 两个预算共用同一个 epoch：同代内静默重拨会换掉底层连接，旧连接累计的字节数不能
+		// 算到新连接头上，否则新连接可能刚建好就越过字节预算。
+		sl.connBytes.Store(0)
 		sl.expireAt.Store(now.Add(rotationLifetime(s.rot.connLifetime)).UnixNano())
 	}
 }

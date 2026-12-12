@@ -54,6 +54,10 @@ const (
 	HTTP3ServerMaxConnRecvWindow     = 32 << 20
 	HTTP3KeepAlivePeriod             = 15 * time.Second // = Chrome kPingTimeoutSecs
 	HTTP3HandshakeTimeoutMax         = 5 * time.Second  // 握手判定上限，决定 auto 救援的判定延迟
+	// HTTP3ConnMaxBytes 是 h3 每条连接的字节轮换预算（双向累计）。远大于 h2 的
+	// DefaultConnMaxBytes：h3 常态只有一条连接，每次轮换都要重握手并让新连接重新爬坡，
+	// 摊到同一字节预算上的代价比 h2 的单槽位高得多。
+	HTTP3ConnMaxBytes = 768 << 20
 	// HTTP3PerConnStreamBaseline 是 h3 单连接的在飞流基准：到它才为容量拨第二条连接。
 	// 取服务端上限的 1/4：第二条连接是为了早一步拿到第二个拥塞窗口，不必等容量打满。
 	HTTP3PerConnStreamBaseline = HTTP3ServerMaxConcurrentStreams / 4

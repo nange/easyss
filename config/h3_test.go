@@ -13,6 +13,12 @@ func TestH3StreamBudget(t *testing.T) {
 		t.Errorf("crowd threshold = %d, want a quarter of the stream budget (%d)",
 			HTTP3PerConnStreamBaseline, want)
 	}
+	if HTTP3ConnMaxBytes != 768<<20 {
+		t.Errorf("byte rotation budget = %d, want 768 MiB: h3 rotates fewer connections than h2 per byte", HTTP3ConnMaxBytes)
+	}
+	if HTTP3ConnMaxBytes <= DefaultConnMaxBytes {
+		t.Errorf("h3 byte budget %d must exceed the h2 default %d", HTTP3ConnMaxBytes, DefaultConnMaxBytes)
+	}
 	if HTTP3ServerInitialConnRecvWindow >= HTTP3ServerMaxConnRecvWindow {
 		t.Errorf("initial connection window %d must be below the max %d",
 			HTTP3ServerInitialConnRecvWindow, HTTP3ServerMaxConnRecvWindow)
