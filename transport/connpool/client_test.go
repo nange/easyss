@@ -57,7 +57,7 @@ func TestHTTP2Transport_Non200StatusIsRejected(t *testing.T) {
 	srv.StartTLS()
 	t.Cleanup(srv.Close)
 
-	tr, err := New(Config{
+	tr, err := newH2(Config{
 		ServerURL: srv.URL,
 		Factory:   realFactory{tlsCfg: &tls.Config{InsecureSkipVerify: true}},
 		Timeouts:  config.Timeouts{Base: time.Second},
@@ -100,7 +100,7 @@ func TestHTTP2Transport_200StatusReadsBody(t *testing.T) {
 	srv.StartTLS()
 	t.Cleanup(srv.Close)
 
-	tr, err := New(Config{
+	tr, err := newH2(Config{
 		ServerURL: srv.URL,
 		Factory:   realFactory{tlsCfg: &tls.Config{InsecureSkipVerify: true}},
 		Timeouts:  config.Timeouts{Base: time.Second},
@@ -143,7 +143,7 @@ func TestHTTP2Transport_200PageIsRejected(t *testing.T) {
 	srv.StartTLS()
 	t.Cleanup(srv.Close)
 
-	tr, err := New(Config{
+	tr, err := newH2(Config{
 		ServerURL: srv.URL,
 		Factory:   realFactory{tlsCfg: &tls.Config{InsecureSkipVerify: true}},
 		Timeouts:  config.Timeouts{Base: time.Second},
@@ -210,7 +210,7 @@ func TestHTTP2Transport_GrowEventAttribution(t *testing.T) {
 	srv.StartTLS()
 	t.Cleanup(srv.Close)
 
-	tr, err := New(Config{
+	tr, err := newH2(Config{
 		ServerURL: srv.URL,
 		Factory:   realFactory{tlsCfg: &tls.Config{InsecureSkipVerify: true}},
 		Timeouts:  config.Timeouts{Base: time.Second},

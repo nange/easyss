@@ -371,7 +371,7 @@ func TestHTTP2Transport_SlowBootstrapLogsRequestIdentity(t *testing.T) {
 	// 服务端延迟 700ms，阈值 500ms：留出足够余量，使样本不可能因调度抖动落到阈值之下。
 	srv := newSlowHeaderServer(t, 700*time.Millisecond)
 
-	tr, err := New(Config{
+	tr, err := newH2(Config{
 		ServerURL: srv.URL,
 		Factory:   realFactory{tlsCfg: &tls.Config{InsecureSkipVerify: true}},
 		Timeouts:  config.Timeouts{Base: 5 * time.Second},
@@ -431,7 +431,7 @@ func TestHTTP2Transport_SlowBootstrapLogsRequestIdentity(t *testing.T) {
 	if h2.slowRTT == nil {
 		t.Fatal("New did not configure the slow RTT limiter")
 	}
-	if h2.lifecycle.slowRTT != h2.slowRTT {
+	if h2Sched(t, h2).health.slowRTT != h2.slowRTT {
 		t.Error("the health loop holds a different limiter: its window flush would never report these samples")
 	}
 	if got := h2.slowRTT.loggedCount(); got != 1 {
@@ -440,7 +440,7 @@ func TestHTTP2Transport_SlowBootstrapLogsRequestIdentity(t *testing.T) {
 
 	t.Run("healthy round trip stays silent", func(t *testing.T) {
 		fastSrv := newSlowHeaderServer(t, 0)
-		fastTr, err := New(Config{
+		fastTr, err := newH2(Config{
 			ServerURL: fastSrv.URL,
 			Factory:   realFactory{tlsCfg: &tls.Config{InsecureSkipVerify: true}},
 			Timeouts:  config.Timeouts{Base: 5 * time.Second},

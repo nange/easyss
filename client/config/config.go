@@ -106,7 +106,9 @@ type TransportConfig struct {
 	ConnCountMax      int     `json:"conn_count_max"`
 	StreamThreshold   int     `json:"stream_threshold"`
 	PrioritySlotRatio float64 `json:"priority_slot_ratio"`
-	ConnMaxBytes      int64   `json:"conn_max_bytes"` // 单个连接在任一方向承载的最大字节数，0 用默认值
+	// ConnMaxBytes 是仅 h2 生效的字节轮换预算：单个连接在任一方向承载的最大字节数，0 用默认值；
+	// h3 只按时间轮换，不读它。
+	ConnMaxBytes int64 `json:"conn_max_bytes"`
 	// H3Congestion 是 h3 拥塞控制模式（auto/bbr/brutal），空值按 auto。
 	H3Congestion string `json:"h3_congestion"`
 	// H3MaxTxMbps 是每条 h3 QUIC 连接的发送目标（Mbps），不是传输总量；未配置时客户端默认 30。

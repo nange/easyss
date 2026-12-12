@@ -10,32 +10,32 @@ type stubFactory struct{}
 
 func (stubFactory) NewPool(Gen) Pool { return stubPool{} }
 
-// 冷启动槽位数按池配置：h2 一次起 2 条，h3 只起 1 条。
+// 冷启动一次起两条：单条连接在起步瞬间就饱和，分层调度没有可比较的对象。
 func TestScheduler_ColdStartSlots(t *testing.T) {
-	cases := []struct {
-		name    string
-		initial int
-		want    int32
+	for _, tc := range []struct {
+		name          string
+		maxSlots      int
+		prioritySlots int
 	}{
-		{name: "h2 default", initial: 2, want: 2},
-		{name: "h3 single", initial: 1, want: 1},
-	}
-	for _, tc := range cases {
+		{name: "narrow priority pool", maxSlots: 3, prioritySlots: 2},
+		{name: "wide priority pool", maxSlots: 15, prioritySlots: 6},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			slots := make([]*transportSlot, 3)
+			slots := make([]*transportSlot, tc.maxSlots)
 			for i := range slots {
 				slots[i] = slotWithPool()
 			}
-			sch := newScheduler(3, slots, 32, 2, tc.initial)
+			sch := newH2Scheduler(tc.maxSlots, slots, 32, tc.prioritySlots)
+
 			pool, live := sch.grow(true)
 			if pool != sch.priority {
 				t.Fatal("grow must activate the priority pool")
 			}
-			if int32(live) != tc.want {
-				t.Errorf("grow live = %d, want %d", live, tc.want)
+			if live != 2 {
+				t.Errorf("cold start live = %d, want 2", live)
 			}
-			if got := sch.priority.liveCount.Load(); got != tc.want {
-				t.Errorf("priority liveCount = %d, want %d", got, tc.want)
+			if got := sch.priority.liveCount.Load(); got != 2 {
+				t.Errorf("priority liveCount = %d, want 2", got)
 			}
 			if got := sch.bulk.liveCount.Load(); got != 0 {
 				t.Errorf("bulk liveCount = %d, want 0", got)
@@ -44,33 +44,18 @@ func TestScheduler_ColdStartSlots(t *testing.T) {
 	}
 }
 
-// bulk 池同样按 InitialSlots 冷启动：h2 起 2 条，h3 只起 1 条。
+// bulk 池同样一次起两条。
 func TestScheduler_ColdStartSlotsBulk(t *testing.T) {
-	cases := []struct {
-		name          string
-		maxSlots      int
-		prioritySlots int
-		initial       int
-		want          int32
-	}{
-		{name: "h2 bulk pair", maxSlots: 15, prioritySlots: 6, initial: 2, want: 2},
-		{name: "h3 bulk single", maxSlots: 3, prioritySlots: 2, initial: 1, want: 1},
+	slots := make([]*transportSlot, 15)
+	for i := range slots {
+		slots[i] = slotWithPool()
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			slots := make([]*transportSlot, tc.maxSlots)
-			for i := range slots {
-				slots[i] = slotWithPool()
-			}
-			sch := newScheduler(tc.maxSlots, slots, 4, tc.prioritySlots, tc.initial)
-			pool, _ := sch.grow(false)
-			if pool != sch.bulk {
-				t.Fatal("grow must activate the bulk pool")
-			}
-			if got := sch.bulk.liveCount.Load(); got != tc.want {
-				t.Errorf("bulk liveCount = %d, want %d", got, tc.want)
-			}
-		})
+	sch := newH2Scheduler(15, slots, 4, 6)
+	if pool, _ := sch.grow(false); pool != sch.bulk {
+		t.Fatal("grow must activate the bulk pool")
+	}
+	if got := sch.bulk.liveCount.Load(); got != 2 {
+		t.Errorf("bulk liveCount = %d, want 2", got)
 	}
 }
 
@@ -84,7 +69,7 @@ func TestScheduler_ColdStartResetsEveryActivatedSlot(t *testing.T) {
 	slots[1].degraded.Store(true)
 	slots[2].expiring.Store(true)
 
-	sch := newScheduler(3, slots, 64, 2, 2)
+	sch := newH2Scheduler(3, slots, 64, 2)
 	if _, live := sch.grow(true); live != 2 {
 		t.Fatalf("grow live = %d, want 2", live)
 	}
@@ -98,42 +83,31 @@ func TestScheduler_ColdStartResetsEveryActivatedSlot(t *testing.T) {
 	}
 }
 
-// 显式槽位分配覆盖 ratio；MaxStreamThreshold 覆盖全局上限（h3 允许比 h2 更高）。
-func TestNew_ExplicitSlotSplitAndThresholdCap(t *testing.T) {
+// h2 的槽位分配仍由 ratio 推导，阈值夹到全局上限。
+func TestNewH2SlotSplitAndThresholdCap(t *testing.T) {
 	cases := []struct {
 		name          string
-		cfg           Config
+		cfg           H2Config
 		wantPriority  int
 		wantBulk      int
 		wantThreshold int32
-		wantInitial   int
 	}{
 		{
-			name: "h3 split overrides ratio",
-			cfg: Config{
-				MaxSlotCount:       3,
-				StreamThreshold:    64,
-				PrioritySlotRatio:  0.4,
-				PrioritySlots:      2,
-				InitialSlots:       1,
-				MaxStreamThreshold: config.HTTP3MaxStreamThreshold,
-			},
-			wantPriority: 2, wantBulk: 1, wantThreshold: 64, wantInitial: 1,
+			name:         "default ratio",
+			cfg:          H2Config{MaxSlotCount: 15},
+			wantPriority: 6, wantBulk: 9, wantThreshold: 8,
 		},
 		{
-			name: "h2 ratio and global cap",
-			cfg: Config{
-				MaxSlotCount:    15,
-				StreamThreshold: 200,
-			},
-			wantPriority: 6, wantBulk: 9, wantThreshold: config.MaxStreamThreshold, wantInitial: 2,
+			name:         "threshold clamps to the global cap",
+			cfg:          H2Config{MaxSlotCount: 10, StreamThreshold: 200},
+			wantPriority: 4, wantBulk: 6, wantThreshold: config.MaxStreamThreshold,
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := tc.cfg
 			cfg.Factory = stubFactory{}
-			tr, err := New(cfg)
+			tr, err := NewH2(cfg)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -141,19 +115,17 @@ func TestNew_ExplicitSlotSplitAndThresholdCap(t *testing.T) {
 
 			pt, ok := tr.(*poolTransport)
 			if !ok {
-				t.Fatalf("New returned %T, want *poolTransport", tr)
+				t.Fatalf("NewH2 returned %T, want *poolTransport", tr)
 			}
-			if got := pt.sched.priority.maxSlots; got != tc.wantPriority {
+			sched := h2Sched(t, pt)
+			if got := sched.priority.maxSlots; got != tc.wantPriority {
 				t.Errorf("priority maxSlots = %d, want %d", got, tc.wantPriority)
 			}
-			if got := pt.sched.bulk.maxSlots; got != tc.wantBulk {
+			if got := sched.bulk.maxSlots; got != tc.wantBulk {
 				t.Errorf("bulk maxSlots = %d, want %d", got, tc.wantBulk)
 			}
-			if got := pt.sched.priority.base; got != tc.wantThreshold {
+			if got := sched.priority.base; got != tc.wantThreshold {
 				t.Errorf("priority base = %d, want %d", got, tc.wantThreshold)
-			}
-			if got := pt.sched.priority.initialSlots; got != tc.wantInitial {
-				t.Errorf("priority initialSlots = %d, want %d", got, tc.wantInitial)
 			}
 		})
 	}

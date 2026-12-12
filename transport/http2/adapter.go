@@ -48,7 +48,7 @@ func New(cfg Config) (transport.Transport, error) {
 	}
 	timeouts := cfg.Timeouts.Normalize()
 
-	return connpool.New(connpool.Config{
+	return connpool.NewH2(connpool.H2Config{
 		Factory: &factory{
 			tlsCfg:   cfg.TLSConfig,
 			timeouts: timeouts,

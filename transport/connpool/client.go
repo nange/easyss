@@ -8,8 +8,6 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"slices"
-	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -24,8 +22,9 @@ const maxGrowEvents = 16
 // poolTransport 是协议无关的多路复用传输：分层调度若干连接池，每条代理流占用一条
 // HTTP 请求。具体协议（net/http 或 http3）由 Factory 注入。
 type poolTransport struct {
-	sched     *slotScheduler
-	lifecycle *slotLifecycle
+	sched Scheduler
+	// suspend 由健康循环与开流路径共享：一次挂起只记账一次由采样器的 CAS 保证。
+	suspend suspendSampler
 
 	serverURL string
 	userAgent string
@@ -63,25 +62,17 @@ func isWebPageResponse(ct string) bool {
 	return false
 }
 
-// Config 是引擎的全部输入：调度参数、超时与协议适配工厂。
+// Config 是引擎的共享输入：超时、轮换预算与协议适配工厂；形状参数在 H2Config 里。
 type Config struct {
 	Factory Factory
 	// ServerURL 是端点前缀（https://host:port），端点路径由请求携带。
-	ServerURL         string
-	MaxSlotCount      int
-	StreamThreshold   int
-	PrioritySlotRatio float64
-	// PrioritySlots 显式指定 priority 池的槽位数；0 表示按 PrioritySlotRatio 推导。
-	PrioritySlots int
-	// InitialSlots 是池从空激活时一次起的槽位数；0 按 2。h3 传 1：首条流只建一条连接。
-	InitialSlots int
-	// MaxStreamThreshold 覆盖每连接并发基准的上限；0 表示 config.MaxStreamThreshold。
-	MaxStreamThreshold int
+	ServerURL string
 	// Timeouts 由调用方派生：Base 派生空闲与心跳，Dial 是单次拨号上限，
 	// IdleConn 是空闲连接阈值，ConnLifetime 是轮换前的最大存活时长。
 	// 零值只由 config.Timeouts.Normalize 填充。
-	Timeouts     config.Timeouts
-	ConnMaxBytes int64 // 轮换前连接在任一方向承载的最大字节数（0 表示默认值）
+	Timeouts config.Timeouts
+	// ConnMaxBytes 是 h2 的字节轮换预算（0 表示默认值）；h3 只按时间轮换，不读它。
+	ConnMaxBytes int64
 	// ProbeToken 是 /v3/probe 的能力令牌（由主密钥派生）；为空则禁用主动探测。
 	ProbeToken string
 	// UserAgent 由适配器提供（Chrome UA），握手请求必须与真实浏览器一致。
@@ -92,8 +83,16 @@ type Config struct {
 	Protocol string
 }
 
-// New 构建传输层。Factory 为 nil 会让换代时拿到空池，直接拒绝。
-func New(cfg Config) (transport.Transport, error) {
+// H2Config 是 h2 的形状参数：两池分层调度、按比例分 priority 槽位、懒加载到 MaxSlotCount。
+type H2Config struct {
+	Config
+	MaxSlotCount      int
+	StreamThreshold   int
+	PrioritySlotRatio float64
+}
+
+// NewH2 构建 h2 传输层。Factory 为 nil 会让换代时拿到空池，直接拒绝。
+func NewH2(cfg H2Config) (transport.Transport, error) {
 	if cfg.Factory == nil {
 		return nil, errors.New("connpool: Factory is required")
 	}
@@ -102,89 +101,120 @@ func New(cfg Config) (transport.Transport, error) {
 	if maxSlots < 1 {
 		maxSlots = 6
 	}
-	if maxSlots > config.MaxConnCountMax {
-		maxSlots = config.MaxConnCountMax
-	}
+	maxSlots = min(maxSlots, config.MaxConnCountMax)
+
 	threshold := int32(cfg.StreamThreshold)
 	if threshold < 1 {
 		threshold = 8
 	}
-	maxThreshold := cfg.MaxStreamThreshold
-	if maxThreshold <= 0 {
-		maxThreshold = config.MaxStreamThreshold
+	threshold = min(threshold, int32(config.MaxStreamThreshold))
+
+	ratio := cfg.PrioritySlotRatio
+	if ratio <= 0 || ratio > 1 {
+		ratio = config.DefaultPrioritySlotRatio
 	}
-	if int(threshold) > maxThreshold {
-		threshold = int32(maxThreshold)
-	}
+	prioritySlots := min(max(int(float64(maxSlots)*ratio), 1), maxSlots)
 
-	prioritySlots := cfg.PrioritySlots
-	if prioritySlots <= 0 {
-		ratio := cfg.PrioritySlotRatio
-		if ratio <= 0 || ratio > 1 {
-			ratio = config.DefaultPrioritySlotRatio
-		}
-		prioritySlots = int(float64(maxSlots) * ratio)
-	}
-	prioritySlots = min(max(prioritySlots, 1), maxSlots)
-
-	initialSlots := cfg.InitialSlots
-	if initialSlots <= 0 {
-		initialSlots = 2
-	}
-	initialSlots = min(initialSlots, maxSlots)
-
-	timeouts := cfg.Timeouts.Normalize()
-
-	connMaxBytes := cfg.ConnMaxBytes
-	if connMaxBytes <= 0 {
-		connMaxBytes = config.DefaultConnMaxBytes
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-
-	slots := make([]*transportSlot, maxSlots)
-	for i := range slots {
-		slots[i] = newSlot(cfg.Factory, timeouts)
-	}
-
-	sched := newScheduler(maxSlots, slots, threshold, prioritySlots, initialSlots)
-	// 生效值必须落日志：启动行打的是配置原值，h3 还要过槽位上限与基准缩放。
+	timeouts, connMaxBytes := normalizeShared(cfg.Config)
+	sched := newH2Scheduler(maxSlots, newSlots(cfg.Factory, timeouts, maxSlots), threshold, prioritySlots)
+	// 生效值必须落日志：启动行打的是配置原值。
 	log.Info("[TRANSPORT] pool configured",
 		"protocol", cfg.Protocol,
 		"slots", maxSlots,
 		"priority_slots", sched.priority.maxSlots,
 		"bulk_slots", sched.bulk.maxSlots,
-		"stream_threshold", threshold,
-		"initial_slots", initialSlots)
+		"stream_threshold", threshold)
 
 	slowRTT := newSlowRTTLogLimiter()
-
-	lc := &slotLifecycle{
+	liveness, probe := newProber(cfg.Config, slowRTT)
+	lc := &h2Health{
 		sched:        sched,
 		connLifetime: timeouts.ConnLifetime,
 		connMaxBytes: connMaxBytes,
 		idleTimeout:  timeouts.IdleConn,
 		slowRTT:      slowRTT,
+		probeFunc:    probe,
 	}
-	userAgent := cfg.UserAgent
-	var liveness func(ctx context.Context, gen *slotTransport) (alive, ok bool)
-	if cfg.ProbeToken != "" {
-		prober := &slotProber{
-			serverURL: cfg.ServerURL,
-			token:     cfg.ProbeToken,
-			userAgent: userAgent,
-			slowRTT:   slowRTT,
-		}
-		lc.probeFunc = prober.probe
-		// 同一端点也用于判活：HEAD 只花一个 RTT。
-		liveness = prober.alive
+	sched.health = lc
+
+	tr := newPoolTransport(cfg.Config, sched, liveness, slowRTT)
+	go tr.runHealth(tr.ctx)
+	return tr, nil
+}
+
+// NewH3 构建 h3 传输层：单池、常态一个槽位、至多两个，没有任何槽位旋钮。
+func NewH3(cfg Config) (transport.Transport, error) {
+	if cfg.Factory == nil {
+		return nil, errors.New("connpool: Factory is required")
 	}
 
-	tr := &poolTransport{
+	// h3 按时间或字节预算轮换：字节预算远大于 h2（连接少、每次轮换都要重握手），时间预算
+	// 兜住"长连接但低流量"这一类。
+	timeouts, _ := normalizeShared(cfg)
+	slowRTT := newSlowRTTLogLimiter()
+	// canReverify 与真实判活能力同源：错开推导就会在改探测条件时各自漂移。
+	liveness, _ := newProber(cfg, slowRTT)
+	sched := newH3Scheduler(
+		newSlots(cfg.Factory, timeouts, h3MaxSlots),
+		config.HTTP3PerConnStreamBaseline,
+		rotator{connLifetime: timeouts.ConnLifetime, connMaxBytes: config.HTTP3ConnMaxBytes},
+		liveness != nil)
+	log.Info("[TRANSPORT] pool configured",
+		"protocol", cfg.Protocol,
+		"slots", h3MaxSlots,
+		"cold_start_slots", 1,
+		"crowd_at", config.HTTP3PerConnStreamBaseline,
+		"conn_lifetime", timeouts.ConnLifetime,
+		"conn_max_bytes", config.HTTP3ConnMaxBytes)
+
+	tr := newPoolTransport(cfg, sched, liveness, slowRTT)
+	// h3 的生长发生在调度器内部（Acquire/Tick），只有回调才能进最近的增长事件。
+	sched.onGrow = tr.recordSchedGrow
+	go tr.runHealth(tr.ctx)
+	return tr, nil
+}
+
+func normalizeShared(cfg Config) (config.Timeouts, int64) {
+	timeouts := cfg.Timeouts.Normalize()
+	connMaxBytes := cfg.ConnMaxBytes
+	if connMaxBytes <= 0 {
+		connMaxBytes = config.DefaultConnMaxBytes
+	}
+	return timeouts, connMaxBytes
+}
+
+func newSlots(f Factory, timeouts config.Timeouts, n int) []*transportSlot {
+	slots := make([]*transportSlot, n)
+	for i := range slots {
+		slots[i] = newSlot(f, timeouts)
+	}
+	return slots
+}
+
+// newProber 返回判活函数与（可选）载荷探测函数：未配置探测令牌时两者都为 nil。
+func newProber(cfg Config, slowRTT *slowRTTLogLimiter) (
+	liveness func(ctx context.Context, gen *slotTransport) (alive, ok bool),
+	probe func(ctx context.Context, slot *transportSlot) (speedBps float64, verdict probeVerdict),
+) {
+	if cfg.ProbeToken == "" {
+		return nil, nil
+	}
+	p := &slotProber{
+		serverURL: cfg.ServerURL,
+		token:     cfg.ProbeToken,
+		userAgent: cfg.UserAgent,
+		slowRTT:   slowRTT,
+	}
+	// 同一端点也用于判活：HEAD 只花一个 RTT。
+	return p.alive, p.probe
+}
+
+func newPoolTransport(cfg Config, sched Scheduler, liveness func(context.Context, *slotTransport) (bool, bool), slowRTT *slowRTTLogLimiter) *poolTransport {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &poolTransport{
 		sched:      sched,
-		lifecycle:  lc,
 		serverURL:  cfg.ServerURL,
-		userAgent:  userAgent,
+		userAgent:  cfg.UserAgent,
 		protocol:   cfg.Protocol,
 		onResponse: cfg.OnResponse,
 		liveness:   liveness,
@@ -192,8 +222,6 @@ func New(cfg Config) (transport.Transport, error) {
 		ctx:        ctx,
 		cancel:     cancel,
 	}
-	go tr.lifecycle.run(ctx)
-	return tr, nil
 }
 
 func newSlot(factory Factory, timeouts config.Timeouts) *transportSlot {
@@ -215,14 +243,12 @@ func (t *poolTransport) Open(ctx context.Context, req transport.OpenRequest) (tr
 
 	// 待机回来的第一个请求常在醒来后立刻到达，早于第一个健康周期，因此发现挂起不能
 	// 只靠定时器。采样器与健康循环共享，谁先看到都只算一次。
-	t.lifecycle.observeSuspend(time.Now())
+	t.observeSuspend(time.Now())
 
 	stats.RecordStreamOpened()
 
-	if pool, live := t.sched.grow(req.HighPriority); pool != nil {
-		poolName := "bulk"
-		if pool == t.sched.priority {
-			poolName = "priority"
+	if poolName, live := t.sched.Grow(req.HighPriority); poolName != "" {
+		if poolName == "priority" {
 			stats.RecordSlotGrownPriority()
 		} else {
 			stats.RecordSlotGrownBulk()
@@ -237,15 +263,12 @@ func (t *poolTransport) Open(ctx context.Context, req transport.OpenRequest) (tr
 		t.recordGrowEvent(poolName, live, req)
 	}
 
-	t.sched.mu.RLock()
-	slot := t.sched.pick(req.HighPriority)
-	slot.acquireStream()
+	slot := t.sched.Acquire(req.HighPriority)
 	if req.HighPriority {
 		stats.RecordStreamOpenedPriority()
 	} else {
 		stats.RecordStreamOpenedBulk()
 	}
-	t.sched.mu.RUnlock()
 
 	// 复核放在槽位计数 +1 之后：复核期间该槽位算"在用"，不会被回收或退役摘掉。
 	if slot.reverify.Load() {
@@ -421,13 +444,22 @@ func protoOfEndpoint(endpoint string) string {
 }
 
 func (t *poolTransport) recordGrowEvent(pool string, live int32, req transport.OpenRequest) {
-	ev := transport.GrowEvent{
-		Time:     time.Now(),
+	t.appendGrowEvent(transport.GrowEvent{
 		Pool:     pool,
 		Live:     int(live),
 		Endpoint: req.Endpoint,
 		Target:   req.Target,
-	}
+	})
+}
+
+// recordSchedGrow 记录调度器内部发生的生长（h3 的 crowding / rotation）：没有触发请求，
+// 只有原因与增长后的存活槽位数。
+func (t *poolTransport) recordSchedGrow(live int, reason string) {
+	t.appendGrowEvent(transport.GrowEvent{Pool: t.protocol, Live: live, Reason: reason})
+}
+
+func (t *poolTransport) appendGrowEvent(ev transport.GrowEvent) {
+	ev.Time = time.Now()
 	t.growMu.Lock()
 	defer t.growMu.Unlock()
 	t.growEvents = append(t.growEvents, ev)
@@ -437,61 +469,21 @@ func (t *poolTransport) recordGrowEvent(pool string, live int32, req transport.O
 }
 
 func (t *poolTransport) CloseIdle() {
-	// 槽位数组由 shrink/retire 在写锁下交换修改，必须持读锁遍历。
-	t.sched.mu.RLock()
-	for _, pool := range []*slotPool{t.sched.priority, t.sched.bulk} {
-		for _, s := range pool.slots {
-			// 空闲回收只处理 active == 0 的槽位：h3 只认响应头是否回来就判空闲，会把
-			// 承载流式响应体的连接整条关掉。开流窗口由这里守，响应体生命周期由适配器
-			// 自己守（判死/退役路径不经过这里，直接对旧代下发）。
-			if s.active.Load() != 0 {
-				continue
-			}
-			if p := s.pool(); p != nil {
-				p.CloseIdleConnections()
-			}
-		}
-	}
-	t.sched.mu.RUnlock()
-
-	t.sched.mu.Lock()
-	retired := t.sched.shrinkIdleLocked()
-	t.sched.mu.Unlock()
-	// 关闭必须在调度锁外：Pool.Close 会等 socket 关闭，占着锁会阻塞所有开流。
-	for _, gen := range retired {
-		if err := gen.pool.Close(); err != nil {
-			log.Debug("[TRANSPORT] pool close failed", "err", err)
-		}
-	}
+	closePools(t.sched.CloseIdle())
 }
 
 func (t *poolTransport) Stats() transport.TransportStats {
-	// 读锁保证快照一致：不加锁会渲染出多于 Conns 的条目。
-	t.sched.mu.RLock()
-	defer t.sched.mu.RUnlock()
-
-	pLive := int(t.sched.priority.liveCount.Load())
-	bLive := int(t.sched.bulk.liveCount.Load())
+	st := t.sched.Stats()
 	ts := transport.TransportStats{
-		Conns:         pLive + bLive,
-		PriorityConns: pLive,
-		BulkConns:     bLive,
+		Conns:                 st.Priority.Conns + st.Bulk.Conns,
+		PriorityConns:         st.Priority.Conns,
+		BulkConns:             st.Bulk.Conns,
+		ActiveStreams:         st.Priority.Active + st.Bulk.Active,
+		PriorityActiveStreams: st.Priority.Active,
+		BulkActiveStreams:     st.Bulk.Active,
+		PriorityConnsStatus:   st.Priority.Status,
+		BulkConnsStatus:       st.Bulk.Status,
 	}
-
-	for _, pool := range []*slotPool{t.sched.priority, t.sched.bulk} {
-		live := int(pool.liveCount.Load())
-		for i := range live {
-			a := int(pool.slots[i].active.Load())
-			ts.ActiveStreams += a
-			if pool == t.sched.priority {
-				ts.PriorityActiveStreams += a
-			} else {
-				ts.BulkActiveStreams += a
-			}
-		}
-	}
-	ts.PriorityConnsStatus = slotStatusString(t.sched.priority, pLive)
-	ts.BulkConnsStatus = slotStatusString(t.sched.bulk, bLive)
 	if t.protocol == config.ProtocolH3 {
 		// h3 的连接与流单独计数：运维看到 H3Conns 才知道流量真的在 QUIC 上。
 		ts.H3Conns = ts.Conns
@@ -507,83 +499,16 @@ func (t *poolTransport) Stats() transport.TransportStats {
 	return ts
 }
 
-func slotStatus(s *transportSlot, active int) string {
-	var parts []string
-	if s.heavy.Load() > 0 {
-		parts = append(parts, "heavy")
-	}
-	if s.degraded.Load() {
-		parts = append(parts, "degraded")
-	}
-	if s.expiring.Load() {
-		parts = append(parts, "expiring")
-	}
-	if len(parts) == 0 {
-		if active == 0 {
-			return "idle"
-		}
-		return "active"
-	}
-	return strings.Join(parts, "+")
-}
-
-// slotStatusString 渲染 "[0:3:degraded, 1:2:expiring]"；live 必须是调度器锁下快照的
-// liveCount，条目数才与 Conns 一致。
-func slotStatusString(pool *slotPool, live int) string {
-	if live > pool.maxSlots {
-		live = pool.maxSlots
-	}
-	type entry struct {
-		idx    int
-		active int
-		status string
-	}
-	entries := make([]entry, 0, live)
-	for i := 0; i < live; i++ {
-		s := pool.slots[i]
-		a := int(s.active.Load())
-		entries = append(entries, entry{
-			idx:    s.idx,
-			active: a,
-			status: slotStatus(s, a),
-		})
-	}
-	if len(entries) == 0 {
-		return "[]"
-	}
-	// retire 的交换删除会打乱活跃顺序，按稳定索引排序后重新编号。
-	slices.SortFunc(entries, func(a, b entry) int { return a.idx - b.idx })
-
-	var b strings.Builder
-	b.WriteByte('[')
-	for i, e := range entries {
-		if i > 0 {
-			b.WriteString(", ")
-		}
-		b.WriteString(strconv.Itoa(i))
-		b.WriteByte(':')
-		b.WriteString(strconv.Itoa(e.active))
-		b.WriteByte(':')
-		b.WriteString(e.status)
-	}
-	b.WriteByte(']')
-	return b.String()
-}
-
 func (t *poolTransport) Close() error {
 	t.cancel()
 	// 必须遍历全部槽位而不是活跃区间：shrink/退役把槽位移出活跃区间后仍持有这一代的池。
 	// h3 的池带着 UDP socket 与 quic.Transport 的 goroutine，只有 Pool.Close 能回收它们
 	// （CloseIdleConnections 只关空闲连接）。
-	t.sched.mu.RLock()
-	defer t.sched.mu.RUnlock()
 	var err error
-	for _, pool := range []*slotPool{t.sched.priority, t.sched.bulk} {
-		for _, s := range pool.slots {
-			if p := s.pool(); p != nil {
-				if cerr := p.Close(); cerr != nil && err == nil {
-					err = cerr
-				}
+	for _, s := range t.sched.Slots() {
+		if p := s.pool(); p != nil {
+			if cerr := p.Close(); cerr != nil && err == nil {
+				err = cerr
 			}
 		}
 	}

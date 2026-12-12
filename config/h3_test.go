@@ -1,0 +1,26 @@
+package config
+
+import "testing"
+
+// h3 的流预算决定单连接能装多少代理会话，客户端 crowd 阈值决定第二条连接何时拨：两者
+// 一起钉住，避免只改一个就让"第二条连接永不出现"或"单连接过早打满"。
+func TestH3StreamBudget(t *testing.T) {
+	if HTTP3ServerMaxConcurrentStreams != 512 {
+		t.Fatalf("max_incoming_streams = %d, want 512: 1024 会把每流的连接窗口额度压到 15KB 以内",
+			HTTP3ServerMaxConcurrentStreams)
+	}
+	if want := HTTP3ServerMaxConcurrentStreams / 4; HTTP3PerConnStreamBaseline != want {
+		t.Errorf("crowd threshold = %d, want a quarter of the stream budget (%d)",
+			HTTP3PerConnStreamBaseline, want)
+	}
+	if HTTP3ConnMaxBytes != 768<<20 {
+		t.Errorf("byte rotation budget = %d, want 768 MiB: h3 rotates fewer connections than h2 per byte", HTTP3ConnMaxBytes)
+	}
+	if HTTP3ConnMaxBytes <= DefaultConnMaxBytes {
+		t.Errorf("h3 byte budget %d must exceed the h2 default %d", HTTP3ConnMaxBytes, DefaultConnMaxBytes)
+	}
+	// 库的自动调窗只增长到上限；上限留在默认 15MB 时，高 BDP 链路会被这个上限卡住。
+	if HTTP3ServerMaxConnRecvWindow <= 15<<20 {
+		t.Errorf("max connection window %d must exceed the library default (15MB)", HTTP3ServerMaxConnRecvWindow)
+	}
+}

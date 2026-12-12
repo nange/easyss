@@ -42,7 +42,7 @@ func (f blockingRejectFactory) NewPool(Gen) Pool { return f.pool }
 // ErrClosedPipe（只有读方带错误关闭时才回传那个错误），拒绝原因只能靠结果先落定才能读到。
 func TestWriteAfterRejectionCarriesTheReason(t *testing.T) {
 	pool := &blockingRejectPool{release: make(chan struct{})}
-	tr, err := New(Config{
+	tr, err := NewH2(H2Config{
 		Factory:         blockingRejectFactory{pool: pool},
 		ServerURL:       "https://example.com",
 		MaxSlotCount:    1,
@@ -99,7 +99,7 @@ func TestH2AbortDuringBlockedWriteCarriesTheReason(t *testing.T) {
 	srv.StartTLS()
 	t.Cleanup(srv.Close)
 
-	tr, err := New(Config{
+	tr, err := newH2(Config{
 		ServerURL: srv.URL,
 		Factory:   realFactory{tlsCfg: &tls.Config{InsecureSkipVerify: true}},
 		Timeouts:  config.Timeouts{Base: time.Second},

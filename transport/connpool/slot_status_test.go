@@ -40,7 +40,10 @@ func TestSlotStatus(t *testing.T) {
 // statusString 用调用方的 liveCount 快照渲染一个池，与 Stats()
 // 对每个池所做的完全一致。
 func statusString(pool *slotPool) string {
-	return slotStatusString(pool, int(pool.liveCount.Load()))
+	live := min(int(pool.liveCount.Load()), pool.maxSlots)
+	slots := make([]*transportSlot, live)
+	copy(slots, pool.slots[:live])
+	return slotStatusString(slots)
 }
 
 func TestSlotStatusString(t *testing.T) {

@@ -361,18 +361,15 @@ func (c *Client) newTransport(utlsCfg *utls.Config, probeToken string) (transpor
 			return nil, errors.New("http3: no server configured")
 		}
 		return http3.New(http3.Config{
-			ServerURL:       c.cfg.ServerURL(),
-			TLSConfig:       tlsCfg,
-			MaxSlotCount:    c.cfg.Transport.ConnCountMax,
-			StreamThreshold: c.cfg.Transport.StreamThreshold,
-			Timeouts:        timeouts,
-			ConnMaxBytes:    c.cfg.Transport.ConnMaxBytes,
-			ProbeToken:      probeToken,
-			Congestion:      c.cfg.Transport.H3Congestion,
-			MaxTxBPS:        config.MbpsToBPS(c.cfg.Transport.H3MaxTxMbps),
-			MaxRxBPS:        config.MbpsToBPS(c.cfg.Transport.H3MaxRxMbps),
-			ListenPacket:    c.listenPacketBound,
-			ResolveAddrs:    c.serverUDPAddrs,
+			ServerURL:    c.cfg.ServerURL(),
+			TLSConfig:    tlsCfg,
+			Timeouts:     timeouts,
+			ProbeToken:   probeToken,
+			Congestion:   c.cfg.Transport.H3Congestion,
+			MaxTxBPS:     config.MbpsToBPS(c.cfg.Transport.H3MaxTxMbps),
+			MaxRxBPS:     config.MbpsToBPS(c.cfg.Transport.H3MaxRxMbps),
+			ListenPacket: c.listenPacketBound,
+			ResolveAddrs: c.serverUDPAddrs,
 		})
 	}
 

@@ -55,9 +55,11 @@ type stats struct {
 	slotProbeHead        atomic.Int64
 	slotProbeSlow        atomic.Int64
 	slotProbeUnsupported atomic.Int64
-	// slotGrownPriority/slotGrownBulk 统计每个池的槽位扩容次数（由懒加载扩容调度器激活的新存活连接）。
+	// slotGrownPriority/slotGrownBulk 统计 h2 每个池的槽位扩容次数（懒加载调度器激活的新存活
+	// 连接）；slotGrownH3 统计 h3 调度器内部（拥挤/轮换）的生长次数。
 	slotGrownPriority atomic.Int64
 	slotGrownBulk     atomic.Int64
+	slotGrownH3       atomic.Int64
 	// streamsDrained 统计被 relay 排空机制提前关闭的流数：待驱逐槽位上的空闲流在完整空闲超时前被关闭。
 	streamsDrained atomic.Int64
 	// secondConnInGeneration 统计 net/http 在同一代连接池里再拨一条连接的次数（达到服务端并发流
@@ -154,6 +156,7 @@ func RecordSlotProbeUnsupported() {
 }
 func RecordSlotGrownPriority() { g.slotGrownPriority.Add(1) }
 func RecordSlotGrownBulk()     { g.slotGrownBulk.Add(1) }
+func RecordSlotGrownH3()       { g.slotGrownH3.Add(1) }
 func RecordStreamDrained()     { g.streamsDrained.Add(1) }
 
 func RecordSecondConnInGeneration() { g.secondConnInGeneration.Add(1) }
@@ -252,6 +255,7 @@ var counters = []counter{
 	{&g.slotProbeUnsupported, func(s *Snapshot) *int64 { return &s.SlotProbeUnsupported }},
 	{&g.slotGrownPriority, func(s *Snapshot) *int64 { return &s.SlotGrownPriority }},
 	{&g.slotGrownBulk, func(s *Snapshot) *int64 { return &s.SlotGrownBulk }},
+	{&g.slotGrownH3, func(s *Snapshot) *int64 { return &s.SlotGrownH3 }},
 	{&g.streamsDrained, func(s *Snapshot) *int64 { return &s.StreamsDrained }},
 	{&g.h2Down, func(s *Snapshot) *int64 { return &s.H2Down }},
 	{&g.h3Rescue, func(s *Snapshot) *int64 { return &s.H3Rescue }},
@@ -355,6 +359,7 @@ type TransportHealthStats struct {
 	SlotProbeUnsupported   int64 `json:"slot_probe_unsupported"`
 	SlotGrownPriority      int64 `json:"slot_grown_priority"`
 	SlotGrownBulk          int64 `json:"slot_grown_bulk"`
+	SlotGrownH3            int64 `json:"slot_grown_h3"`
 	StreamsDrained         int64 `json:"streams_drained"`
 
 	// HTTP/3 降级与救援。

@@ -265,6 +265,7 @@ func TestSnapshotJSONKeys(t *testing.T) {
 		"server_udp_streams",
 		"slot_degraded",
 		"slot_grown_bulk",
+		"slot_grown_h3",
 		"slot_grown_priority",
 		"slot_probe_get",
 		"slot_probe_head",

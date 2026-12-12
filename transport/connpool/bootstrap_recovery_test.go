@@ -529,12 +529,12 @@ func newH2Server(t *testing.T) (*httptest.Server, *atomic.Int32) {
 
 func newRecoveryTransport(t *testing.T, serverURL, probeToken string) transport.Transport {
 	t.Helper()
-	tr, err := New(Config{
+	tr, err := NewH2(H2Config{
 		ServerURL:    serverURL,
 		Factory:      realFactory{tlsCfg: &tls.Config{InsecureSkipVerify: true}},
+		ProbeToken:   probeToken,
 		MaxSlotCount: 1,
 		Timeouts:     config.Timeouts{Base: time.Second},
-		ProbeToken:   probeToken,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -800,7 +800,7 @@ func TestHTTP2Transport_InvalidateConnReplacesPool(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	var dials atomic.Int32
-	tr, err := New(Config{
+	tr, err := NewH2(H2Config{
 		ServerURL: srv.URL,
 		Factory: realFactory{
 			tlsCfg: &tls.Config{InsecureSkipVerify: true},
