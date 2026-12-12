@@ -3,6 +3,8 @@ package connpool
 import (
 	"io"
 	"net/http"
+
+	"github.com/nange/easyss/v3/transport"
 )
 
 // Pool 是一代连接池，由具体协议实现（net/http 或 http3.Transport）。
@@ -17,6 +19,13 @@ type Pool interface {
 	// ConnAlive 报告这一代当前是否还有可用连接；无连接身份可观测的适配器（h3）
 	// 只有它可用，判活因此退化为池粒度。
 	ConnAlive() bool
+}
+
+// CongestionReporter 由能报出拥塞控制快照的池实现（只有 h3 有这个概念）。引擎在 Stats 里
+// 按可选接口断言它，net/http 的池不需要实现。
+type CongestionReporter interface {
+	// CongestionStats 返回这条 QUIC 连接的快照；这一代还没有连接时返回零值与 false。
+	CongestionStats() (transport.CongestionStats, bool)
 }
 
 // Conn 是一条连接的身份令牌：引擎只做指针相等比较，关闭动作由适配器交给它。

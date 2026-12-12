@@ -249,6 +249,41 @@ func (p *quicPool) ConnAlive() bool {
 	return p.conn != nil && p.conn.Context().Err() == nil
 }
 
+// CongestionStats 实现 connpool.CongestionReporter：把当前连接的控制器快照映射成传输层
+// 统计类型。cc 会随关闭与重拨被替换，读之前必须先拿 p.mu。
+func (p *quicPool) CongestionStats() (transport.CongestionStats, bool) {
+	p.mu.Lock()
+	cc := p.cc
+	p.mu.Unlock()
+	if cc == nil {
+		return transport.CongestionStats{}, false
+	}
+	s := cc.Snapshot()
+	return transport.CongestionStats{
+		Mode:          s.Mode,
+		Active:        s.Active,
+		TargetBPS:     s.TargetBPS,
+		PeerBPS:       s.PeerBPS,
+		LocalBinds:    s.LocalBinds,
+		EstimateBPS:   s.EstimateBPS,
+		PacingBPS:     s.PacingBPS,
+		CwndBytes:     s.Cwnd,
+		InflightBytes: s.Inflight,
+		SlowStart:     s.SlowStart,
+		LossPct:       s.LossPct,
+		LossSamples:   s.Samples,
+		SRTTMs:        durationMs(s.SRTT),
+		MinRTTMs:      durationMs(s.MinRTT),
+		Switches:      s.Switches,
+		LastReason:    s.LastReason,
+	}, true
+}
+
+// durationMs 把 RTT 换成毫秒浮点：JSON 里的 time.Duration 是纳秒整数，读者容易看错单位。
+func durationMs(d time.Duration) float64 {
+	return float64(d) / float64(time.Millisecond)
+}
+
 func (p *quicPool) closeSocket() {
 	p.mu.Lock()
 	qt, pc := p.udp, p.pc
@@ -296,6 +331,13 @@ func (p *quicPool) dial(ctx context.Context, addr string, tlsCfg *tls.Config, qu
 		if p.ccFactory != nil {
 			connCC = p.ccFactory.NewConn()
 			connCC.Install(conn)
+			// 每条连接打一条：轮换或同代重拨后，auto 的起始算法与本端目标都会重新开始。
+			snap := connCC.Snapshot()
+			log.Info("[TRANSPORT] h3 congestion installed",
+				"mode", snap.Mode,
+				"active", snap.Active,
+				"target_mbps", config.BPSToMbps(snap.TargetBPS),
+				"remote", ua.String())
 		}
 		if !p.install(qt, pc, conn, connCC) {
 			// Close 已经跑过：这一代不再需要连接，socket 必须就地回收。
@@ -320,6 +362,8 @@ func (p *quicPool) install(qt *quic.Transport, pc net.PacketConn, conn *quic.Con
 	}
 	oldQT, oldPC := p.udp, p.pc
 	p.udp, p.pc, p.conn, p.cc = qt, pc, conn, cc
+	// 协商值按连接记：新连接协商到与上一条相同的值时，日志与快照都要重新出现。
+	p.peerBPS = 0
 	p.mu.Unlock()
 	// 同一代内的重拨（连接静默死亡后 http3.Transport 会自己重来）必须换掉旧 socket。
 	if oldQT != nil {

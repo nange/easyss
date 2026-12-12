@@ -41,16 +41,19 @@ type brutalSender struct {
 	minAckRate      float64
 	slots           [brutalSlotCount]brutalSlot
 	ackRate         float64
+	obs             *observation
+	inflight        quiccongestion.ByteCount
 }
 
 var _ quiccongestion.CongestionControlEx = (*brutalSender)(nil)
 
-func newBrutalSender(handle *Handle, minAckRate float64) *brutalSender {
+func newBrutalSender(handle *Handle, minAckRate float64, obs *observation) *brutalSender {
 	b := &brutalSender{
 		handle:          handle,
 		maxDatagramSize: quiccongestion.InitialPacketSize,
 		minAckRate:      min(max(minAckRate, 0.1), 1.0),
 		ackRate:         1,
+		obs:             obs,
 	}
 	b.pacer = pacer.New(b.sendRate)
 	return b
@@ -76,7 +79,9 @@ func (b *brutalSender) HasPacingBudget(now monotime.Time) bool {
 	return b.pacer.Budget(now) >= b.maxDatagramSize
 }
 
-func (b *brutalSender) OnPacketSent(sentTime monotime.Time, _ quiccongestion.ByteCount, _ quiccongestion.PacketNumber, bytes quiccongestion.ByteCount, _ bool) {
+func (b *brutalSender) OnPacketSent(sentTime monotime.Time, bytesInFlight quiccongestion.ByteCount, _ quiccongestion.PacketNumber, bytes quiccongestion.ByteCount, _ bool) {
+	// fork 的 SentPacket 先把本包计入 bytesInFlight 再回调，入参已经含本包。
+	b.inflight = bytesInFlight
 	b.pacer.SentPacket(sentTime, bytes)
 }
 
@@ -127,7 +132,7 @@ func (b *brutalSender) GetCongestionWindow() quiccongestion.ByteCount {
 	return quiccongestion.ByteCount(raw)
 }
 
-func (b *brutalSender) OnCongestionEventEx(_ quiccongestion.ByteCount, eventTime monotime.Time, ackedPackets []quiccongestion.AckedPacketInfo, lostPackets []quiccongestion.LostPacketInfo) {
+func (b *brutalSender) OnCongestionEventEx(priorInFlight quiccongestion.ByteCount, eventTime monotime.Time, ackedPackets []quiccongestion.AckedPacketInfo, lostPackets []quiccongestion.LostPacketInfo) {
 	currentTimestamp := int64(time.Duration(eventTime) / time.Second)
 	slot := currentTimestamp % brutalSlotCount
 	if b.slots[slot].timestamp == currentTimestamp {
@@ -141,6 +146,22 @@ func (b *brutalSender) OnCongestionEventEx(_ quiccongestion.ByteCount, eventTime
 		}
 	}
 	b.updateAckRate(currentTimestamp)
+	b.inflight = inflightAfter(priorInFlight, ackedPackets, lostPackets)
+	b.obs.storeSampled(eventTime, b.sample)
+}
+
+// sample 把当前状态压成快照；丢包率与 ackRate 补偿使用同一个 5 秒槽位。
+func (b *brutalSender) sample() Snapshot {
+	s := Snapshot{
+		Active:   string(ModeBrutal),
+		Cwnd:     int64(b.GetCongestionWindow()),
+		Inflight: int64(b.inflight),
+	}
+	if b.rttStats != nil {
+		s.SRTT, s.MinRTT = b.rttStats.SmoothedRTT(), b.rttStats.MinRTT()
+	}
+	s.LossPct, s.Samples = b.lossStats(monotime.Now())
+	return s
 }
 
 func (b *brutalSender) updateAckRate(currentTimestamp int64) {

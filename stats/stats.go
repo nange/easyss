@@ -73,6 +73,10 @@ type stats struct {
 	h3RescueFail  atomic.Int64
 	h3Unsupported atomic.Int64
 	h2Recovered   atomic.Int64
+	// h3 拥塞控制切换：auto 在两个控制器之间切换是事件而不是样本，计数用于判断抖动频率。
+	h3CCSwitches     atomic.Int64
+	h3CCSwitchBrutal atomic.Int64
+	h3CCSwitchBBR    atomic.Int64
 
 	// 挂起复核：识别只把槽位标记为待复核，结论由开流前的一次往返判活给出。
 	suspendDetected         atomic.Int64
@@ -134,6 +138,17 @@ func RecordH3RescueOK()    { g.h3RescueOK.Add(1) }
 func RecordH3RescueFail()  { g.h3RescueFail.Add(1) }
 func RecordH3Unsupported() { g.h3Unsupported.Add(1) }
 func RecordH2Recovered()   { g.h2Recovered.Add(1) }
+
+// H3 拥塞控制在 auto 模式下的切换事件；h3CCSwitches 始终是两者之和。
+func RecordH3CCSwitchToBrutal() {
+	g.h3CCSwitches.Add(1)
+	g.h3CCSwitchBrutal.Add(1)
+}
+
+func RecordH3CCSwitchToBBR() {
+	g.h3CCSwitches.Add(1)
+	g.h3CCSwitchBBR.Add(1)
+}
 
 func RecordSlotDegraded()        { g.slotDegraded.Add(1) }
 func RecordSlotRetiredDegraded() { g.slotRetiredDegraded.Add(1) }
@@ -263,6 +278,9 @@ var counters = []counter{
 	{&g.h3RescueFail, func(s *Snapshot) *int64 { return &s.H3RescueFail }},
 	{&g.h3Unsupported, func(s *Snapshot) *int64 { return &s.H3Unsupported }},
 	{&g.h2Recovered, func(s *Snapshot) *int64 { return &s.H2Recovered }},
+	{&g.h3CCSwitches, func(s *Snapshot) *int64 { return &s.H3CCSwitches }},
+	{&g.h3CCSwitchBrutal, func(s *Snapshot) *int64 { return &s.H3CCSwitchToBrutal }},
+	{&g.h3CCSwitchBBR, func(s *Snapshot) *int64 { return &s.H3CCSwitchToBBR }},
 	{&g.suspendDetected, func(s *Snapshot) *int64 { return &s.SuspendDetected }},
 	{&g.suspendReverifyAlive, func(s *Snapshot) *int64 { return &s.SuspendReverifyAlive }},
 	{&g.suspendReverifyReplaced, func(s *Snapshot) *int64 { return &s.SuspendReverifyReplaced }},
@@ -369,6 +387,11 @@ type TransportHealthStats struct {
 	H3RescueFail  int64 `json:"h3_rescue_fail,omitempty"`
 	H3Unsupported int64 `json:"h3_unsupported,omitempty"`
 	H2Recovered   int64 `json:"h2_recovered,omitempty"`
+
+	// HTTP/3 拥塞控制切换次数（auto 模式下 BBR ↔ Brutal）。
+	H3CCSwitches       int64 `json:"h3_cc_switches,omitempty"`
+	H3CCSwitchToBrutal int64 `json:"h3_cc_switch_to_brutal,omitempty"`
+	H3CCSwitchToBBR    int64 `json:"h3_cc_switch_to_bbr,omitempty"`
 
 	SuspendDetected         int64 `json:"suspend_detected"`
 	SuspendReverifyAlive    int64 `json:"suspend_reverify_alive"`

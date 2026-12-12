@@ -56,6 +56,7 @@ type fakeTransport struct {
 	openErr error
 	stream  *fakeStream
 	opened  atomic.Int32
+	stats   transport.TransportStats
 }
 
 func (f *fakeTransport) Open(context.Context, transport.OpenRequest) (transport.Stream, error) {
@@ -70,7 +71,7 @@ func (f *fakeTransport) Open(context.Context, transport.OpenRequest) (transport.
 }
 func (f *fakeTransport) CloseIdle()                      {}
 func (f *fakeTransport) Close() error                    { return nil }
-func (f *fakeTransport) Stats() transport.TransportStats { return transport.TransportStats{} }
+func (f *fakeTransport) Stats() transport.TransportStats { return f.stats }
 
 func newTestTransport(primary, secondary *fakeTransport, backoff []time.Duration) *Transport {
 	return New(Config{
@@ -131,6 +132,37 @@ func TestInvalidateSwitchesToH3(t *testing.T) {
 	}
 	if secondary.opened.Load() != 1 {
 		t.Fatalf("h3 opened %d times, want 1", secondary.opened.Load())
+	}
+}
+
+// 拥塞快照只能从 h3 的池里拿到：/stats 读的是 failover 汇总后的 TransportStats，
+// 汇总时把它丢掉就等于 h3 路径永远没有 /stats 数据。
+func TestStatsCarriesH3Congestion(t *testing.T) {
+	primary := &fakeTransport{}
+	secondary := &fakeTransport{stats: transport.TransportStats{
+		H3Congestion: &transport.CongestionStats{Mode: "auto", Active: "brutal", TargetBPS: 1000},
+	}}
+	tr := newTestTransport(primary, secondary, nil)
+
+	if tr.Stats().H3Congestion != nil {
+		t.Fatal("h3 must not be reported before it is built")
+	}
+
+	stream, err := tr.Open(context.Background(), transport.OpenRequest{})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	stream.(transport.ConnInvalidator).InvalidateConn()
+	if _, err := tr.Open(context.Background(), transport.OpenRequest{}); err != nil {
+		t.Fatalf("second Open: %v", err)
+	}
+
+	cs := tr.Stats().H3Congestion
+	if cs == nil {
+		t.Fatal("h3 congestion snapshot must survive the failover aggregation")
+	}
+	if cs.Active != "brutal" {
+		t.Fatalf("active = %q, want brutal", cs.Active)
 	}
 }
 

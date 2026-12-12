@@ -310,6 +310,7 @@ func (t *Transport) Stats() transport.TransportStats {
 	h3 := secondary.Stats()
 	ts.H3Conns = h3.Conns
 	ts.H3ActiveStreams = h3.ActiveStreams
+	ts.H3Congestion = h3.H3Congestion
 	switch {
 	case t.h3Unsupported.Load():
 		ts.H3State = "unsupported"

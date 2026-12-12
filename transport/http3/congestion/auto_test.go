@@ -22,7 +22,7 @@ func TestAutoUpgradesOnRandomLossAndRevertsOnCongestion(t *testing.T) {
 	t.Parallel()
 
 	h := newHandle(config.MbpsToBPS(50))
-	a := newAutoSender(h)
+	a := newAutoSender(h, nil)
 	a.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
 
 	t0 := monotime.Now()
@@ -55,7 +55,7 @@ func TestAutoUpgradesOnRandomLossAndRevertsOnCongestion(t *testing.T) {
 func TestAutoRevertsWhenLinkClearsOrIdle(t *testing.T) {
 	t.Parallel()
 
-	clear := newAutoSender(newHandle(config.MbpsToBPS(50)))
+	clear := newAutoSender(newHandle(config.MbpsToBPS(50)), nil)
 	clear.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
 	clear.mode = autoModeBrutal
 	start := monotime.Now()
@@ -66,7 +66,7 @@ func TestAutoRevertsWhenLinkClearsOrIdle(t *testing.T) {
 	clear.evaluate(start.Add(10 * time.Second))
 	require.Equal(t, autoModeBBR, clear.currentMode(), "link clear must revert to BBR")
 
-	idle := newAutoSender(newHandle(config.MbpsToBPS(50)))
+	idle := newAutoSender(newHandle(config.MbpsToBPS(50)), nil)
 	idle.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
 	idle.mode = autoModeBrutal
 	now := monotime.Now()
@@ -79,7 +79,7 @@ func TestAutoRevertsWhenLinkClearsOrIdle(t *testing.T) {
 func TestAutoUpgradeBlockedBelowMeasuredBandwidth(t *testing.T) {
 	t.Parallel()
 
-	a := newAutoSender(newHandle(config.MbpsToBPS(50)))
+	a := newAutoSender(newHandle(config.MbpsToBPS(50)), nil)
 	a.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
 	a.bbrEstimate = func() uint64 { return config.MbpsToBPS(400) }
 
@@ -90,7 +90,7 @@ func TestAutoUpgradeBlockedBelowMeasuredBandwidth(t *testing.T) {
 	a.evaluate(t0.Add(2 * time.Second))
 	require.Equal(t, autoModeBBR, a.currentMode(), "50 Mbps target must not replace a measured 400 Mbps link")
 
-	allowed := newAutoSender(newHandle(config.MbpsToBPS(50)))
+	allowed := newAutoSender(newHandle(config.MbpsToBPS(50)), nil)
 	allowed.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
 	allowed.bbrEstimate = func() uint64 { return config.MbpsToBPS(55) }
 	fillLossSlots(allowed.brutal, t0, 88, 12)
@@ -103,7 +103,7 @@ func TestAutoUpgradeBlockedBelowMeasuredBandwidth(t *testing.T) {
 func TestAutoUpgradeBlockedAboveMeasuredBandwidth(t *testing.T) {
 	t.Parallel()
 
-	a := newAutoSender(newHandle(config.MbpsToBPS(30)))
+	a := newAutoSender(newHandle(config.MbpsToBPS(30)), nil)
 	a.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
 	a.bbrEstimate = func() uint64 { return config.MbpsToBPS(10) }
 
@@ -118,7 +118,7 @@ func TestAutoUpgradeBlockedAboveMeasuredBandwidth(t *testing.T) {
 func TestAutoRevertsWhenTargetFarBelowMeasured(t *testing.T) {
 	t.Parallel()
 
-	a := newAutoSender(newHandle(config.MbpsToBPS(50)))
+	a := newAutoSender(newHandle(config.MbpsToBPS(50)), nil)
 	a.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
 	a.mode = autoModeBrutal
 	a.bbrEstimate = func() uint64 { return config.MbpsToBPS(400) }
@@ -133,7 +133,7 @@ func TestAutoRevertsWhenTargetFarBelowMeasured(t *testing.T) {
 func TestAutoKeepsBrutalWhenPeerLimitsTarget(t *testing.T) {
 	t.Parallel()
 
-	a := newAutoSender(newHandle(config.MbpsToBPS(100)))
+	a := newAutoSender(newHandle(config.MbpsToBPS(100)), nil)
 	a.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
 	a.mode = autoModeBrutal
 	a.handle.SetPeerBPS(config.MbpsToBPS(10))
@@ -150,7 +150,7 @@ func TestAutoKeepsBrutalWhenPeerLimitsTarget(t *testing.T) {
 func TestAutoRevertsAtFivePercentLoss(t *testing.T) {
 	t.Parallel()
 
-	a := newAutoSender(newHandle(config.MbpsToBPS(50)))
+	a := newAutoSender(newHandle(config.MbpsToBPS(50)), nil)
 	a.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
 	a.mode = autoModeBrutal
 	a.bbrEstimate = func() uint64 { return config.MbpsToBPS(50) }
@@ -168,7 +168,7 @@ func TestAutoRevertsOnRTTInflation(t *testing.T) {
 	t.Parallel()
 
 	h := newHandle(config.MbpsToBPS(50))
-	a := newAutoSender(h)
+	a := newAutoSender(h, nil)
 	a.SetRTTStatsProvider(fakeRTTStats{srtt: 300 * time.Millisecond, minRTT: 100 * time.Millisecond})
 	a.mode = autoModeBrutal
 

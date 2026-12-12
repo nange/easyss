@@ -68,17 +68,18 @@ func (f *Factory) MaxRxBPS() uint64 { return f.cfg.MaxRxBPS }
 
 // NewConn 为一条新 QUIC 连接创建控制器与可变的带宽句柄。调用方负责 Install。
 func (f *Factory) NewConn() *Conn {
-	c := &Conn{cfg: f.cfg}
+	c := &Conn{cfg: f.cfg, obs: &observation{}}
 	switch f.cfg.Mode {
 	case ModeBBR:
-		c.controller = bbr.NewBbrSender(bbr.DefaultClock{}, quiccongestion.InitialPacketSize, bbr.ProfileStandard)
+		c.controller = newBBRSampler(bbr.NewBbrSender(bbr.DefaultClock{}, quiccongestion.InitialPacketSize, bbr.ProfileStandard), c.obs)
 	case ModeBrutal:
 		c.handle = newHandle(f.cfg.MaxTxBPS)
-		c.controller = newBrutalSender(c.handle, brutalExplicitMinAckRate)
+		c.controller = newBrutalSender(c.handle, brutalExplicitMinAckRate, c.obs)
 	case ModeAuto:
 		c.handle = newHandle(f.cfg.MaxTxBPS)
-		c.controller = newAutoSender(c.handle)
+		c.controller = newAutoSender(c.handle, c.obs)
 	}
+	c.sampleNow()
 	return c
 }
 
@@ -88,6 +89,7 @@ type Conn struct {
 	cfg        Config
 	handle     *Handle
 	controller quiccongestion.CongestionControl
+	obs        *observation
 }
 
 // Install 把控制器装到连接上。必须在 conn.SetCongestionControl 之前用连接实际的初始包长
@@ -99,6 +101,31 @@ func (c *Conn) Install(conn *quic.Conn) {
 	}
 	c.controller.SetMaxDatagramSize(conn.InitialPacketSize())
 	conn.SetCongestionControl(c.controller)
+}
+
+// sampleNow 立刻落一次快照：/stats 可能在第一个 ACK 之前被读到。只能在控制器还没收到事件时
+// 调用（构造期），装到连接之后再读它的字段会与连接的事件 goroutine 竞争。
+func (c *Conn) sampleNow() {
+	if s, ok := c.controller.(sampler); ok {
+		c.obs.store(s.sample())
+	}
+}
+
+// Snapshot 返回这条连接的拥塞控制快照，供 /stats 与日志读取。发送目标与对端声明直接取自
+// handle（原子读），其余字段来自控制器自己的采样。
+func (c *Conn) Snapshot() Snapshot {
+	if c == nil {
+		return Snapshot{}
+	}
+	s := c.obs.load()
+	s.Mode = string(c.cfg.Mode)
+	if h := c.handle; h != nil {
+		s.TargetBPS, s.PeerBPS, s.LocalBinds = h.TargetBPS(), h.PeerBPS(), h.LocalBinds()
+	} else {
+		// bbr 没有发送目标：与 Handle.LocalBinds 对 maxTxBPS == 0 的语义一致，恒为真。
+		s.LocalBinds = true
+	}
+	return s
 }
 
 func (c *Conn) SetPeerBPS(bps uint64) {
@@ -115,7 +142,7 @@ func (c *Conn) AdvertiseBPS() uint64 {
 	return c.cfg.MaxRxBPS
 }
 
-// Controller 供测试观察实际安装的算法。
+// Controller 返回实际安装的控制器；bbr 模式返回的是带指标采样的包装。
 func (c *Conn) Controller() quiccongestion.CongestionControl {
 	if c == nil {
 		return nil
@@ -147,6 +174,14 @@ func (h *Handle) SetPeerBPS(bps uint64) {
 		return
 	}
 	h.peerBPS.Store(clampPeerBPS(bps))
+}
+
+// PeerBPS 返回对端声明的接收目标；未声明时为 0。
+func (h *Handle) PeerBPS() uint64 {
+	if h == nil {
+		return 0
+	}
+	return h.peerBPS.Load()
 }
 
 // TargetBPS 返回当前发送目标：无对端声明时用本端上限；对端更小时取对端值。本端上限为 0
