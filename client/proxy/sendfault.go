@@ -16,14 +16,19 @@ const (
 	sendFaultRetries = 1
 )
 
-// isLocalSendResourceError 报告 err 是否表示"本机发不出去"：Windows 的 WSASendTo 返回
-// WSAENOBUFS(10055)，Linux 返回 ENOBUFS。quic-go 把这类错误压成 INTERNAL_ERROR 的文本，
-// 错误链上不再有 errno 可匹配，只能认文本。
+// isLocalSendResourceError 报告 err 是否表示"本机 UDP 发不出去"：Windows 的 WSASendTo
+// 返回 WSAENOBUFS(10055)，Linux 返回 ENOBUFS。quic-go 把这类错误压成 INTERNAL_ERROR 的
+// 文本，错误链上不再有 errno 可匹配，只能认文本。
 func isLocalSendResourceError(err error) bool {
 	if err == nil {
 		return false
 	}
 	msg := err.Error()
+	// 只认 UDP：同一句文案在 TCP 写（h2）上也会出现，而 h2 的写失败由 failover 判死并按它
+	// 自己的预算重试，吃掉一次只会让它更早放弃。
+	if !strings.Contains(msg, "udp") {
+		return false
+	}
 	return strings.Contains(msg, "lacked sufficient buffer space") || // Windows WSAENOBUFS
 		strings.Contains(msg, "no buffer space available") // ENOBUFS
 }
@@ -37,14 +42,16 @@ type sendFaultBreaker struct {
 	max    time.Duration
 	until  time.Time
 	streak int
+	// release 在 clear 时关闭：已经睡在 timer 上的流立刻放行。只复位 until 影响不到它们。
+	release chan struct{}
 }
 
 func newSendFaultBreaker() *sendFaultBreaker {
 	return &sendFaultBreaker{base: sendFaultBackoffBase, max: sendFaultBackoffMax}
 }
 
-// arm 记录一次本地发送失败并（必要时）推后熔断窗；返回它是否开启了一轮新窗口，调用方据此
-// 只留一条日志。窗口只延长不缩短：更晚的失败意味着抖动还没过去。
+// arm 记一轮故障，返回它是否开启了新窗口（调用方据此只留一条日志）。升档按窗口而不是按
+// 失败条数：同一波里几十条流在同一毫秒失败，按条数升档会一步顶到上限，指数阶梯就不存在。
 func (b *sendFaultBreaker) arm() (fresh bool) {
 	if b == nil {
 		return false
@@ -52,23 +59,26 @@ func (b *sendFaultBreaker) arm() (fresh bool) {
 	now := time.Now()
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	fresh = !now.Before(b.until)
-	b.streak++
-	if at := now.Add(b.backoff()); at.After(b.until) {
-		b.until = at
+	if now.Before(b.until) {
+		return false
 	}
-	return fresh
+	b.streak++
+	b.until = now.Add(b.backoffLocked())
+	b.release = make(chan struct{})
+	return true
 }
 
-// wait 把重拨排到熔断窗之后；ctx 取消时立刻返回，调用方不必再拨号。
+// wait 把拨号排到熔断窗之后。生产入口传的是 context.Background()，所以取消分支实际只在
+// 有 deadline 的调用方生效；窗口被 clear 时不等满。
 func (b *sendFaultBreaker) wait(ctx context.Context) error {
 	if b == nil {
 		return nil
 	}
 	b.mu.Lock()
 	d := time.Until(b.until)
+	release := b.release
 	b.mu.Unlock()
-	if d <= 0 {
+	if d <= 0 || release == nil {
 		return nil
 	}
 	timer := time.NewTimer(d)
@@ -76,23 +86,30 @@ func (b *sendFaultBreaker) wait(ctx context.Context) error {
 	select {
 	case <-timer.C:
 		return nil
+	case <-release:
+		return nil
 	case <-ctx.Done():
 		return ctx.Err()
 	}
 }
 
-// clear 在写成功后复位连续计数，让下一次抖动从小退避重新起步。
+// clear 确认恢复：写成功就是本机能发出去的直接证据，复位退避并放行正在等的流。
 func (b *sendFaultBreaker) clear() {
 	if b == nil {
 		return
 	}
 	b.mu.Lock()
+	defer b.mu.Unlock()
 	b.streak = 0
-	b.mu.Unlock()
+	b.until = time.Time{}
+	if b.release != nil {
+		close(b.release)
+		b.release = nil
+	}
 }
 
-// backoff 按连续失败次数倍增，上限 b.max；base 为 0 时不退避。
-func (b *sendFaultBreaker) backoff() time.Duration {
+// backoffLocked 按窗口数倍增，上限 b.max；base 为 0 时不退避。调用方必须持有 b.mu。
+func (b *sendFaultBreaker) backoffLocked() time.Duration {
 	if b.base <= 0 {
 		return 0
 	}

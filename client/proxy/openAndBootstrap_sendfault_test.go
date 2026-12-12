@@ -15,8 +15,12 @@ import (
 var errLocalSendFault = errors.New(windowsSendBufferErr)
 
 func newSendFaultTestHandler(tr transport.Transport, backoff time.Duration) *StreamHandler {
+	return newSendFaultTestHandlerWith(tr, backoff, backoff)
+}
+
+func newSendFaultTestHandlerWith(tr transport.Transport, base, max time.Duration) *StreamHandler {
 	h := newTestStreamHandler(tr)
-	h.sendFault = &sendFaultBreaker{base: backoff, max: backoff}
+	h.sendFault = &sendFaultBreaker{base: base, max: max}
 	return h
 }
 
@@ -50,6 +54,23 @@ func TestOpenAndBootstrap_LocalSendFaultInvalidatesAndBacksOff(t *testing.T) {
 	}
 	if _, _, invalidates, closes := first.counters(); invalidates != 1 || closes != 1 {
 		t.Errorf("first stream: invalidates=%d closes=%d, want 1/1", invalidates, closes)
+	}
+}
+
+// 传输层不支持按代失效时退回全局回收：否则这次重拨会拿回同一条死连接。
+func TestOpenAndBootstrap_LocalSendFaultFallsBackToCloseIdle(t *testing.T) {
+	first := &mockStream{writeErr: errLocalSendFault}
+	tr := &mockTransport{streams: []transport.Stream{first, &mockStream{}}}
+	h := newSendFaultTestHandler(tr, 5*time.Millisecond)
+
+	bs, err := h.openAndBootstrap(context.Background(), testTCPRequest("example.com:443"))
+	if err != nil {
+		t.Fatalf("expected success after retry, got: %v", err)
+	}
+	defer bs.stream.Close() //nolint:errcheck
+
+	if got := tr.closeIdleCalls(); got != 1 {
+		t.Errorf("CloseIdle calls = %d, want 1 (fallback without ConnInvalidator)", got)
 	}
 }
 
@@ -92,6 +113,37 @@ func TestOpenAndBootstrap_WaitsOutSharedFaultWindow(t *testing.T) {
 
 	if elapsed := time.Since(start); elapsed < 25*time.Millisecond {
 		t.Errorf("opened after %v, want >= ~30ms (shared fault window)", elapsed)
+	}
+	if got := tr.openCalls(); got != 1 {
+		t.Errorf("Open calls = %d, want 1", got)
+	}
+}
+
+// 有流写成功（clear）之后，正在等窗口的流应当立刻放行，而不是等满整窗。
+func TestOpenAndBootstrap_RecoveryReleasesWaitingStream(t *testing.T) {
+	tr := &mockTransport{streams: []transport.Stream{&mockStream{}}}
+	h := newSendFaultTestHandler(tr, time.Second)
+	h.sendFault.arm()
+
+	done := make(chan error, 1)
+	go func() {
+		bs, err := h.openAndBootstrap(context.Background(), testTCPRequest("example.com:443"))
+		if err == nil {
+			bs.stream.Close() //nolint:errcheck
+		}
+		done <- err
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+	h.sendFault.clear()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("clear() did not release the waiting stream")
 	}
 	if got := tr.openCalls(); got != 1 {
 		t.Errorf("Open calls = %d, want 1", got)
@@ -183,20 +235,17 @@ func (t *sendFaultBurstTransport) counts() (opens, closeIdles int) {
 	return t.opens, t.closeIdles
 }
 
-// 抖动会让一条连接上的所有流同时失败。各流各自重拨三次是实测的 socket 风暴来源：熔断窗
-// 共享之后每条流只多拨一次，且不再整池 CloseIdle。
-func TestOpenAndBootstrap_ConcurrentLocalSendFaultSharesOneWindow(t *testing.T) {
-	const streams = 16
-	tr := newSendFaultBurstTransport(streams)
-	h := newSendFaultTestHandler(tr, 20*time.Millisecond)
+// runBootstrapBurst 让 wave 条流在同一毫秒失败，等它们全部重拨完成后返回耗时。
+func runBootstrapBurst(t *testing.T, h *StreamHandler, tr *sendFaultBurstTransport, wave int) time.Duration {
+	t.Helper()
 	// 并发全由测试自己构造：万一 Open 没凑齐一波，栅栏不能把测试挂死。
 	watchdog := time.AfterFunc(5*time.Second, tr.release)
 	defer watchdog.Stop()
 
 	start := time.Now()
 	var wg sync.WaitGroup
-	errs := make(chan error, streams)
-	for range streams {
+	errs := make(chan error, wave)
+	for range wave {
 		wg.Go(func() {
 			bs, err := h.openAndBootstrap(context.Background(), testTCPRequest("example.com:443"))
 			if err == nil {
@@ -212,6 +261,17 @@ func TestOpenAndBootstrap_ConcurrentLocalSendFaultSharesOneWindow(t *testing.T) 
 			t.Fatalf("expected every stream to recover, got: %v", err)
 		}
 	}
+	return time.Since(start)
+}
+
+// 抖动会让一条连接上的所有流同时失败。各流各自重拨三次是实测的 socket 风暴来源：熔断窗
+// 共享之后每条流只多拨一次，且不再整池 CloseIdle。
+func TestOpenAndBootstrap_ConcurrentLocalSendFaultSharesOneWindow(t *testing.T) {
+	const streams = 16
+	tr := newSendFaultBurstTransport(streams)
+	h := newSendFaultTestHandler(tr, 20*time.Millisecond)
+
+	runBootstrapBurst(t, h, tr, streams)
 
 	if opens, _ := tr.counts(); opens != 2*streams {
 		t.Errorf("Open calls = %d, want %d (one retry per stream, not the full budget)", opens, 2*streams)
@@ -219,7 +279,21 @@ func TestOpenAndBootstrap_ConcurrentLocalSendFaultSharesOneWindow(t *testing.T) 
 	if _, closeIdles := tr.counts(); closeIdles != 0 {
 		t.Errorf("CloseIdle calls = %d, want 0", closeIdles)
 	}
-	if elapsed := time.Since(start); elapsed < 15*time.Millisecond {
-		t.Errorf("streams recovered after %v, want the shared fault window to be waited out", elapsed)
+}
+
+// 升档按窗口而不是按失败条数：一波 16 条流同时失败只该落在第一档，而不是一步顶到上限。
+func TestOpenAndBootstrap_ConcurrentLocalSendFaultStaysAtFirstTier(t *testing.T) {
+	const streams = 16
+	const base = 20 * time.Millisecond
+	tr := newSendFaultBurstTransport(streams)
+	h := newSendFaultTestHandlerWith(tr, base, time.Second)
+
+	elapsed := runBootstrapBurst(t, h, tr, streams)
+
+	if elapsed > 500*time.Millisecond {
+		t.Errorf("burst recovered after %v, want the first tier (~%v) and not the %v cap", elapsed, base, time.Second)
+	}
+	if opens, _ := tr.counts(); opens != 2*streams {
+		t.Errorf("Open calls = %d, want %d", opens, 2*streams)
 	}
 }

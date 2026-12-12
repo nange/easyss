@@ -43,7 +43,8 @@ type StreamHandler struct {
 	drainIdle time.Duration
 	// rejector 把配置类握手失败折叠成限频日志，并在首次失败/恢复时通知观察者。
 	rejector handshakeRejector
-	// sendFault 把本机发送资源瞬断折叠成一次短暂停；nil 表示不启用（测试里裸构造的 handler）。
+	// sendFault 让本机发送资源瞬断的流共用一次退避。跨 h2/h3 共享是有意的：资源枯竭与协议
+	// 无关，h2 的新拨也该让路。nil 表示不启用（测试里裸构造的 handler）。
 	sendFault *sendFaultBreaker
 }
 
@@ -213,7 +214,11 @@ func (h *StreamHandler) openAndBootstrap(ctx context.Context, req streamRequest)
 			// 本机发不出去（10055/ENOBUFS）：连接已被传输层判死，按代失效就够，整池 CloseIdle
 			// 会把同一次抖动里其他还活着的空闲槽位一起换掉，而每次重拨都要再造一个 UDP socket。
 			if isLocalSendResourceError(err) {
-				invalidateDeadStream(stream)
+				// 不支持按代失效的传输只能退回全局回收，否则这次重拨会拿回同一条死连接。
+				if !invalidateDeadStream(stream) {
+					settleDeadStream(stream)
+					h.transport.CloseIdle()
+				}
 				if ctx.Err() != nil {
 					return nil, lastErr
 				}
