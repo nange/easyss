@@ -251,7 +251,7 @@ regexp:^.*\.youtube\..*$
 **匹配规则：**
 
 * 每行按优先级识别：`regexp:` 正则 → 含 `*` 的 glob → CIDR → IP → 域名（支持子域名）。
-* 空行与以 `#` 开头的整行注释会被跳过，不支持行尾注释（`#` 可能是正则/glob 的一部分）；匹配大小写不敏感。
+* 空行与以 `#` 开头的整行会被跳过（客户端 `direct_file`/`proxy_file` 与服务端 `next_proxy_file` 一致）。不支持行尾注释（`#` 可能是正则/glob 的一部分）：`example.com # 备注` 不会剥离 `#` 之后的内容，整行会变成一条永不命中的域名规则；匹配大小写不敏感。
 * 域名支持子域名匹配；IP 归一化后比较（`::ffff:1.2.3.4` 与 `1.2.3.4` 等价）。
 * 路由优先级：自定义直连 > 自定义代理 > auto/geo 规则。
 * 无法编译的规则会记启动告警并跳过（服务端 `next_proxy_file` 中的同样错误会让启动失败），告警带行号。
@@ -435,7 +435,7 @@ sysctl -p
 ```
 
 * `next_proxy.url`：下一级代理地址，格式 `socks5://ip:port`
-* `next_proxy.next_proxy_file`：走链式代理的 IP/CIDR/域名列表文件，格式与客户端 `direct_file`/`proxy_file` 一致；区别是无法编译的规则会让服务端**启动失败**（而不是只记告警）
+* `next_proxy.next_proxy_file`：走链式代理的 IP/CIDR/域名列表文件，格式与客户端 `direct_file`/`proxy_file` 一致；区别是无法编译的规则会让服务端**启动失败**（而不是只记告警）。空行与以 `#` 开头的整行注释会被跳过（注释不会被当成规则错误），不支持行尾注释
 * `next_proxy.enable_udp`：是否转发 UDP（需下一级代理支持 UDP ASSOCIATE）。开启前请确认，否则这些 UDP 目标会全部超时（TUN 模式下表现为所有域名都解析不出来）
 * `next_proxy.all_host`：是否对所有请求走链式代理；未指定 `next_proxy_file` 时仅按它决定
 

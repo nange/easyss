@@ -28,7 +28,7 @@ func TestParseLinesKinds(t *testing.T) {
 		`regexp:^.*\.cdn\.example$`,
 		"",
 		"# 整行注释",
-	}, Options{AllowComments: true})
+	})
 	if len(errs) != 0 {
 		t.Fatalf("unexpected parse errors: %v", errs)
 	}
@@ -49,7 +49,7 @@ func TestParseLinesReportsErrors(t *testing.T) {
 		"ok.example",
 		`regexp:[invalid`,
 		"another.example",
-	}, Options{})
+	})
 	if len(errs) != 1 {
 		t.Fatalf("errs = %v, want exactly one", errs)
 	}
@@ -71,7 +71,7 @@ func TestMatchHostDomainSemantics(t *testing.T) {
 		"example.com",
 		"*.cdn.example.org",
 		`regexp:^ads\d+\.tracker\.net$`,
-	}, Options{})
+	})
 	if len(errs) != 0 {
 		t.Fatalf("unexpected errors: %v", errs)
 	}
@@ -104,7 +104,7 @@ func TestMatchHostIsCaseInsensitive(t *testing.T) {
 		"Example.COM",
 		"*Google*",
 		`regexp:^Ads\d+\.Tracker\.NET$`,
-	}, Options{})
+	})
 
 	for _, host := range []string{
 		"example.com", "EXAMPLE.COM", "Www.Example.Com",
@@ -120,7 +120,7 @@ func TestMatchHostIsCaseInsensitive(t *testing.T) {
 // TestMatchHostStripsPortAndTrailingDot 固定 host 归一化：调用方可能传带端口
 // 的目标或 FQDN 形式的 qname，两者必须与裸域名得到同一结论。
 func TestMatchHostStripsPortAndTrailingDot(t *testing.T) {
-	set, _ := ParseLines([]string{"example.com", "1.2.3.4", "10.0.0.0/8"}, Options{})
+	set, _ := ParseLines([]string{"example.com", "1.2.3.4", "10.0.0.0/8"})
 
 	for _, host := range []string{
 		"example.com",
@@ -149,7 +149,7 @@ func TestMatchHostIPv4Mapped(t *testing.T) {
 		t.Error("IPv4-mapped entry should match the plain IPv4 host")
 	}
 
-	parsed, errs := ParseLines([]string{"::ffff:5.6.7.8"}, Options{})
+	parsed, errs := ParseLines([]string{"::ffff:5.6.7.8"})
 	if len(errs) != 0 {
 		t.Fatalf("unexpected errors: %v", errs)
 	}
@@ -180,7 +180,7 @@ func TestAddIPAndDomainAreIdempotent(t *testing.T) {
 // TestHasDomainIgnoresIPShape 固定 HasDomain 与 MatchHost 的分工：前者绝不按
 // IP 处理，因此"长得像 IP 的域名"不会被误判成 IP 命中。
 func TestHasDomainIgnoresIPShape(t *testing.T) {
-	set, _ := ParseLines([]string{"1.2.3.4"}, Options{})
+	set, _ := ParseLines([]string{"1.2.3.4"})
 	if !set.MatchHost("1.2.3.4") {
 		t.Fatal("MatchHost should match the IP entry")
 	}
@@ -206,14 +206,14 @@ func TestNilSet(t *testing.T) {
 // 由 FileError 汇总并带上文件名。
 func TestParseFile(t *testing.T) {
 	t.Run("空路径", func(t *testing.T) {
-		set, errs, err := ParseFile("", Options{})
+		set, errs, err := ParseFile("")
 		if err != nil || len(errs) != 0 || set.Len() != 0 {
 			t.Fatalf("ParseFile(\"\") = (%v, %v, %v)", set, errs, err)
 		}
 	})
 
 	t.Run("文件不存在", func(t *testing.T) {
-		_, _, err := ParseFile(filepath.Join(t.TempDir(), "missing.txt"), Options{})
+		_, _, err := ParseFile(filepath.Join(t.TempDir(), "missing.txt"))
 		if err == nil {
 			t.Fatal("expected an error for a missing rule file")
 		}
@@ -221,7 +221,7 @@ func TestParseFile(t *testing.T) {
 
 	t.Run("行级错误汇总", func(t *testing.T) {
 		path := writeTempFile(t, "bad.example\nregexp:[oops\nregexp:(unclosed\n")
-		set, errs, err := ParseFile(path, Options{})
+		set, errs, err := ParseFile(path)
 		if err != nil {
 			t.Fatalf("ParseFile: %v", err)
 		}
@@ -241,12 +241,66 @@ func TestParseFile(t *testing.T) {
 		// 行尾注释不是支持的语法：'#' 在正则/glob 里可能合法，截断会把一条
 		// 有效规则改写成另一条。这里固定"原样当成规则处理"的行为。
 		path := writeTempFile(t, "example.com # comment\n")
-		set, _, err := ParseFile(path, Options{AllowComments: true})
+		set, _, err := ParseFile(path)
 		if err != nil {
 			t.Fatalf("ParseFile: %v", err)
 		}
 		if set.MatchHost("example.com") {
 			t.Error("an inline comment must not silently produce a matching rule")
+		}
+		if set.Len() != 1 {
+			t.Errorf("Len() = %d, want 1 (the whole line stays as a rule)", set.Len())
+		}
+	})
+}
+
+// TestParseFileSkipsCommentLines 固定规则文件的注释契约：空行与 '#' 开头的整行（含前导
+// 空白）既不产生规则也不产生行级错误——服务端 next_proxy_file 的行级错误是致命的。
+func TestParseFileSkipsCommentLines(t *testing.T) {
+	const content = "# 整行注释\n\n   # 缩进注释\nok.example\n"
+
+	t.Run("注释与空行不产生规则", func(t *testing.T) {
+		set, errs, err := ParseFile(writeTempFile(t, content))
+		if err != nil {
+			t.Fatalf("ParseFile: %v", err)
+		}
+		if len(errs) != 0 {
+			t.Fatalf("comment lines must not produce parse errors: %v", errs)
+		}
+		if set.Len() != 1 {
+			t.Fatalf("Len() = %d, want 1 (only ok.example)", set.Len())
+		}
+		if !set.MatchHost("ok.example") {
+			t.Error("the valid rule next to the comments should be loaded")
+		}
+		for _, line := range []string{"# 整行注释", "# 缩进注释"} {
+			if set.HasDomain(line) {
+				t.Errorf("comment %q must not become a rule", line)
+			}
+		}
+	})
+
+	t.Run("只有注释的文件是空集", func(t *testing.T) {
+		set, errs, err := ParseFile(writeTempFile(t, "# a\n# b\n\n"))
+		if err != nil || len(errs) != 0 {
+			t.Fatalf("ParseFile = (%v, %v), want no error", errs, err)
+		}
+		if set.Len() != 0 {
+			t.Errorf("Len() = %d, want 0", set.Len())
+		}
+	})
+
+	t.Run("注释行不会变成可匹配规则", func(t *testing.T) {
+		// 注释跳过是无条件的：'#' 开头的行既不会成为域名，也不会因为含 '*' 变成 glob。
+		set, errs, err := ParseFile(writeTempFile(t, "# *google*\n# goog*le.com\n"))
+		if err != nil || len(errs) != 0 {
+			t.Fatalf("ParseFile = (%v, %v), want no error", errs, err)
+		}
+		if set.Len() != 0 {
+			t.Errorf("Len() = %d, want 0", set.Len())
+		}
+		if set.MatchHost("www.google.com") {
+			t.Error("a commented-out glob must not match")
 		}
 	})
 }

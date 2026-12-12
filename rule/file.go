@@ -9,7 +9,7 @@ import (
 
 // ParseFile 读取并解析一个规则文件。返回的 Set 永不为 nil；无法解析的行被跳过并连同
 // 行号一起返回。"路径写错"与"某几行写错"因此是两种严重程度不同的问题，由调用方分别处置。
-func ParseFile(path string, opts Options) (*Set, []*Error, error) {
+func ParseFile(path string) (*Set, []*Error, error) {
 	if path == "" {
 		return New(), nil, nil
 	}
@@ -17,7 +17,7 @@ func ParseFile(path string, opts Options) (*Set, []*Error, error) {
 	if err != nil {
 		return New(), nil, err
 	}
-	set, errs := ParseLines(lines, opts)
+	set, errs := ParseLines(lines)
 	return set, errs, nil
 }
 

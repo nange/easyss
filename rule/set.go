@@ -52,12 +52,6 @@ func (e *Error) Error() string {
 
 func (e *Error) Unwrap() error { return e.Err }
 
-type Options struct {
-	// AllowComments 为 true 时跳过空行与以 '#' 开头的整行注释。行尾注释刻意不支持：
-	// '#' 在正则与 glob 里可能合法，就地截断会把一条有效规则改写成另一条。
-	AllowComments bool
-}
-
 // Set 是可并发读写的规则集合，所有匹配方法都不要求调用方加锁；零值可直接使用，但永不命中。
 type Set struct {
 	mu       sync.RWMutex
@@ -77,13 +71,14 @@ func New() *Set {
 }
 
 // ParseLines 解析一组规则行。返回的 Set 永不为 nil：无法解析的行被跳过并收进错误列表，
-// 集合里保留其余可用规则。
-func ParseLines(lines []string, opts Options) (*Set, []*Error) {
+// 集合里保留其余可用规则。空行与 '#' 开头的整行一律跳过，'#' 不可能出现在合法规则开头
+// （regexp 需前缀，glob/CIDR/IP/域名都不含 '#'），因此跳过不改变现有配置的语义。
+func ParseLines(lines []string) (*Set, []*Error) {
 	b := &builder{s: New()}
 	var errs []*Error
 	for i, line := range lines {
 		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || (opts.AllowComments && strings.HasPrefix(trimmed, "#")) {
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			continue
 		}
 		if err := b.add(trimmed); err != nil {
