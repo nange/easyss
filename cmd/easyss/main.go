@@ -58,8 +58,8 @@ func main() {
 	flag.BoolVar(&enableTun2socks, "enable-tun2socks", false, "启用 tun2socks 模式")
 	flag.Var(&restart, "elevated-restart", "内部参数：以管理员身份接管正在运行的实例")
 	flag.StringVar(&sc.IPV6Rule, "ipv6-rule", "", "设置 IPv6 规则（auto、enable、disable），默认 auto")
-	flag.StringVar(&sc.DirectFile, "direct-file", "", "自定义直连文件（IP/CIDR/域名/正则混合，每行一条；支持 regexp: 前缀和 * 通配）")
-	flag.StringVar(&sc.ProxyFile, "proxy-file", "", "自定义代理文件（IP/CIDR/域名/正则混合，每行一条；支持 regexp: 前缀和 * 通配）")
+	flag.StringVar(&sc.DirectFile, "direct-file", "", "自定义直连文件（IP/CIDR/域名/正则混合，每行一条；空行与 # 开头的整行会被忽略；支持 regexp: 前缀和 * 通配）")
+	flag.StringVar(&sc.ProxyFile, "proxy-file", "", "自定义代理文件（IP/CIDR/域名/正则混合，每行一条；空行与 # 开头的整行会被忽略；支持 regexp: 前缀和 * 通配）")
 	flag.BoolVar(&pprofEnabled, "pprof", false, "在 :6060 启动 pprof 调试服务")
 
 	flag.Usage = func() {

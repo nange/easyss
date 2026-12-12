@@ -159,7 +159,7 @@ func (r *Router) loadCustomRuleFiles() error {
 		if path == "" {
 			return
 		}
-		set, parseErrs, err := rule.ParseFile(path, rule.Options{AllowComments: true})
+		set, parseErrs, err := rule.ParseFile(path)
 		if err != nil {
 			errs = append(errs, err)
 			return

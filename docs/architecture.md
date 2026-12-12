@@ -107,7 +107,7 @@ Bootstrap 用 AES-256-GCM 加密初始握手帧（含目标地址与方法协商
 
 `rule` 包是"规则文件 → 匹配集合"的唯一入口，`client/router` 的 `direct_file`/`proxy_file` 与 `server/nextproxy` 的 `next_proxy_file` 都用它。`rule.Set` 同时持有 IP/CIDR/域名/glob/regexp 四类条目并自带锁（`MatchHost`/`MatchHostKind`/`HasDomain`/`AddIP`/`AddDomain`），router 的 `customDirect`/`customProxy` 各只是一个 `*rule.Set`。
 
-归一化只有三个函数：匹配侧 `NormalizeHost`（去端口/尾点/小写）与 `canonicalIP`（IPv4-mapped 折叠），解析侧 `normalizeDomainKey`。DNS 缓存以小写为键、qname 带尾点、拨号目标是 `host:port`，三者必须在匹配前收敛成同一形态，否则会"命中缓存却路由到不同分支"。glob 与 `regexp:` 一律 `(?i)`（DNS 名大小写不敏感）。解析错误不静默：`ParseFile` 返回带行号的 `*rule.Error`，客户端只记启动告警（`CustomFileError`，内置规则仍生效），服务端 `next_proxy_file` 直接启动失败。`DomainSet` 承担内置 geosite 列表，`GeoSite` 只是别名。**不支持行尾注释**（`#` 在正则/glob 里可能合法）。
+归一化只有三个函数：匹配侧 `NormalizeHost`（去端口/尾点/小写）与 `canonicalIP`（IPv4-mapped 折叠），解析侧 `normalizeDomainKey`。DNS 缓存以小写为键、qname 带尾点、拨号目标是 `host:port`，三者必须在匹配前收敛成同一形态，否则会"命中缓存却路由到不同分支"。glob 与 `regexp:` 一律 `(?i)`（DNS 名大小写不敏感）。解析错误不静默：`ParseFile` 返回带行号的 `*rule.Error`，客户端只记启动告警（`CustomFileError`，内置规则仍生效），服务端 `next_proxy_file` 直接启动失败。`DomainSet` 承担内置 geosite 列表，`GeoSite` 只是别名。空行与 `#` 开头的整行在 `ParseLines` 里无条件跳过：`#` 不可能出现在合法规则开头，跳过不改变任何现有配置的语义；做成调用方可选的开关只会让漏传变成静默垃圾规则。**不支持行尾注释**（`#` 在正则/glob 里可能合法）：整行会作为一条永不命中的规则留在集合里（含 `*` 的走 glob、带 `regexp:` 前缀的走正则，其余走域名兜底）。
 
 ### 16. DNS 路由按 QNAME 决定，而不是按解析器地址
 

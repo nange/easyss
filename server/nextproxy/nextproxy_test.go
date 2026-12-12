@@ -70,7 +70,7 @@ func TestNew(t *testing.T) {
 // 规则行按生产路径解析，使测试覆盖的语义与运行时完全一致。
 func newTestProxy(t *testing.T, lines ...string) *NextProxy {
 	t.Helper()
-	set, errs := rule.ParseLines(lines, rule.Options{AllowComments: true})
+	set, errs := rule.ParseLines(lines)
 	if len(errs) != 0 {
 		t.Fatalf("parse rules: %v", errs)
 	}
@@ -265,6 +265,27 @@ regexp:^.*\.youtube\..*$
 	}
 	if np.ShouldProxy("facebook.com") {
 		t.Error("should not proxy unrelated domain")
+	}
+}
+
+// TestLoadProxyFileCommentOnly 固定 next_proxy_file 的注释契约：只有注释与空行的文件是
+// 合法的（服务端不会因为注释行拒绝启动），且不产生任何代理规则。
+func TestLoadProxyFileCommentOnly(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "next_proxy.txt")
+	content := "# 走下一级代理的域名\n\n   # example.com\n"
+	if err := os.WriteFile(file, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	np, err := New("socks5://proxy:1080", false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := np.LoadProxyFile(file); err != nil {
+		t.Fatalf("comments must not fail the load: %v", err)
+	}
+	if np.ShouldProxy("example.com") || np.ShouldProxy("# 走下一级代理的域名") {
+		t.Error("a comment-only file must not produce any proxy rule")
 	}
 }
 

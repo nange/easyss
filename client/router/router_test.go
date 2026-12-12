@@ -440,8 +440,8 @@ func TestRouter_AddProxyDomain(t *testing.T) {
 
 func newRouterWithSets(t *testing.T, direct, proxy []string) *Router {
 	t.Helper()
-	directSet, directErrs := rule.ParseLines(direct, rule.Options{})
-	proxySet, proxyErrs := rule.ParseLines(proxy, rule.Options{})
+	directSet, directErrs := rule.ParseLines(direct)
+	proxySet, proxyErrs := rule.ParseLines(proxy)
 	if len(directErrs)+len(proxyErrs) != 0 {
 		t.Fatalf("unexpected rule parse errors: %v %v", directErrs, proxyErrs)
 	}
@@ -708,10 +708,10 @@ func TestRouter_RegexpAndGlobCustomDomain(t *testing.T) {
 }
 
 // TestRouter_InvalidRulesAreReported 固定本次合并修掉的第二个语义差异：写错的
-// 规则不再被静默丢弃，而是作为规则文件错误暴露给启动告警。
+// 规则不再被静默丢弃，而是作为规则文件错误暴露给启动告警（跳过注释不影响这条）。
 func TestRouter_InvalidRulesAreReported(t *testing.T) {
 	directFile := filepath.Join(t.TempDir(), "direct.txt")
-	if err := os.WriteFile(directFile, []byte("good.example\nregexp:[broken\n"), 0o600); err != nil {
+	if err := os.WriteFile(directFile, []byte("# 注释行\ngood.example\nregexp:[broken\n"), 0o600); err != nil {
 		t.Fatalf("write direct file: %v", err)
 	}
 
@@ -725,6 +725,46 @@ func TestRouter_InvalidRulesAreReported(t *testing.T) {
 	// 好的规则仍然生效。
 	if !r.IsCustomDirectDomain("good.example") {
 		t.Error("valid rules should still be loaded next to the broken one")
+	}
+}
+
+// TestRouter_CustomFileSkipsCommentLines 固定客户端规则文件的注释契约：'#' 开头的整行被
+// 跳过——既不是行级错误（不会出现在启动告警里），也不会变成规则。
+func TestRouter_CustomFileSkipsCommentLines(t *testing.T) {
+	dir := t.TempDir()
+	directFile := filepath.Join(dir, "direct.txt")
+	proxyFile := filepath.Join(dir, "proxy.txt")
+	if err := os.WriteFile(directFile, []byte("# 直连\n\n   # commented-off.example\ndirect.example\n"), 0o600); err != nil {
+		t.Fatalf("write direct file: %v", err)
+	}
+	if err := os.WriteFile(proxyFile, []byte("# 强制代理\n   # forced-off.example\nproxy.example\n"), 0o600); err != nil {
+		t.Fatalf("write proxy file: %v", err)
+	}
+
+	r, err := New(Config{ProxyRule: ProxyRuleAuto, IPV6Rule: IPV6RuleAuto, DirectFile: directFile, ProxyFile: proxyFile})
+	if err != nil {
+		t.Fatalf("New(): %v", err)
+	}
+	if r.CustomFileError() != nil {
+		t.Fatalf("comment lines must not be reported as rule errors: %v", r.CustomFileError())
+	}
+
+	if !r.IsCustomDirectDomain("direct.example") {
+		t.Error("the rule next to the comments should be loaded")
+	}
+	if !r.IsCustomProxyDomain("proxy.example") {
+		t.Error("the proxy rule next to the comments should be loaded")
+	}
+	for _, domain := range []string{"commented-off.example", "forced-off.example"} {
+		if r.IsCustomDirectDomain(domain) || r.IsCustomProxyDomain(domain) {
+			t.Errorf("commented-out domain %q must not become a rule", domain)
+		}
+	}
+	if got := r.MatchHostRule("direct.example"); got != HostRuleDirect {
+		t.Errorf("MatchHostRule(direct.example) = %d, want HostRuleDirect", got)
+	}
+	if got := r.MatchHostRule("proxy.example"); got != HostRuleProxy {
+		t.Errorf("MatchHostRule(proxy.example) = %d, want HostRuleProxy", got)
 	}
 }
 
