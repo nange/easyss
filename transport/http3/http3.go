@@ -61,12 +61,9 @@ func New(cfg Config) (transport.Transport, error) {
 	if threshold < 1 {
 		threshold = config.DefaultStreamThreshold
 	}
-	// QUIC 没有 TCP 队头阻塞：同一连接承担的数量级更高，按比例放大基准。上限比 h2 宽松：
-	// h3 只有 3 个槽位，一条连接要能吃下整页并发，扩容交给真正饱和之后的信号。
+	// QUIC 没有 TCP 队头阻塞：同一连接承担的数量级更高，按比例放大基准。上限不在这里夹：
+	// connpool 按 MaxStreamThreshold 统一收口，同一上限写两处只会让其中一处永不生效。
 	threshold *= config.HTTP3StreamThresholdScale
-	if threshold > config.HTTP3MaxStreamThreshold {
-		threshold = config.HTTP3MaxStreamThreshold
-	}
 
 	txBPS, rxBPS := config.ResolveClientH3BandwidthBPS(cfg.MaxTxBPS, cfg.MaxRxBPS)
 	// 写回解析后的默认值：RoundTrip 用它发 x-es-rx，避免控制器目标与请求头两份真相。
