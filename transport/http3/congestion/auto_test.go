@@ -178,3 +178,79 @@ func TestAutoRevertsOnRTTInflation(t *testing.T) {
 	a.evaluate(start.Add(3 * time.Second))
 	require.Equal(t, autoModeBBR, a.currentMode())
 }
+
+// 干净链路 + 实测远低于目标：BBR 永远等不到丢包信号，auto 必须自己切到固定速率，
+// 并且从"实测的若干倍"起步，避免目标配得远高于链路时一次性超发。
+func TestAutoEscalatesWhenTargetFarAboveMeasured(t *testing.T) {
+	t.Parallel()
+
+	a := newAutoSender(newHandle(config.MbpsToBPS(200)), nil)
+	a.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
+	a.bbrEstimate = func() uint64 { return config.MbpsToBPS(1) }
+
+	t0 := monotime.Now()
+	fillLossSlots(a.brutal, t0, 100, 0)
+	a.evaluate(t0)
+	require.Equal(t, autoModeBBR, a.currentMode(), "must hold for the escalation duration")
+	require.False(t, a.starvedSince.IsZero())
+
+	t1 := t0.Add(autoStarvedHold)
+	fillLossSlots(a.brutal, t1, 100, 0)
+	a.evaluate(t1)
+	require.Equal(t, autoModeBrutal, a.currentMode(), "clean link far below target must hand over to brutal")
+	require.Equal(t, config.MbpsToBPS(1)*autoStarvedCapRatio, a.handle.TargetBPS(),
+		"escalation must start from a capped target")
+
+	t2 := t1.Add(autoStarvedGrowHold)
+	fillLossSlots(a.brutal, t2, 100, 0)
+	a.evaluate(t2)
+	require.Equal(t, config.MbpsToBPS(1)*autoStarvedCapRatio*2, a.handle.TargetBPS(),
+		"clean escalation must double the cap")
+
+	// 冷却结束后持续拥塞必须回 BBR，并把探索上限撤掉。
+	t3 := t1.Add(20 * time.Second)
+	fillLossSlots(a.brutal, t3, 40, 60)
+	a.evaluate(t3)
+	t4 := t3.Add(autoCongestionHold)
+	fillLossSlots(a.brutal, t4, 40, 60)
+	a.evaluate(t4)
+	require.Equal(t, autoModeBBR, a.currentMode())
+	require.Zero(t, a.handle.CapBPS())
+}
+
+func TestAutoEscalationRequiresCleanSignals(t *testing.T) {
+	t.Parallel()
+
+	t.Run("loss", func(t *testing.T) {
+		a := newAutoSender(newHandle(config.MbpsToBPS(200)), nil)
+		a.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
+		a.bbrEstimate = func() uint64 { return config.MbpsToBPS(1) }
+
+		t0 := monotime.Now()
+		fillLossSlots(a.brutal, t0, 95, 5)
+		a.evaluate(t0)
+		fillLossSlots(a.brutal, t0.Add(autoStarvedHold), 95, 5)
+		a.evaluate(t0.Add(autoStarvedHold))
+		require.Equal(t, autoModeBBR, a.currentMode(), "loss above the starvation budget must stay on BBR")
+	})
+
+	t.Run("loss blocks cap growth", func(t *testing.T) {
+		a := newAutoSender(newHandle(config.MbpsToBPS(200)), nil)
+		a.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
+		a.bbrEstimate = func() uint64 { return config.MbpsToBPS(1) }
+
+		t0 := monotime.Now()
+		fillLossSlots(a.brutal, t0, 100, 0)
+		a.evaluate(t0)
+		t1 := t0.Add(autoStarvedHold)
+		fillLossSlots(a.brutal, t1, 100, 0)
+		a.evaluate(t1)
+		require.Equal(t, autoModeBrutal, a.currentMode())
+
+		capped := a.handle.TargetBPS()
+		t2 := t1.Add(autoStarvedGrowHold)
+		fillLossSlots(a.brutal, t2, 90, 10)
+		a.evaluate(t2)
+		require.Equal(t, capped, a.handle.TargetBPS(), "有丢包时必须停止抬升上限")
+	})
+}

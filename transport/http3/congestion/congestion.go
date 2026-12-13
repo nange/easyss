@@ -163,6 +163,9 @@ func (c *Conn) TargetBPS() uint64 {
 type Handle struct {
 	maxTxBPS uint64
 	peerBPS  atomic.Uint64
+	// capBPS 是 auto 的探索上限：非 0 时先按它发送，无丢包再逐级抬到配置目标。
+	// 只在 auto 从"实测远低于目标"切入 brutal 时设置，其它模式恒为 0。
+	capBPS atomic.Uint64
 }
 
 func newHandle(maxTxBPS uint64) *Handle {
@@ -184,9 +187,24 @@ func (h *Handle) PeerBPS() uint64 {
 	return h.peerBPS.Load()
 }
 
-// TargetBPS 返回当前发送目标：无对端声明时用本端上限；对端更小时取对端值。本端上限为 0
-// 表示该模式不需要目标（bbr），返回 0。
+// TargetBPS 返回当前发送目标：无对端声明时用本端上限；对端更小时取对端值；auto 的探索
+// 上限更低时取上限。本端上限为 0 表示该模式不需要目标（bbr），返回 0。
 func (h *Handle) TargetBPS() uint64 {
+	if h == nil || h.maxTxBPS == 0 {
+		return 0
+	}
+	target := h.maxTxBPS
+	if peer := h.peerBPS.Load(); peer > 0 && peer < target {
+		target = peer
+	}
+	if cap := h.capBPS.Load(); cap > 0 && cap < target {
+		target = cap
+	}
+	return target
+}
+
+// RawTargetBPS 返回未应用探索上限的目标，供 auto 判断是否已抬到配置目标。
+func (h *Handle) RawTargetBPS() uint64 {
 	if h == nil || h.maxTxBPS == 0 {
 		return 0
 	}
@@ -197,11 +215,33 @@ func (h *Handle) TargetBPS() uint64 {
 	return peer
 }
 
+// SetCapBPS 设置 auto 探索阶段的发送上限；0 表示不限制。上限夹到 [MinPeerBPS, maxTxBPS]，
+// 达到本端上限等同于不限制。
+func (h *Handle) SetCapBPS(bps uint64) {
+	if h == nil || bps == 0 || h.maxTxBPS == 0 || bps >= h.maxTxBPS {
+		h.capBPS.Store(0)
+		return
+	}
+	h.capBPS.Store(clampPeerBPS(bps))
+}
+
+// CapBPS 返回探索上限；0 表示未设置。
+func (h *Handle) CapBPS() uint64 {
+	if h == nil {
+		return 0
+	}
+	return h.capBPS.Load()
+}
+
 // LocalBinds 表示发送目标由本端上限决定，而不是由对端更小的接收声明决定。auto 只在
 // 此值为真时把低于实测的目标判为本地配置异常。
 func (h *Handle) LocalBinds() bool {
 	if h == nil || h.maxTxBPS == 0 {
 		return true
+	}
+	// 探索上限生效时目标是 auto 爬升过程的产物，不是本地配置配错了。
+	if h.capBPS.Load() > 0 {
+		return false
 	}
 	peer := h.peerBPS.Load()
 	return peer == 0 || peer >= h.maxTxBPS
