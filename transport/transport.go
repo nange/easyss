@@ -130,8 +130,10 @@ type CongestionStats struct {
 	Mode   string `json:"mode"`
 	Active string `json:"active"`
 	// TargetBPS 是当前发送目标；bbr 没有目标（缺省），brutal/auto 恒为正。
-	TargetBPS     uint64  `json:"target_bps,omitempty"`
-	PeerBPS       uint64  `json:"peer_bps,omitempty"`
+	TargetBPS uint64 `json:"target_bps,omitempty"`
+	PeerBPS   uint64 `json:"peer_bps,omitempty"`
+	// CapBPS 是 auto 探索阶段压低发送目标的上限；0 表示没有（目标只由本端/对端决定）。
+	CapBPS        uint64  `json:"cap_bps,omitempty"`
 	LocalBinds    bool    `json:"local_binds"`
 	EstimateBPS   uint64  `json:"estimate_bps,omitempty"`
 	PacingBPS     uint64  `json:"pacing_bps,omitempty"`

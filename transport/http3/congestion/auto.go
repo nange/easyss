@@ -28,7 +28,7 @@ func (m autoMode) String() string {
 
 const (
 	autoUpgradeMinSamples = 100
-	autoUpgradeLoss       = 0.07 // 5% 丢包是常态；7% 起就考虑固定速率（原 10%）
+	autoUpgradeLoss       = 0.07 // 5% 丢包是常态；7% 起就考虑固定速率
 	autoUpgradeMaxLoss    = 0.45
 	autoUpgradeHold       = 1500 * time.Millisecond
 	// 进入 Brutal 前要求目标落在 BBR 实测能力的 80%~125% 内：低于下界会把连接
@@ -40,7 +40,7 @@ const (
 	autoCongestionLoss = 0.45
 	autoCongestionHold = 3 * time.Second
 
-	// 5% 丢包视为"链路恢复"：升级阈值 10% 与退出阈值 5% 之间留出迟滞，避免抖动。
+	// 5% 丢包视为"链路恢复"：升级阈值 7% 与退出阈值 5% 之间留出迟滞，避免抖动。
 	autoRecoverLoss = 0.05
 	autoRecoverHold = 10 * time.Second
 
@@ -55,10 +55,9 @@ const (
 	autoIdleLoss = 0.04
 	autoIdleHold = 15 * time.Second
 
-	// BBR 被空闲/小流量压塌后，实测带宽会远低于本端目标，而链路上没有丢包可等；
-	// 此时用固定速率接管：目标不到实测的 2.5 倍不接管；接管后有效目标先压到实测的
-	// 2 倍，每 2s 无丢包且 RTT 未膨胀就翻一倍，直到配置目标，避免目标配得远高于
-	// 链路时一次性超发。入口不看 RTT 是否膨胀：估算已经失真时它不再是可靠信号。
+	// BBR 被空闲/小流量压塌后实测远低于目标，而干净链路上没有丢包可等；此时用固定
+	// 速率接管：目标 ≥ 实测 2.5 倍才接管，有效目标先压到实测 2 倍、每 2s 无丢包翻倍
+	// 到配置目标。入口不看 RTT：估算失真时它不再是可靠信号。
 	autoStarvedRatio    = 2.5
 	autoStarvedLoss     = 0.02
 	autoStarvedHold     = 2 * time.Second
@@ -93,7 +92,10 @@ type autoSender struct {
 	idleSince       monotime.Time
 	starvedSince    monotime.Time
 	starvedCapSince monotime.Time
-	lastSwitch      monotime.Time
+	// starvedEntry 表示当前 Brutal 是通过"目标远高于实测"接管进来的：这类接管要粘到
+	// BBR 的估计恢复为止，否则 link_clear 会在 20s 后把连接送回低速率 BBR，形成锯齿。
+	starvedEntry bool
+	lastSwitch   monotime.Time
 }
 
 var _ quiccongestion.CongestionControlEx = (*autoSender)(nil)
@@ -294,6 +296,11 @@ func (a *autoSender) evaluate(now monotime.Time) {
 		a.lowTargetSince = 0
 
 		if samples >= brutalMinSamples && lossRate <= autoRecoverLoss {
+			if a.starvedEntry && !a.estimateRecovered() {
+				// BBR 的估计还没回来：回切只会低速率跑十几秒再被接管回去。
+				a.recoverSince = 0
+				return
+			}
 			if a.recoverSince.IsZero() {
 				a.recoverSince = now
 			}
@@ -323,6 +330,16 @@ func (a *autoSender) startStarvedEscalation(now monotime.Time, lossRate float64,
 	a.handle.SetCapBPS(a.starvedStartCap())
 	a.switchMode(now, autoModeBrutal, "target_above_measured", lossRate, samples)
 	a.starvedCapSince = now
+	a.starvedEntry = true
+}
+
+// estimateRecovered 表示 BBR 的实测带宽已回到不会再触发饥饿接管（目标/2.5）的水平。
+func (a *autoSender) estimateRecovered() bool {
+	raw := a.handle.RawTargetBPS()
+	if raw == 0 {
+		return true
+	}
+	return float64(a.estimateBPS()) >= float64(raw)/autoStarvedRatio
 }
 
 // starvedStartCap 返回探索起点：实测带宽的 2 倍；估计为 0 时从对端下限起步，保证 cap
@@ -394,6 +411,7 @@ func (a *autoSender) switchMode(now monotime.Time, to autoMode, reason string, l
 	a.idleSince = 0
 	a.starvedSince = 0
 	a.starvedCapSince = 0
+	a.starvedEntry = false
 	if to == autoModeBBR {
 		// 回到 BBR 必须撤掉探索上限，否则 BBR 的估算会被自己设的上限压住。
 		a.handle.SetCapBPS(0)
@@ -413,6 +431,7 @@ func (a *autoSender) switchMode(now monotime.Time, to autoMode, reason string, l
 		"srtt_ms", srtt.Milliseconds(),
 		"min_rtt_ms", minRTT.Milliseconds(),
 		"target_mbps", config.BPSToMbps(a.handle.TargetBPS()),
+		"cap_mbps", config.BPSToMbps(a.handle.CapBPS()),
 		"estimate_mbps", config.BPSToMbps(a.estimateBPS()),
 		"cwnd_kb", a.active().GetCongestionWindow()>>10,
 	)

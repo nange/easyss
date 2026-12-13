@@ -218,6 +218,74 @@ func TestAutoEscalatesWhenTargetFarAboveMeasured(t *testing.T) {
 	require.Zero(t, a.handle.CapBPS())
 }
 
+// 接管必须粘到 BBR 的估计恢复为止：否则 link_clear 会在 20s 后把连接送回低速率 BBR，
+// 形成"22s brutal / 14s bbr"的锯齿。
+func TestAutoStarvedBoostStaysUntilEstimateRecovers(t *testing.T) {
+	t.Parallel()
+
+	a := newAutoSender(newHandle(config.MbpsToBPS(200)), nil)
+	a.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
+	a.bbrEstimate = func() uint64 { return config.MbpsToBPS(1) }
+
+	t0 := monotime.Now()
+	fillLossSlots(a.brutal, t0, 100, 0)
+	a.evaluate(t0)
+	t1 := t0.Add(autoStarvedHold)
+	fillLossSlots(a.brutal, t1, 100, 0)
+	a.evaluate(t1)
+	require.Equal(t, autoModeBrutal, a.currentMode())
+
+	for _, d := range []time.Duration{20 * time.Second, 30 * time.Second, 40 * time.Second} {
+		at := t1.Add(d)
+		fillLossSlots(a.brutal, at, 100, 0)
+		a.evaluate(at)
+		require.Equal(t, autoModeBrutal, a.currentMode(), "估计未恢复时接管必须保持")
+	}
+
+	// 估计回到目标/2.5 以上：BBR 重新可用，随后的正常回切（估计驱动）把它接回去。
+	a.bbrEstimate = func() uint64 { return config.MbpsToBPS(100) }
+	t2 := t1.Add(50 * time.Second)
+	for i := range 3 {
+		at := t2.Add(time.Duration(i) * autoRecoverHold)
+		fillLossSlots(a.brutal, at, 100, 0)
+		a.evaluate(at)
+	}
+	require.Equal(t, autoModeBBR, a.currentMode(), "估计恢复后必须允许回到 BBR")
+	require.Zero(t, a.handle.CapBPS())
+}
+
+// 估计为 0 时探索起点必须从对端下限起步，不能算出 0（0 在 Handle 里表示不限制）。
+func TestAutoStarvedStartCapWithoutEstimate(t *testing.T) {
+	t.Parallel()
+
+	a := newAutoSender(newHandle(config.MbpsToBPS(200)), nil)
+	a.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
+	a.bbrEstimate = func() uint64 { return 0 }
+
+	t0 := monotime.Now()
+	fillLossSlots(a.brutal, t0, 100, 0)
+	a.evaluate(t0)
+	t1 := t0.Add(autoStarvedHold)
+	fillLossSlots(a.brutal, t1, 100, 0)
+	a.evaluate(t1)
+	require.Equal(t, autoModeBrutal, a.currentMode())
+	require.Equal(t, uint64(MinPeerBPS)*autoStarvedCapRatio, a.handle.TargetBPS())
+}
+
+// 上限翻倍到配置目标时直接取目标并由 SetCapBPS 撤销，不能越过配置值。
+func TestGrowStarvedCapStopsAtRawTarget(t *testing.T) {
+	t.Parallel()
+
+	a := newAutoSender(newHandle(config.MbpsToBPS(200)), nil)
+	a.handle.SetCapBPS(config.MbpsToBPS(200) - 1)
+	a.starvedCapSince = monotime.Now().Add(-autoStarvedGrowHold)
+
+	a.growStarvedCap(monotime.Now(), 0)
+
+	require.Zero(t, a.handle.CapBPS())
+	require.Equal(t, config.MbpsToBPS(200), a.handle.TargetBPS())
+}
+
 func TestAutoEscalationRequiresCleanSignals(t *testing.T) {
 	t.Parallel()
 

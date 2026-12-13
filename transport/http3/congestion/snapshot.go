@@ -21,6 +21,8 @@ type Snapshot struct {
 	Active    string
 	TargetBPS uint64
 	PeerBPS   uint64
+	// CapBPS 是 auto 探索阶段给发送目标加的上限；0 表示没有。
+	CapBPS uint64
 	// LocalBinds 表示发送目标由本端上限决定，而不是由对端更小的接收声明决定。
 	LocalBinds  bool
 	EstimateBPS uint64

@@ -141,7 +141,7 @@ func TestHandleAutoCap(t *testing.T) {
 	h.SetCapBPS(config.MbpsToBPS(4))
 	require.Equal(t, config.MbpsToBPS(4), h.TargetBPS())
 	require.Equal(t, config.MbpsToBPS(200), h.RawTargetBPS())
-	require.False(t, h.LocalBinds(), "cap-bound target must not look like local misconfiguration")
+	require.True(t, h.LocalBinds(), "探索上限不改变 local_binds 的语义")
 
 	h.SetCapBPS(config.MbpsToBPS(500))
 	require.Equal(t, config.MbpsToBPS(200), h.TargetBPS(), "cap above local max must not raise the target")
@@ -154,4 +154,16 @@ func TestHandleAutoCap(t *testing.T) {
 	h.SetCapBPS(0)
 	require.Equal(t, config.MbpsToBPS(2), h.TargetBPS())
 	require.False(t, h.LocalBinds(), "peer declaration still binds after the cap is gone")
+}
+
+// Conn.handle 在 bbr 模式下是 nil，SetCapBPS 必须和同包其它方法一样对 nil 安全。
+func TestHandleNilCapIsSafe(t *testing.T) {
+	t.Parallel()
+
+	var h *Handle
+	h.SetCapBPS(1)
+	require.Zero(t, h.CapBPS())
+	require.Zero(t, h.TargetBPS())
+	require.Zero(t, h.RawTargetBPS())
+	require.True(t, h.LocalBinds())
 }

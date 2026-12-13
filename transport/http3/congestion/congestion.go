@@ -120,7 +120,7 @@ func (c *Conn) Snapshot() Snapshot {
 	s := c.obs.load()
 	s.Mode = string(c.cfg.Mode)
 	if h := c.handle; h != nil {
-		s.TargetBPS, s.PeerBPS, s.LocalBinds = h.TargetBPS(), h.PeerBPS(), h.LocalBinds()
+		s.TargetBPS, s.PeerBPS, s.CapBPS, s.LocalBinds = h.TargetBPS(), h.PeerBPS(), h.CapBPS(), h.LocalBinds()
 	} else {
 		// bbr 没有发送目标：与 Handle.LocalBinds 对 maxTxBPS == 0 的语义一致，恒为真。
 		s.LocalBinds = true
@@ -218,7 +218,10 @@ func (h *Handle) RawTargetBPS() uint64 {
 // SetCapBPS 设置 auto 探索阶段的发送上限；0 表示不限制。上限夹到 [MinPeerBPS, maxTxBPS]，
 // 达到本端上限等同于不限制。
 func (h *Handle) SetCapBPS(bps uint64) {
-	if h == nil || bps == 0 || h.maxTxBPS == 0 || bps >= h.maxTxBPS {
+	if h == nil {
+		return
+	}
+	if bps == 0 || h.maxTxBPS == 0 || bps >= h.maxTxBPS {
 		h.capBPS.Store(0)
 		return
 	}
@@ -238,10 +241,6 @@ func (h *Handle) CapBPS() uint64 {
 func (h *Handle) LocalBinds() bool {
 	if h == nil || h.maxTxBPS == 0 {
 		return true
-	}
-	// 探索上限生效时目标是 auto 爬升过程的产物，不是本地配置配错了。
-	if h.capBPS.Load() > 0 {
-		return false
 	}
 	peer := h.peerBPS.Load()
 	return peer == 0 || peer >= h.maxTxBPS
