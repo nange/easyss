@@ -519,5 +519,9 @@ func h3StatsAttrs(snap stats.Snapshot) []any {
 	if cc.EstimateBPS > 0 {
 		attrs = append(attrs, "h3_est_mbps", config.BPSToMbps(cc.EstimateBPS))
 	}
+	// 探索上限生效时目标低于配置值，单看 h3_target_mbps 会像"目标被压低"。
+	if cc.CapBPS > 0 {
+		attrs = append(attrs, "h3_cap_mbps", config.BPSToMbps(cc.CapBPS))
+	}
 	return attrs
 }

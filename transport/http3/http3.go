@@ -264,6 +264,7 @@ func (p *quicPool) CongestionStats() (transport.CongestionStats, bool) {
 		Active:        s.Active,
 		TargetBPS:     s.TargetBPS,
 		PeerBPS:       s.PeerBPS,
+		CapBPS:        s.CapBPS,
 		LocalBinds:    s.LocalBinds,
 		EstimateBPS:   s.EstimateBPS,
 		PacingBPS:     s.PacingBPS,

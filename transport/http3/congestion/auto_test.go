@@ -178,3 +178,261 @@ func TestAutoRevertsOnRTTInflation(t *testing.T) {
 	a.evaluate(start.Add(3 * time.Second))
 	require.Equal(t, autoModeBBR, a.currentMode())
 }
+
+// 干净链路 + 实测远低于目标：BBR 永远等不到丢包信号，auto 必须自己切到固定速率，
+// 并且从"实测的若干倍"起步，避免目标配得远高于链路时一次性超发。
+func TestAutoEscalatesWhenTargetFarAboveMeasured(t *testing.T) {
+	t.Parallel()
+
+	a := newAutoSender(newHandle(config.MbpsToBPS(200)), nil)
+	a.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
+	a.bbrEstimate = func() uint64 { return config.MbpsToBPS(1) }
+
+	t0 := monotime.Now()
+	fillLossSlots(a.brutal, t0, 100, 0)
+	a.evaluate(t0)
+	require.Equal(t, autoModeBBR, a.currentMode(), "must hold for the escalation duration")
+	require.False(t, a.starvedSince.IsZero())
+
+	t1 := t0.Add(autoStarvedHold)
+	fillLossSlots(a.brutal, t1, 100, 0)
+	a.evaluate(t1)
+	require.Equal(t, autoModeBrutal, a.currentMode(), "clean link far below target must hand over to brutal")
+	startCap := uint64(float64(config.MbpsToBPS(1)) * autoStarvedCapRatio)
+	require.Equal(t, startCap, a.handle.TargetBPS(), "escalation must start from a capped target")
+
+	t2 := t1.Add(autoStarvedGrowHold)
+	fillLossSlots(a.brutal, t2, 100, 0)
+	a.evaluate(t2)
+	require.Equal(t, startCap*2, a.handle.TargetBPS(), "clean escalation must double the cap")
+
+	// 冷却结束后持续拥塞必须回 BBR，并把探索上限撤掉。
+	t3 := t1.Add(20 * time.Second)
+	fillLossSlots(a.brutal, t3, 40, 60)
+	a.evaluate(t3)
+	t4 := t3.Add(autoCongestionHold)
+	fillLossSlots(a.brutal, t4, 40, 60)
+	a.evaluate(t4)
+	require.Equal(t, autoModeBBR, a.currentMode())
+	require.Zero(t, a.handle.CapBPS())
+}
+
+// 接管必须粘到 BBR 的估计恢复为止：否则 link_clear 会在 20s 后把连接送回低速率 BBR，
+// 形成"22s brutal / 14s bbr"的锯齿。
+func TestAutoStarvedBoostStaysUntilEstimateRecovers(t *testing.T) {
+	t.Parallel()
+
+	a := newAutoSender(newHandle(config.MbpsToBPS(200)), nil)
+	a.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
+	a.bbrEstimate = func() uint64 { return config.MbpsToBPS(1) }
+
+	t0 := monotime.Now()
+	fillLossSlots(a.brutal, t0, 100, 0)
+	a.evaluate(t0)
+	t1 := t0.Add(autoStarvedHold)
+	fillLossSlots(a.brutal, t1, 100, 0)
+	a.evaluate(t1)
+	require.Equal(t, autoModeBrutal, a.currentMode())
+
+	for _, d := range []time.Duration{20 * time.Second, 30 * time.Second, 40 * time.Second} {
+		at := t1.Add(d)
+		fillLossSlots(a.brutal, at, 100, 0)
+		a.evaluate(at)
+		require.Equal(t, autoModeBrutal, a.currentMode(), "估计未恢复时接管必须保持")
+	}
+
+	// 估计回到目标/2.5 以上：BBR 重新可用，随后的正常回切（估计驱动）把它接回去。
+	a.bbrEstimate = func() uint64 { return config.MbpsToBPS(100) }
+	t2 := t1.Add(50 * time.Second)
+	for i := range 3 {
+		at := t2.Add(time.Duration(i) * autoRecoverHold)
+		fillLossSlots(a.brutal, at, 100, 0)
+		a.evaluate(at)
+	}
+	require.Equal(t, autoModeBBR, a.currentMode(), "估计恢复后必须允许回到 BBR")
+	require.Zero(t, a.handle.CapBPS())
+}
+
+// 估计为 0 时探索起点必须从对端下限起步，不能算出 0（0 在 Handle 里表示不限制）。
+func TestAutoStarvedStartCapWithoutEstimate(t *testing.T) {
+	t.Parallel()
+
+	a := newAutoSender(newHandle(config.MbpsToBPS(200)), nil)
+	a.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
+	a.bbrEstimate = func() uint64 { return 0 }
+
+	t0 := monotime.Now()
+	fillLossSlots(a.brutal, t0, 100, 0)
+	a.evaluate(t0)
+	t1 := t0.Add(autoStarvedHold)
+	fillLossSlots(a.brutal, t1, 100, 0)
+	a.evaluate(t1)
+	require.Equal(t, autoModeBrutal, a.currentMode())
+	require.Equal(t, uint64(float64(MinPeerBPS)*autoStarvedCapRatio), a.handle.TargetBPS())
+}
+
+// 上限翻倍到配置目标时直接取目标并由 SetCapBPS 撤销，不能越过配置值。
+func TestGrowStarvedCapStopsAtRawTarget(t *testing.T) {
+	t.Parallel()
+
+	a := newAutoSender(newHandle(config.MbpsToBPS(200)), nil)
+	a.handle.SetCapBPS(config.MbpsToBPS(200) - 1)
+	a.starvedCapSince = monotime.Now().Add(-autoStarvedGrowHold)
+
+	a.growStarvedCap(monotime.Now(), 0, brutalMinSamples)
+
+	require.Zero(t, a.handle.CapBPS())
+	require.Equal(t, config.MbpsToBPS(200), a.handle.TargetBPS())
+}
+
+// 目标没有高出实测 2.5 倍时不能接管：慢链路上"目标高于链路"与"估算被压塌"形态相似，
+// 只看比例会周期性超发。
+func TestAutoNoTakeoverWhenTargetNearMeasured(t *testing.T) {
+	t.Parallel()
+
+	a := newAutoSender(newHandle(config.MbpsToBPS(200)), nil)
+	a.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
+	a.bbrEstimate = func() uint64 { return config.MbpsToBPS(100) } // 目标/实测 = 2.0 < 2.5
+
+	t0 := monotime.Now()
+	fillLossSlots(a.brutal, t0, 100, 0)
+	a.evaluate(t0)
+	t1 := t0.Add(autoStarvedHold)
+	fillLossSlots(a.brutal, t1, 100, 0)
+	a.evaluate(t1)
+	require.Equal(t, autoModeBBR, a.currentMode(), "目标未达实测 2.5 倍不得接管")
+}
+
+// 7% 附近是新的升级阈值：8% 丢包必须能在 1.5s 内升级。
+func TestAutoUpgradesAtEightPercentLoss(t *testing.T) {
+	t.Parallel()
+
+	a := newAutoSender(newHandle(config.MbpsToBPS(50)), nil)
+	a.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
+	a.bbrEstimate = func() uint64 { return config.MbpsToBPS(50) }
+
+	t0 := monotime.Now()
+	fillLossSlots(a.brutal, t0, 92, 8)
+	a.evaluate(t0)
+	fillLossSlots(a.brutal, t0.Add(autoUpgradeHold), 92, 8)
+	a.evaluate(t0.Add(autoUpgradeHold))
+	require.Equal(t, autoModeBrutal, a.currentMode())
+}
+
+// 接管失败（持续丢包）后必须交回 BBR 并进入退避，退避期内不得重复接管。
+func TestAutoStarvedRetryBacksOffAfterFailure(t *testing.T) {
+	t.Parallel()
+
+	a := newAutoSender(newHandle(config.MbpsToBPS(200)), nil)
+	a.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
+	a.bbrEstimate = func() uint64 { return config.MbpsToBPS(1) }
+
+	t0 := monotime.Now()
+	fillLossSlots(a.brutal, t0, 100, 0)
+	a.evaluate(t0)
+	t1 := t0.Add(autoStarvedHold)
+	fillLossSlots(a.brutal, t1, 100, 0)
+	a.evaluate(t1)
+	require.Equal(t, autoModeBrutal, a.currentMode())
+
+	t2 := t1.Add(20 * time.Second)
+	fillLossSlots(a.brutal, t2, 80, 20)
+	a.evaluate(t2)
+	t3 := t2.Add(autoStarvedFailHold)
+	fillLossSlots(a.brutal, t3, 80, 20)
+	a.evaluate(t3)
+	require.Equal(t, autoModeBBR, a.currentMode(), "接管期持续丢包必须交回 BBR")
+
+	for _, d := range []time.Duration{20 * time.Second, autoStarvedRetryBackoff / 2, autoStarvedRetryBackoff - 10*time.Second} {
+		at := t3.Add(d)
+		fillLossSlots(a.brutal, at, 100, 0)
+		a.evaluate(at)
+		require.Equal(t, autoModeBBR, a.currentMode(), "退避期内不得重复接管")
+	}
+
+	t4 := t3.Add(autoStarvedRetryBackoff + time.Second)
+	fillLossSlots(a.brutal, t4, 100, 0)
+	a.evaluate(t4)
+	t5 := t4.Add(autoStarvedHold)
+	fillLossSlots(a.brutal, t5, 100, 0)
+	a.evaluate(t5)
+	require.Equal(t, autoModeBrutal, a.currentMode(), "退避结束后允许重试")
+}
+
+// 失败判定必须绕过 12s 切换冷却：否则慢链路上一次误接管要按 1.5× 超发十几秒。
+func TestAutoStarvedFailureExitsDuringCooldown(t *testing.T) {
+	t.Parallel()
+
+	a := newAutoSender(newHandle(config.MbpsToBPS(200)), nil)
+	a.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
+	a.bbrEstimate = func() uint64 { return config.MbpsToBPS(1) }
+
+	t0 := monotime.Now()
+	fillLossSlots(a.brutal, t0, 100, 0)
+	a.evaluate(t0)
+	t1 := t0.Add(autoStarvedHold)
+	fillLossSlots(a.brutal, t1, 100, 0)
+	a.evaluate(t1)
+	require.Equal(t, autoModeBrutal, a.currentMode())
+
+	// 冷却期（12s）内出现 20% 丢包：失败保持期一到就必须交回 BBR。
+	t2 := t1.Add(5 * time.Second)
+	fillLossSlots(a.brutal, t2, 80, 20)
+	a.evaluate(t2)
+	require.Equal(t, autoModeBrutal, a.currentMode())
+
+	t3 := t2.Add(autoStarvedFailHold)
+	fillLossSlots(a.brutal, t3, 80, 20)
+	a.evaluate(t3)
+	require.Equal(t, autoModeBBR, a.currentMode(), "失败判定不得被切换冷却挡住")
+}
+
+// 样本不足时不得抬升探索上限。
+func TestGrowStarvedCapRequiresSamples(t *testing.T) {
+	t.Parallel()
+
+	a := newAutoSender(newHandle(config.MbpsToBPS(200)), nil)
+	a.handle.SetCapBPS(config.MbpsToBPS(4))
+	a.starvedCapSince = monotime.Now().Add(-autoStarvedGrowHold)
+
+	a.growStarvedCap(monotime.Now(), 0, 0)
+
+	require.Equal(t, config.MbpsToBPS(4), a.handle.CapBPS())
+}
+
+func TestAutoEscalationRequiresCleanSignals(t *testing.T) {
+	t.Parallel()
+
+	t.Run("loss", func(t *testing.T) {
+		a := newAutoSender(newHandle(config.MbpsToBPS(200)), nil)
+		a.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
+		a.bbrEstimate = func() uint64 { return config.MbpsToBPS(1) }
+
+		t0 := monotime.Now()
+		fillLossSlots(a.brutal, t0, 95, 5)
+		a.evaluate(t0)
+		fillLossSlots(a.brutal, t0.Add(autoStarvedHold), 95, 5)
+		a.evaluate(t0.Add(autoStarvedHold))
+		require.Equal(t, autoModeBBR, a.currentMode(), "loss above the starvation budget must stay on BBR")
+	})
+
+	t.Run("loss blocks cap growth", func(t *testing.T) {
+		a := newAutoSender(newHandle(config.MbpsToBPS(200)), nil)
+		a.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
+		a.bbrEstimate = func() uint64 { return config.MbpsToBPS(1) }
+
+		t0 := monotime.Now()
+		fillLossSlots(a.brutal, t0, 100, 0)
+		a.evaluate(t0)
+		t1 := t0.Add(autoStarvedHold)
+		fillLossSlots(a.brutal, t1, 100, 0)
+		a.evaluate(t1)
+		require.Equal(t, autoModeBrutal, a.currentMode())
+
+		capped := a.handle.TargetBPS()
+		t2 := t1.Add(autoStarvedGrowHold)
+		fillLossSlots(a.brutal, t2, 90, 10)
+		a.evaluate(t2)
+		require.Equal(t, capped, a.handle.TargetBPS(), "有丢包时必须停止抬升上限")
+	})
+}

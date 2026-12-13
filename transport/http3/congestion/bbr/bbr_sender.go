@@ -302,6 +302,9 @@ type bbrSender struct {
 	maxDatagramSize congestion.ByteCount
 	// Recorded on packet sent. equivalent |unacked_packets_->bytes_in_flight()|
 	bytesInFlight congestion.ByteCount
+
+	// 上一次发包的时间，用于空闲检测（idle restart）。
+	lastSentTime monotime.Time
 }
 
 var _ congestion.CongestionControlEx = (*bbrSender)(nil)
@@ -431,16 +434,41 @@ func (b *bbrSender) OnPacketSent(
 	bytes congestion.ByteCount,
 	isRetransmittable bool,
 ) {
+	// fork 的 SentPacket 先把本包计入 bytesInFlight 再回调：只剩本包在飞即发送方向空闲。
+	idleBefore := bytesInFlight <= bytes
+	if idleBefore {
+		b.exitingQuiescence = true
+	}
+	if isRetransmittable {
+		b.maybeRestartStartup(sentTime, idleBefore)
+		// 只当本次发包是 ack-eliciting 时才刷新空闲基准：ACK-only 包会把随机突发
+		// 前的空闲掩盖掉，idle restart 就永远不触发。
+		b.lastSentTime = sentTime
+	}
+
 	b.pacer.SentPacket(sentTime, bytes)
 
 	b.lastSentPacket = packetNumber
 	b.bytesInFlight = bytesInFlight
 
-	if bytesInFlight == 0 {
-		b.exitingQuiescence = true
-	}
-
 	b.sampler.OnPacketSent(sentTime, packetNumber, bytes, bytesInFlight, isRetransmittable)
+}
+
+// maybeRestartStartup 实现 BBR 的 idle restart：发送方向静默超过 1 个 RTT 后，PROBE_BW
+// 沿用的带宽估计已经过期，新突发会按旧估计发下去；代理流量（零散小请求之后的大文件）会
+// 因此把 cwnd 锁在初始窗口。回到 STARTUP 重新测量，由既有的"3 轮无增长退出"兜底。
+func (b *bbrSender) maybeRestartStartup(sentTime monotime.Time, idleBefore bool) {
+	if !idleBefore || b.mode == bbrModeStartup || b.rttStats == nil || b.lastSentTime.IsZero() {
+		return
+	}
+	minRTT := b.rttStats.MinRTT()
+	if minRTT <= 0 || sentTime.Sub(b.lastSentTime) < minRTT {
+		return
+	}
+	b.isAtFullBandwidth = false
+	b.roundsWithoutBandwidthGain = 0
+	b.bandwidthAtLastRound = 0
+	b.enterStartupMode(sentTime)
 }
 
 // CanSend implements the SendAlgorithm interface.

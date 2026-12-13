@@ -5,8 +5,10 @@ package bbr
 
 import (
 	"testing"
+	"time"
 
 	"github.com/apernet/quic-go/congestion"
+	"github.com/apernet/quic-go/monotime"
 	"github.com/stretchr/testify/require"
 )
 
@@ -155,4 +157,73 @@ func TestSetMaxDatagramSizeShrinkIsSafe(t *testing.T) {
 	cwnd := b.congestionWindow
 	b.SetMaxDatagramSize(smallMaxDatagramSize)
 	require.Equal(t, cwnd, b.congestionWindow)
+}
+
+type fakeRTTStats struct {
+	srtt   time.Duration
+	minRTT time.Duration
+}
+
+func (f fakeRTTStats) MinRTT() time.Duration                  { return f.minRTT }
+func (f fakeRTTStats) LatestRTT() time.Duration               { return f.srtt }
+func (f fakeRTTStats) SmoothedRTT() time.Duration             { return f.srtt }
+func (f fakeRTTStats) MeanDeviation() time.Duration           { return 0 }
+func (f fakeRTTStats) MaxAckDelay() time.Duration             { return 0 }
+func (f fakeRTTStats) PTO(bool) time.Duration                 { return f.srtt }
+func (f fakeRTTStats) UpdateRTT(time.Duration, time.Duration) {}
+func (f fakeRTTStats) SetMaxAckDelay(time.Duration)           {}
+func (f fakeRTTStats) SetInitialRTT(time.Duration)            {}
+
+func newIdleBbrSender() *bbrSender {
+	b := NewBbrSender(DefaultClock{}, congestion.InitialPacketSize, ProfileStandard)
+	b.SetRTTStatsProvider(fakeRTTStats{srtt: 50 * time.Millisecond, minRTT: 50 * time.Millisecond})
+	b.isAtFullBandwidth = true
+	b.mode = bbrModeProbeBw
+	b.pacingGain = 1
+	b.congestionWindow = b.minCongestionWindow
+	return b
+}
+
+// 发送方向空闲超过 1 个 RTT 后必须回到 STARTUP 重新测量，否则 PROBE_BW 会带着过期估计
+// 把 cwnd 锁在初始窗口（代理流量的典型形状）。
+func TestBbrRestartsStartupAfterIdle(t *testing.T) {
+	b := newIdleBbrSender()
+	b.lastSentTime = monotime.Now().Add(-time.Second)
+
+	now := monotime.Now()
+	size := congestion.ByteCount(congestion.InitialPacketSize)
+	b.OnPacketSent(now, size, 1, size, true)
+
+	require.True(t, b.InSlowStart())
+	require.False(t, b.isAtFullBandwidth)
+	require.Equal(t, b.highGain, b.pacingGain)
+}
+
+func TestBbrIdleRestartRequiresIdleWindow(t *testing.T) {
+	size := congestion.ByteCount(congestion.InitialPacketSize)
+
+	t.Run("other packets in flight", func(t *testing.T) {
+		b := newIdleBbrSender()
+		now := monotime.Now()
+		b.lastSentTime = now.Add(-time.Second)
+		// fork 传入的 bytesInFlight 已含本包：4 个包在飞说明发送方向并不空闲。
+		b.OnPacketSent(now, 4*size, 1, size, true)
+		require.False(t, b.InSlowStart())
+	})
+
+	t.Run("idle shorter than min rtt", func(t *testing.T) {
+		b := newIdleBbrSender()
+		now := monotime.Now()
+		b.lastSentTime = now.Add(-10 * time.Millisecond)
+		b.OnPacketSent(now, size, 1, size, true)
+		require.False(t, b.InSlowStart())
+	})
+
+	t.Run("ack only packet", func(t *testing.T) {
+		b := newIdleBbrSender()
+		now := monotime.Now()
+		b.lastSentTime = now.Add(-time.Second)
+		b.OnPacketSent(now, size, 1, size, false)
+		require.False(t, b.InSlowStart())
+	})
 }

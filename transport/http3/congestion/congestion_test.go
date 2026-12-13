@@ -132,3 +132,38 @@ func TestNegotiatorContext(t *testing.T) {
 	SetAdvertiseHeader(WithNegotiator(context.Background(), empty), header)
 	require.Empty(t, header.Get(HeaderTX))
 }
+
+// auto 的探索上限只压目标，不改本端/对端语义：撤掉上限后要回到原来的 min 结果。
+func TestHandleAutoCap(t *testing.T) {
+	t.Parallel()
+
+	h := newHandle(config.MbpsToBPS(200))
+	h.SetCapBPS(config.MbpsToBPS(4))
+	require.Equal(t, config.MbpsToBPS(4), h.TargetBPS())
+	require.Equal(t, config.MbpsToBPS(200), h.RawTargetBPS())
+	require.True(t, h.LocalBinds(), "探索上限不改变 local_binds 的语义")
+
+	h.SetCapBPS(config.MbpsToBPS(500))
+	require.Equal(t, config.MbpsToBPS(200), h.TargetBPS(), "cap above local max must not raise the target")
+	require.Zero(t, h.CapBPS())
+
+	h.SetCapBPS(config.MbpsToBPS(4))
+	h.SetPeerBPS(config.MbpsToBPS(2))
+	require.Equal(t, config.MbpsToBPS(2), h.TargetBPS(), "peer declaration below the cap still wins")
+
+	h.SetCapBPS(0)
+	require.Equal(t, config.MbpsToBPS(2), h.TargetBPS())
+	require.False(t, h.LocalBinds(), "peer declaration still binds after the cap is gone")
+}
+
+// Conn.handle 在 bbr 模式下是 nil，SetCapBPS 必须和同包其它方法一样对 nil 安全。
+func TestHandleNilCapIsSafe(t *testing.T) {
+	t.Parallel()
+
+	var h *Handle
+	h.SetCapBPS(1)
+	require.Zero(t, h.CapBPS())
+	require.Zero(t, h.TargetBPS())
+	require.Zero(t, h.RawTargetBPS())
+	require.True(t, h.LocalBinds())
+}
