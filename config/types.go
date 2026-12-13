@@ -20,11 +20,12 @@ const (
 	DefaultTimeout         = 30
 	DefaultConnCountMax    = 15
 	DefaultStreamThreshold = 4
-	// DefaultBatchWindowMS 是客户端的下行批量窗口：把同一突发的记录合成一条加密记录，
-	// 3ms 是"少一次系统调用"与"不引入可感知延迟"的折中。
+	// DefaultBatchWindowMS 是客户端上行（c2s）的批量窗口：把同一突发的记录合成一条加密记录，
+	// 3ms 是"少一次系统调用"与"不引入可感知延迟"的折中。下行由服务端整形，见下一个常量。
 	DefaultBatchWindowMS = 3
-	// DefaultServerBatchWindowMS 是服务端下行（占带宽的那一侧）的批量窗口，取 1ms：3ms 会让
-	// 高 RTT 链路上的单流退化成"突发几 MB → 等窗口更新"的锯齿，实测单流吞吐 9 → 13MB/s。
+	// DefaultServerBatchWindowMS 是服务端下行（占带宽的那一侧）的批量窗口，与 UDP 路径同取 1ms。
+	// 它在 QUIC 接收窗口还卡着时值 35% 左右（单流 9 → 13MB/s）；窗口放大后与 3ms 实测持平
+	// （h2/h3 单流与 4 并发都是 20–22MB/s，CPU 无差异），保留只为不让 TCP 下行比 UDP 更迟钝。
 	DefaultServerBatchWindowMS = 1
 	DefaultCoverBudgetCap      = 16 * 1024 // 16KB
 
@@ -46,21 +47,22 @@ const (
 	// 关闭：否则 keep-alive 与半关闭流会钉住活跃计数，把轮换推迟到整个中继空闲超时。
 	ExpiringStreamDrainIdle = 30 * time.Second
 
-	// HTTP3 相关取值。客户端接收窗口/流数/空闲/包长由 ChromeParrot 固定（见
+	// HTTP3 相关取值。客户端接收窗口的初始值、流数与空闲/包长由 ChromeParrot 固定（见
 	// transport/http3），这里只保留 parrot 不覆盖的项与服务端自己的上限。
 	// HTTP3ServerMaxConcurrentStreams 是服务端 max_incoming_streams：一条 QUIC 连接能承载的
 	// 代理流数。512 是"每流摊到的连接窗口"与"两个槽位合计容量"的折中——默认连接窗口上限
 	// 15MB 时每流约 30KB 在途，再翻倍到 1024 会压到 15KB 以内。
 	HTTP3ServerMaxConcurrentStreams = 512
 	HTTP3ServerMaxIdleTimeout       = 60 * time.Second // 客户端 15s 心跳的两倍余量
-	// 服务端连接级接收窗口上限，只影响上传方向（下载窗口由客户端 ChromeParrot 固定）。
-	// 默认 15MB 在高 BDP 链路上偏小；初始额度刻意留在库默认（3MB）：初始值是"应用还没消费
-	// 时对端可以占住的缓冲"，抬它只会放大未认证连接的滞留面，流量收益由自动调窗负责。
+	// 服务端连接级接收窗口上限，只影响**上传**方向；下载方向由客户端的同一组上限决定（见下）。
+	// 默认 15MB 在高 BDP 链路上偏小；初始额度刻意留在库默认：初始值是"应用还没消费时对端
+	// 可以占住的缓冲"，抬它只会放大未认证连接的滞留面，流量收益由自动调窗负责。服务端单流
+	// 接收上限仍是库默认 6MB，本次刻意不动：上行不是带宽主方向。
 	HTTP3ServerMaxConnRecvWindow = 32 << 20
-	// HTTP3ClientMaxStreamRecvWindow/HTTP3ClientMaxConnRecvWindow 是客户端 h3 接收窗口的
-	// 自动调窗上限（ChromeParrot 只钉初始值 6MB/15MB，上限才是单流吞吐天花板）。单流吞吐
-	// ≈ 有效窗口/RTT：默认 6MB 在 100ms+ RTT 上只跑出 ~10MB/s，抬到 32MB 后到 ~15MB/s；
-	// 窗口只经 MAX_STREAM_DATA 帧在线路上可见，transport parameter 的初始值仍是 Chrome 形状。
+	// HTTP3ClientMaxStreamRecvWindow/HTTP3ClientMaxConnRecvWindow 是客户端 h3 接收窗口的自动调窗
+	// 上限，也是服务端下行的在途额度：ChromeParrot 只钉初始值 6MB/15MB，上限留默认时单流实测
+	// 只有 10–13MB/s（RTT ~140ms），抬到 32MB 后 15–17MB/s。64MB 的连接上限是刻意取的：h3 常态
+	// 只有 1 条连接（h2 把同样额度摊在 15 条 × 4MB 上），两代共存最坏 ~128MB，仅客户端进程。
 	HTTP3ClientMaxStreamRecvWindow = 32 << 20
 	HTTP3ClientMaxConnRecvWindow   = 64 << 20
 	HTTP3KeepAlivePeriod           = 15 * time.Second // = Chrome kPingTimeoutSecs

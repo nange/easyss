@@ -49,6 +49,8 @@ type batchShaper struct {
 	paddingRNG *rand.ChaCha8
 }
 
+// New 按客户端的默认窗口归一化；服务端调用方必须传入已用 NormalizeServer 归一化的配置，
+// 裸传 Config{} 会静默回到客户端默认的 3ms（server/handler 已在其构造器里处理）。
 func New(writer *crypto.RecordWriter, cfg Config) Shaper {
 	cfg = cfg.Normalize()
 
