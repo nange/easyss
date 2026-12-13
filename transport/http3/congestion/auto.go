@@ -67,18 +67,24 @@ const (
 	autoIdleHold = 15 * time.Second
 
 	// BBR 被空闲/小流量压塌后实测远低于目标，而干净链路上没有丢包可等；此时用固定
-	// 速率接管：目标 ≥ 实测 2.5 倍才接管，有效目标先压到实测 1.5 倍、每 2s 无丢包
-	// 翻倍到配置目标。入口不看 RTT：估算失真时它不再是可靠信号。
+	// 速率接管：目标 ≥ 实测 2.5 倍才接管，有效目标先压到实测 1.5 倍，之后按 RTT 翻倍
+	// 到配置目标。入口不看 RTT：估算失真时它不再是可靠信号。
 	autoStarvedRatio    = 2.5
 	autoStarvedLoss     = 0.02
 	autoStarvedHold     = 2 * time.Second
 	autoStarvedCapRatio = 1.5
-	autoStarvedGrowHold = 2 * time.Second
-	// 接管失败（拥塞退出或接管期持续丢包）后长时间不再重试：慢链路上"目标高于链路"
-	// 与"估算被压塌"形态相同，不退避就会每十几秒超发一次。
-	autoStarvedRetryBackoff = 2 * time.Minute
-	autoStarvedFailLoss     = 0.10
-	autoStarvedFailHold     = 3 * time.Second
+	// 实测为 0（BBR 还没有有效样本）时探索起点的除数：从配置目标的 1/8 起步，而不是对端
+	// 下限——后者要靠翻倍爬十几秒。
+	autoStarvedZeroEstimateDivisor = 8
+	// 固定 2s 翻倍会让接管后十几秒都停在低速率上；翻倍间隔跟随 RTT（下限 250ms）。
+	// 丢包容忍比接管阈值宽：背景丢包 1~2% 是常态，brutal 的 ackRate 还能补 40%。
+	autoStarvedGrowLoss    = 0.05
+	autoStarvedGrowHoldMin = 250 * time.Millisecond
+	// 接管失败（拥塞退出或接管期持续丢包）后短暂退避：慢链路上"目标高于链路"与
+	// "估算被压塌"形态相同，不退避会周期性超发；退避过长又会让一次误判冻结太久。
+	autoStarvedRetryBackoff = time.Minute
+	autoStarvedFailLoss     = 0.08
+	autoStarvedFailHold     = 2 * time.Second
 
 	autoCooldown = 12 * time.Second
 
@@ -384,11 +390,19 @@ func (a *autoSender) estimateRecovered() bool {
 	return float64(a.estimateBPS()) >= float64(raw)/autoStarvedRatio
 }
 
-// starvedStartCap 返回探索起点：实测带宽的 1.5 倍；估计为 0 时从对端下限起步，保证 cap
-// 不为 0（0 在 Handle 里表示不限制）。
+// starvedStartCap 返回探索起点：实测带宽的 1.5 倍；实测为 0（BBR 还没有有效样本）时用
+// 配置目标的 1/8，再对 MinPeerBPS 取底、不超过配置目标（cap 为 0 在 Handle 里表示不限制）。
 func (a *autoSender) starvedStartCap() uint64 {
-	base := max(a.estimateBPS(), uint64(MinPeerBPS))
-	return uint64(float64(base) * autoStarvedCapRatio)
+	raw := a.handle.RawTargetBPS()
+	base := a.estimateBPS()
+	if base == 0 {
+		base = raw / autoStarvedZeroEstimateDivisor
+	}
+	start := uint64(float64(max(base, uint64(MinPeerBPS))) * autoStarvedCapRatio)
+	if raw > 0 {
+		start = min(start, raw)
+	}
+	return start
 }
 
 // starvedRetryAllowed 在接管失败后的退避期内拒绝重试。
@@ -396,15 +410,15 @@ func (a *autoSender) starvedRetryAllowed(now monotime.Time) bool {
 	return a.starvedRetryAt.IsZero() || now.Sub(a.starvedRetryAt) >= 0
 }
 
-// growStarvedCap 在固定速率下无丢包时把探索上限翻倍，直到配置目标。只看丢包不看 RTT：
-// 真瓶颈会先表现为丢包，而代理链路上的 RTT 基线本身就不稳（ACK 聚合、源站队列）。
-// 有丢包只重置计时，不降低上限：降速由拥塞退出负责。
+// growStarvedCap 在固定速率下丢包不超预算时把探索上限翻倍，直到配置目标。只看丢包不看
+// RTT：真瓶颈会先表现为丢包，而代理链路的 RTT 基线本身就不稳（ACK 聚合、源站队列）。
+// 超出预算只重置计时，不降低上限：降速由拥塞退出负责。
 func (a *autoSender) growStarvedCap(now monotime.Time, lossRate float64, samples uint64) {
 	cur := a.handle.CapBPS()
 	if cur == 0 {
 		return
 	}
-	if samples < brutalMinSamples || lossRate > autoStarvedLoss {
+	if samples < brutalMinSamples || lossRate > autoStarvedGrowLoss {
 		a.starvedCapSince = now
 		return
 	}
@@ -412,7 +426,7 @@ func (a *autoSender) growStarvedCap(now monotime.Time, lossRate float64, samples
 		a.starvedCapSince = now
 		return
 	}
-	if now.Sub(a.starvedCapSince) < autoStarvedGrowHold {
+	if now.Sub(a.starvedCapSince) < a.starvedGrowHold() {
 		return
 	}
 	raw := a.handle.RawTargetBPS()
@@ -422,6 +436,18 @@ func (a *autoSender) growStarvedCap(now monotime.Time, lossRate float64, samples
 	}
 	a.handle.SetCapBPS(next)
 	a.starvedCapSince = now
+}
+
+// starvedGrowHold 是探索上限的翻倍间隔：跟随 RTT，下限 250ms。慢链路上翻倍不该比一个
+// 往返更快，快链路上固定 2s 则要十几秒才爬到配置目标。
+func (a *autoSender) starvedGrowHold() time.Duration {
+	hold := autoStarvedGrowHoldMin
+	if a.rttStats != nil {
+		if srtt := a.rttStats.SmoothedRTT(); srtt > hold {
+			hold = srtt
+		}
+	}
+	return hold
 }
 
 func (a *autoSender) rttBloated(factor float64, margin time.Duration) bool {

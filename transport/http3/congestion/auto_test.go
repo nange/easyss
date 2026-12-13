@@ -201,7 +201,7 @@ func TestAutoEscalatesWhenTargetFarAboveMeasured(t *testing.T) {
 	startCap := uint64(float64(config.MbpsToBPS(1)) * autoStarvedCapRatio)
 	require.Equal(t, startCap, a.handle.TargetBPS(), "escalation must start from a capped target")
 
-	t2 := t1.Add(autoStarvedGrowHold)
+	t2 := t1.Add(a.starvedGrowHold())
 	fillLossSlots(a.brutal, t2, 100, 0)
 	a.evaluate(t2)
 	require.Equal(t, startCap*2, a.handle.TargetBPS(), "clean escalation must double the cap")
@@ -253,7 +253,8 @@ func TestAutoStarvedBoostStaysUntilEstimateRecovers(t *testing.T) {
 	require.Zero(t, a.handle.CapBPS())
 }
 
-// 估计为 0 时探索起点必须从对端下限起步，不能算出 0（0 在 Handle 里表示不限制）。
+// 实测为 0 表示还没有有效样本，不是"实测 0"：起点不能退到对端下限（1.5 × 100kbps），
+// 否则接管后要翻倍爬十几秒才有可用速率。
 func TestAutoStarvedStartCapWithoutEstimate(t *testing.T) {
 	t.Parallel()
 
@@ -264,11 +265,33 @@ func TestAutoStarvedStartCapWithoutEstimate(t *testing.T) {
 	t0 := monotime.Now()
 	fillLossSlots(a.brutal, t0, 100, 0)
 	a.evaluate(t0)
+	require.False(t, a.starvedSince.IsZero())
+
 	t1 := t0.Add(autoStarvedHold)
 	fillLossSlots(a.brutal, t1, 100, 0)
 	a.evaluate(t1)
 	require.Equal(t, autoModeBrutal, a.currentMode())
-	require.Equal(t, uint64(float64(MinPeerBPS)*autoStarvedCapRatio), a.handle.TargetBPS())
+
+	wantCap := uint64(float64(config.MbpsToBPS(200)/autoStarvedZeroEstimateDivisor) * autoStarvedCapRatio)
+	require.Equal(t, wantCap, a.handle.TargetBPS(), "没有实测时必须从配置目标的份额起步")
+	require.Greater(t, a.handle.TargetBPS(), uint64(float64(MinPeerBPS)*autoStarvedCapRatio))
+}
+
+// 翻倍间隔跟随 RTT：慢链路上不早于一个往返，快链路上用 250ms 下限。
+func TestStarvedGrowHoldFollowsRTT(t *testing.T) {
+	t.Parallel()
+
+	slow := newAutoSender(newHandle(config.MbpsToBPS(200)), nil)
+	slow.SetRTTStatsProvider(fakeRTTStats{srtt: 400 * time.Millisecond, minRTT: 300 * time.Millisecond})
+	require.Equal(t, 400*time.Millisecond, slow.starvedGrowHold())
+
+	fast := newAutoSender(newHandle(config.MbpsToBPS(200)), nil)
+	fast.SetRTTStatsProvider(fakeRTTStats{srtt: 20 * time.Millisecond, minRTT: 20 * time.Millisecond})
+	require.Equal(t, autoStarvedGrowHoldMin, fast.starvedGrowHold())
+
+	// 还没有 RTT 样本时用下限，不能算出 0 让每次事件都翻倍。
+	noRTT := newAutoSender(newHandle(config.MbpsToBPS(200)), nil)
+	require.Equal(t, autoStarvedGrowHoldMin, noRTT.starvedGrowHold())
 }
 
 // 上限翻倍到配置目标时直接取目标并由 SetCapBPS 撤销，不能越过配置值。
@@ -277,7 +300,7 @@ func TestGrowStarvedCapStopsAtRawTarget(t *testing.T) {
 
 	a := newAutoSender(newHandle(config.MbpsToBPS(200)), nil)
 	a.handle.SetCapBPS(config.MbpsToBPS(200) - 1)
-	a.starvedCapSince = monotime.Now().Add(-autoStarvedGrowHold)
+	a.starvedCapSince = monotime.Now().Add(-a.starvedGrowHold())
 
 	a.growStarvedCap(monotime.Now(), 0, brutalMinSamples)
 
@@ -393,7 +416,7 @@ func TestGrowStarvedCapRequiresSamples(t *testing.T) {
 
 	a := newAutoSender(newHandle(config.MbpsToBPS(200)), nil)
 	a.handle.SetCapBPS(config.MbpsToBPS(4))
-	a.starvedCapSince = monotime.Now().Add(-autoStarvedGrowHold)
+	a.starvedCapSince = monotime.Now().Add(-a.starvedGrowHold())
 
 	a.growStarvedCap(monotime.Now(), 0, 0)
 
@@ -430,9 +453,30 @@ func TestAutoEscalationRequiresCleanSignals(t *testing.T) {
 		require.Equal(t, autoModeBrutal, a.currentMode())
 
 		capped := a.handle.TargetBPS()
-		t2 := t1.Add(autoStarvedGrowHold)
+		t2 := t1.Add(a.starvedGrowHold())
 		fillLossSlots(a.brutal, t2, 90, 10)
 		a.evaluate(t2)
 		require.Equal(t, capped, a.handle.TargetBPS(), "有丢包时必须停止抬升上限")
+	})
+
+	t.Run("background loss still grows the cap", func(t *testing.T) {
+		a := newAutoSender(newHandle(config.MbpsToBPS(200)), nil)
+		a.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
+		a.bbrEstimate = func() uint64 { return config.MbpsToBPS(1) }
+
+		t0 := monotime.Now()
+		fillLossSlots(a.brutal, t0, 100, 0)
+		a.evaluate(t0)
+		t1 := t0.Add(autoStarvedHold)
+		fillLossSlots(a.brutal, t1, 100, 0)
+		a.evaluate(t1)
+		require.Equal(t, autoModeBrutal, a.currentMode())
+		capped := a.handle.TargetBPS()
+
+		// 3% 背景丢包：接管阈值（2%）不允许进入，但爬坡预算（5%）允许继续翻倍。
+		t2 := t1.Add(a.starvedGrowHold())
+		fillLossSlots(a.brutal, t2, 97, 3)
+		a.evaluate(t2)
+		require.Equal(t, capped*2, a.handle.TargetBPS(), "背景丢包不得冻结爬坡")
 	})
 }
