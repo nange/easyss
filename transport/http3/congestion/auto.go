@@ -26,6 +26,17 @@ func (m autoMode) String() string {
 	return "bbr"
 }
 
+// auto 的切换原因：既是 /stats 的 last_reason，也是退避判定的依据，不要用裸字符串比较。
+const (
+	autoReasonRandomLoss          = "random_loss"
+	autoReasonTargetAboveMeasured = "target_above_measured"
+	autoReasonStarvedLoss         = "starved_loss"
+	autoReasonCongestion          = "congestion"
+	autoReasonTargetBelowMeasured = "target_below_measured"
+	autoReasonLinkClear           = "link_clear"
+	autoReasonIdle                = "idle"
+)
+
 const (
 	autoUpgradeMinSamples = 100
 	autoUpgradeLoss       = 0.07 // 5% 丢包是常态；7% 起就考虑固定速率
@@ -67,7 +78,7 @@ const (
 	// 与"估算被压塌"形态相同，不退避就会每十几秒超发一次。
 	autoStarvedRetryBackoff = 2 * time.Minute
 	autoStarvedFailLoss     = 0.10
-	autoStarvedFailHold     = 10 * time.Second
+	autoStarvedFailHold     = 3 * time.Second
 
 	autoCooldown = 12 * time.Second
 
@@ -236,6 +247,11 @@ func (a *autoSender) evaluate(now monotime.Time) {
 	// 探索上限的抬升不受切换冷却约束：它只改变 brutal 的目标，不改变算法。
 	if a.mode == autoModeBrutal {
 		a.growStarvedCap(now, lossRate, samples)
+		// 失败判定不受切换冷却约束：饥饿接管是 0 丢包进来的，接管后立刻出现丢包就是
+		// 强信号；拖过 12s 冷却等于按 1.5× 链路速率超发十几秒。
+		if a.evaluateStarvedFailure(now, lossRate, samples) {
+			return
+		}
 	}
 	if !a.lastSwitch.IsZero() && now.Sub(a.lastSwitch) < autoCooldown {
 		return
@@ -272,23 +288,9 @@ func (a *autoSender) evaluate(now monotime.Time) {
 			a.upgradeSince = now
 		}
 		if now.Sub(a.upgradeSince) >= autoUpgradeHold {
-			a.switchMode(now, autoModeBrutal, "random_loss", lossRate, samples)
+			a.switchMode(now, autoModeBrutal, autoReasonRandomLoss, lossRate, samples)
 		}
 	case autoModeBrutal:
-		// 接管期间持续丢包说明链路吃不下这个固定速率：交回 BBR 并进入退避，
-		// 否则会停在"超发 + 丢包"的状态里（拥塞退出要 45%，中间这段没有出口）。
-		if a.starvedEntry && samples >= brutalMinSamples && lossRate > autoStarvedFailLoss {
-			if a.starvedLossSince.IsZero() {
-				a.starvedLossSince = now
-			}
-			if now.Sub(a.starvedLossSince) >= autoStarvedFailHold {
-				a.switchMode(now, autoModeBBR, "starved_loss", lossRate, samples)
-				return
-			}
-		} else {
-			a.starvedLossSince = 0
-		}
-
 		congested := (samples >= brutalMinSamples && lossRate > autoCongestionLoss) ||
 			a.rttBloated(autoRTTCongestionFactor, autoRTTCongestionMargin)
 		if congested {
@@ -300,7 +302,7 @@ func (a *autoSender) evaluate(now monotime.Time) {
 				a.congestionSince = now
 			}
 			if now.Sub(a.congestionSince) >= autoCongestionHold {
-				a.switchMode(now, autoModeBBR, "congestion", lossRate, samples)
+				a.switchMode(now, autoModeBBR, autoReasonCongestion, lossRate, samples)
 			}
 			return
 		}
@@ -311,7 +313,7 @@ func (a *autoSender) evaluate(now monotime.Time) {
 				a.lowTargetSince = now
 			}
 			if now.Sub(a.lowTargetSince) >= autoTargetLowHold {
-				a.switchMode(now, autoModeBBR, "target_below_measured", lossRate, samples)
+				a.switchMode(now, autoModeBBR, autoReasonTargetBelowMeasured, lossRate, samples)
 			}
 			return
 		}
@@ -327,7 +329,7 @@ func (a *autoSender) evaluate(now monotime.Time) {
 				a.recoverSince = now
 			}
 			if now.Sub(a.recoverSince) >= autoRecoverHold {
-				a.switchMode(now, autoModeBBR, "link_clear", lossRate, samples)
+				a.switchMode(now, autoModeBBR, autoReasonLinkClear, lossRate, samples)
 			}
 			return
 		}
@@ -338,7 +340,7 @@ func (a *autoSender) evaluate(now monotime.Time) {
 				a.idleSince = now
 			}
 			if now.Sub(a.idleSince) >= autoIdleHold {
-				a.switchMode(now, autoModeBBR, "idle", lossRate, samples)
+				a.switchMode(now, autoModeBBR, autoReasonIdle, lossRate, samples)
 			}
 			return
 		}
@@ -350,9 +352,27 @@ func (a *autoSender) evaluate(now monotime.Time) {
 // 实测带宽的 autoStarvedCapRatio 倍起步，之后由 growStarvedCap 逐级抬到配置目标。
 func (a *autoSender) startStarvedEscalation(now monotime.Time, lossRate float64, samples uint64) {
 	a.handle.SetCapBPS(a.starvedStartCap())
-	a.switchMode(now, autoModeBrutal, "target_above_measured", lossRate, samples)
+	a.switchMode(now, autoModeBrutal, autoReasonTargetAboveMeasured, lossRate, samples)
 	a.starvedCapSince = now
 	a.starvedEntry = true
+}
+
+// evaluateStarvedFailure 在饥饿接管期间检查是否该提前交回 BBR：接管期持续丢包说明
+// 链路吃不下这个固定速率。返回 true 表示已经切回。
+func (a *autoSender) evaluateStarvedFailure(now monotime.Time, lossRate float64, samples uint64) bool {
+	if !a.starvedEntry || samples < brutalMinSamples || lossRate <= autoStarvedFailLoss {
+		a.starvedLossSince = 0
+		return false
+	}
+	if a.starvedLossSince.IsZero() {
+		a.starvedLossSince = now
+		return false
+	}
+	if now.Sub(a.starvedLossSince) < autoStarvedFailHold {
+		return false
+	}
+	a.switchMode(now, autoModeBBR, autoReasonStarvedLoss, lossRate, samples)
+	return true
 }
 
 // estimateRecovered 表示 BBR 的实测带宽已回到不会再触发饥饿接管（目标/2.5）的水平。
@@ -364,7 +384,7 @@ func (a *autoSender) estimateRecovered() bool {
 	return float64(a.estimateBPS()) >= float64(raw)/autoStarvedRatio
 }
 
-// starvedStartCap 返回探索起点：实测带宽的 2 倍；估计为 0 时从对端下限起步，保证 cap
+// starvedStartCap 返回探索起点：实测带宽的 1.5 倍；估计为 0 时从对端下限起步，保证 cap
 // 不为 0（0 在 Handle 里表示不限制）。
 func (a *autoSender) starvedStartCap() uint64 {
 	base := max(a.estimateBPS(), uint64(MinPeerBPS))
@@ -422,7 +442,7 @@ func (a *autoSender) switchMode(now monotime.Time, to autoMode, reason string, l
 	}
 	from := a.mode
 	// 饥饿接管失败（拥塞或接管期持续丢包）要记住，避免在慢链路上周期性重复超发。
-	if a.starvedEntry && from == autoModeBrutal && (reason == "congestion" || reason == "starved_loss") {
+	if a.starvedEntry && from == autoModeBrutal && (reason == autoReasonCongestion || reason == autoReasonStarvedLoss) {
 		a.starvedRetryAt = now.Add(autoStarvedRetryBackoff)
 	}
 	a.mode = to

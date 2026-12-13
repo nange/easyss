@@ -359,6 +359,34 @@ func TestAutoStarvedRetryBacksOffAfterFailure(t *testing.T) {
 	require.Equal(t, autoModeBrutal, a.currentMode(), "退避结束后允许重试")
 }
 
+// 失败判定必须绕过 12s 切换冷却：否则慢链路上一次误接管要按 1.5× 超发十几秒。
+func TestAutoStarvedFailureExitsDuringCooldown(t *testing.T) {
+	t.Parallel()
+
+	a := newAutoSender(newHandle(config.MbpsToBPS(200)), nil)
+	a.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
+	a.bbrEstimate = func() uint64 { return config.MbpsToBPS(1) }
+
+	t0 := monotime.Now()
+	fillLossSlots(a.brutal, t0, 100, 0)
+	a.evaluate(t0)
+	t1 := t0.Add(autoStarvedHold)
+	fillLossSlots(a.brutal, t1, 100, 0)
+	a.evaluate(t1)
+	require.Equal(t, autoModeBrutal, a.currentMode())
+
+	// 冷却期（12s）内出现 20% 丢包：失败保持期一到就必须交回 BBR。
+	t2 := t1.Add(5 * time.Second)
+	fillLossSlots(a.brutal, t2, 80, 20)
+	a.evaluate(t2)
+	require.Equal(t, autoModeBrutal, a.currentMode())
+
+	t3 := t2.Add(autoStarvedFailHold)
+	fillLossSlots(a.brutal, t3, 80, 20)
+	a.evaluate(t3)
+	require.Equal(t, autoModeBBR, a.currentMode(), "失败判定不得被切换冷却挡住")
+}
+
 // 样本不足时不得抬升探索上限。
 func TestGrowStarvedCapRequiresSamples(t *testing.T) {
 	t.Parallel()
