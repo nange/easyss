@@ -360,7 +360,7 @@ func ExampleConfig() FileConfig {
 			CDNDomains: []string{},
 		},
 		Shaper: shaper.Config{
-			BatchWindowMS: config.DefaultBatchWindowMS,
+			BatchWindowMS: config.DefaultServerBatchWindowMS,
 			BudgetRatio:   config.DefaultCoverBudgetRatio,
 			BudgetCap:     config.DefaultCoverBudgetCap,
 		},

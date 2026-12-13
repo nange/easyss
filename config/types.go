@@ -20,8 +20,13 @@ const (
 	DefaultTimeout         = 30
 	DefaultConnCountMax    = 15
 	DefaultStreamThreshold = 4
-	DefaultBatchWindowMS   = 3
-	DefaultCoverBudgetCap  = 16 * 1024 // 16KB
+	// DefaultBatchWindowMS 是客户端的下行批量窗口：把同一突发的记录合成一条加密记录，
+	// 3ms 是"少一次系统调用"与"不引入可感知延迟"的折中。
+	DefaultBatchWindowMS = 3
+	// DefaultServerBatchWindowMS 是服务端下行（占带宽的那一侧）的批量窗口，取 1ms：3ms 会让
+	// 高 RTT 链路上的单流退化成"突发几 MB → 等窗口更新"的锯齿，实测单流吞吐 9 → 13MB/s。
+	DefaultServerBatchWindowMS = 1
+	DefaultCoverBudgetCap      = 16 * 1024 // 16KB
 
 	// MinTimeout/MaxTimeout 界定基础超时（秒）区间，所有派生超时共享它，越界取最近边界。
 	MinTimeout = 15
@@ -52,8 +57,14 @@ const (
 	// 默认 15MB 在高 BDP 链路上偏小；初始额度刻意留在库默认（3MB）：初始值是"应用还没消费
 	// 时对端可以占住的缓冲"，抬它只会放大未认证连接的滞留面，流量收益由自动调窗负责。
 	HTTP3ServerMaxConnRecvWindow = 32 << 20
-	HTTP3KeepAlivePeriod         = 15 * time.Second // = Chrome kPingTimeoutSecs
-	HTTP3HandshakeTimeoutMax     = 5 * time.Second  // 握手判定上限，决定 auto 救援的判定延迟
+	// HTTP3ClientMaxStreamRecvWindow/HTTP3ClientMaxConnRecvWindow 是客户端 h3 接收窗口的
+	// 自动调窗上限（ChromeParrot 只钉初始值 6MB/15MB，上限才是单流吞吐天花板）。单流吞吐
+	// ≈ 有效窗口/RTT：默认 6MB 在 100ms+ RTT 上只跑出 ~10MB/s，抬到 32MB 后到 ~15MB/s；
+	// 窗口只经 MAX_STREAM_DATA 帧在线路上可见，transport parameter 的初始值仍是 Chrome 形状。
+	HTTP3ClientMaxStreamRecvWindow = 32 << 20
+	HTTP3ClientMaxConnRecvWindow   = 64 << 20
+	HTTP3KeepAlivePeriod           = 15 * time.Second // = Chrome kPingTimeoutSecs
+	HTTP3HandshakeTimeoutMax       = 5 * time.Second  // 握手判定上限，决定 auto 救援的判定延迟
 	// HTTP3ConnMaxBytes 是 h3 每条连接的字节轮换预算（双向累计）。远大于 h2 的
 	// DefaultConnMaxBytes：h3 常态只有一条连接，每次轮换都要重握手并让新连接重新爬坡，
 	// 摊到同一字节预算上的代价比 h2 的单槽位高得多。
