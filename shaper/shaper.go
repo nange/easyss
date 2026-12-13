@@ -58,8 +58,17 @@ const (
 )
 
 func (c Config) Normalize() Config {
+	return c.normalize(config.DefaultBatchWindowMS)
+}
+
+// NormalizeServer 归一化服务端配置：下行是占带宽的方向，批量窗口默认取 1ms。
+func (c Config) NormalizeServer() Config {
+	return c.normalize(config.DefaultServerBatchWindowMS)
+}
+
+func (c Config) normalize(defaultWindowMS int) Config {
 	if c.BatchWindowMS <= 0 {
-		c.BatchWindowMS = config.DefaultBatchWindowMS
+		c.BatchWindowMS = defaultWindowMS
 	}
 	if c.BatchWindowMS > maxBatchWindowMS {
 		c.BatchWindowMS = maxBatchWindowMS

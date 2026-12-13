@@ -97,11 +97,14 @@ func (f *factory) NewPool(g connpool.Gen) connpool.Pool {
 	p.tr = &http3.Transport{
 		TLSClientConfig: f.cfg.TLSConfig,
 		QUICConfig: &quic.Config{
-			// ChromeParrot 会覆盖窗口/流数/空闲/包长，并改用 uTLS 的 Chrome ClientHello；
-			// 它不覆盖 KeepAlivePeriod 与握手超时，只有这两项必须自己给。
-			ChromeParrot:         true,
-			KeepAlivePeriod:      config.HTTP3KeepAlivePeriod,
-			HandshakeIdleTimeout: handshakeTimeout(f.timeouts.Dial),
+			// ChromeParrot 覆盖窗口的初始值、流数、空闲与包长，并改用 uTLS 的 Chrome
+			// ClientHello；接收窗口的自动调窗上限不在覆盖范围内，单流吞吐正卡在这里。
+			// KeepAlivePeriod 与握手超时也只有这里能给。
+			ChromeParrot:               true,
+			MaxStreamReceiveWindow:     config.HTTP3ClientMaxStreamRecvWindow,
+			MaxConnectionReceiveWindow: config.HTTP3ClientMaxConnRecvWindow,
+			KeepAlivePeriod:            config.HTTP3KeepAlivePeriod,
+			HandshakeIdleTimeout:       handshakeTimeout(f.timeouts.Dial),
 		},
 		MaxResponseHeaderBytes: config.HTTP2ClientMaxResponseHeaderBytes,
 		Dial: func(ctx context.Context, addr string, tlsCfg *tls.Config, quicCfg *quic.Config) (*quic.Conn, error) {

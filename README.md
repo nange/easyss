@@ -317,7 +317,7 @@ regexp:^.*\.youtube\..*$
 
 > **窗口与调优**：服务端 HTTP/2 的 `transport.h2_max_frame_size`、`h2_recv_buf_conn` / `h2_recv_buf_stream`（连接级/流级上行窗口）与 `shaper.*`（流量整形）均可配置，默认值适配绝大多数网络，完整字段见 `-show-config-example`。上传速度上不去时可先调大上行窗口，**连接级窗口应 ≥ 流级窗口**；下载窗口由客户端决定，不可配。
 >
-> **HTTP/3（实验性）**：`transport.h3_enabled` 开启后服务端在同一端口的 UDP 上提供 QUIC。客户端 `outbound_proto` 选 `h3` 即只用 h3（失败不回退，便于验证），选 `auto`（默认）则 h2 优先、h2 传输层失败时才切到 h3 并在恢复后切回；h3 连续救援失败会暂停一个冷却期，避免每个请求都白等一次握手超时。h3 的 QUIC 握手由客户端库按 Chrome 的形态伪装（ClientHello、transport parameters、Initial 包），因此**客户端的接收窗口/并发流数/空闲超时不可配**（配了也会被覆盖）；拥塞算法由 `transport.h3_congestion` 单独选择（默认 auto：先跑 BBR，>10% 丢包且 RTT 稳定、且目标不低于 BBR 实测 80% 时切到 Brutal；丢包回落到 5%、RTT 膨胀、高丢包或目标低于实测 50% 持续 10s 时切回。带宽字段是每条 QUIC 连接的目标，不是总量也不是硬上限）；0-RTT 关闭（请求可被重放），只保留会话复用。UDP 被封锁时选 `auto` 即可，选 `h3` 会直接连不上。
+> **HTTP/3（实验性）**：`transport.h3_enabled` 开启后服务端在同一端口的 UDP 上提供 QUIC。客户端 `outbound_proto` 选 `h3` 即只用 h3（失败不回退，便于验证），选 `auto`（默认）则 h2 优先、h2 传输层失败时才切到 h3 并在恢复后切回；h3 连续救援失败会暂停一个冷却期，避免每个请求都白等一次握手超时。h3 的 QUIC 握手由客户端库按 Chrome 的形态伪装（ClientHello、transport parameters、Initial 包），因此**客户端接收窗口的初始值、并发流数、空闲超时不可配**（仍由伪装固定；自动调窗的上限是代码常量，不是配置项）；拥塞算法由 `transport.h3_congestion` 单独选择（默认 auto：先跑 BBR，>10% 丢包且 RTT 稳定、且目标不低于 BBR 实测 80% 时切到 Brutal；丢包回落到 5%、RTT 膨胀、高丢包或目标低于实测 50% 持续 10s 时切回。带宽字段是每条 QUIC 连接的目标，不是总量也不是硬上限）；0-RTT 关闭（请求可被重放），只保留会话复用。UDP 被封锁时选 `auto` 即可，选 `h3` 会直接连不上。
 
 > **fallback 示例**：
 >

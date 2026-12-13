@@ -23,4 +23,14 @@ func TestH3StreamBudget(t *testing.T) {
 	if HTTP3ServerMaxConnRecvWindow <= 15<<20 {
 		t.Errorf("max connection window %d must exceed the library default (15MB)", HTTP3ServerMaxConnRecvWindow)
 	}
+	// 客户端的下载窗口同理：ChromeParrot 只钉初始值（6MB/15MB），自动调窗的上限才是单流
+	// 吞吐天花板，落在默认值上就等于没有任何调窗余量。
+	if HTTP3ClientMaxStreamRecvWindow <= 6<<20 {
+		t.Errorf("client max stream window %d must exceed the ChromeParrot initial value (6MB)",
+			HTTP3ClientMaxStreamRecvWindow)
+	}
+	if HTTP3ClientMaxConnRecvWindow <= 15<<20 {
+		t.Errorf("client max connection window %d must exceed the ChromeParrot initial value (15MB)",
+			HTTP3ClientMaxConnRecvWindow)
+	}
 }

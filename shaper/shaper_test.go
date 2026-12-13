@@ -64,6 +64,24 @@ func TestConfigNormalize(t *testing.T) {
 	}
 }
 
+// 服务端下行有独立的批量窗口默认值：归一化仍只有一处实现，两端只是默认值不同。
+func TestConfigNormalizeServer(t *testing.T) {
+	got := Config{}.NormalizeServer()
+	if got.BatchWindowMS != config.DefaultServerBatchWindowMS {
+		t.Errorf("BatchWindowMS = %d, want %d", got.BatchWindowMS, config.DefaultServerBatchWindowMS)
+	}
+	if config.DefaultServerBatchWindowMS >= config.DefaultBatchWindowMS {
+		t.Errorf("server batch window %d must be shorter than the client default %d",
+			config.DefaultServerBatchWindowMS, config.DefaultBatchWindowMS)
+	}
+	if kept := (Config{BatchWindowMS: 4}).NormalizeServer(); kept.BatchWindowMS != 4 {
+		t.Errorf("explicit BatchWindowMS = %d, want 4 (untouched)", kept.BatchWindowMS)
+	}
+	if capped := (Config{BatchWindowMS: 100}).NormalizeServer(); capped.BatchWindowMS != maxBatchWindowMS {
+		t.Errorf("BatchWindowMS = %d, want %d (capped)", capped.BatchWindowMS, maxBatchWindowMS)
+	}
+}
+
 func TestBuildPaddingFrame(t *testing.T) {
 	tests := []struct {
 		name      string

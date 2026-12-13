@@ -79,7 +79,8 @@ func newProxyHandlerWithDeps(cfg ProxyHandlerConfig, deps *outboundDeps) *ProxyH
 		allowed[protocol.MethodChaCha20Poly1305] = true
 	}
 
-	shaperCfg := cfg.Shaper.Normalize()
+	// 下行由服务端整形，批量窗口默认取服务端口径（1ms），见 shaper.NormalizeServer。
+	shaperCfg := cfg.Shaper.NormalizeServer()
 	// 零值填充只在这里发生一次（见 config.Timeouts.Normalize），三个子 handler
 	// 都接收已归一化的集合，不再各自判断零值。
 	timeouts := cfg.Timeouts.Normalize()

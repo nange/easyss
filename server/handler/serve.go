@@ -234,7 +234,8 @@ func (h *ProxyHandler) preflight(w http.ResponseWriter, r *http.Request) (handsh
 	}, true
 }
 
-// 比配置的默认窗口短得多：UDP 是一串小数据报，1ms 足以合并同一突发且不引入可感知的延迟。
+// UDP 下行固定用最小窗口，不跟随 shaper.batch_window_ms：数据报是独立的短包，更长的窗口只会
+// 在 DNS/游戏这类请求-响应流量上叠延迟，而同一突发的合并收益到 1ms 已经拿满。
 const udpBatchWindowMS = 1
 
 // 与拨号路径共用 dialer.usesNextProxy，避免日志说直连、实际却走了代理。结果日志成功时是

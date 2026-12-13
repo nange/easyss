@@ -189,8 +189,9 @@ func TestNewProxyHandler(t *testing.T) {
 			Timeouts:  config.NewTimeouts(5 * time.Second),
 		}
 		h := NewProxyHandler(cfg)
-		if h.shaperCfg.BatchWindowMS != config.DefaultBatchWindowMS {
-			t.Errorf("BatchWindowMS = %d, want %d", h.shaperCfg.BatchWindowMS, config.DefaultBatchWindowMS)
+		if h.shaperCfg.BatchWindowMS != config.DefaultServerBatchWindowMS {
+			t.Errorf("BatchWindowMS = %d, want %d (server default)",
+				h.shaperCfg.BatchWindowMS, config.DefaultServerBatchWindowMS)
 		}
 		if h.shaperCfg.BudgetRatio != config.DefaultCoverBudgetRatio {
 			t.Errorf("CoverBudgetRatio = %v, want %v", h.shaperCfg.BudgetRatio, config.DefaultCoverBudgetRatio)
