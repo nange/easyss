@@ -343,7 +343,7 @@ func TestAutoStarvedRetryBacksOffAfterFailure(t *testing.T) {
 	a.evaluate(t3)
 	require.Equal(t, autoModeBBR, a.currentMode(), "接管期持续丢包必须交回 BBR")
 
-	for _, d := range []time.Duration{20 * time.Second, 60 * time.Second, 4 * time.Minute} {
+	for _, d := range []time.Duration{20 * time.Second, autoStarvedRetryBackoff / 2, autoStarvedRetryBackoff - 10*time.Second} {
 		at := t3.Add(d)
 		fillLossSlots(a.brutal, at, 100, 0)
 		a.evaluate(at)

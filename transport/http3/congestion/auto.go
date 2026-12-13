@@ -65,7 +65,7 @@ const (
 	autoStarvedGrowHold = 2 * time.Second
 	// 接管失败（拥塞退出或接管期持续丢包）后长时间不再重试：慢链路上"目标高于链路"
 	// 与"估算被压塌"形态相同，不退避就会每十几秒超发一次。
-	autoStarvedRetryBackoff = 5 * time.Minute
+	autoStarvedRetryBackoff = 2 * time.Minute
 	autoStarvedFailLoss     = 0.10
 	autoStarvedFailHold     = 10 * time.Second
 
