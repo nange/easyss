@@ -126,8 +126,6 @@ func TestOpenAndRoundTrip(t *testing.T) {
 	}
 }
 
-// TestUnreachableServerFailsFast 固定"UDP 不通时能在握手超时内失败"：auto 的救援判定
-// 完全依赖这一点，超时太长会让每个请求都白等。
 // TestClientQUICConfigWiresReceiveWindowCeilings 钉住"常量真的接进了 quic.Config"：只断言
 // 常量值挡不住"改了常量但适配器忘了接线"。
 func TestClientQUICConfigWiresReceiveWindowCeilings(t *testing.T) {
@@ -147,6 +145,8 @@ func TestClientQUICConfigWiresReceiveWindowCeilings(t *testing.T) {
 	}
 }
 
+// TestUnreachableServerFailsFast 固定"UDP 不通时能在握手超时内失败"：auto 的救援判定
+// 完全依赖这一点，超时太长会让每个请求都白等。
 func TestUnreachableServerFailsFast(t *testing.T) {
 	ln, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {

@@ -24,8 +24,9 @@ const (
 	// 3ms 是"少一次系统调用"与"不引入可感知延迟"的折中。下行由服务端整形，见下一个常量。
 	DefaultBatchWindowMS = 3
 	// DefaultServerBatchWindowMS 是服务端下行（占带宽的那一侧）的批量窗口，与 UDP 路径同取 1ms。
-	// 它在 QUIC 接收窗口还卡着时值 35% 左右（单流 9 → 13MB/s）；窗口放大后与 3ms 实测持平
-	// （h2/h3 单流与 4 并发都是 20–22MB/s，CPU 无差异），保留只为不让 TCP 下行比 UDP 更迟钝。
+	// 吞吐上它与 3ms 实测持平（窗口放大后 h2/h3 单流与 4 并发都在 20–22MB/s，CPU 无差异）；保留
+	// 1ms 是为了流式响应的尾部——半批数据最多等一个窗口就冲刷，尾延迟上限从 3ms 降到 1ms。只有
+	// 在 QUIC 接收窗口还卡着时它才有吞吐意义（单流 9 → 13MB/s）。
 	DefaultServerBatchWindowMS = 1
 	DefaultCoverBudgetCap      = 16 * 1024 // 16KB
 
@@ -61,8 +62,8 @@ const (
 	HTTP3ServerMaxConnRecvWindow = 32 << 20
 	// HTTP3ClientMaxStreamRecvWindow/HTTP3ClientMaxConnRecvWindow 是客户端 h3 接收窗口的自动调窗
 	// 上限，也是服务端下行的在途额度：ChromeParrot 只钉初始值 6MB/15MB，上限留默认时单流实测
-	// 只有 10–13MB/s（RTT ~140ms），抬到 32MB 后 15–17MB/s。64MB 的连接上限是刻意取的：h3 常态
-	// 只有 1 条连接（h2 把同样额度摊在 15 条 × 4MB 上），两代共存最坏 ~128MB，仅客户端进程。
+	// 只有 10–13MB/s（RTT ~140ms），抬到 32MB 后与 h2 持平（~21MB/s）。64MB 的连接上限刻意留出
+	// 余量：h3 常态只有 1 条连接，BDP 只能由这一条窗口吸收；两代共存最坏 ~128MB，仅客户端进程。
 	HTTP3ClientMaxStreamRecvWindow = 32 << 20
 	HTTP3ClientMaxConnRecvWindow   = 64 << 20
 	HTTP3KeepAlivePeriod           = 15 * time.Second // = Chrome kPingTimeoutSecs
