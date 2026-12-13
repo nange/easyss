@@ -441,8 +441,10 @@ func (b *bbrSender) OnPacketSent(
 	}
 	if isRetransmittable {
 		b.maybeRestartStartup(sentTime, idleBefore)
+		// 只当本次发包是 ack-eliciting 时才刷新空闲基准：ACK-only 包会把随机突发
+		// 前的空闲掩盖掉，idle restart 就永远不触发。
+		b.lastSentTime = sentTime
 	}
-	b.lastSentTime = sentTime
 
 	b.pacer.SentPacket(sentTime, bytes)
 
