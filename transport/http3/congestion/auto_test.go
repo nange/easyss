@@ -217,21 +217,40 @@ func TestAutoUpgradeBlockedBelowMeasuredBandwidth(t *testing.T) {
 	a.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
 	a.bbrEstimate = func() uint64 { return config.MbpsToBPS(400) }
 
+	// 下界看的是投递：BBR 已经跑出 400 Mbps 时，50 Mbps 的固定速率只会把连接钉低。
 	t0 := monotime.Now()
-	fillLossSlots(a.brutal, t0, 88, 12)
+	fillLossSlotsBytes(a.brutal, t0, 88, 12, config.MbpsToBPS(400))
 	a.evaluate(t0)
-	fillLossSlots(a.brutal, t0.Add(2*time.Second), 88, 12)
+	fillLossSlotsBytes(a.brutal, t0.Add(2*time.Second), 88, 12, config.MbpsToBPS(400))
 	a.evaluate(t0.Add(2 * time.Second))
 	require.Equal(t, autoModeBBR, a.currentMode(), "50 Mbps target must not replace a measured 400 Mbps link")
 
 	allowed := newAutoSender(newHandle(config.MbpsToBPS(50)), nil)
 	allowed.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
 	allowed.bbrEstimate = func() uint64 { return config.MbpsToBPS(55) }
-	fillLossSlots(allowed.brutal, t0, 88, 12)
+	fillLossSlotsBytes(allowed.brutal, t0, 88, 12, config.MbpsToBPS(40))
 	allowed.evaluate(t0)
-	fillLossSlots(allowed.brutal, t0.Add(2*time.Second), 88, 12)
+	fillLossSlotsBytes(allowed.brutal, t0.Add(2*time.Second), 88, 12, config.MbpsToBPS(40))
 	allowed.evaluate(t0.Add(2 * time.Second))
-	require.Equal(t, autoModeBrutal, allowed.currentMode(), "target close to measured bandwidth must upgrade")
+	require.Equal(t, autoModeBrutal, allowed.currentMode(), "target above the delivered rate must upgrade")
+}
+
+// 入场下界按 delivered 而不是 estimate：实测 est=87 Mbps、delivered=42 Mbps、target=45 Mbps
+// 时旧下沿（0.8×estimate=69.6）一直挡着，等估算衰减到 45 才进来，新连接因此卡在 BBR 数分钟。
+func TestAutoUpgradesWhenTargetBeatsDeliveredDespiteStaleEstimate(t *testing.T) {
+	t.Parallel()
+
+	a := newAutoSender(newHandle(config.MbpsToBPS(45)), nil)
+	a.SetRTTStatsProvider(fakeRTTStats{srtt: 230 * time.Millisecond, minRTT: 228 * time.Millisecond})
+	a.bbrEstimate = func() uint64 { return config.MbpsToBPS(87) }
+
+	t0 := monotime.Now()
+	fillLossSlotsBytes(a.brutal, t0, 88, 12, config.MbpsToBPS(42))
+	a.evaluate(t0)
+	fillLossSlotsBytes(a.brutal, t0.Add(2*time.Second), 88, 12, config.MbpsToBPS(42))
+	a.evaluate(t0.Add(2 * time.Second))
+
+	require.Equal(t, autoModeBrutal, a.currentMode(), "目标已高于实际投递时必须能入场，不得等 estimate 衰减")
 }
 
 func TestAutoUpgradeBlockedAboveMeasuredBandwidth(t *testing.T) {

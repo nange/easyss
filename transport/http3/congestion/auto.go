@@ -47,10 +47,11 @@ const (
 	autoRecoverFlapWindow = 60 * time.Second
 	autoUpgradeHoldMax    = 12 * time.Second
 	autoFlapStreakMax     = 3
-	// 进入 Brutal 前要求目标落在 BBR 实测能力的 80%~125% 内：低于下界会把连接
-	// 钉在低速率上，高于上界（如默认 30 Mbps 配到 10 Mbps 链路）会在丢包时超发；
-	// 估计为 0 时不拦截。
-	autoUpgradeTargetRatio    = 0.8
+	// 下界按 BBR 实际投递算、不按 estimate：estimate 是窗口内峰值，实测 est=87、delivered=42
+	// 时拿它比会把本该入场的连接一直挡在 BBR 里。Brutal 的投递上限就是目标，目标不高于
+	// BBR 已跑出的速率时换算法只有代价。
+	autoUpgradeDeliveredRatio = 1.05
+	// 上界仍按实测能力：高于 125%（如默认 30 Mbps 配到 10 Mbps 链路）会在丢包时超发；估计为 0 时不拦截。
 	autoUpgradeMaxTargetRatio = 1.25
 
 	autoCongestionLoss = 0.45
@@ -192,6 +193,11 @@ func (a *autoSender) targetBelow(fraction float64) bool {
 	return float64(a.handle.TargetBPS()) < float64(estimate)*fraction
 }
 
+// targetBeatsDelivered 表示当前目标比 BBR 已经跑出的投递速率高 ratio 倍；投递还没样本时为真。
+func (a *autoSender) targetBeatsDelivered(delivered uint64, ratio float64) bool {
+	return float64(a.handle.TargetBPS()) >= float64(delivered)*ratio
+}
+
 // targetAtMost 表示当前目标不高于 BBR 估计的 fraction；估计为 0 时不拦截。
 func (a *autoSender) targetAtMost(fraction float64) bool {
 	estimate := a.estimateBPS()
@@ -317,7 +323,7 @@ func (a *autoSender) evaluate(now monotime.Time) {
 			lossRate > autoUpgradeLoss &&
 			lossRate <= autoUpgradeMaxLoss &&
 			!a.rttBloated(autoRTTHighFactor, autoRTTHighMargin) &&
-			a.targetAtLeast(autoUpgradeTargetRatio) &&
+			a.targetBeatsDelivered(w.deliveredBPS(), autoUpgradeDeliveredRatio) &&
 			a.targetAtMost(autoUpgradeMaxTargetRatio)
 		if !randomLoss {
 			a.upgradeSince = 0
