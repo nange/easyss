@@ -354,7 +354,9 @@ func (a *autoSender) evaluate(now monotime.Time) {
 		}
 		a.congestionSince = 0
 
-		if a.targetBelow(autoTargetLowRatio) {
+		// 用 estimate 判"目标配得太低"只在链路干净时成立：lossy 链路上 estimate 是窗口峰值
+		// （实测 est=104 Mbps 而实际投递只有 40 上下），拿它退出等于把刚刚恢复的投递丢掉。
+		if samples >= brutalMinSamples && lossRate <= autoRecoverLoss && a.targetBelow(autoTargetLowRatio) {
 			if a.lowTargetSince.IsZero() {
 				a.lowTargetSince = now
 			}

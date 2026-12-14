@@ -276,10 +276,13 @@ func TestAutoRevertsWhenTargetFarBelowMeasured(t *testing.T) {
 	a.mode = autoModeBrutal
 	a.bbrEstimate = func() uint64 { return config.MbpsToBPS(400) }
 
+	// 要有样本、且链路干净，才拿 estimate 说"目标配得太低"。
 	start := monotime.Now()
+	fillLossSlots(a.brutal, start, 99, 1)
 	a.evaluate(start)
 	require.False(t, a.lowTargetSince.IsZero())
-	a.evaluate(start.Add(10 * time.Second))
+	fillLossSlots(a.brutal, start.Add(autoTargetLowHold), 99, 1)
+	a.evaluate(start.Add(autoTargetLowHold))
 	require.Equal(t, autoModeBBR, a.currentMode())
 }
 
@@ -802,4 +805,32 @@ func TestAutoExitsOnHighLossWithoutDeliveredGain(t *testing.T) {
 	a.evaluate(t0.Add(autoCongestionHold))
 
 	require.Equal(t, autoModeBBR, a.currentMode(), "丢包高且投递没有增量时必须退出")
+}
+
+// 用 estimate 判"目标配得太低"只在链路干净时成立：lossy 链路上 estimate 是窗口峰值
+// （服务端实测 est=104 Mbps、实际投递 40 Mbps 上下），按它退出等于把刚恢复的投递丢掉。
+func TestAutoKeepsBrutalOnLowTargetWhenLinkIsLossy(t *testing.T) {
+	t.Parallel()
+
+	a := newAutoSender(newHandle(config.MbpsToBPS(45)), nil)
+	a.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
+	a.mode = autoModeBrutal
+	a.bbrEstimate = func() uint64 { return config.MbpsToBPS(104) }
+	t0 := monotime.Now()
+	a.lastSwitch = t0.Add(-2 * time.Minute)
+
+	// 30% 丢包：estimate 是 target 的 2.3 倍，但链路不干净，不得按"目标太低"退出。
+	for _, at := range []time.Duration{0, 5 * time.Second, 12 * time.Second} {
+		fillLossSlotsBytes(a.brutal, t0.Add(at), 70, 30, config.MbpsToBPS(34))
+		a.evaluate(t0.Add(at))
+	}
+	require.Equal(t, autoModeBrutal, a.currentMode(), "有丢包时 estimate 不足以证明目标配低了")
+
+	// 干净窗口持续 10s：这时 estimate 可信，按"目标配得太低"回 BBR。
+	clean := t0.Add(30 * time.Second)
+	fillLossSlotsBytes(a.brutal, clean, 99, 1, config.MbpsToBPS(34))
+	a.evaluate(clean)
+	fillLossSlotsBytes(a.brutal, clean.Add(autoTargetLowHold), 99, 1, config.MbpsToBPS(34))
+	a.evaluate(clean.Add(autoTargetLowHold))
+	require.Equal(t, autoModeBBR, a.currentMode())
 }
