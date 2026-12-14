@@ -68,24 +68,45 @@ func TestAutoReseedsStalledBBRWindow(t *testing.T) {
 	a.bbr = spy
 
 	t0 := monotime.Now()
-	// 每个事件前都在 1 个 RTT 内发过包，模拟持续活跃的发送方向。
-	active := func(at monotime.Time) { a.lastSent = at.Add(-50 * time.Millisecond) }
+	// 窗口受限的流在每次事件之前都会补发过包。
+	send := func() { a.sentSinceEvent = true }
 
-	active(t0)
+	send()
 	a.evaluate(t0)
-	active(t0.Add(time.Second))
+	send()
 	a.evaluate(t0.Add(time.Second))
 	require.Zero(t, spy.resets, "低于保持时长不得重播种")
 
-	active(t0.Add(autoBBRStallHold))
+	send()
 	a.evaluate(t0.Add(autoBBRStallHold))
 	require.Equal(t, 1, spy.resets, "recovery 窗口被钉住时必须重播种")
 
-	// 空闲超过 1 个 RTT 后重新计时，不能拿空闲前累计的时长触发播种。
+	// 两次事件之间没有补发就不算活跃。
 	spy.cwnd = 6 << 10
-	a.lastSent = t0
-	a.evaluate(t0.Add(30 * time.Second))
+	a.evaluate(t0.Add(5 * time.Second))
 	require.Equal(t, 1, spy.resets, "空闲连接不重播种")
+}
+
+func TestAutoDoesNotReseedAcrossIdleGap(t *testing.T) {
+	t.Parallel()
+
+	a := newAutoSender(newHandle(config.MbpsToBPS(50)), nil)
+	a.SetRTTStatsProvider(fakeRTTStats{srtt: 200 * time.Millisecond, minRTT: 200 * time.Millisecond})
+	a.bbrEstimate = func() uint64 { return config.MbpsToBPS(100) }
+	spy := &reseedBBR{cwnd: 6 << 10, inRecovery: true}
+	a.bbr = spy
+
+	t0 := monotime.Now()
+	for _, at := range []time.Duration{0, 1500 * time.Millisecond} {
+		a.sentSinceEvent = true
+		a.evaluate(t0.Add(at))
+	}
+	require.Zero(t, spy.resets, "保持时长未到")
+
+	// 空闲 30s 后恢复发送：事件间隔远超保持时长，计时必须重新开始。
+	a.sentSinceEvent = true
+	a.evaluate(t0.Add(30 * time.Second))
+	require.Zero(t, spy.resets, "空闲打断后的第一个事件不得立即播种")
 }
 
 func TestAutoKeepsNonRecoveryWindow(t *testing.T) {
@@ -99,7 +120,7 @@ func TestAutoKeepsNonRecoveryWindow(t *testing.T) {
 
 	t0 := monotime.Now()
 	for _, at := range []time.Duration{0, time.Second, 5 * time.Second} {
-		a.lastSent = t0.Add(at).Add(-50 * time.Millisecond)
+		a.sentSinceEvent = true
 		a.evaluate(t0.Add(at))
 	}
 	require.Zero(t, spy.resets, "STARTUP 等非 recovery 的小窗口不得重播种")

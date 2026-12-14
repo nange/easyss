@@ -119,13 +119,16 @@ type autoSender struct {
 	obs         *observation
 	inflight    quiccongestion.ByteCount
 
-	upgradeSince     monotime.Time
-	congestionSince  monotime.Time
-	recoverSince     monotime.Time
-	lowTargetSince   monotime.Time
-	idleSince        monotime.Time
-	lastSent         monotime.Time
-	bbrStallSince    monotime.Time
+	upgradeSince    monotime.Time
+	congestionSince monotime.Time
+	recoverSince    monotime.Time
+	lowTargetSince  monotime.Time
+	idleSince       monotime.Time
+	lastEval        monotime.Time
+	bbrStallSince   monotime.Time
+	// sentSinceEvent 表示上一次拥塞事件之后发过包：窗口受限的流每次事件前都会补发，
+	// 空闲流不会。用时间近似做不到这一点（钉住的窗口每轮首发之后恰好隔一个 RTT）。
+	sentSinceEvent   bool
 	starvedSince     monotime.Time
 	starvedCapSince  monotime.Time
 	starvedLossSince monotime.Time
@@ -217,8 +220,7 @@ func (a *autoSender) OnPacketSent(sentTime monotime.Time, bytesInFlight quiccong
 	// fork 的 SentPacket 先把本包计入 bytesInFlight 再回调，入参已经含本包。
 	a.inflight = bytesInFlight
 	if isRetransmittable {
-		// 与 bbr 的 idle restart 同口径：ACK-only 包不算活跃，否则空闲永远判不出来。
-		a.lastSent = sentTime
+		a.sentSinceEvent = true
 	}
 	a.bbr.OnPacketSent(sentTime, bytesInFlight, packetNumber, bytes, isRetransmittable)
 	a.brutal.OnPacketSent(sentTime, bytesInFlight, packetNumber, bytes, isRetransmittable)
@@ -495,7 +497,14 @@ func (a *autoSender) rttBloated(factor float64, margin time.Duration) bool {
 
 // reseedStalledBBR 在 BBR 的窗口被 recovery 钉住时重新播种，避免接管后长期停在最小窗口。
 func (a *autoSender) reseedStalledBBR(now monotime.Time) {
-	if !a.bbrWindowStalled(now) {
+	stalled := a.bbrWindowStalled()
+	a.sentSinceEvent = false
+	// 事件间隔超过保持时长说明这段停滞被空闲打断（例如长时间没有流量），重新计时。
+	if !a.lastEval.IsZero() && now.Sub(a.lastEval) >= autoBBRStallHold {
+		a.bbrStallSince = 0
+	}
+	a.lastEval = now
+	if !stalled {
 		a.bbrStallSince = 0
 		return
 	}
@@ -510,14 +519,10 @@ func (a *autoSender) reseedStalledBBR(now monotime.Time) {
 	a.bbrStallSince = 0
 }
 
-// bbrWindowStalled 表示 BBR 处于 recovery、窗口被恢复窗口钉在远低于估计 BDP 的水平，且发送
-// 方向仍活跃。只看 recovery：STARTUP 下恢复窗口不生效，那里的窗口本来就低于 BDP。
-func (a *autoSender) bbrWindowStalled(now monotime.Time) bool {
-	if a.rttStats == nil || !a.bbr.InRecovery() {
-		return false
-	}
-	// 静默超过 1 个 RTT 视为空闲：空闲后 BBR 会走 idle restart，计时不该跨过这段空白累计。
-	if a.lastSent.IsZero() || now.Sub(a.lastSent) >= a.rttStats.MinRTT() {
+// bbrWindowStalled 表示 BBR 处于 recovery、窗口被恢复窗口钉在远低于估计 BDP 的水平，且上一次
+// 事件之后发过包。只看 recovery：STARTUP 下恢复窗口不生效，那里的窗口本来就低于 BDP。
+func (a *autoSender) bbrWindowStalled() bool {
+	if a.rttStats == nil || !a.bbr.InRecovery() || !a.sentSinceEvent {
 		return false
 	}
 	estimate, minRTT := a.estimateBPS(), a.rttStats.MinRTT()
