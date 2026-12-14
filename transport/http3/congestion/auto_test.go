@@ -19,6 +19,15 @@ func fillLossSlots(b *brutalSender, at monotime.Time, acked, lost uint64) {
 	}
 }
 
+// fillLossSlotsBytes 写入带确认字节的样本：deliveredBPS 由 ackBytes/span 得出。
+func fillLossSlotsBytes(b *brutalSender, at monotime.Time, acked, lost, ackBytesPerSlot uint64) {
+	sec := int64(time.Duration(at) / time.Second)
+	for i := range int64(brutalSlotCount) {
+		slot := (sec - i) % brutalSlotCount
+		b.slots[slot] = brutalSlot{timestamp: sec - i, ackCount: acked, lossCount: lost, ackBytes: ackBytesPerSlot}
+	}
+}
+
 // reseedBBR 只覆盖重播种测试用到的接口，其余方法由嵌入的 nil 接口占位（测试不会调到）。
 type reseedBBR struct {
 	quiccongestion.CongestionControlEx
@@ -734,4 +743,44 @@ func TestAutoUpgradeHoldScalesWithFlapStreak(t *testing.T) {
 		a.flapStreak = streak
 		require.Equal(t, want, a.upgradeHold(), "streak=%d", streak)
 	}
+}
+
+// 高丢包但投递远高于接管前的 BBR：这是 ackRate 补偿在起作用，不能按拥塞退回。
+func TestAutoKeepsBrutalWhenDeliveredBeatsEntry(t *testing.T) {
+	t.Parallel()
+
+	a := newAutoSender(newHandle(config.MbpsToBPS(45)), nil)
+	a.SetRTTStatsProvider(fakeRTTStats{srtt: 230 * time.Millisecond, minRTT: 228 * time.Millisecond})
+	a.mode = autoModeBrutal
+	a.entryDelivered = config.MbpsToBPS(4)
+	t0 := monotime.Now()
+	a.lastSwitch = t0.Add(-2 * time.Minute)
+
+	// 47% 丢包、投递 31 Mbps：丢包高于 45% 的阈值，但收益是 7 倍。
+	for _, at := range []time.Duration{0, autoCongestionHold + time.Second} {
+		fillLossSlotsBytes(a.brutal, t0.Add(at), 530, 470, config.MbpsToBPS(31))
+		a.evaluate(t0.Add(at))
+	}
+
+	require.Equal(t, autoModeBrutal, a.currentMode(), "投递远高于接管前时不得按丢包退出")
+	require.True(t, a.congestionSince.IsZero(), "判成拥塞前不得累积拥塞计时")
+}
+
+// 高丢包且投递没比接管前更高：这才该回 BBR。
+func TestAutoExitsOnHighLossWithoutDeliveredGain(t *testing.T) {
+	t.Parallel()
+
+	a := newAutoSender(newHandle(config.MbpsToBPS(45)), nil)
+	a.SetRTTStatsProvider(fakeRTTStats{srtt: 230 * time.Millisecond, minRTT: 228 * time.Millisecond})
+	a.mode = autoModeBrutal
+	a.entryDelivered = config.MbpsToBPS(20)
+	t0 := monotime.Now()
+	a.lastSwitch = t0.Add(-2 * time.Minute)
+
+	fillLossSlotsBytes(a.brutal, t0, 530, 470, config.MbpsToBPS(18))
+	a.evaluate(t0)
+	fillLossSlotsBytes(a.brutal, t0.Add(autoCongestionHold), 530, 470, config.MbpsToBPS(18))
+	a.evaluate(t0.Add(autoCongestionHold))
+
+	require.Equal(t, autoModeBBR, a.currentMode(), "丢包高且投递没有增量时必须退出")
 }

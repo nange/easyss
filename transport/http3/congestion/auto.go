@@ -55,6 +55,9 @@ const (
 
 	autoCongestionLoss = 0.45
 	autoCongestionHold = 3 * time.Second
+	// 丢包高不等于该换算法：brutal 的 ackRate 补偿会把丢包推到 40%+，实测 47% 时它仍在
+	// 投递 31 Mbps，而它接管的 BBR 只有 4 Mbps。只有投递没比接管前高这么多倍时才回 BBR。
+	autoCongestionGainRatio = 1.05
 
 	// 5% 丢包视为"链路恢复"：升级阈值 7% 与退出阈值 5% 之间留出迟滞，避免抖动。
 	autoRecoverLoss = 0.05
@@ -140,6 +143,8 @@ type autoSender struct {
 	// 只用来抬高下一次入场的确认时长，不参与任何继续/退出的判定。
 	flapStreak uint8
 	lastSwitch monotime.Time
+	// entryDelivered 是进 Brutal 时 5 秒窗口的投递速率（接管前 BBR 的），拥塞退出拿它当基准。
+	entryDelivered uint64
 }
 
 var _ quiccongestion.CongestionControlEx = (*autoSender)(nil)
@@ -325,7 +330,9 @@ func (a *autoSender) evaluate(now monotime.Time) {
 			a.switchMode(now, autoModeBrutal, autoReasonRandomLoss, lossRate, samples)
 		}
 	case autoModeBrutal:
-		congested := (samples >= brutalMinSamples && lossRate > autoCongestionLoss) ||
+		// 高丢包只在"换了算法没换来投递"时才算拥塞；RTT 膨胀仍然单独判。
+		congested := (samples >= brutalMinSamples && lossRate > autoCongestionLoss &&
+			!a.deliveredGainOverEntry(w.deliveredBPS())) ||
 			a.rttBloated(autoRTTCongestionFactor, autoRTTCongestionMargin)
 		if congested {
 			// 拥塞期间恢复计时不成立，清掉旧值，避免拥塞解除后立刻误判"链路恢复"。
@@ -483,6 +490,15 @@ func (a *autoSender) upgradeHold() time.Duration {
 	return min(hold, autoUpgradeHoldMax)
 }
 
+// deliveredGainOverEntry 表示投递已比接管前高 autoCongestionGainRatio 倍：这时的高丢包是
+// ackRate 补偿换来的，不该按拥塞退回 BBR；没有接管前读数时只能按丢包判。
+func (a *autoSender) deliveredGainOverEntry(delivered uint64) bool {
+	if a.entryDelivered == 0 {
+		return false
+	}
+	return float64(delivered) > float64(a.entryDelivered)*autoCongestionGainRatio
+}
+
 func (a *autoSender) rttBloated(factor float64, margin time.Duration) bool {
 	if a.rttStats == nil {
 		return false
@@ -553,6 +569,10 @@ func (a *autoSender) switchMode(now monotime.Time, to autoMode, reason string, l
 	}
 	a.mode = to
 	a.lastSwitch = now
+	delivered := a.brutal.windowStats(now).deliveredBPS()
+	if to == autoModeBrutal {
+		a.entryDelivered = delivered
+	}
 	a.obs.recordSwitch(reason)
 	// 立刻刷新一次：否则在下一个 ACK 之前，/stats 会继续显示旧的活跃算法。
 	a.obs.store(a.sample())
@@ -593,7 +613,8 @@ func (a *autoSender) switchMode(now monotime.Time, to autoMode, reason string, l
 		"samples", samples,
 		"srtt_ms", srtt.Milliseconds(),
 		"min_rtt_ms", minRTT.Milliseconds(),
-		"delivered_mbps", config.BPSToMbps(a.brutal.windowStats(now).deliveredBPS()),
+		"delivered_mbps", config.BPSToMbps(delivered),
+		"entry_delivered_mbps", config.BPSToMbps(a.entryDelivered),
 		"flap_streak", a.flapStreak,
 		"target_mbps", config.BPSToMbps(a.handle.TargetBPS()),
 		"cap_mbps", config.BPSToMbps(a.handle.CapBPS()),
