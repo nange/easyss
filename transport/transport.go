@@ -146,8 +146,10 @@ type CongestionStats struct {
 	DeliveredBPS uint64  `json:"delivered_bps,omitempty"`
 	SRTTMs       float64 `json:"srtt_ms,omitempty"`
 	MinRTTMs     float64 `json:"min_rtt_ms,omitempty"`
-	Switches     uint64  `json:"switches,omitempty"`
-	LastReason   string  `json:"last_reason,omitempty"`
+	// RTTBaseMs 是 auto 判 RTT 膨胀用的最近窗口（30 秒）每秒 srtt 的下四分位；显式 bbr/brutal 缺省。
+	RTTBaseMs  float64 `json:"rtt_base_ms,omitempty"`
+	Switches   uint64  `json:"switches,omitempty"`
+	LastReason string  `json:"last_reason,omitempty"`
 }
 
 // GrowEvent 是一次槽位增长：哪个池、增长后的存活槽位数、原因与触发它的请求。h2 由请求

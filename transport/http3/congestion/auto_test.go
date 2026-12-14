@@ -327,14 +327,75 @@ func TestAutoRevertsOnRTTInflation(t *testing.T) {
 
 	h := newHandle(config.MbpsToBPS(50))
 	a := newAutoSender(h, nil)
-	a.SetRTTStatsProvider(fakeRTTStats{srtt: 300 * time.Millisecond, minRTT: 100 * time.Millisecond})
+	a.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
 	a.mode = autoModeBrutal
 
 	start := monotime.Now()
+	a.evaluate(start.Add(-5 * time.Second))
+	a.SetRTTStatsProvider(fakeRTTStats{srtt: 300 * time.Millisecond, minRTT: 100 * time.Millisecond})
 	a.evaluate(start)
 	require.False(t, a.congestionSince.IsZero())
 	a.evaluate(start.Add(3 * time.Second))
 	require.Equal(t, autoModeBBR, a.currentMode())
+}
+
+// RTT 基准只看最近 30 秒的 srtt：连接级 minRTT 是历史最低，不适合当分钟的链路抬升。
+func TestAutoRTTBaselineUsesRecentWindow(t *testing.T) {
+	t.Parallel()
+
+	a := newAutoSender(newHandle(config.MbpsToBPS(50)), nil)
+	require.Zero(t, a.rttBaseline(), "没有 RTT 统计时基准为 0")
+	a.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
+	t0 := monotime.Now()
+	require.Equal(t, 100*time.Millisecond, a.rttBaseline(), "没有槽位时回落到连接级 minRTT")
+	a.noteRTT(t0)
+
+	a.SetRTTStatsProvider(fakeRTTStats{srtt: 300 * time.Millisecond, minRTT: 100 * time.Millisecond})
+	a.noteRTT(t0.Add(10 * time.Second))
+	require.Equal(t, 100*time.Millisecond, a.rttBaseline(), "旧的低 RTT 仍在窗口内")
+	a.noteRTT(t0.Add(20 * time.Second))
+	a.noteRTT(t0.Add(30 * time.Second))
+	require.Equal(t, 300*time.Millisecond, a.rttBaseline(), "滑出窗口后以最近的 srtt 为基准")
+}
+
+// 个别秒的 RTT 因队列短暂排空而偏低时，不能把基准拖回历史最低。
+func TestAutoRTTBaselineIgnoresBriefLowSeconds(t *testing.T) {
+	t.Parallel()
+
+	a := newAutoSender(newHandle(config.MbpsToBPS(50)), nil)
+	a.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
+	t0 := monotime.Now()
+	a.noteRTT(t0)
+	a.SetRTTStatsProvider(fakeRTTStats{srtt: 300 * time.Millisecond, minRTT: 100 * time.Millisecond})
+	for i := int64(1); i < int64(autoRTTBaseWindow); i++ {
+		a.noteRTT(t0.Add(time.Duration(i) * time.Second))
+	}
+	require.Equal(t, 300*time.Millisecond, a.rttBaseline(), "单秒低 RTT 不应拖低基准")
+}
+
+// 链路 RTT 在分钟级整体抬升时，RTT 门必须随基准窗口放行；否则连接会一直被挡在 BBR 里。
+func TestAutoUpgradesAfterPersistentRTTShift(t *testing.T) {
+	t.Parallel()
+
+	a := newAutoSender(newHandle(config.MbpsToBPS(45)), nil)
+	a.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
+	a.bbrEstimate = func() uint64 { return config.MbpsToBPS(87) }
+
+	t0 := monotime.Now()
+	a.evaluate(t0)
+	a.SetRTTStatsProvider(fakeRTTStats{srtt: 300 * time.Millisecond, minRTT: 100 * time.Millisecond})
+	for _, at := range []time.Duration{10 * time.Second, 20 * time.Second} {
+		fillLossSlotsBytes(a.brutal, t0.Add(at), 88, 12, config.MbpsToBPS(40))
+		a.evaluate(t0.Add(at))
+		require.Equal(t, autoModeBBR, a.currentMode(), "低 RTT 样本仍在基准窗口内时不得入场")
+	}
+
+	fillLossSlotsBytes(a.brutal, t0.Add(31*time.Second), 88, 12, config.MbpsToBPS(40))
+	a.evaluate(t0.Add(31 * time.Second))
+	require.Equal(t, autoModeBBR, a.currentMode())
+	fillLossSlotsBytes(a.brutal, t0.Add(33*time.Second), 88, 12, config.MbpsToBPS(40))
+	a.evaluate(t0.Add(33 * time.Second))
+	require.Equal(t, autoModeBrutal, a.currentMode(), "持续抬升超过窗口后必须能入场")
 }
 
 // 干净链路 + 实测远低于目标：BBR 永远等不到丢包信号，auto 必须自己切到固定速率，
