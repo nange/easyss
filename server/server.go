@@ -196,10 +196,15 @@ func (s *Server) statsLoop(done <-chan struct{}) {
 	}
 }
 
+// h3CongestionLogMax 是每个统计周期最多打印的连接数：未认证的握手连接也会被 Track，
+// 日志面不能按连接数线性放大。
+const h3CongestionLogMax = 8
+
 // logH3Congestion 打出每条 h3 连接的控制器读数：入场被拦或提前退出只能靠这几行复盘。
 // 与 /stats 同源；bbr 没有实测带宽、brutal 没有估算，这类 0 一律不输出。
 func (s *Server) logH3Congestion() {
-	for _, snap := range s.h3Monitor.Snapshots() {
+	snaps, elided := s.h3Monitor.Snapshots(h3CongestionLogMax)
+	for _, snap := range snaps {
 		args := []any{
 			"mode", snap.Mode,
 			"active", snap.Active,
@@ -224,6 +229,9 @@ func (s *Server) logH3Congestion() {
 			args = append(args, "last_reason", snap.LastReason)
 		}
 		log.Info("[SERVER] h3 congestion", args...)
+	}
+	if elided > 0 {
+		log.Info("[SERVER] h3 congestion elided", "connections", elided)
 	}
 }
 

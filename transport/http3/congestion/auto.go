@@ -107,6 +107,7 @@ const (
 type bbrResetter interface {
 	quiccongestion.CongestionControlEx
 	ReseedWindow()
+	IsAppLimited() bool
 }
 
 // autoSender 同时维护 BBR 与 Brutal：两者接收全部事件，只有活跃者决定窗口与 pacing。
@@ -171,13 +172,10 @@ func (a *autoSender) estimateBPS() uint64 {
 	return a.bbrEstimate()
 }
 
-// bbrAppLimited 是 bbr 控制器暴露的应用受限标记：在飞没顶到窗口时投递低不说明链路被压塌。
-type bbrAppLimited interface{ IsAppLimited() bool }
-
-// appLimited 表示 BBR 当前受应用限速；断言不到（测试替身）时按不受限处理。
+// appLimited 表示 BBR 当前受应用限速：在飞没顶到窗口时投递低不说明链路被压塌。它在
+// bbrResetter 里声明，漏实现会编译失败，不会悄悄退化成"不受限"。
 func (a *autoSender) appLimited() bool {
-	al, ok := a.bbr.(bbrAppLimited)
-	return ok && al.IsAppLimited()
+	return a.bbr.IsAppLimited()
 }
 
 // targetBelow 表示当前 Brutal 目标低于 BBR 估计的 fraction；仅在目标由本端上限决定时
@@ -625,6 +623,7 @@ func (a *autoSender) switchMode(now monotime.Time, to autoMode, reason string, l
 		"min_rtt_ms", minRTT.Milliseconds(),
 		"delivered_mbps", config.BPSToMbps(delivered),
 		"entry_delivered_mbps", config.BPSToMbps(a.entryDelivered),
+		"entry_estimate_mbps", config.BPSToMbps(a.estimateBPS()),
 		"flap_streak", a.flapStreak,
 		"target_mbps", config.BPSToMbps(a.handle.TargetBPS()),
 		"cap_mbps", config.BPSToMbps(a.handle.CapBPS()),

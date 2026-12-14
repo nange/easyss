@@ -34,11 +34,13 @@ type reseedBBR struct {
 	cwnd       quiccongestion.ByteCount
 	resets     int
 	inRecovery bool
+	appLimited bool
 }
 
 func (h *reseedBBR) GetCongestionWindow() quiccongestion.ByteCount { return h.cwnd }
 func (h *reseedBBR) InSlowStart() bool                             { return false }
 func (h *reseedBBR) InRecovery() bool                              { return h.inRecovery }
+func (h *reseedBBR) IsAppLimited() bool                            { return h.appLimited }
 
 func (h *reseedBBR) ReseedWindow() {
 	h.resets++
@@ -854,4 +856,45 @@ func TestAutoKeepsBrutalOnLowTargetWhenLinkIsLossy(t *testing.T) {
 	fillLossSlotsBytes(a.brutal, clean.Add(autoTargetLowHold), 99, 1, config.MbpsToBPS(34))
 	a.evaluate(clean.Add(autoTargetLowHold))
 	require.Equal(t, autoModeBBR, a.currentMode())
+}
+
+// 应用受限时投递低不说明链路被压塌：starved 接管不得启动计时；放开后同一窗口必须能接管。
+func TestAutoNoStarvedTakeoverWhenAppLimited(t *testing.T) {
+	t.Parallel()
+
+	a := newAutoSender(newHandle(config.MbpsToBPS(200)), nil)
+	a.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
+	spy := &reseedBBR{appLimited: true}
+	a.bbr = spy
+
+	t0 := monotime.Now()
+	// 目标 200 Mbps ≥ 投递 10 Mbps × 2.5，样本充足、零丢包，唯一不满足的是应用受限。
+	fillLossSlotsBytes(a.brutal, t0, 100, 0, config.MbpsToBPS(10))
+	a.evaluate(t0)
+	require.True(t, a.starvedSince.IsZero(), "应用受限时不得启动接管计时")
+
+	spy.appLimited = false
+	t1 := t0.Add(autoStarvedHold)
+	fillLossSlotsBytes(a.brutal, t1, 100, 0, config.MbpsToBPS(10))
+	a.evaluate(t1)
+	require.False(t, a.starvedSince.IsZero(), "不再受限后必须开始计时")
+	t2 := t1.Add(autoStarvedHold)
+	fillLossSlotsBytes(a.brutal, t2, 100, 0, config.MbpsToBPS(10))
+	a.evaluate(t2)
+	require.Equal(t, autoModeBrutal, a.currentMode())
+}
+
+// span 只算有样本的秒数：稀疏突发按"活跃秒的速率"读，不能拿 5 秒平均把一秒 100 Mbps 的
+// 突发摊成 20 Mbps，进而误判成"被压塌"。
+func TestAutoStarvedUsesActiveSecondRate(t *testing.T) {
+	t.Parallel()
+
+	a := newAutoSender(newHandle(config.MbpsToBPS(200)), nil)
+	a.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
+
+	t0 := monotime.Now()
+	sec := int64(time.Duration(t0) / time.Second)
+	a.brutal.slots[sec%brutalSlotCount] = brutalSlot{timestamp: sec, ackCount: 100, ackBytes: config.MbpsToBPS(100)}
+	a.evaluate(t0)
+	require.True(t, a.starvedSince.IsZero(), "一秒跑出 100 Mbps 的突发不是被压塌（目标只有 200 Mbps）")
 }

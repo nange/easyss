@@ -26,20 +26,31 @@ func (m *Monitor) Track(ctx context.Context, c *Conn) {
 	m.mu.Unlock()
 }
 
-// Snapshots 返回仍存活连接的快照，顺带丢掉已关闭的连接。
-func (m *Monitor) Snapshots() []Snapshot {
+// Snapshots 返回仍存活且有过样本的连接快照（limit 条为上限，其余只报数量），顺带清理已
+// 关闭的连接。样本为 0 的连接只是握了手、还没发过数据；未认证连接也会被 Track，按连接数
+// 线性放大日志在公网上不可接受。
+func (m *Monitor) Snapshots(limit int) ([]Snapshot, int) {
 	if m == nil {
-		return nil
+		return nil, 0
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	out := make([]Snapshot, 0, len(m.tracked))
+	var snaps []Snapshot
+	elided := 0
 	for c, ctx := range m.tracked {
 		if ctx.Err() != nil {
 			delete(m.tracked, c)
 			continue
 		}
-		out = append(out, c.Snapshot())
+		s := c.Snapshot()
+		if s.Samples == 0 {
+			continue
+		}
+		if limit > 0 && len(snaps) >= limit {
+			elided++
+			continue
+		}
+		snaps = append(snaps, s)
 	}
-	return out
+	return snaps, elided
 }
