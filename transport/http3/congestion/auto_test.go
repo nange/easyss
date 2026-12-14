@@ -188,11 +188,13 @@ func TestAutoHoldsBrutalOnSparseWindows(t *testing.T) {
 	t0 := monotime.Now()
 	a.lastSwitch = t0.Add(-2 * time.Minute)
 
-	// 每个 5 秒窗口 2~6 个包、零丢包，持续 40s：证据不足以说明链路干净，也不说明空闲。
-	for i, at := range []time.Duration{0, 5 * time.Second, 10 * time.Second, 20 * time.Second, 40 * time.Second} {
-		sec := int64(time.Duration(t0.Add(at)) / time.Second)
-		a.brutal.slots[sec%brutalSlotCount] = brutalSlot{timestamp: sec, ackCount: uint64(i + 2)}
-		a.evaluate(t0.Add(at))
+	// 每秒 4~6 个包、零丢包，持续 41s：任意 5 秒窗口里都有 5 秒样本、总数 < 50，这才是
+	// "低速率活跃流量"；每秒都写才会轮转 5 个环槽，每 5s 写一次只会反复覆盖同一个槽。
+	for i := range 42 {
+		at := t0.Add(time.Duration(i) * time.Second)
+		sec := int64(time.Duration(at) / time.Second)
+		a.brutal.slots[sec%brutalSlotCount] = brutalSlot{timestamp: sec, ackCount: uint64(4 + i%3)}
+		a.evaluate(at)
 	}
 
 	require.Equal(t, autoModeBrutal, a.currentMode(), "几十个包的干净窗口不足以退出固定速率")
