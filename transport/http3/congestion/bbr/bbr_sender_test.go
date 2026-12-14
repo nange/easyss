@@ -49,6 +49,27 @@ func TestSetMaxDatagramSizeClampsCongestionWindow(t *testing.T) {
 	require.Equal(t, b.minCongestionWindow, b.recoveryWindow)
 }
 
+func TestReseedWindowRaisesWindowToTarget(t *testing.T) {
+	b := NewBbrSender(DefaultClock{}, 1500, ProfileStandard)
+	b.minRtt = 100 * time.Millisecond
+	b.maxBandwidth.Update(Bandwidth(40_000_000), 0)
+	b.congestionWindow = b.minCongestionWindow
+	b.recoveryState = bbrRecoveryStateGrowth
+	b.recoveryWindow = b.minCongestionWindow
+
+	b.ReseedWindow()
+
+	require.False(t, b.InRecovery())
+	require.Zero(t, b.recoveryWindow)
+	require.Greater(t, b.congestionWindow, b.minCongestionWindow)
+	require.Equal(t, b.getTargetCongestionWindow(b.congestionWindowGain), b.GetCongestionWindow())
+
+	bigger := b.congestionWindow + 1500
+	b.congestionWindow = bigger
+	b.ReseedWindow()
+	require.Equal(t, bigger, b.congestionWindow, "已在目标之上的窗口不得下调")
+}
+
 func TestNewBbrSenderAppliesProfiles(t *testing.T) {
 	testCases := []struct {
 		name                                string

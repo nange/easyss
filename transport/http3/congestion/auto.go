@@ -89,17 +89,28 @@ const (
 
 	autoCooldown = 12 * time.Second
 
+	// BBR 的窗口被 recovery 钉在远低于自身估计 BDP 的水平时重新播种：这条链路每轮都有
+	// 丢包，recoveryWindow 与在飞字节互相锁死，不抬起来会一直停在 4 个包。
+	autoBBRStallRatio = 0.5
+	autoBBRStallHold  = 2 * time.Second
+
 	autoRTTHighFactor       = 1.35
 	autoRTTHighMargin       = 25 * time.Millisecond
 	autoRTTCongestionFactor = 1.80
 	autoRTTCongestionMargin = 60 * time.Millisecond
 )
 
+// bbrResetter 是 auto 对 bbr 的完整依赖：接线由编译器校验，方法改名或套一层包装都会编译失败。
+type bbrResetter interface {
+	quiccongestion.CongestionControlEx
+	ReseedWindow()
+}
+
 // autoSender 同时维护 BBR 与 Brutal：两者接收全部事件，只有活跃者决定窗口与 pacing。
 // 切换看“丢包 + RTT 是否膨胀”，并用 BBR 实测带宽约束 Brutal 目标，避免目标远低于链路
 // 能力时把连接钉在低速率上。
 type autoSender struct {
-	bbr         quiccongestion.CongestionControlEx
+	bbr         bbrResetter
 	bbrEstimate func() uint64
 	brutal      *brutalSender
 	handle      *Handle
@@ -108,11 +119,16 @@ type autoSender struct {
 	obs         *observation
 	inflight    quiccongestion.ByteCount
 
-	upgradeSince     monotime.Time
-	congestionSince  monotime.Time
-	recoverSince     monotime.Time
-	lowTargetSince   monotime.Time
-	idleSince        monotime.Time
+	upgradeSince    monotime.Time
+	congestionSince monotime.Time
+	recoverSince    monotime.Time
+	lowTargetSince  monotime.Time
+	idleSince       monotime.Time
+	lastEval        monotime.Time
+	bbrStallSince   monotime.Time
+	// sentSinceEvent 表示上一次拥塞事件之后发过包：窗口受限的流每次事件前都会补发，
+	// 空闲流不会。用时间近似做不到这一点（钉住的窗口每轮首发之后恰好隔一个 RTT）。
+	sentSinceEvent   bool
 	starvedSince     monotime.Time
 	starvedCapSince  monotime.Time
 	starvedLossSince monotime.Time
@@ -203,6 +219,9 @@ func (a *autoSender) HasPacingBudget(now monotime.Time) bool {
 func (a *autoSender) OnPacketSent(sentTime monotime.Time, bytesInFlight quiccongestion.ByteCount, packetNumber quiccongestion.PacketNumber, bytes quiccongestion.ByteCount, isRetransmittable bool) {
 	// fork 的 SentPacket 先把本包计入 bytesInFlight 再回调，入参已经含本包。
 	a.inflight = bytesInFlight
+	if isRetransmittable {
+		a.sentSinceEvent = true
+	}
 	a.bbr.OnPacketSent(sentTime, bytesInFlight, packetNumber, bytes, isRetransmittable)
 	a.brutal.OnPacketSent(sentTime, bytesInFlight, packetNumber, bytes, isRetransmittable)
 }
@@ -261,6 +280,10 @@ func (a *autoSender) evaluate(now monotime.Time) {
 		if a.evaluateStarvedFailure(now, lossRate, samples) {
 			return
 		}
+	}
+	if a.mode == autoModeBBR {
+		// 重播种不换算法，因此不受切换冷却约束。
+		a.reseedStalledBBR(now)
 	}
 	if !a.lastSwitch.IsZero() && now.Sub(a.lastSwitch) < autoCooldown {
 		return
@@ -472,6 +495,44 @@ func (a *autoSender) rttBloated(factor float64, margin time.Duration) bool {
 	return a.rttStats.SmoothedRTT() > threshold
 }
 
+// reseedStalledBBR 在 BBR 的窗口被 recovery 钉住时重新播种，避免接管后长期停在最小窗口。
+func (a *autoSender) reseedStalledBBR(now monotime.Time) {
+	stalled := a.bbrWindowStalled()
+	a.sentSinceEvent = false
+	// 事件间隔超过保持时长说明这段停滞被空闲打断（例如长时间没有流量），重新计时。
+	if !a.lastEval.IsZero() && now.Sub(a.lastEval) >= autoBBRStallHold {
+		a.bbrStallSince = 0
+	}
+	a.lastEval = now
+	if !stalled {
+		a.bbrStallSince = 0
+		return
+	}
+	if a.bbrStallSince.IsZero() {
+		a.bbrStallSince = now
+		return
+	}
+	if now.Sub(a.bbrStallSince) < autoBBRStallHold {
+		return
+	}
+	a.bbr.ReseedWindow()
+	a.bbrStallSince = 0
+}
+
+// bbrWindowStalled 表示 BBR 处于 recovery、窗口被恢复窗口钉在远低于估计 BDP 的水平，且上一次
+// 事件之后发过包。只看 recovery：STARTUP 下恢复窗口不生效，那里的窗口本来就低于 BDP。
+func (a *autoSender) bbrWindowStalled() bool {
+	if a.rttStats == nil || !a.bbr.InRecovery() || !a.sentSinceEvent {
+		return false
+	}
+	estimate, minRTT := a.estimateBPS(), a.rttStats.MinRTT()
+	if estimate == 0 || minRTT <= 0 {
+		return false
+	}
+	bdp := float64(estimate) * minRTT.Seconds()
+	return float64(a.bbr.GetCongestionWindow()) < bdp*autoBBRStallRatio
+}
+
 func (a *autoSender) switchMode(now monotime.Time, to autoMode, reason string, lossRate float64, samples uint64) {
 	if a.mode == to {
 		return
@@ -496,6 +557,7 @@ func (a *autoSender) switchMode(now monotime.Time, to autoMode, reason string, l
 	a.recoverSince = 0
 	a.lowTargetSince = 0
 	a.idleSince = 0
+	a.bbrStallSince = 0
 	a.starvedSince = 0
 	a.starvedCapSince = 0
 	a.starvedLossSince = 0
@@ -503,6 +565,11 @@ func (a *autoSender) switchMode(now monotime.Time, to autoMode, reason string, l
 	if to == autoModeBBR {
 		// 回到 BBR 必须撤掉探索上限，否则 BBR 的估算会被自己设的上限压住。
 		a.handle.SetCapBPS(0)
+		// Brutal 期间 BBR 一直在吃丢包，窗口可能已被压到最小；不重播种时接管后只能靠
+		// recoveryWindow 慢慢爬回来，表现为回切瞬间速度掉到几十 KB/s。
+		if from == autoModeBrutal {
+			a.bbr.ReseedWindow()
+		}
 	}
 
 	var srtt, minRTT time.Duration

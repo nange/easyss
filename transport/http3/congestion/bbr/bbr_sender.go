@@ -543,6 +543,18 @@ func (b *bbrSender) GetCongestionWindow() congestion.ByteCount {
 	return b.congestionWindow
 }
 
+// ReseedWindow 清掉 recovery 状态并把窗口抬回当前估计的 BDP × 窗口增益（Standard profile
+// 下两种状态都是 2×BDP）：recoveryWindow 只能靠更大的在飞字节长大，而最小窗口又发不出那么多
+// 字节，链路每轮都丢包时两者互相锁死，只能在接管或停滞后人工抬一次。
+func (b *bbrSender) ReseedWindow() {
+	b.recoveryState = bbrRecoveryStateNotInRecovery
+	b.recoveryWindow = 0
+	if target := b.getTargetCongestionWindow(b.congestionWindowGain); target > b.congestionWindow {
+		b.congestionWindow = target
+	}
+	b.congestionWindow = min(b.maxCongestionWindow, max(b.congestionWindow, b.minCongestionWindow))
+}
+
 func (b *bbrSender) OnCongestionEvent(number congestion.PacketNumber, lostBytes, priorInFlight congestion.ByteCount) {
 	// Do nothing.
 }
