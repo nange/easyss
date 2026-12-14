@@ -130,5 +130,6 @@ func TestBrutalAutoMinAckRate(t *testing.T) {
 	b.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
 	b.SetMaxDatagramSize(1200)
 	b.OnCongestionEventEx(0, monotime.Now(), make([]quiccongestion.AckedPacketInfo, 20), make([]quiccongestion.LostPacketInfo, 80))
-	require.InDelta(t, 0.6, b.ackRate, 1e-9)
+	require.InDelta(t, brutalAutoMinAckRate, b.ackRate, 1e-9)
+	require.Less(t, b.minAckRate, brutalExplicitMinAckRate, "auto 比显式 brutal 更激进")
 }
