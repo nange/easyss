@@ -130,5 +130,10 @@ func TestBrutalAutoMinAckRate(t *testing.T) {
 	b.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
 	b.SetMaxDatagramSize(1200)
 	b.OnCongestionEventEx(0, monotime.Now(), make([]quiccongestion.AckedPacketInfo, 20), make([]quiccongestion.LostPacketInfo, 80))
-	require.InDelta(t, 0.6, b.ackRate, 1e-9)
+	// 0.7 是调过的默认值：它同时决定饱和链路的稳态丢包（1-0.7）和拥塞退出的可达上限
+	// （1-0.7/1.25），改它必须一起看 auto.go 的 autoCongestionLoss。
+	require.InDelta(t, 0.7, b.ackRate, 1e-9)
+	require.Less(t, b.minAckRate, brutalExplicitMinAckRate, "auto 比显式 brutal 更激进")
+	require.Less(t, autoCongestionLoss, 1-brutalAutoMinAckRate/autoUpgradeMaxTargetRatio,
+		"拥塞退出阈值必须低于目标上限处的自造丢包")
 }

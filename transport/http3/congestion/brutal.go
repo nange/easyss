@@ -20,9 +20,10 @@ const (
 	brutalMaxCWND        = 64 << 20 // 64 MiB
 
 	// 显式 brutal 用 hysteria 的保守补偿：最大 25%（minAckRate=0.8）；auto 的 Brutal 阶段
-	// 用 windhop 的 40% 上限（minAckRate=0.6），且 auto 会在 RTT 膨胀/高丢包时回退 BBR。
+	// 退到 0.7（容忍 30% 丢包）：0.6 会把发送推到 1.67×，实测把丢包从 25% 推到 55% 而投递
+	// 被瓶颈钉住、只是白白重传；代价是固有丢包超过 30% 的链路少补偿。
 	brutalExplicitMinAckRate = 0.8
-	brutalAutoMinAckRate     = 0.6
+	brutalAutoMinAckRate     = 0.7
 )
 
 type brutalSlot struct {
