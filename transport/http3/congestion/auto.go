@@ -47,14 +47,18 @@ const (
 	autoRecoverFlapWindow = 60 * time.Second
 	autoUpgradeHoldMax    = 12 * time.Second
 	autoFlapStreakMax     = 3
-	// 进入 Brutal 前要求目标落在 BBR 实测能力的 80%~125% 内：低于下界会把连接
-	// 钉在低速率上，高于上界（如默认 30 Mbps 配到 10 Mbps 链路）会在丢包时超发；
-	// 估计为 0 时不拦截。
-	autoUpgradeTargetRatio    = 0.8
+	// 下界按 BBR 实际投递算、不按 estimate：estimate 是窗口内峰值，实测 est=87、delivered=42
+	// 时拿它比会把本该入场的连接一直挡在 BBR 里。Brutal 的投递上限就是目标，目标不高于
+	// BBR 已跑出的速率时换算法只有代价。
+	autoUpgradeDeliveredRatio = 1.05
+	// 上界仍按实测能力：高于 125%（如默认 30 Mbps 配到 10 Mbps 链路）会在丢包时超发；估计为 0 时不拦截。
 	autoUpgradeMaxTargetRatio = 1.25
 
 	autoCongestionLoss = 0.45
 	autoCongestionHold = 3 * time.Second
+	// 丢包高不等于该换算法：brutal 的 ackRate 补偿会把丢包推到 40%+，实测 47% 时它仍在
+	// 投递 31 Mbps，而它接管的 BBR 只有 4 Mbps。只有投递没比接管前高这么多倍时才回 BBR。
+	autoCongestionGainRatio = 1.05
 
 	// 5% 丢包视为"链路恢复"：升级阈值 7% 与退出阈值 5% 之间留出迟滞，避免抖动。
 	autoRecoverLoss = 0.05
@@ -65,16 +69,16 @@ const (
 	autoTargetLowRatio = 0.5
 	autoTargetLowHold  = 10 * time.Second
 
-	// BBR 被空闲/小流量压塌后实测远低于目标，而干净链路上没有丢包可等；此时用固定
-	// 速率接管：目标 ≥ 实测 2.5 倍才接管，有效目标先压到实测 1.5 倍，之后按 RTT 翻倍
-	// 到配置目标。入口不看 RTT：估算失真时它不再是可靠信号。
+	// BBR 被空闲/小流量压塌后投递远低于目标，而干净链路上没有丢包可等；此时用固定速率
+	// 接管：目标 ≥ 投递 2.5 倍才接管，有效目标先压到投递的 1.5 倍，之后按 RTT 翻倍到
+	// 配置目标。入口不看 RTT；估算会被 ACK 聚合抬高，也不再作为判据。
 	autoStarvedRatio    = 2.5
 	autoStarvedLoss     = 0.02
 	autoStarvedHold     = 2 * time.Second
 	autoStarvedCapRatio = 1.5
-	// 实测低于对端下限（100kbps）时起点只由下限决定（1.5 × 100kbps），与实测无关；这段
-	// 改用配置目标的 1/8，让"估算不可信"整条带状区间都能拿到可用的首探速率。
-	autoStarvedFloorEstimateDivisor = 8
+	// 投递低于对端下限（100kbps）时起点只由下限决定（1.5 × 100kbps），与投递无关；这段
+	// 改用配置目标的 1/8，让"投递不可信"整条带状区间都能拿到可用的首探速率。
+	autoStarvedFloorDivisor = 8
 	// 固定 2s 翻倍会让接管后十几秒都停在低速率上；翻倍间隔跟随 RTT（下限 250ms）。
 	// 丢包容忍比接管阈值宽：背景丢包 1~2% 是常态，brutal 的 ackRate 还能补 40%。
 	autoStarvedGrowLoss    = 0.05
@@ -103,6 +107,7 @@ const (
 type bbrResetter interface {
 	quiccongestion.CongestionControlEx
 	ReseedWindow()
+	IsAppLimited() bool
 }
 
 // autoSender 同时维护 BBR 与 Brutal：两者接收全部事件，只有活跃者决定窗口与 pacing。
@@ -140,6 +145,8 @@ type autoSender struct {
 	// 只用来抬高下一次入场的确认时长，不参与任何继续/退出的判定。
 	flapStreak uint8
 	lastSwitch monotime.Time
+	// entryDelivered 是进 Brutal 时 5 秒窗口的投递速率（接管前 BBR 的），拥塞退出拿它当基准。
+	entryDelivered uint64
 }
 
 var _ quiccongestion.CongestionControlEx = (*autoSender)(nil)
@@ -165,13 +172,10 @@ func (a *autoSender) estimateBPS() uint64 {
 	return a.bbrEstimate()
 }
 
-// targetAtLeast 表示当前 Brutal 目标不小于 BBR 估计的 fraction。估计为 0 时不拦截。
-func (a *autoSender) targetAtLeast(fraction float64) bool {
-	estimate := a.estimateBPS()
-	if estimate == 0 {
-		return true
-	}
-	return float64(a.handle.TargetBPS()) >= float64(estimate)*fraction
+// appLimited 表示 BBR 当前受应用限速：在飞没顶到窗口时投递低不说明链路被压塌。它在
+// bbrResetter 里声明，漏实现会编译失败，不会悄悄退化成"不受限"。
+func (a *autoSender) appLimited() bool {
+	return a.bbr.IsAppLimited()
 }
 
 // targetBelow 表示当前 Brutal 目标低于 BBR 估计的 fraction；仅在目标由本端上限决定时
@@ -185,6 +189,11 @@ func (a *autoSender) targetBelow(fraction float64) bool {
 		return false
 	}
 	return float64(a.handle.TargetBPS()) < float64(estimate)*fraction
+}
+
+// targetBeatsDelivered 表示当前目标比 BBR 已经跑出的投递速率高 ratio 倍；投递还没样本时为真。
+func (a *autoSender) targetBeatsDelivered(delivered uint64, ratio float64) bool {
+	return float64(a.handle.TargetBPS()) >= float64(delivered)*ratio
 }
 
 // targetAtMost 表示当前目标不高于 BBR 估计的 fraction；估计为 0 时不拦截。
@@ -292,11 +301,13 @@ func (a *autoSender) evaluate(now monotime.Time) {
 	}
 	switch a.mode {
 	case autoModeBBR:
-		// 无丢包但目标远高于实测：BBR 的带宽估计已被空闲/小流量压塌，而链路上没有
-		// 丢包信号可等（干净链路上的 auto 因此等价于坏掉的 BBR）。用固定速率接管。
+		// 无丢包但目标远高于投递：BBR 被空闲/小流量压塌，而链路上没有丢包信号可等。
+		// 判据按 delivered 而不是 estimate：ACK 聚合会把估算抬高（实测 est=97~104、
+		// 投递 40 上下），乘 2.5 就永远够不着；应用受限时不算。
 		if samples >= autoUpgradeMinSamples &&
 			lossRate <= autoStarvedLoss &&
-			a.targetAtLeast(autoStarvedRatio) &&
+			a.targetBeatsDelivered(w.deliveredBPS(), autoStarvedRatio) &&
+			!a.appLimited() &&
 			a.starvedRetryAllowed(now) {
 			if a.starvedSince.IsZero() {
 				a.starvedSince = now
@@ -312,7 +323,7 @@ func (a *autoSender) evaluate(now monotime.Time) {
 			lossRate > autoUpgradeLoss &&
 			lossRate <= autoUpgradeMaxLoss &&
 			!a.rttBloated(autoRTTHighFactor, autoRTTHighMargin) &&
-			a.targetAtLeast(autoUpgradeTargetRatio) &&
+			a.targetBeatsDelivered(w.deliveredBPS(), autoUpgradeDeliveredRatio) &&
 			a.targetAtMost(autoUpgradeMaxTargetRatio)
 		if !randomLoss {
 			a.upgradeSince = 0
@@ -325,7 +336,9 @@ func (a *autoSender) evaluate(now monotime.Time) {
 			a.switchMode(now, autoModeBrutal, autoReasonRandomLoss, lossRate, samples)
 		}
 	case autoModeBrutal:
-		congested := (samples >= brutalMinSamples && lossRate > autoCongestionLoss) ||
+		// 高丢包只在"换了算法没换来投递"时才算拥塞；RTT 膨胀仍然单独判。
+		congested := (samples >= brutalMinSamples && lossRate > autoCongestionLoss &&
+			!a.deliveredGainOverEntry(w.deliveredBPS())) ||
 			a.rttBloated(autoRTTCongestionFactor, autoRTTCongestionMargin)
 		if congested {
 			// 拥塞期间恢复计时不成立，清掉旧值，避免拥塞解除后立刻误判"链路恢复"。
@@ -341,7 +354,9 @@ func (a *autoSender) evaluate(now monotime.Time) {
 		}
 		a.congestionSince = 0
 
-		if a.targetBelow(autoTargetLowRatio) {
+		// 用 estimate 判"目标配得太低"只在链路干净时成立：lossy 链路上 estimate 是窗口峰值
+		// （实测 est=104 Mbps 而实际投递只有 40 上下），拿它退出等于把刚刚恢复的投递丢掉。
+		if samples >= brutalMinSamples && lossRate <= autoRecoverLoss && a.targetBelow(autoTargetLowRatio) {
 			if a.lowTargetSince.IsZero() {
 				a.lowTargetSince = now
 			}
@@ -374,10 +389,10 @@ func (a *autoSender) evaluate(now monotime.Time) {
 	}
 }
 
-// startStarvedEscalation 让固定速率接管一个"无丢包但实测远低于目标"的连接：有效目标从
-// 实测带宽的 autoStarvedCapRatio 倍起步，之后由 growStarvedCap 逐级抬到配置目标。
+// startStarvedEscalation 让固定速率接管一个"无丢包但投递远低于目标"的连接：有效目标从
+// 投递的 autoStarvedCapRatio 倍起步，之后由 growStarvedCap 逐级抬到配置目标。
 func (a *autoSender) startStarvedEscalation(now monotime.Time, lossRate float64, samples uint64) {
-	startCap := a.starvedStartCap()
+	startCap := a.starvedStartCap(now)
 	a.handle.SetCapBPS(startCap)
 	a.switchMode(now, autoModeBrutal, autoReasonTargetAboveMeasured, lossRate, samples)
 	a.starvedStart = startCap
@@ -412,13 +427,13 @@ func (a *autoSender) estimateRecovered() bool {
 	return float64(a.estimateBPS()) >= float64(raw)/autoStarvedRatio
 }
 
-// starvedStartCap 返回探索起点：实测带宽的 1.5 倍；实测低于对端下限（100kbps）时下限会
+// starvedStartCap 返回探索起点：投递的 1.5 倍；投递低于对端下限（100kbps）时下限会
 // 决定起点，改用配置目标的 1/8 再乘 1.5（auto 下 RawTargetBPS 恒为正，Factory 拒绝 0）。
-func (a *autoSender) starvedStartCap() uint64 {
+func (a *autoSender) starvedStartCap(now monotime.Time) uint64 {
 	raw := a.handle.RawTargetBPS()
-	base := a.estimateBPS()
+	base := a.brutal.windowStats(now).deliveredBPS()
 	if base < MinPeerBPS {
-		base = raw / autoStarvedFloorEstimateDivisor
+		base = raw / autoStarvedFloorDivisor
 	}
 	return min(uint64(float64(max(base, MinPeerBPS))*autoStarvedCapRatio), raw)
 }
@@ -481,6 +496,15 @@ func (a *autoSender) starvedGrowHold() time.Duration {
 func (a *autoSender) upgradeHold() time.Duration {
 	hold := autoUpgradeHold << min(a.flapStreak, autoFlapStreakMax)
 	return min(hold, autoUpgradeHoldMax)
+}
+
+// deliveredGainOverEntry 表示投递已比接管前高 autoCongestionGainRatio 倍：这时的高丢包是
+// ackRate 补偿换来的，不该按拥塞退回 BBR；没有接管前读数时只能按丢包判。
+func (a *autoSender) deliveredGainOverEntry(delivered uint64) bool {
+	if a.entryDelivered == 0 {
+		return false
+	}
+	return float64(delivered) > float64(a.entryDelivered)*autoCongestionGainRatio
 }
 
 func (a *autoSender) rttBloated(factor float64, margin time.Duration) bool {
@@ -553,6 +577,10 @@ func (a *autoSender) switchMode(now monotime.Time, to autoMode, reason string, l
 	}
 	a.mode = to
 	a.lastSwitch = now
+	delivered := a.brutal.windowStats(now).deliveredBPS()
+	if to == autoModeBrutal {
+		a.entryDelivered = delivered
+	}
 	a.obs.recordSwitch(reason)
 	// 立刻刷新一次：否则在下一个 ACK 之前，/stats 会继续显示旧的活跃算法。
 	a.obs.store(a.sample())
@@ -593,7 +621,9 @@ func (a *autoSender) switchMode(now monotime.Time, to autoMode, reason string, l
 		"samples", samples,
 		"srtt_ms", srtt.Milliseconds(),
 		"min_rtt_ms", minRTT.Milliseconds(),
-		"delivered_mbps", config.BPSToMbps(a.brutal.windowStats(now).deliveredBPS()),
+		"delivered_mbps", config.BPSToMbps(delivered),
+		"entry_delivered_mbps", config.BPSToMbps(a.entryDelivered),
+		"entry_estimate_mbps", config.BPSToMbps(a.estimateBPS()),
 		"flap_streak", a.flapStreak,
 		"target_mbps", config.BPSToMbps(a.handle.TargetBPS()),
 		"cap_mbps", config.BPSToMbps(a.handle.CapBPS()),

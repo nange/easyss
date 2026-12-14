@@ -19,17 +19,28 @@ func fillLossSlots(b *brutalSender, at monotime.Time, acked, lost uint64) {
 	}
 }
 
+// fillLossSlotsBytes 写入带确认字节的样本：deliveredBPS 由 ackBytes/span 得出。
+func fillLossSlotsBytes(b *brutalSender, at monotime.Time, acked, lost, ackBytesPerSlot uint64) {
+	sec := int64(time.Duration(at) / time.Second)
+	for i := range int64(brutalSlotCount) {
+		slot := (sec - i) % brutalSlotCount
+		b.slots[slot] = brutalSlot{timestamp: sec - i, ackCount: acked, lossCount: lost, ackBytes: ackBytesPerSlot}
+	}
+}
+
 // reseedBBR 只覆盖重播种测试用到的接口，其余方法由嵌入的 nil 接口占位（测试不会调到）。
 type reseedBBR struct {
 	quiccongestion.CongestionControlEx
 	cwnd       quiccongestion.ByteCount
 	resets     int
 	inRecovery bool
+	appLimited bool
 }
 
 func (h *reseedBBR) GetCongestionWindow() quiccongestion.ByteCount { return h.cwnd }
 func (h *reseedBBR) InSlowStart() bool                             { return false }
 func (h *reseedBBR) InRecovery() bool                              { return h.inRecovery }
+func (h *reseedBBR) IsAppLimited() bool                            { return h.appLimited }
 
 func (h *reseedBBR) ReseedWindow() {
 	h.resets++
@@ -208,21 +219,40 @@ func TestAutoUpgradeBlockedBelowMeasuredBandwidth(t *testing.T) {
 	a.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
 	a.bbrEstimate = func() uint64 { return config.MbpsToBPS(400) }
 
+	// 下界看的是投递：BBR 已经跑出 400 Mbps 时，50 Mbps 的固定速率只会把连接钉低。
 	t0 := monotime.Now()
-	fillLossSlots(a.brutal, t0, 88, 12)
+	fillLossSlotsBytes(a.brutal, t0, 88, 12, config.MbpsToBPS(400))
 	a.evaluate(t0)
-	fillLossSlots(a.brutal, t0.Add(2*time.Second), 88, 12)
+	fillLossSlotsBytes(a.brutal, t0.Add(2*time.Second), 88, 12, config.MbpsToBPS(400))
 	a.evaluate(t0.Add(2 * time.Second))
 	require.Equal(t, autoModeBBR, a.currentMode(), "50 Mbps target must not replace a measured 400 Mbps link")
 
 	allowed := newAutoSender(newHandle(config.MbpsToBPS(50)), nil)
 	allowed.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
 	allowed.bbrEstimate = func() uint64 { return config.MbpsToBPS(55) }
-	fillLossSlots(allowed.brutal, t0, 88, 12)
+	fillLossSlotsBytes(allowed.brutal, t0, 88, 12, config.MbpsToBPS(40))
 	allowed.evaluate(t0)
-	fillLossSlots(allowed.brutal, t0.Add(2*time.Second), 88, 12)
+	fillLossSlotsBytes(allowed.brutal, t0.Add(2*time.Second), 88, 12, config.MbpsToBPS(40))
 	allowed.evaluate(t0.Add(2 * time.Second))
-	require.Equal(t, autoModeBrutal, allowed.currentMode(), "target close to measured bandwidth must upgrade")
+	require.Equal(t, autoModeBrutal, allowed.currentMode(), "target above the delivered rate must upgrade")
+}
+
+// 入场下界按 delivered 而不是 estimate：实测 est=87 Mbps、delivered=42 Mbps、target=45 Mbps
+// 时旧下沿（0.8×estimate=69.6）一直挡着，等估算衰减到 45 才进来，新连接因此卡在 BBR 数分钟。
+func TestAutoUpgradesWhenTargetBeatsDeliveredDespiteStaleEstimate(t *testing.T) {
+	t.Parallel()
+
+	a := newAutoSender(newHandle(config.MbpsToBPS(45)), nil)
+	a.SetRTTStatsProvider(fakeRTTStats{srtt: 230 * time.Millisecond, minRTT: 228 * time.Millisecond})
+	a.bbrEstimate = func() uint64 { return config.MbpsToBPS(87) }
+
+	t0 := monotime.Now()
+	fillLossSlotsBytes(a.brutal, t0, 88, 12, config.MbpsToBPS(42))
+	a.evaluate(t0)
+	fillLossSlotsBytes(a.brutal, t0.Add(2*time.Second), 88, 12, config.MbpsToBPS(42))
+	a.evaluate(t0.Add(2 * time.Second))
+
+	require.Equal(t, autoModeBrutal, a.currentMode(), "目标已高于实际投递时必须能入场，不得等 estimate 衰减")
 }
 
 func TestAutoUpgradeBlockedAboveMeasuredBandwidth(t *testing.T) {
@@ -248,10 +278,13 @@ func TestAutoRevertsWhenTargetFarBelowMeasured(t *testing.T) {
 	a.mode = autoModeBrutal
 	a.bbrEstimate = func() uint64 { return config.MbpsToBPS(400) }
 
+	// 要有样本、且链路干净，才拿 estimate 说"目标配得太低"。
 	start := monotime.Now()
+	fillLossSlots(a.brutal, start, 99, 1)
 	a.evaluate(start)
 	require.False(t, a.lowTargetSince.IsZero())
-	a.evaluate(start.Add(10 * time.Second))
+	fillLossSlots(a.brutal, start.Add(autoTargetLowHold), 99, 1)
+	a.evaluate(start.Add(autoTargetLowHold))
 	require.Equal(t, autoModeBBR, a.currentMode())
 }
 
@@ -314,20 +347,20 @@ func TestAutoEscalatesWhenTargetFarAboveMeasured(t *testing.T) {
 	a.bbrEstimate = func() uint64 { return config.MbpsToBPS(1) }
 
 	t0 := monotime.Now()
-	fillLossSlots(a.brutal, t0, 100, 0)
+	fillLossSlotsBytes(a.brutal, t0, 100, 0, config.MbpsToBPS(1))
 	a.evaluate(t0)
 	require.Equal(t, autoModeBBR, a.currentMode(), "must hold for the escalation duration")
 	require.False(t, a.starvedSince.IsZero())
 
 	t1 := t0.Add(autoStarvedHold)
-	fillLossSlots(a.brutal, t1, 100, 0)
+	fillLossSlotsBytes(a.brutal, t1, 100, 0, config.MbpsToBPS(1))
 	a.evaluate(t1)
 	require.Equal(t, autoModeBrutal, a.currentMode(), "clean link far below target must hand over to brutal")
 	startCap := uint64(float64(config.MbpsToBPS(1)) * autoStarvedCapRatio)
 	require.Equal(t, startCap, a.handle.TargetBPS(), "escalation must start from a capped target")
 
 	t2 := t1.Add(a.starvedGrowHold())
-	fillLossSlots(a.brutal, t2, 100, 0)
+	fillLossSlotsBytes(a.brutal, t2, 100, 0, config.MbpsToBPS(1))
 	a.evaluate(t2)
 	require.Equal(t, startCap*2, a.handle.TargetBPS(), "clean escalation must double the cap")
 
@@ -378,43 +411,64 @@ func TestAutoStarvedBoostStaysUntilEstimateRecovers(t *testing.T) {
 	require.Zero(t, a.handle.CapBPS())
 }
 
-// 实测低于对端下限时，起点由下限决定（1.5 × 100kbps），必须改用配置目标的份额起步：
-// 日志里的 estimate_mbps=0 只说明 < 1Mbps，整段 (0, 100kbps) 都要走这条分支。
+// 投递低于对端下限时，起点由下限决定（1.5 × 100kbps），必须改用配置目标的份额起步：
+// 日志里的 delivered_mbps=0 只说明 < 1Mbps，整段 (0, 100kbps) 都要走这条分支。
 func TestAutoStarvedStartCapBelowPeerFloor(t *testing.T) {
 	t.Parallel()
 
-	wantCap := uint64(float64(config.MbpsToBPS(200)/autoStarvedFloorEstimateDivisor) * autoStarvedCapRatio)
-	for _, estimate := range []uint64{0, MinPeerBPS / 2, MinPeerBPS - 1} {
+	wantCap := uint64(float64(config.MbpsToBPS(200)/autoStarvedFloorDivisor) * autoStarvedCapRatio)
+	for _, delivered := range []uint64{0, MinPeerBPS / 2, MinPeerBPS - 1} {
 		a := newAutoSender(newHandle(config.MbpsToBPS(200)), nil)
 		a.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
-		e := estimate
-		a.bbrEstimate = func() uint64 { return e }
+		// 估算虚高也不影响起点：起点只按投递算。
+		a.bbrEstimate = func() uint64 { return config.MbpsToBPS(400) }
 
 		t0 := monotime.Now()
-		fillLossSlots(a.brutal, t0, 100, 0)
+		fillLossSlotsBytes(a.brutal, t0, 100, 0, delivered)
 		a.evaluate(t0)
-		require.False(t, a.starvedSince.IsZero(), "estimate=%d 时接管计时必须开始", estimate)
+		require.False(t, a.starvedSince.IsZero(), "delivered=%d 时接管计时必须开始", delivered)
 
 		t1 := t0.Add(autoStarvedHold)
-		fillLossSlots(a.brutal, t1, 100, 0)
+		fillLossSlotsBytes(a.brutal, t1, 100, 0, delivered)
 		a.evaluate(t1)
-		require.Equal(t, autoModeBrutal, a.currentMode(), "estimate=%d", estimate)
-		require.Equal(t, wantCap, a.handle.TargetBPS(), "estimate=%d 必须从配置目标的份额起步", estimate)
+		require.Equal(t, autoModeBrutal, a.currentMode(), "delivered=%d", delivered)
+		require.Equal(t, wantCap, a.handle.TargetBPS(), "delivered=%d 必须从配置目标的份额起步", delivered)
 		require.Greater(t, a.handle.TargetBPS(), uint64(float64(MinPeerBPS)*autoStarvedCapRatio),
-			"estimate=%d 时起点不得停在对端下限决定的 150kbps", estimate)
+			"delivered=%d 时起点不得停在对端下限决定的 150kbps", delivered)
 	}
 
-	// 到下限以上就按实测起算。
+	// 到下限以上就按投递起算。
 	a := newAutoSender(newHandle(config.MbpsToBPS(200)), nil)
 	a.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
-	a.bbrEstimate = func() uint64 { return config.MbpsToBPS(1) }
+	a.bbrEstimate = func() uint64 { return config.MbpsToBPS(400) }
 	t0 := monotime.Now()
-	fillLossSlots(a.brutal, t0, 100, 0)
+	fillLossSlotsBytes(a.brutal, t0, 100, 0, config.MbpsToBPS(1))
 	a.evaluate(t0)
 	t1 := t0.Add(autoStarvedHold)
-	fillLossSlots(a.brutal, t1, 100, 0)
+	fillLossSlotsBytes(a.brutal, t1, 100, 0, config.MbpsToBPS(1))
 	a.evaluate(t1)
 	require.Equal(t, uint64(float64(config.MbpsToBPS(1))*autoStarvedCapRatio), a.handle.TargetBPS())
+}
+
+// 入场判据按 delivered：估算被 ACK 聚合抬高（est=104 Mbps、投递 10 Mbps、目标 45 Mbps）时
+// 也要能接管——按 estimate 乘 2.5 的老判据永远够不着。
+func TestAutoStarvedEntryIgnoresInflatedEstimate(t *testing.T) {
+	t.Parallel()
+
+	a := newAutoSender(newHandle(config.MbpsToBPS(45)), nil)
+	a.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
+	a.bbrEstimate = func() uint64 { return config.MbpsToBPS(104) }
+
+	t0 := monotime.Now()
+	fillLossSlotsBytes(a.brutal, t0, 100, 0, config.MbpsToBPS(10))
+	a.evaluate(t0)
+	require.False(t, a.starvedSince.IsZero(), "目标 ≥ 投递 2.5 倍时必须开始接管计时")
+
+	t1 := t0.Add(autoStarvedHold)
+	fillLossSlotsBytes(a.brutal, t1, 100, 0, config.MbpsToBPS(10))
+	a.evaluate(t1)
+	require.Equal(t, autoModeBrutal, a.currentMode())
+	require.Equal(t, uint64(float64(config.MbpsToBPS(10))*autoStarvedCapRatio), a.handle.TargetBPS())
 }
 
 // 失败退避按成因分档：上限没翻过倍就失败（探针本身超发）用长退避，翻倍过用短退避。
@@ -461,22 +515,22 @@ func TestGrowStarvedCapStopsAtRawTarget(t *testing.T) {
 	require.Equal(t, config.MbpsToBPS(200), a.handle.TargetBPS())
 }
 
-// 目标没有高出实测 2.5 倍时不能接管：慢链路上"目标高于链路"与"估算被压塌"形态相似，
+// 目标没有高出投递 2.5 倍时不能接管：慢链路上"目标高于链路"与"被压塌"形态相似，
 // 只看比例会周期性超发。
-func TestAutoNoTakeoverWhenTargetNearMeasured(t *testing.T) {
+func TestAutoNoTakeoverWhenTargetNearDelivered(t *testing.T) {
 	t.Parallel()
 
 	a := newAutoSender(newHandle(config.MbpsToBPS(200)), nil)
 	a.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
-	a.bbrEstimate = func() uint64 { return config.MbpsToBPS(100) } // 目标/实测 = 2.0 < 2.5
 
 	t0 := monotime.Now()
-	fillLossSlots(a.brutal, t0, 100, 0)
+	// 投递 100 Mbps 时目标 200 Mbps 只有 2 倍，未达 2.5 倍门槛。
+	fillLossSlotsBytes(a.brutal, t0, 100, 0, config.MbpsToBPS(100))
 	a.evaluate(t0)
 	t1 := t0.Add(autoStarvedHold)
-	fillLossSlots(a.brutal, t1, 100, 0)
+	fillLossSlotsBytes(a.brutal, t1, 100, 0, config.MbpsToBPS(100))
 	a.evaluate(t1)
-	require.Equal(t, autoModeBBR, a.currentMode(), "目标未达实测 2.5 倍不得接管")
+	require.Equal(t, autoModeBBR, a.currentMode(), "目标未达投递 2.5 倍不得接管")
 }
 
 // 7% 附近是新的升级阈值：8% 丢包必须能在 1.5s 内升级。
@@ -734,4 +788,113 @@ func TestAutoUpgradeHoldScalesWithFlapStreak(t *testing.T) {
 		a.flapStreak = streak
 		require.Equal(t, want, a.upgradeHold(), "streak=%d", streak)
 	}
+}
+
+// 高丢包但投递远高于接管前的 BBR：这是 ackRate 补偿在起作用，不能按拥塞退回。
+func TestAutoKeepsBrutalWhenDeliveredBeatsEntry(t *testing.T) {
+	t.Parallel()
+
+	a := newAutoSender(newHandle(config.MbpsToBPS(45)), nil)
+	a.SetRTTStatsProvider(fakeRTTStats{srtt: 230 * time.Millisecond, minRTT: 228 * time.Millisecond})
+	a.mode = autoModeBrutal
+	a.entryDelivered = config.MbpsToBPS(4)
+	t0 := monotime.Now()
+	a.lastSwitch = t0.Add(-2 * time.Minute)
+
+	// 47% 丢包、投递 31 Mbps：丢包高于 45% 的阈值，但收益是 7 倍。
+	for _, at := range []time.Duration{0, autoCongestionHold + time.Second} {
+		fillLossSlotsBytes(a.brutal, t0.Add(at), 530, 470, config.MbpsToBPS(31))
+		a.evaluate(t0.Add(at))
+	}
+
+	require.Equal(t, autoModeBrutal, a.currentMode(), "投递远高于接管前时不得按丢包退出")
+	require.True(t, a.congestionSince.IsZero(), "判成拥塞前不得累积拥塞计时")
+}
+
+// 高丢包且投递没比接管前更高：这才该回 BBR。
+func TestAutoExitsOnHighLossWithoutDeliveredGain(t *testing.T) {
+	t.Parallel()
+
+	a := newAutoSender(newHandle(config.MbpsToBPS(45)), nil)
+	a.SetRTTStatsProvider(fakeRTTStats{srtt: 230 * time.Millisecond, minRTT: 228 * time.Millisecond})
+	a.mode = autoModeBrutal
+	a.entryDelivered = config.MbpsToBPS(20)
+	t0 := monotime.Now()
+	a.lastSwitch = t0.Add(-2 * time.Minute)
+
+	fillLossSlotsBytes(a.brutal, t0, 530, 470, config.MbpsToBPS(18))
+	a.evaluate(t0)
+	fillLossSlotsBytes(a.brutal, t0.Add(autoCongestionHold), 530, 470, config.MbpsToBPS(18))
+	a.evaluate(t0.Add(autoCongestionHold))
+
+	require.Equal(t, autoModeBBR, a.currentMode(), "丢包高且投递没有增量时必须退出")
+}
+
+// 用 estimate 判"目标配得太低"只在链路干净时成立：lossy 链路上 estimate 是窗口峰值
+// （服务端实测 est=104 Mbps、实际投递 40 Mbps 上下），按它退出等于把刚恢复的投递丢掉。
+func TestAutoKeepsBrutalOnLowTargetWhenLinkIsLossy(t *testing.T) {
+	t.Parallel()
+
+	a := newAutoSender(newHandle(config.MbpsToBPS(45)), nil)
+	a.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
+	a.mode = autoModeBrutal
+	a.bbrEstimate = func() uint64 { return config.MbpsToBPS(104) }
+	t0 := monotime.Now()
+	a.lastSwitch = t0.Add(-2 * time.Minute)
+
+	// 30% 丢包：estimate 是 target 的 2.3 倍，但链路不干净，不得按"目标太低"退出。
+	for _, at := range []time.Duration{0, 5 * time.Second, 12 * time.Second} {
+		fillLossSlotsBytes(a.brutal, t0.Add(at), 70, 30, config.MbpsToBPS(34))
+		a.evaluate(t0.Add(at))
+	}
+	require.Equal(t, autoModeBrutal, a.currentMode(), "有丢包时 estimate 不足以证明目标配低了")
+
+	// 干净窗口持续 10s：这时 estimate 可信，按"目标配得太低"回 BBR。
+	clean := t0.Add(30 * time.Second)
+	fillLossSlotsBytes(a.brutal, clean, 99, 1, config.MbpsToBPS(34))
+	a.evaluate(clean)
+	fillLossSlotsBytes(a.brutal, clean.Add(autoTargetLowHold), 99, 1, config.MbpsToBPS(34))
+	a.evaluate(clean.Add(autoTargetLowHold))
+	require.Equal(t, autoModeBBR, a.currentMode())
+}
+
+// 应用受限时投递低不说明链路被压塌：starved 接管不得启动计时；放开后同一窗口必须能接管。
+func TestAutoNoStarvedTakeoverWhenAppLimited(t *testing.T) {
+	t.Parallel()
+
+	a := newAutoSender(newHandle(config.MbpsToBPS(200)), nil)
+	a.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
+	spy := &reseedBBR{appLimited: true}
+	a.bbr = spy
+
+	t0 := monotime.Now()
+	// 目标 200 Mbps ≥ 投递 10 Mbps × 2.5，样本充足、零丢包，唯一不满足的是应用受限。
+	fillLossSlotsBytes(a.brutal, t0, 100, 0, config.MbpsToBPS(10))
+	a.evaluate(t0)
+	require.True(t, a.starvedSince.IsZero(), "应用受限时不得启动接管计时")
+
+	spy.appLimited = false
+	t1 := t0.Add(autoStarvedHold)
+	fillLossSlotsBytes(a.brutal, t1, 100, 0, config.MbpsToBPS(10))
+	a.evaluate(t1)
+	require.False(t, a.starvedSince.IsZero(), "不再受限后必须开始计时")
+	t2 := t1.Add(autoStarvedHold)
+	fillLossSlotsBytes(a.brutal, t2, 100, 0, config.MbpsToBPS(10))
+	a.evaluate(t2)
+	require.Equal(t, autoModeBrutal, a.currentMode())
+}
+
+// span 只算有样本的秒数：稀疏突发按"活跃秒的速率"读，不能拿 5 秒平均把一秒 100 Mbps 的
+// 突发摊成 20 Mbps，进而误判成"被压塌"。
+func TestAutoStarvedUsesActiveSecondRate(t *testing.T) {
+	t.Parallel()
+
+	a := newAutoSender(newHandle(config.MbpsToBPS(200)), nil)
+	a.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
+
+	t0 := monotime.Now()
+	sec := int64(time.Duration(t0) / time.Second)
+	a.brutal.slots[sec%brutalSlotCount] = brutalSlot{timestamp: sec, ackCount: 100, ackBytes: config.MbpsToBPS(100)}
+	a.evaluate(t0)
+	require.True(t, a.starvedSince.IsZero(), "一秒跑出 100 Mbps 的突发不是被压塌（目标只有 200 Mbps）")
 }

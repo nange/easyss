@@ -843,6 +843,9 @@ func (b *bbrSender) maybeAppLimited(bytesInFlight congestion.ByteCount) {
 	}
 }
 
+// IsAppLimited 报告采样器是否处在应用受限段：在飞没顶到窗口时的低投递不能证明链路有问题。
+func (b *bbrSender) IsAppLimited() bool { return b.sampler.IsAppLimited() }
+
 // Transitions from STARTUP to DRAIN and from DRAIN to PROBE_BW if
 // appropriate.
 func (b *bbrSender) maybeExitStartupOrDrain(now monotime.Time) {

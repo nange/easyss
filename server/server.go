@@ -42,9 +42,11 @@ type Server struct {
 	// h3 的 Server.Serve 不拥有传入的 conn，端口释放只能靠 Shutdown 自己关 h3Conn。
 	http3Server *http3.Server
 	h3Conn      net.PacketConn
-	certCache   *certmagic.Cache
-	statsDone   chan struct{}
-	stopped     bool
+	// h3Monitor 收集服务端 h3 连接的控制器快照，只在 h3 启用时非 nil。
+	h3Monitor *h3congestion.Monitor
+	certCache *certmagic.Cache
+	statsDone chan struct{}
+	stopped   bool
 }
 
 // acmeProfileShortLived 只为 IP 标识符而设：LE 的 IP 地址证书必须是短生命周期证书，
@@ -187,9 +189,49 @@ func (s *Server) statsLoop(done <-chan struct{}) {
 				"padding", stats.HumanBytes(snap.PaddingBytes),
 				"records", snap.RecordsWritten,
 			)
+			s.logH3Congestion()
 		case <-done:
 			return
 		}
+	}
+}
+
+// h3CongestionLogMax 是每个统计周期最多打印的连接数：未认证的握手连接也会被 Track，
+// 日志面不能按连接数线性放大。
+const h3CongestionLogMax = 8
+
+// logH3Congestion 打出每条 h3 连接的控制器读数：入场被拦或提前退出只能靠这几行复盘。
+// 与 /stats 同源；bbr 没有实测带宽、brutal 没有估算，这类 0 一律不输出。
+func (s *Server) logH3Congestion() {
+	snaps, elided := s.h3Monitor.Snapshots(h3CongestionLogMax)
+	for _, snap := range snaps {
+		args := []any{
+			"mode", snap.Mode,
+			"active", snap.Active,
+			"target_mbps", config.BPSToMbps(snap.TargetBPS),
+			"loss_pct", snap.LossPct * 100,
+			"samples", snap.Samples,
+			"srtt_ms", snap.SRTT.Milliseconds(),
+			"min_rtt_ms", snap.MinRTT.Milliseconds(),
+			"cwnd_kb", snap.Cwnd >> 10,
+			"switches", snap.Switches,
+		}
+		if snap.CapBPS > 0 {
+			args = append(args, "cap_mbps", config.BPSToMbps(snap.CapBPS))
+		}
+		if snap.EstimateBPS > 0 {
+			args = append(args, "est_mbps", config.BPSToMbps(snap.EstimateBPS))
+		}
+		if snap.DeliveredBPS > 0 {
+			args = append(args, "delivered_mbps", config.BPSToMbps(snap.DeliveredBPS))
+		}
+		if snap.LastReason != "" {
+			args = append(args, "last_reason", snap.LastReason)
+		}
+		log.Info("[SERVER] h3 congestion", args...)
+	}
+	if elided > 0 {
+		log.Info("[SERVER] h3 congestion elided", "connections", elided)
 	}
 }
 
@@ -426,6 +468,9 @@ func (s *Server) Start() error {
 			return fmt.Errorf("h3 congestion: %w", err)
 		}
 		h3CC = cc
+		// 服务端没有 /stats：ConnContext 登记连接，[SERVER_STATS] 每 30s 打一次快照。
+		monitor := h3congestion.NewMonitor()
+		s.h3Monitor = monitor
 		// TLSConfig 原样交给 http3.Server：它自行克隆并把 ALPN 换成 h3，TCP 侧的 ALPN 不受影响。
 		h3srv = &http3.Server{
 			Handler:        s.mux,
@@ -435,6 +480,7 @@ func (s *Server) Start() error {
 			ConnContext: func(ctx context.Context, conn *quic.Conn) context.Context {
 				c := cc.NewConn()
 				c.Install(conn)
+				monitor.Track(conn.Context(), c)
 				// 握手完成即可触发，此时还没做首记录认证：用 Debug，认证后的路径才是 INFO。
 				snap := c.Snapshot()
 				log.Debug("[SERVER] h3 connection congestion",
