@@ -5,9 +5,9 @@ name: Dev
 
 on:
   push:
-    branches: [ "master", "v2", "v3" ]
+    branches: [ "master", "v2", "v3.0" ]
   pull_request:
-    branches: [ "master", "v2", "v3" ]
+    branches: [ "master", "v2", "v3.0" ]
 
 jobs:
   lint-test-build-linux:
