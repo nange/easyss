@@ -2,6 +2,8 @@ package congestion
 
 import (
 	"context"
+	"reflect"
+	"sort"
 	"sync"
 )
 
@@ -29,14 +31,19 @@ func (m *Monitor) Track(ctx context.Context, c *Conn) {
 // Snapshots 返回仍存活且有过样本的连接快照（limit 条为上限，其余只报数量），顺带清理已
 // 关闭的连接。样本为 0 的连接只是握了手、还没发过数据；未认证连接也会被 Track，按连接数
 // 线性放大日志在公网上不可接受。
+//
+// 输出按"切过算法的优先、样本多的优先、指针定序"排好：map 迭代顺序随机，不排序时每周期
+// 出线的连接都不一样，复盘时最想看的那条可能连续被排除在外。
 func (m *Monitor) Snapshots(limit int) ([]Snapshot, int) {
 	if m == nil {
 		return nil, 0
 	}
+	type entry struct {
+		conn *Conn
+		snap Snapshot
+	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	var snaps []Snapshot
-	elided := 0
+	live := make([]entry, 0, len(m.tracked))
 	for c, ctx := range m.tracked {
 		if ctx.Err() != nil {
 			delete(m.tracked, c)
@@ -46,11 +53,33 @@ func (m *Monitor) Snapshots(limit int) ([]Snapshot, int) {
 		if s.Samples == 0 {
 			continue
 		}
-		if limit > 0 && len(snaps) >= limit {
+		live = append(live, entry{conn: c, snap: s})
+	}
+	m.mu.Unlock()
+
+	sort.Slice(live, func(i, j int) bool {
+		a, b := live[i], live[j]
+		if a.snap.Switches != b.snap.Switches {
+			return a.snap.Switches > b.snap.Switches
+		}
+		if a.snap.Samples != b.snap.Samples {
+			return a.snap.Samples > b.snap.Samples
+		}
+		return reflect.ValueOf(a.conn).Pointer() < reflect.ValueOf(b.conn).Pointer()
+	})
+
+	capHint := len(live)
+	if limit > 0 && limit < capHint {
+		capHint = limit
+	}
+	snaps := make([]Snapshot, 0, capHint)
+	elided := 0
+	for i, e := range live {
+		if limit > 0 && i >= limit {
 			elided++
 			continue
 		}
-		snaps = append(snaps, s)
+		snaps = append(snaps, e.snap)
 	}
 	return snaps, elided
 }
