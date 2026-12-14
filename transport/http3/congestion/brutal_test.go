@@ -88,15 +88,22 @@ func TestBrutalWindowCountsAckedBytes(t *testing.T) {
 	require.Equal(t, int64(1), w.span, "只有一秒有样本，跨度必须是 1s")
 	require.Equal(t, uint64(12_000), w.deliveredBPS(), "空槽不得进分母")
 
-	// 第二个秒桶：字节累计，速率按两秒摊。
+	// 第二个秒桶：两秒都有样本，速率按两秒摊。
 	b.OnCongestionEventEx(0, now.Add(time.Second), acks, nil)
 	w = b.windowStats(now.Add(time.Second))
 	require.Equal(t, uint64(24_000), w.ackBytes)
 	require.Equal(t, int64(2), w.span)
 	require.Equal(t, uint64(12_000), w.deliveredBPS())
 
+	// 中间空一秒（t+2 没有样本）：按首尾跨度会算成 4s，按有样本的秒数只有 3s。
+	b.OnCongestionEventEx(0, now.Add(3*time.Second), acks, nil)
+	w = b.windowStats(now.Add(3 * time.Second))
+	require.Equal(t, uint64(36_000), w.ackBytes)
+	require.Equal(t, int64(3), w.span, "窗口内部的空秒同样不得进分母")
+	require.Equal(t, uint64(12_000), w.deliveredBPS())
+
 	// 窗口过期后不能沿用旧字节。
-	w = b.windowStats(now.Add(7 * time.Second))
+	w = b.windowStats(now.Add(9 * time.Second))
 	require.Zero(t, w.samples())
 	require.Zero(t, w.deliveredBPS())
 }

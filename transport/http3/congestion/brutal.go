@@ -1,7 +1,6 @@
 package congestion
 
 import (
-	"math"
 	"time"
 
 	quiccongestion "github.com/apernet/quic-go/congestion"
@@ -189,7 +188,8 @@ func (b *brutalSender) updateAckRate(currentTimestamp int64) {
 }
 
 // windowSample 是一次 5 秒窗口读数：丢包率与样本包数供切换判定，字节数与跨度给出投递
-// 吞吐（goodput）。span 只统计有样本的秒数，空槽进分母会把新连接的吞吐摊薄数倍。
+// 吞吐（goodput）。span 是"有样本的秒数"而不是首尾跨度：按首尾算会把样本之间与末尾的
+// 空秒摊进分母，低速率流量的读数会被按流量形状低估 2~5 倍。
 type windowSample struct {
 	acks, losses uint64
 	ackBytes     uint64
@@ -219,21 +219,16 @@ func (b *brutalSender) windowStats(now monotime.Time) windowSample {
 
 func (b *brutalSender) windowAt(currentTimestamp int64) windowSample {
 	minTimestamp := currentTimestamp - brutalSlotCount
-	oldest := int64(math.MaxInt64)
 	var w windowSample
 	for _, info := range b.slots {
-		// 空槽不参与：它既不出样本，也不该拉长 span。
+		// 空槽既不出样本，也不该进吞吐的分母。
 		if info.timestamp < minTimestamp || info.ackCount+info.lossCount == 0 {
 			continue
 		}
 		w.acks += info.ackCount
 		w.losses += info.lossCount
 		w.ackBytes += info.ackBytes
-		oldest = min(oldest, info.timestamp)
+		w.span++
 	}
-	if w.samples() == 0 {
-		return windowSample{}
-	}
-	w.span = min(currentTimestamp-oldest+1, brutalSlotCount)
 	return w
 }
