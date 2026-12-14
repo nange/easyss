@@ -801,7 +801,7 @@ func TestAutoKeepsBrutalWhenDeliveredBeatsEntry(t *testing.T) {
 	t0 := monotime.Now()
 	a.lastSwitch = t0.Add(-2 * time.Minute)
 
-	// 47% 丢包、投递 31 Mbps：丢包高于 45% 的阈值，但收益是 7 倍。
+	// 47% 丢包、投递 31 Mbps：丢包高于 40% 的阈值，但收益是 7 倍。
 	for _, at := range []time.Duration{0, autoCongestionHold + time.Second} {
 		fillLossSlotsBytes(a.brutal, t0.Add(at), 530, 470, config.MbpsToBPS(31))
 		a.evaluate(t0.Add(at))
