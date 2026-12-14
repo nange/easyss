@@ -160,7 +160,7 @@ func TestAutoUpgradesOnRandomLossAndRevertsOnCongestion(t *testing.T) {
 	require.Equal(t, autoModeBBR, a.currentMode())
 }
 
-func TestAutoRevertsWhenLinkClearsOrIdle(t *testing.T) {
+func TestAutoRevertsWhenLinkClears(t *testing.T) {
 	t.Parallel()
 
 	clear := newAutoSender(newHandle(config.MbpsToBPS(50)), nil)
@@ -174,14 +174,31 @@ func TestAutoRevertsWhenLinkClearsOrIdle(t *testing.T) {
 	clear.evaluate(start.Add(10 * time.Second))
 	require.Equal(t, autoModeBBR, clear.currentMode(), "link clear must revert to BBR")
 
-	idle := newAutoSender(newHandle(config.MbpsToBPS(50)), nil)
-	idle.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
-	idle.mode = autoModeBrutal
-	now := monotime.Now()
-	idle.evaluate(now)
-	require.False(t, idle.idleSince.IsZero())
-	idle.evaluate(now.Add(15 * time.Second))
-	require.Equal(t, autoModeBBR, idle.currentMode(), "idle/low-load period must revert to BBR")
+}
+
+// 低速率窗口（样本不足）既不能判链路恢复，也不该被当成"空闲"拆掉固定速率：真正空闲的
+// 发送方向不会再产生拥塞事件，能走到这里的只有低速率活跃流量。
+func TestAutoHoldsBrutalOnSparseWindows(t *testing.T) {
+	t.Parallel()
+
+	a := newAutoSender(newHandle(config.MbpsToBPS(50)), nil)
+	a.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
+	a.bbrEstimate = func() uint64 { return config.MbpsToBPS(55) }
+	a.mode = autoModeBrutal
+	t0 := monotime.Now()
+	a.lastSwitch = t0.Add(-2 * time.Minute)
+
+	// 每秒 4~6 个包、零丢包，持续 41s：任意 5 秒窗口里都有 5 秒样本、总数 < 50，这才是
+	// "低速率活跃流量"；每秒都写才会轮转 5 个环槽，每 5s 写一次只会反复覆盖同一个槽。
+	for i := range 42 {
+		at := t0.Add(time.Duration(i) * time.Second)
+		sec := int64(time.Duration(at) / time.Second)
+		a.brutal.slots[sec%brutalSlotCount] = brutalSlot{timestamp: sec, ackCount: uint64(4 + i%3)}
+		a.evaluate(at)
+	}
+
+	require.Equal(t, autoModeBrutal, a.currentMode(), "几十个包的干净窗口不足以退出固定速率")
+	require.True(t, a.recoverSince.IsZero(), "样本不足时恢复计时不得累积")
 }
 
 func TestAutoUpgradeBlockedBelowMeasuredBandwidth(t *testing.T) {
@@ -643,4 +660,78 @@ func TestAutoEscalationRequiresCleanSignals(t *testing.T) {
 		require.Equal(t, capped, a.handle.TargetBPS(), "高于爬坡预算时上限必须冻结")
 		require.True(t, a.starvedRetryAt.IsZero(), "未失败不得进入退避")
 	})
+}
+
+// link_clear 打回后的再入场要求更长的持续丢包：5%~7% 的边缘抖动不该以 ~20s 周期来回锯齿。
+func TestAutoLinkClearFlapBacksOffUpgrade(t *testing.T) {
+	t.Parallel()
+
+	a := newAutoSender(newHandle(config.MbpsToBPS(50)), nil)
+	a.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
+	a.bbrEstimate = func() uint64 { return config.MbpsToBPS(50) }
+	a.mode = autoModeBrutal
+	// 接管只活了 5s：link_clear 回退落在抖动窗口内，算一次边缘抖动。
+	t0 := monotime.Now()
+	a.lastSwitch = t0.Add(-5 * time.Second)
+
+	// 切换冷却还没过，此时不会做 link_clear 判定。
+	fillLossSlots(a.brutal, t0.Add(8*time.Second), 99, 1)
+	a.evaluate(t0.Add(8 * time.Second))
+	require.False(t, a.recoverSince.IsZero())
+
+	fillLossSlots(a.brutal, t0.Add(18*time.Second), 99, 1)
+	a.evaluate(t0.Add(18 * time.Second))
+	require.Equal(t, autoModeBBR, a.currentMode())
+	require.Equal(t, uint8(1), a.flapStreak)
+	require.Equal(t, 2*autoUpgradeHold, a.upgradeHold(), "抖动一次，确认时长翻倍")
+
+	// 冷却结束后重新出现 8% 丢包：3s 确认期内不得再进。
+	back := t0.Add(18*time.Second + autoCooldown)
+	fillLossSlots(a.brutal, back, 92, 8)
+	a.evaluate(back)
+	fillLossSlots(a.brutal, back.Add(autoUpgradeHold), 92, 8)
+	a.evaluate(back.Add(autoUpgradeHold))
+	require.Equal(t, autoModeBBR, a.currentMode(), "确认时长翻倍后 1.5s 不足以再进")
+
+	fillLossSlots(a.brutal, back.Add(2*autoUpgradeHold), 92, 8)
+	a.evaluate(back.Add(2 * autoUpgradeHold))
+	require.Equal(t, autoModeBrutal, a.currentMode())
+}
+
+// 接管活过抖动窗口再回退说明入场有效：计数清零，确认时长回到 1.5s。
+func TestAutoFlapStreakResetsAfterLongSession(t *testing.T) {
+	t.Parallel()
+
+	a := newAutoSender(newHandle(config.MbpsToBPS(50)), nil)
+	a.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
+	a.mode = autoModeBrutal
+	a.flapStreak = 2
+	t0 := monotime.Now()
+	a.lastSwitch = t0.Add(-(autoRecoverFlapWindow + time.Second))
+
+	fillLossSlots(a.brutal, t0, 99, 1)
+	a.evaluate(t0)
+	fillLossSlots(a.brutal, t0.Add(autoRecoverHold), 99, 1)
+	a.evaluate(t0.Add(autoRecoverHold))
+
+	require.Equal(t, autoModeBBR, a.currentMode())
+	require.Zero(t, a.flapStreak, "活过抖动窗口的接管必须清零")
+	require.Equal(t, autoUpgradeHold, a.upgradeHold())
+}
+
+// 确认时长单调、封顶：连续抖动最多把 1.5s 抬到 12s。
+func TestAutoUpgradeHoldScalesWithFlapStreak(t *testing.T) {
+	t.Parallel()
+
+	a := newAutoSender(newHandle(config.MbpsToBPS(50)), nil)
+	for streak, want := range map[uint8]time.Duration{
+		0: autoUpgradeHold,
+		1: 3 * time.Second,
+		2: 6 * time.Second,
+		3: autoUpgradeHoldMax,
+		4: autoUpgradeHoldMax,
+	} {
+		a.flapStreak = streak
+		require.Equal(t, want, a.upgradeHold(), "streak=%d", streak)
+	}
 }

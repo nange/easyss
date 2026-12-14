@@ -14,9 +14,10 @@ func TestSnapshotJSONCarriesH3Congestion(t *testing.T) {
 		H3Conns: 1,
 		H3State: "active",
 		H3Congestion: &transport.CongestionStats{
-			Mode:      "auto",
-			Active:    "brutal",
-			TargetBPS: 1_000_000,
+			Mode:         "auto",
+			Active:       "brutal",
+			TargetBPS:    1_000_000,
+			DeliveredBPS: 250_000,
 		},
 	}
 
@@ -37,6 +38,9 @@ func TestSnapshotJSONCarriesH3Congestion(t *testing.T) {
 	}
 	if cc["target_bps"] != float64(1_000_000) {
 		t.Fatalf("target_bps = %v", cc["target_bps"])
+	}
+	if cc["delivered_bps"] != float64(250_000) {
+		t.Fatalf("delivered_bps = %v", cc["delivered_bps"])
 	}
 }
 

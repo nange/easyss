@@ -34,8 +34,10 @@ type Snapshot struct {
 	// 该模式下由安装侧按同形窗口统计。
 	LossPct float64
 	Samples uint64
-	SRTT    time.Duration
-	MinRTT  time.Duration
+	// DeliveredBPS 是同一窗口内的确认字节速率（goodput）；显式 bbr 模式没有字节窗口，恒为 0。
+	DeliveredBPS uint64
+	SRTT         time.Duration
+	MinRTT       time.Duration
 	// Switches/LastReason 是本连接上 auto 的切换次数与最近一次切换原因。
 	Switches   uint64
 	LastReason string

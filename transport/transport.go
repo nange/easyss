@@ -142,10 +142,12 @@ type CongestionStats struct {
 	SlowStart     bool    `json:"slow_start,omitempty"`
 	LossPct       float64 `json:"loss_pct"`
 	LossSamples   uint64  `json:"loss_samples,omitempty"`
-	SRTTMs        float64 `json:"srtt_ms,omitempty"`
-	MinRTTMs      float64 `json:"min_rtt_ms,omitempty"`
-	Switches      uint64  `json:"switches,omitempty"`
-	LastReason    string  `json:"last_reason,omitempty"`
+	// DeliveredBPS 是 5 秒窗口内确认字节的速率（goodput），与 LossPct 同源；显式 bbr 模式没有字节窗口。
+	DeliveredBPS uint64  `json:"delivered_bps,omitempty"`
+	SRTTMs       float64 `json:"srtt_ms,omitempty"`
+	MinRTTMs     float64 `json:"min_rtt_ms,omitempty"`
+	Switches     uint64  `json:"switches,omitempty"`
+	LastReason   string  `json:"last_reason,omitempty"`
 }
 
 // GrowEvent 是一次槽位增长：哪个池、增长后的存活槽位数、原因与触发它的请求。h2 由请求
