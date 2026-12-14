@@ -73,18 +73,19 @@ const (
 	autoStarvedLoss     = 0.02
 	autoStarvedHold     = 2 * time.Second
 	autoStarvedCapRatio = 1.5
-	// 实测为 0（BBR 还没有有效样本）时探索起点的除数：从配置目标的 1/8 起步，而不是对端
-	// 下限——后者要靠翻倍爬十几秒。
-	autoStarvedZeroEstimateDivisor = 8
+	// 实测低于对端下限（100kbps）时起点只由下限决定（1.5 × 100kbps），与实测无关；这段
+	// 改用配置目标的 1/8，让"估算不可信"整条带状区间都能拿到可用的首探速率。
+	autoStarvedFloorEstimateDivisor = 8
 	// 固定 2s 翻倍会让接管后十几秒都停在低速率上；翻倍间隔跟随 RTT（下限 250ms）。
 	// 丢包容忍比接管阈值宽：背景丢包 1~2% 是常态，brutal 的 ackRate 还能补 40%。
 	autoStarvedGrowLoss    = 0.05
 	autoStarvedGrowHoldMin = 250 * time.Millisecond
-	// 接管失败（拥塞退出或接管期持续丢包）后短暂退避：慢链路上"目标高于链路"与
-	// "估算被压塌"形态相同，不退避会周期性超发；退避过长又会让一次误判冻结太久。
-	autoStarvedRetryBackoff = time.Minute
-	autoStarvedFailLoss     = 0.08
-	autoStarvedFailHold     = 2 * time.Second
+	// 接管失败（拥塞退出或接管期持续丢包）后按成因退避：上限没翻倍就失败，说明探针本身
+	// 超发（链路远低于起点），保留 #333 的长退避；爬到配置目标后才失败说明链路能到中间值。
+	autoStarvedRetryBackoffProbe = 5 * time.Minute
+	autoStarvedRetryBackoffRamp  = time.Minute
+	autoStarvedFailLoss          = 0.08
+	autoStarvedFailHold          = 2 * time.Second
 
 	autoCooldown = 12 * time.Second
 
@@ -116,6 +117,8 @@ type autoSender struct {
 	starvedCapSince  monotime.Time
 	starvedLossSince monotime.Time
 	starvedRetryAt   monotime.Time
+	// starvedStart 记本次接管的起始上限，失败时用来区分"探针就超发"与"爬到目标后才失败"。
+	starvedStart uint64
 	// starvedEntry 表示当前 Brutal 是通过"目标远高于实测"接管进来的：这类接管要粘到
 	// BBR 的估计恢复为止，否则 link_clear 会在 20s 后把连接送回低速率 BBR，形成锯齿。
 	starvedEntry bool
@@ -357,8 +360,10 @@ func (a *autoSender) evaluate(now monotime.Time) {
 // startStarvedEscalation 让固定速率接管一个"无丢包但实测远低于目标"的连接：有效目标从
 // 实测带宽的 autoStarvedCapRatio 倍起步，之后由 growStarvedCap 逐级抬到配置目标。
 func (a *autoSender) startStarvedEscalation(now monotime.Time, lossRate float64, samples uint64) {
-	a.handle.SetCapBPS(a.starvedStartCap())
+	startCap := a.starvedStartCap()
+	a.handle.SetCapBPS(startCap)
 	a.switchMode(now, autoModeBrutal, autoReasonTargetAboveMeasured, lossRate, samples)
+	a.starvedStart = startCap
 	a.starvedCapSince = now
 	a.starvedEntry = true
 }
@@ -390,24 +395,29 @@ func (a *autoSender) estimateRecovered() bool {
 	return float64(a.estimateBPS()) >= float64(raw)/autoStarvedRatio
 }
 
-// starvedStartCap 返回探索起点：实测带宽的 1.5 倍；实测为 0（BBR 还没有有效样本）时用
-// 配置目标的 1/8，再对 MinPeerBPS 取底、不超过配置目标（cap 为 0 在 Handle 里表示不限制）。
+// starvedStartCap 返回探索起点：实测带宽的 1.5 倍；实测低于对端下限（100kbps）时下限会
+// 决定起点，改用配置目标的 1/8 再乘 1.5（auto 下 RawTargetBPS 恒为正，Factory 拒绝 0）。
 func (a *autoSender) starvedStartCap() uint64 {
 	raw := a.handle.RawTargetBPS()
 	base := a.estimateBPS()
-	if base == 0 {
-		base = raw / autoStarvedZeroEstimateDivisor
+	if base < MinPeerBPS {
+		base = raw / autoStarvedFloorEstimateDivisor
 	}
-	start := uint64(float64(max(base, uint64(MinPeerBPS))) * autoStarvedCapRatio)
-	if raw > 0 {
-		start = min(start, raw)
-	}
-	return start
+	return min(uint64(float64(max(base, MinPeerBPS))*autoStarvedCapRatio), raw)
 }
 
 // starvedRetryAllowed 在接管失败后的退避期内拒绝重试。
 func (a *autoSender) starvedRetryAllowed(now monotime.Time) bool {
 	return a.starvedRetryAt.IsZero() || now.Sub(a.starvedRetryAt) >= 0
+}
+
+// starvedRetryBackoff 区分失败成因：上限还停在起点就失败，说明探针本身超发（链路远低于
+// 起点），退避要长；上限已翻倍过，说明链路能到一个中间值，可以早一点重试。
+func (a *autoSender) starvedRetryBackoff() time.Duration {
+	if a.handle.CapBPS() <= a.starvedStart {
+		return autoStarvedRetryBackoffProbe
+	}
+	return autoStarvedRetryBackoffRamp
 }
 
 // growStarvedCap 在固定速率下丢包不超预算时把探索上限翻倍，直到配置目标。只看丢包不看
@@ -469,7 +479,7 @@ func (a *autoSender) switchMode(now monotime.Time, to autoMode, reason string, l
 	from := a.mode
 	// 饥饿接管失败（拥塞或接管期持续丢包）要记住，避免在慢链路上周期性重复超发。
 	if a.starvedEntry && from == autoModeBrutal && (reason == autoReasonCongestion || reason == autoReasonStarvedLoss) {
-		a.starvedRetryAt = now.Add(autoStarvedRetryBackoff)
+		a.starvedRetryAt = now.Add(a.starvedRetryBackoff())
 	}
 	a.mode = to
 	a.lastSwitch = now
