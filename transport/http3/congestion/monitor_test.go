@@ -108,3 +108,66 @@ func TestMonitorNilIsInert(t *testing.T) {
 	require.Nil(t, snaps)
 	require.Zero(t, elided)
 }
+
+// 连接数封顶：未认证的握手连接不能按速率吃内存；腾位置先清已关闭的，再丢没样本的，
+// 有样本的活跃连接不会被挤掉。
+func TestMonitorCapsTrackedConnections(t *testing.T) {
+	t.Parallel()
+
+	f, err := New(Config{Mode: ModeAuto, MaxTxBPS: config.MbpsToBPS(50)})
+	require.NoError(t, err)
+	ctx := context.Background()
+
+	// 活跃连接 + 一堆只有握手的连接：新来的有样本连接必须挤掉零样本的那条。
+	m := NewMonitor()
+	active := f.NewConn()
+	active.obs.store(Snapshot{Samples: 9})
+	m.Track(ctx, active)
+	for range maxTracked - 1 {
+		quiet := f.NewConn()
+		quiet.obs.store(Snapshot{Samples: 0})
+		m.Track(ctx, quiet)
+	}
+	require.Len(t, m.tracked, maxTracked)
+
+	late := f.NewConn()
+	late.obs.store(Snapshot{Samples: 3})
+	m.Track(ctx, late)
+	require.Len(t, m.tracked, maxTracked, "上限必须生效")
+	require.Contains(t, m.tracked, late, "有样本的连接要进得来")
+	require.Contains(t, m.tracked, active, "原有活跃连接不得被挤掉")
+
+	// 全部都有样本时不再接纳新连接。
+	full := NewMonitor()
+	for range maxTracked {
+		c := f.NewConn()
+		c.obs.store(Snapshot{Samples: 1})
+		full.Track(ctx, c)
+	}
+	require.Len(t, full.tracked, maxTracked)
+	extra := f.NewConn()
+	extra.obs.store(Snapshot{Samples: 1})
+	full.Track(ctx, extra)
+	require.Len(t, full.tracked, maxTracked)
+	require.NotContains(t, full.tracked, extra, "没有可腾的位置时不接纳")
+
+	// 已关闭的连接先被清掉：腾出的位置给新连接，不必等 30s 的统计周期。
+	recycle := NewMonitor()
+	dead := f.NewConn()
+	dead.obs.store(Snapshot{Samples: 1})
+	deadCtx, cancelDead := context.WithCancel(context.Background())
+	recycle.Track(deadCtx, dead)
+	for range maxTracked - 1 {
+		c := f.NewConn()
+		c.obs.store(Snapshot{Samples: 1})
+		recycle.Track(ctx, c)
+	}
+	require.Len(t, recycle.tracked, maxTracked)
+	cancelDead()
+	fresh := f.NewConn()
+	fresh.obs.store(Snapshot{Samples: 1})
+	recycle.Track(ctx, fresh)
+	require.Len(t, recycle.tracked, maxTracked)
+	require.Contains(t, recycle.tracked, fresh)
+	require.NotContains(t, recycle.tracked, dead)
+}

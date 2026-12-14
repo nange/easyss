@@ -8,7 +8,8 @@ import (
 )
 
 // Monitor 汇总本进程内的 h3 控制器快照，供服务端周期日志复盘"入场/退出为什么这样判"：
-// 客户端有 /stats，服务端没有。ConnContext 没有连接关闭回调，按 ctx 惰性清理。
+// 客户端有 /stats，服务端没有。ConnContext 没有连接关闭回调，按 ctx 惰性清理，条数由
+// maxTracked 封顶。
 type Monitor struct {
 	mu      sync.Mutex
 	tracked map[*Conn]context.Context
@@ -18,14 +19,43 @@ func NewMonitor() *Monitor {
 	return &Monitor{tracked: make(map[*Conn]context.Context)}
 }
 
-// Track 登记一条已安装控制器的连接；ctx 用于判定连接是否仍然存活。
+// maxTracked 限制同时持有的连接数：未认证的握手连接也会被 Track，每条带着 BBR 采样器
+// （几十 KB 量级），公网扫描下不能按连接速率线性吃内存。
+const maxTracked = 256
+
+// Track 登记一条已安装控制器的连接；ctx 用于判定连接是否仍然存活。满员时先腾位置：
+// 已关闭的优先，其次是还没出样本的握手连接，有样本的活跃连接不会被挤掉。
 func (m *Monitor) Track(ctx context.Context, c *Conn) {
 	if m == nil || c == nil || ctx == nil {
 		return
 	}
 	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.tracked) >= maxTracked {
+		m.evictLocked()
+		if len(m.tracked) >= maxTracked {
+			return
+		}
+	}
 	m.tracked[c] = ctx
-	m.mu.Unlock()
+}
+
+// evictLocked 腾出至少一个位置；调用方持锁。
+func (m *Monitor) evictLocked() {
+	for conn, ctx := range m.tracked {
+		if ctx.Err() != nil {
+			delete(m.tracked, conn)
+		}
+	}
+	if len(m.tracked) < maxTracked {
+		return
+	}
+	for conn := range m.tracked {
+		if s := conn.Snapshot(); s.Samples == 0 {
+			delete(m.tracked, conn)
+			return
+		}
+	}
 }
 
 // Snapshots 返回仍存活且有过样本的连接快照（limit 条为上限，其余只报数量），顺带清理已
