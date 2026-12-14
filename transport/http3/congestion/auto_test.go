@@ -898,3 +898,25 @@ func TestAutoStarvedUsesActiveSecondRate(t *testing.T) {
 	a.evaluate(t0)
 	require.True(t, a.starvedSince.IsZero(), "一秒跑出 100 Mbps 的突发不是被压塌（目标只有 200 Mbps）")
 }
+
+// 目标顶到上限（1.25×estimate）且没有投递增益时，自造丢包约 1 - 0.7/1.25 = 44%：退出阈值
+// 必须仍然够得着，否则"目标在上限处空转"的连接永远退不出去。
+func TestAutoExitsAtTargetCapWithNoGain(t *testing.T) {
+	t.Parallel()
+
+	a := newAutoSender(newHandle(config.MbpsToBPS(50)), nil)
+	a.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
+	a.bbrEstimate = func() uint64 { return config.MbpsToBPS(40) } // 目标上限 1.25×40 = 50 = target
+	a.mode = autoModeBrutal
+	a.entryDelivered = config.MbpsToBPS(40) // 接管前 BBR 就跑到 40：brutal 没有增益
+	t0 := monotime.Now()
+	a.lastSwitch = t0.Add(-2 * time.Minute)
+
+	// 饱和：容量 40 Mbps、发送 = 50/0.7 ≈ 71 Mbps → 丢包 44%、投递 40 Mbps。
+	for _, at := range []time.Duration{0, autoCongestionHold} {
+		fillLossSlotsBytes(a.brutal, t0.Add(at), 56, 44, config.MbpsToBPS(40))
+		a.evaluate(t0.Add(at))
+	}
+
+	require.Equal(t, autoModeBBR, a.currentMode(), "目标在上限、没有增益时高丢包必须还能触发退出")
+}

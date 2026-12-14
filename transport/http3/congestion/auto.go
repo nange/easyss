@@ -54,10 +54,12 @@ const (
 	// 上界仍按实测能力：高于 125%（如默认 30 Mbps 配到 10 Mbps 链路）会在丢包时超发；估计为 0 时不拦截。
 	autoUpgradeMaxTargetRatio = 1.25
 
-	autoCongestionLoss = 0.45
+	// 必须低于目标顶到上限时的自造丢包 1 - brutalAutoMinAckRate/autoUpgradeMaxTargetRatio
+	// （下限 0.7 时 44%），否则目标在上限附近、丢包压在 44% 的连接永远退不出去。
+	autoCongestionLoss = 0.40
 	autoCongestionHold = 3 * time.Second
-	// 丢包高不等于该换算法：brutal 的 ackRate 补偿会把丢包推到 40%+，实测 47% 时它仍在
-	// 投递 31 Mbps，而它接管的 BBR 只有 4 Mbps。只有投递没比接管前高这么多倍时才回 BBR。
+	// 丢包高不等于该换算法：brutal 的 ackRate 补偿会把丢包推到 30%+（下限 0.7）。只有投递
+	// 没比接管前高 5% 时才回 BBR。
 	autoCongestionGainRatio = 1.05
 
 	// 5% 丢包视为"链路恢复"：升级阈值 7% 与退出阈值 5% 之间留出迟滞，避免抖动。
@@ -80,7 +82,7 @@ const (
 	// 改用配置目标的 1/8，让"投递不可信"整条带状区间都能拿到可用的首探速率。
 	autoStarvedFloorDivisor = 8
 	// 固定 2s 翻倍会让接管后十几秒都停在低速率上；翻倍间隔跟随 RTT（下限 250ms）。
-	// 丢包容忍比接管阈值宽：背景丢包 1~2% 是常态，brutal 的 ackRate 还能补 40%。
+	// 丢包容忍比接管阈值宽：背景丢包 1~2% 是常态，brutal 的 ackRate 还能补 30%。
 	autoStarvedGrowLoss    = 0.05
 	autoStarvedGrowHoldMin = 250 * time.Millisecond
 	// 接管失败（拥塞退出或接管期持续丢包）后按成因退避：上限没翻倍就失败，说明探针本身
