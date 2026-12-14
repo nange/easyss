@@ -69,16 +69,16 @@ const (
 	autoTargetLowRatio = 0.5
 	autoTargetLowHold  = 10 * time.Second
 
-	// BBR 被空闲/小流量压塌后实测远低于目标，而干净链路上没有丢包可等；此时用固定
-	// 速率接管：目标 ≥ 实测 2.5 倍才接管，有效目标先压到实测 1.5 倍，之后按 RTT 翻倍
-	// 到配置目标。入口不看 RTT：估算失真时它不再是可靠信号。
+	// BBR 被空闲/小流量压塌后投递远低于目标，而干净链路上没有丢包可等；此时用固定速率
+	// 接管：目标 ≥ 投递 2.5 倍才接管，有效目标先压到投递的 1.5 倍，之后按 RTT 翻倍到
+	// 配置目标。入口不看 RTT；估算会被 ACK 聚合抬高，也不再作为判据。
 	autoStarvedRatio    = 2.5
 	autoStarvedLoss     = 0.02
 	autoStarvedHold     = 2 * time.Second
 	autoStarvedCapRatio = 1.5
-	// 实测低于对端下限（100kbps）时起点只由下限决定（1.5 × 100kbps），与实测无关；这段
-	// 改用配置目标的 1/8，让"估算不可信"整条带状区间都能拿到可用的首探速率。
-	autoStarvedFloorEstimateDivisor = 8
+	// 投递低于对端下限（100kbps）时起点只由下限决定（1.5 × 100kbps），与投递无关；这段
+	// 改用配置目标的 1/8，让"投递不可信"整条带状区间都能拿到可用的首探速率。
+	autoStarvedFloorDivisor = 8
 	// 固定 2s 翻倍会让接管后十几秒都停在低速率上；翻倍间隔跟随 RTT（下限 250ms）。
 	// 丢包容忍比接管阈值宽：背景丢包 1~2% 是常态，brutal 的 ackRate 还能补 40%。
 	autoStarvedGrowLoss    = 0.05
@@ -171,13 +171,13 @@ func (a *autoSender) estimateBPS() uint64 {
 	return a.bbrEstimate()
 }
 
-// targetAtLeast 表示当前 Brutal 目标不小于 BBR 估计的 fraction。估计为 0 时不拦截。
-func (a *autoSender) targetAtLeast(fraction float64) bool {
-	estimate := a.estimateBPS()
-	if estimate == 0 {
-		return true
-	}
-	return float64(a.handle.TargetBPS()) >= float64(estimate)*fraction
+// bbrAppLimited 是 bbr 控制器暴露的应用受限标记：在飞没顶到窗口时投递低不说明链路被压塌。
+type bbrAppLimited interface{ IsAppLimited() bool }
+
+// appLimited 表示 BBR 当前受应用限速；断言不到（测试替身）时按不受限处理。
+func (a *autoSender) appLimited() bool {
+	al, ok := a.bbr.(bbrAppLimited)
+	return ok && al.IsAppLimited()
 }
 
 // targetBelow 表示当前 Brutal 目标低于 BBR 估计的 fraction；仅在目标由本端上限决定时
@@ -303,11 +303,13 @@ func (a *autoSender) evaluate(now monotime.Time) {
 	}
 	switch a.mode {
 	case autoModeBBR:
-		// 无丢包但目标远高于实测：BBR 的带宽估计已被空闲/小流量压塌，而链路上没有
-		// 丢包信号可等（干净链路上的 auto 因此等价于坏掉的 BBR）。用固定速率接管。
+		// 无丢包但目标远高于投递：BBR 被空闲/小流量压塌，而链路上没有丢包信号可等。
+		// 判据按 delivered 而不是 estimate：ACK 聚合会把估算抬高（实测 est=97~104、
+		// 投递 40 上下），乘 2.5 就永远够不着；应用受限时不算。
 		if samples >= autoUpgradeMinSamples &&
 			lossRate <= autoStarvedLoss &&
-			a.targetAtLeast(autoStarvedRatio) &&
+			a.targetBeatsDelivered(w.deliveredBPS(), autoStarvedRatio) &&
+			!a.appLimited() &&
 			a.starvedRetryAllowed(now) {
 			if a.starvedSince.IsZero() {
 				a.starvedSince = now
@@ -389,10 +391,10 @@ func (a *autoSender) evaluate(now monotime.Time) {
 	}
 }
 
-// startStarvedEscalation 让固定速率接管一个"无丢包但实测远低于目标"的连接：有效目标从
-// 实测带宽的 autoStarvedCapRatio 倍起步，之后由 growStarvedCap 逐级抬到配置目标。
+// startStarvedEscalation 让固定速率接管一个"无丢包但投递远低于目标"的连接：有效目标从
+// 投递的 autoStarvedCapRatio 倍起步，之后由 growStarvedCap 逐级抬到配置目标。
 func (a *autoSender) startStarvedEscalation(now monotime.Time, lossRate float64, samples uint64) {
-	startCap := a.starvedStartCap()
+	startCap := a.starvedStartCap(now)
 	a.handle.SetCapBPS(startCap)
 	a.switchMode(now, autoModeBrutal, autoReasonTargetAboveMeasured, lossRate, samples)
 	a.starvedStart = startCap
@@ -427,13 +429,13 @@ func (a *autoSender) estimateRecovered() bool {
 	return float64(a.estimateBPS()) >= float64(raw)/autoStarvedRatio
 }
 
-// starvedStartCap 返回探索起点：实测带宽的 1.5 倍；实测低于对端下限（100kbps）时下限会
+// starvedStartCap 返回探索起点：投递的 1.5 倍；投递低于对端下限（100kbps）时下限会
 // 决定起点，改用配置目标的 1/8 再乘 1.5（auto 下 RawTargetBPS 恒为正，Factory 拒绝 0）。
-func (a *autoSender) starvedStartCap() uint64 {
+func (a *autoSender) starvedStartCap(now monotime.Time) uint64 {
 	raw := a.handle.RawTargetBPS()
-	base := a.estimateBPS()
+	base := a.brutal.windowStats(now).deliveredBPS()
 	if base < MinPeerBPS {
-		base = raw / autoStarvedFloorEstimateDivisor
+		base = raw / autoStarvedFloorDivisor
 	}
 	return min(uint64(float64(max(base, MinPeerBPS))*autoStarvedCapRatio), raw)
 }
