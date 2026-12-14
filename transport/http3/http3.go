@@ -276,6 +276,7 @@ func (p *quicPool) CongestionStats() (transport.CongestionStats, bool) {
 		SlowStart:     s.SlowStart,
 		LossPct:       s.LossPct,
 		LossSamples:   s.Samples,
+		DeliveredBPS:  s.DeliveredBPS,
 		SRTTMs:        durationMs(s.SRTT),
 		MinRTTMs:      durationMs(s.MinRTT),
 		Switches:      s.Switches,

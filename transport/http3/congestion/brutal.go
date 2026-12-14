@@ -1,6 +1,7 @@
 package congestion
 
 import (
+	"math"
 	"time"
 
 	quiccongestion "github.com/apernet/quic-go/congestion"
@@ -29,6 +30,9 @@ type brutalSlot struct {
 	timestamp int64
 	ackCount  uint64
 	lossCount uint64
+	// ackBytes 让同一个 5 秒窗口兼作投递吞吐：包数会被 MTU 与 ACK 聚合扭曲，判断"接管
+	// 有没有真把吞吐提上去"只能按字节。
+	ackBytes uint64
 }
 
 // brutalSender 是固定速率拥塞控制：目标速率 / ackRate 作为发送速率，cwnd 按 BDP 的 2 倍
@@ -134,15 +138,21 @@ func (b *brutalSender) GetCongestionWindow() quiccongestion.ByteCount {
 
 func (b *brutalSender) OnCongestionEventEx(priorInFlight quiccongestion.ByteCount, eventTime monotime.Time, ackedPackets []quiccongestion.AckedPacketInfo, lostPackets []quiccongestion.LostPacketInfo) {
 	currentTimestamp := int64(time.Duration(eventTime) / time.Second)
+	var ackedBytes uint64
+	for _, p := range ackedPackets {
+		ackedBytes += uint64(p.BytesAcked)
+	}
 	slot := currentTimestamp % brutalSlotCount
 	if b.slots[slot].timestamp == currentTimestamp {
 		b.slots[slot].ackCount += uint64(len(ackedPackets))
 		b.slots[slot].lossCount += uint64(len(lostPackets))
+		b.slots[slot].ackBytes += ackedBytes
 	} else {
 		b.slots[slot] = brutalSlot{
 			timestamp: currentTimestamp,
 			ackCount:  uint64(len(ackedPackets)),
 			lossCount: uint64(len(lostPackets)),
+			ackBytes:  ackedBytes,
 		}
 	}
 	b.updateAckRate(currentTimestamp)
@@ -160,43 +170,70 @@ func (b *brutalSender) sample() Snapshot {
 	if b.rttStats != nil {
 		s.SRTT, s.MinRTT = b.rttStats.SmoothedRTT(), b.rttStats.MinRTT()
 	}
-	s.LossPct, s.Samples = b.lossStats(monotime.Now())
+	w := b.windowStats(monotime.Now())
+	s.LossPct, s.Samples, s.DeliveredBPS = w.lossRate(), w.samples(), w.deliveredBPS()
 	return s
 }
 
 func (b *brutalSender) updateAckRate(currentTimestamp int64) {
-	ackCount, lossCount := b.windowCounts(currentTimestamp)
-	if ackCount+lossCount < brutalMinSamples {
+	w := b.windowAt(currentTimestamp)
+	if w.samples() < brutalMinSamples {
 		b.ackRate = 1
 		return
 	}
-	rate := float64(ackCount) / float64(ackCount+lossCount)
+	rate := float64(w.acks) / float64(w.samples())
 	if rate < b.minAckRate {
 		rate = b.minAckRate
 	}
 	b.ackRate = rate
 }
 
-// lossStats 返回 5 秒窗口内的原始丢包率与样本数，供 auto 的切换判定使用。
-func (b *brutalSender) lossStats(now monotime.Time) (float64, uint64) {
-	currentTimestamp := int64(time.Duration(now) / time.Second)
-	ackCount, lossCount := b.windowCounts(currentTimestamp)
-	total := ackCount + lossCount
-	if total == 0 {
-		return 0, 0
-	}
-	return float64(lossCount) / float64(total), total
+// windowSample 是一次 5 秒窗口读数：丢包率与样本包数供切换判定，字节数与跨度给出投递
+// 吞吐（goodput）。span 只统计有样本的秒数，空槽进分母会把新连接的吞吐摊薄数倍。
+type windowSample struct {
+	acks, losses uint64
+	ackBytes     uint64
+	span         int64
 }
 
-func (b *brutalSender) windowCounts(currentTimestamp int64) (uint64, uint64) {
+func (w windowSample) samples() uint64 { return w.acks + w.losses }
+
+func (w windowSample) lossRate() float64 {
+	if total := w.samples(); total > 0 {
+		return float64(w.losses) / float64(total)
+	}
+	return 0
+}
+
+func (w windowSample) deliveredBPS() uint64 {
+	if w.span <= 0 {
+		return 0
+	}
+	return w.ackBytes / uint64(w.span)
+}
+
+// windowStats 返回当前 5 秒窗口的丢包与字节统计，供 auto 的切换判定与 /stats 观察使用。
+func (b *brutalSender) windowStats(now monotime.Time) windowSample {
+	return b.windowAt(int64(time.Duration(now) / time.Second))
+}
+
+func (b *brutalSender) windowAt(currentTimestamp int64) windowSample {
 	minTimestamp := currentTimestamp - brutalSlotCount
-	var ackCount, lossCount uint64
+	oldest := int64(math.MaxInt64)
+	var w windowSample
 	for _, info := range b.slots {
-		if info.timestamp < minTimestamp {
+		// 空槽不参与：它既不出样本，也不该拉长 span。
+		if info.timestamp < minTimestamp || info.ackCount+info.lossCount == 0 {
 			continue
 		}
-		ackCount += info.ackCount
-		lossCount += info.lossCount
+		w.acks += info.ackCount
+		w.losses += info.lossCount
+		w.ackBytes += info.ackBytes
+		oldest = min(oldest, info.timestamp)
 	}
-	return ackCount, lossCount
+	if w.samples() == 0 {
+		return windowSample{}
+	}
+	w.span = min(currentTimestamp-oldest+1, brutalSlotCount)
+	return w
 }

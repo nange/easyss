@@ -46,13 +46,13 @@ func TestBrutalCongestionWindowAndLoss(t *testing.T) {
 	require.InDelta(t, 0.9, b.ackRate, 1e-9)
 	require.InDelta(t, float64(1_250_000)/0.9, float64(b.GetCongestionWindow()), 1)
 
-	loss, samples := b.lossStats(now)
-	require.InDelta(t, 0.1, loss, 1e-9)
-	require.Equal(t, uint64(100), samples)
+	w := b.windowStats(now)
+	require.InDelta(t, 0.1, w.lossRate(), 1e-9)
+	require.Equal(t, uint64(100), w.samples())
 
-	loss, samples = b.lossStats(now.Add(6 * time.Second))
-	require.Zero(t, loss)
-	require.Zero(t, samples, "5s window must expire old samples")
+	w = b.windowStats(now.Add(6 * time.Second))
+	require.Zero(t, w.lossRate())
+	require.Zero(t, w.samples(), "5s window must expire old samples")
 
 	// 对端声明更小的接收上限：目标立即下降。
 	h.SetPeerBPS(config.MbpsToBPS(20))
@@ -66,6 +66,39 @@ func TestBrutalCongestionWindowAndLoss(t *testing.T) {
 	require.NotPanics(t, func() { b.SetMaxDatagramSize(1400) })
 	require.NotPanics(t, func() { b.SetMaxDatagramSize(1200) })
 	require.GreaterOrEqual(t, b.GetCongestionWindow(), quiccongestion.ByteCount(16*1200))
+}
+
+// 同一个 5 秒窗口还要给出投递吞吐：包数会被 MTU 与 ACK 聚合照骗，判断"接管有没有把
+// 吞吐提上去"只能按确认字节算。
+func TestBrutalWindowCountsAckedBytes(t *testing.T) {
+	t.Parallel()
+
+	b := newBrutalSender(newHandle(config.MbpsToBPS(50)), brutalExplicitMinAckRate, nil)
+	now := monotime.Now()
+
+	acks := make([]quiccongestion.AckedPacketInfo, 10)
+	for i := range acks {
+		acks[i].BytesAcked = 1200
+	}
+	b.OnCongestionEventEx(0, now, acks, nil)
+
+	w := b.windowStats(now)
+	require.Equal(t, uint64(10), w.samples())
+	require.Equal(t, uint64(12_000), w.ackBytes)
+	require.Equal(t, int64(1), w.span, "只有一秒有样本，跨度必须是 1s")
+	require.Equal(t, uint64(12_000), w.deliveredBPS(), "空槽不得进分母")
+
+	// 第二个秒桶：字节累计，速率按两秒摊。
+	b.OnCongestionEventEx(0, now.Add(time.Second), acks, nil)
+	w = b.windowStats(now.Add(time.Second))
+	require.Equal(t, uint64(24_000), w.ackBytes)
+	require.Equal(t, int64(2), w.span)
+	require.Equal(t, uint64(12_000), w.deliveredBPS())
+
+	// 窗口过期后不能沿用旧字节。
+	w = b.windowStats(now.Add(7 * time.Second))
+	require.Zero(t, w.samples())
+	require.Zero(t, w.deliveredBPS())
 }
 
 func TestBrutalClampsLossCompensation(t *testing.T) {
