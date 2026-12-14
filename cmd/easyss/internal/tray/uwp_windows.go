@@ -69,7 +69,7 @@ func (u *UWP) StartRefresh() {
 
 // refreshItems 按当前已安装应用重建 UWP 子菜单的列表：已存在的条目就地更新，
 // 新应用追加，已消失的应用置灰（systray 没有移除菜单项的 API）。重建安全的前提是
-// nange/systray 修复了 issue #39：菜单显示期间的重建请求排队到关闭后再应用。
+// systray 把菜单显示期间的重建请求排队到关闭后再应用（gogpu/systray#39 的修复）。
 // 调用方必须持有 u.mu；测试直接调用时不存在并发。
 func (u *UWP) refreshItems(apps []UWPApp) {
 	needsRebuild := false

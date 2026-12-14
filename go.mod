@@ -6,16 +6,11 @@ go 1.27.5
 // 显式的 SetMultipathTCP(false)，见 server.Start）。
 godebug multipathtcp=0
 
-// nange/systray 是 gogpu/systray 的分支：修复了上游 issue #39
-//（上下文菜单打开期间 SetMenu 重建菜单会把点击派发到另一个菜单项的回调）。
-// 详见 https://github.com/gogpu/systray/issues/39。
-replace github.com/gogpu/systray => github.com/nange/systray v0.3.0-easyss.2
-
 require (
 	github.com/Masterminds/semver/v3 v3.5.0
 	github.com/caddyserver/certmagic v0.25.6
 	github.com/coocood/freecache v1.2.7
-	github.com/gogpu/systray v0.3.0
+	github.com/gogpu/systray v0.3.1-0.20261214003834-b3a788d35812
 	github.com/libp2p/go-netroute v0.4.0
 	github.com/mholt/acmez/v3 v3.1.7
 	github.com/miekg/dns v1.1.74
