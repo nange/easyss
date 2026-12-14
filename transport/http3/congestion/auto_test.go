@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	quiccongestion "github.com/apernet/quic-go/congestion"
 	"github.com/apernet/quic-go/monotime"
 	"github.com/stretchr/testify/require"
 
@@ -16,6 +17,66 @@ func fillLossSlots(b *brutalSender, at monotime.Time, acked, lost uint64) {
 		slot := (sec - i) % brutalSlotCount
 		b.slots[slot] = brutalSlot{timestamp: sec - i, ackCount: acked, lossCount: lost}
 	}
+}
+
+// handoffBBR 只覆盖重播种测试用到的接口，其余方法由嵌入的 nil 接口占位（测试不会调到）。
+type handoffBBR struct {
+	quiccongestion.CongestionControlEx
+	cwnd   quiccongestion.ByteCount
+	resets int
+}
+
+func (h *handoffBBR) GetCongestionWindow() quiccongestion.ByteCount { return h.cwnd }
+func (h *handoffBBR) InSlowStart() bool                             { return false }
+
+func (h *handoffBBR) ResetOnHandoff() {
+	h.resets++
+	h.cwnd = 4 << 20
+}
+
+func TestAutoReseedsBBRWindowWhenRevertingFromBrutal(t *testing.T) {
+	t.Parallel()
+
+	a := newAutoSender(newHandle(config.MbpsToBPS(50)), nil)
+	a.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
+	spy := &handoffBBR{cwnd: 5 << 10}
+	a.bbr = spy
+	a.mode = autoModeBrutal
+
+	t0 := monotime.Now()
+	fillLossSlots(a.brutal, t0, 40, 60)
+	a.evaluate(t0)
+	require.Equal(t, autoModeBrutal, a.currentMode(), "转回 BBR 前必须满足拥塞持续时长")
+	require.Zero(t, spy.resets)
+
+	t1 := t0.Add(autoCongestionHold)
+	fillLossSlots(a.brutal, t1, 40, 60)
+	a.evaluate(t1)
+	require.Equal(t, autoModeBBR, a.currentMode())
+	require.Equal(t, 1, spy.resets, "从 Brutal 回切时必须重新播种 BBR 窗口")
+}
+
+func TestAutoReseedsStalledBBRWindow(t *testing.T) {
+	t.Parallel()
+
+	a := newAutoSender(newHandle(config.MbpsToBPS(50)), nil)
+	a.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
+	a.bbrEstimate = func() uint64 { return config.MbpsToBPS(100) }
+	spy := &handoffBBR{cwnd: 6 << 10}
+	a.bbr = spy
+	a.inflight = 4 << 10
+
+	t0 := monotime.Now()
+	a.evaluate(t0)
+	a.evaluate(t0.Add(time.Second))
+	require.Zero(t, spy.resets, "低于保持时长不得重播种")
+
+	a.evaluate(t0.Add(autoBBRStallHold))
+	require.Equal(t, 1, spy.resets, "窗口被钉在估计 BDP 一半以下时必须重播种")
+
+	a.inflight = 0
+	a.evaluate(t0.Add(30 * time.Second))
+	require.Equal(t, 1, spy.resets, "空闲连接不重播种")
 }
 
 func TestAutoUpgradesOnRandomLossAndRevertsOnCongestion(t *testing.T) {
