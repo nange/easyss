@@ -543,10 +543,10 @@ func (b *bbrSender) GetCongestionWindow() congestion.ByteCount {
 	return b.congestionWindow
 }
 
-// ResetOnHandoff 清掉 recovery 状态并把窗口抬回当前估计的 BDP：接管方从固定速率切回时调用。
-// recoveryWindow 只能靠更大的在飞字节长大，而最小窗口又发不出那么多字节，链路每轮都丢包时
-// 两者互相锁死，只能在接管时人工抬一次。
-func (b *bbrSender) ResetOnHandoff() {
+// ReseedWindow 清掉 recovery 状态并把窗口抬回当前估计的 BDP × 窗口增益（Standard profile
+// 下两种状态都是 2×BDP）：recoveryWindow 只能靠更大的在飞字节长大，而最小窗口又发不出那么多
+// 字节，链路每轮都丢包时两者互相锁死，只能在接管或停滞后人工抬一次。
+func (b *bbrSender) ReseedWindow() {
 	b.recoveryState = bbrRecoveryStateNotInRecovery
 	b.recoveryWindow = 0
 	if target := b.getTargetCongestionWindow(b.congestionWindowGain); target > b.congestionWindow {

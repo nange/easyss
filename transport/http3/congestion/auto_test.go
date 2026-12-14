@@ -19,17 +19,19 @@ func fillLossSlots(b *brutalSender, at monotime.Time, acked, lost uint64) {
 	}
 }
 
-// handoffBBR 只覆盖重播种测试用到的接口，其余方法由嵌入的 nil 接口占位（测试不会调到）。
-type handoffBBR struct {
+// reseedBBR 只覆盖重播种测试用到的接口，其余方法由嵌入的 nil 接口占位（测试不会调到）。
+type reseedBBR struct {
 	quiccongestion.CongestionControlEx
-	cwnd   quiccongestion.ByteCount
-	resets int
+	cwnd       quiccongestion.ByteCount
+	resets     int
+	inRecovery bool
 }
 
-func (h *handoffBBR) GetCongestionWindow() quiccongestion.ByteCount { return h.cwnd }
-func (h *handoffBBR) InSlowStart() bool                             { return false }
+func (h *reseedBBR) GetCongestionWindow() quiccongestion.ByteCount { return h.cwnd }
+func (h *reseedBBR) InSlowStart() bool                             { return false }
+func (h *reseedBBR) InRecovery() bool                              { return h.inRecovery }
 
-func (h *handoffBBR) ResetOnHandoff() {
+func (h *reseedBBR) ReseedWindow() {
 	h.resets++
 	h.cwnd = 4 << 20
 }
@@ -39,7 +41,7 @@ func TestAutoReseedsBBRWindowWhenRevertingFromBrutal(t *testing.T) {
 
 	a := newAutoSender(newHandle(config.MbpsToBPS(50)), nil)
 	a.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
-	spy := &handoffBBR{cwnd: 5 << 10}
+	spy := &reseedBBR{cwnd: 5 << 10}
 	a.bbr = spy
 	a.mode = autoModeBrutal
 
@@ -62,21 +64,45 @@ func TestAutoReseedsStalledBBRWindow(t *testing.T) {
 	a := newAutoSender(newHandle(config.MbpsToBPS(50)), nil)
 	a.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
 	a.bbrEstimate = func() uint64 { return config.MbpsToBPS(100) }
-	spy := &handoffBBR{cwnd: 6 << 10}
+	spy := &reseedBBR{cwnd: 6 << 10, inRecovery: true}
 	a.bbr = spy
-	a.inflight = 4 << 10
 
 	t0 := monotime.Now()
+	// 每个事件前都在 1 个 RTT 内发过包，模拟持续活跃的发送方向。
+	active := func(at monotime.Time) { a.lastSent = at.Add(-50 * time.Millisecond) }
+
+	active(t0)
 	a.evaluate(t0)
+	active(t0.Add(time.Second))
 	a.evaluate(t0.Add(time.Second))
 	require.Zero(t, spy.resets, "低于保持时长不得重播种")
 
+	active(t0.Add(autoBBRStallHold))
 	a.evaluate(t0.Add(autoBBRStallHold))
-	require.Equal(t, 1, spy.resets, "窗口被钉在估计 BDP 一半以下时必须重播种")
+	require.Equal(t, 1, spy.resets, "recovery 窗口被钉住时必须重播种")
 
-	a.inflight = 0
+	// 空闲超过 1 个 RTT 后重新计时，不能拿空闲前累计的时长触发播种。
+	spy.cwnd = 6 << 10
+	a.lastSent = t0
 	a.evaluate(t0.Add(30 * time.Second))
 	require.Equal(t, 1, spy.resets, "空闲连接不重播种")
+}
+
+func TestAutoKeepsNonRecoveryWindow(t *testing.T) {
+	t.Parallel()
+
+	a := newAutoSender(newHandle(config.MbpsToBPS(50)), nil)
+	a.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
+	a.bbrEstimate = func() uint64 { return config.MbpsToBPS(100) }
+	spy := &reseedBBR{cwnd: 6 << 10}
+	a.bbr = spy
+
+	t0 := monotime.Now()
+	for _, at := range []time.Duration{0, time.Second, 5 * time.Second} {
+		a.lastSent = t0.Add(at).Add(-50 * time.Millisecond)
+		a.evaluate(t0.Add(at))
+	}
+	require.Zero(t, spy.resets, "STARTUP 等非 recovery 的小窗口不得重播种")
 }
 
 func TestAutoUpgradesOnRandomLossAndRevertsOnCongestion(t *testing.T) {

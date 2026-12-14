@@ -49,7 +49,7 @@ func TestSetMaxDatagramSizeClampsCongestionWindow(t *testing.T) {
 	require.Equal(t, b.minCongestionWindow, b.recoveryWindow)
 }
 
-func TestResetOnHandoffReseedsWindowFromEstimate(t *testing.T) {
+func TestReseedWindowRaisesWindowToTarget(t *testing.T) {
 	b := NewBbrSender(DefaultClock{}, 1500, ProfileStandard)
 	b.minRtt = 100 * time.Millisecond
 	b.maxBandwidth.Update(Bandwidth(40_000_000), 0)
@@ -57,7 +57,7 @@ func TestResetOnHandoffReseedsWindowFromEstimate(t *testing.T) {
 	b.recoveryState = bbrRecoveryStateGrowth
 	b.recoveryWindow = b.minCongestionWindow
 
-	b.ResetOnHandoff()
+	b.ReseedWindow()
 
 	require.False(t, b.InRecovery())
 	require.Zero(t, b.recoveryWindow)
@@ -66,7 +66,7 @@ func TestResetOnHandoffReseedsWindowFromEstimate(t *testing.T) {
 
 	bigger := b.congestionWindow + 1500
 	b.congestionWindow = bigger
-	b.ResetOnHandoff()
+	b.ReseedWindow()
 	require.Equal(t, bigger, b.congestionWindow, "已在目标之上的窗口不得下调")
 }
 

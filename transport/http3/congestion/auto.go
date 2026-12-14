@@ -100,11 +100,17 @@ const (
 	autoRTTCongestionMargin = 60 * time.Millisecond
 )
 
+// bbrResetter 是 auto 对 bbr 的完整依赖：接线由编译器校验，方法改名或套一层包装都会编译失败。
+type bbrResetter interface {
+	quiccongestion.CongestionControlEx
+	ReseedWindow()
+}
+
 // autoSender 同时维护 BBR 与 Brutal：两者接收全部事件，只有活跃者决定窗口与 pacing。
 // 切换看“丢包 + RTT 是否膨胀”，并用 BBR 实测带宽约束 Brutal 目标，避免目标远低于链路
 // 能力时把连接钉在低速率上。
 type autoSender struct {
-	bbr         quiccongestion.CongestionControlEx
+	bbr         bbrResetter
 	bbrEstimate func() uint64
 	brutal      *brutalSender
 	handle      *Handle
@@ -118,6 +124,7 @@ type autoSender struct {
 	recoverSince     monotime.Time
 	lowTargetSince   monotime.Time
 	idleSince        monotime.Time
+	lastSent         monotime.Time
 	bbrStallSince    monotime.Time
 	starvedSince     monotime.Time
 	starvedCapSince  monotime.Time
@@ -209,6 +216,10 @@ func (a *autoSender) HasPacingBudget(now monotime.Time) bool {
 func (a *autoSender) OnPacketSent(sentTime monotime.Time, bytesInFlight quiccongestion.ByteCount, packetNumber quiccongestion.PacketNumber, bytes quiccongestion.ByteCount, isRetransmittable bool) {
 	// fork 的 SentPacket 先把本包计入 bytesInFlight 再回调，入参已经含本包。
 	a.inflight = bytesInFlight
+	if isRetransmittable {
+		// 与 bbr 的 idle restart 同口径：ACK-only 包不算活跃，否则空闲永远判不出来。
+		a.lastSent = sentTime
+	}
 	a.bbr.OnPacketSent(sentTime, bytesInFlight, packetNumber, bytes, isRetransmittable)
 	a.brutal.OnPacketSent(sentTime, bytesInFlight, packetNumber, bytes, isRetransmittable)
 }
@@ -484,7 +495,7 @@ func (a *autoSender) rttBloated(factor float64, margin time.Duration) bool {
 
 // reseedStalledBBR 在 BBR 的窗口被 recovery 钉住时重新播种，避免接管后长期停在最小窗口。
 func (a *autoSender) reseedStalledBBR(now monotime.Time) {
-	if !a.bbrWindowStalled() {
+	if !a.bbrWindowStalled(now) {
 		a.bbrStallSince = 0
 		return
 	}
@@ -495,13 +506,18 @@ func (a *autoSender) reseedStalledBBR(now monotime.Time) {
 	if now.Sub(a.bbrStallSince) < autoBBRStallHold {
 		return
 	}
-	a.reseedBBRWindow()
+	a.bbr.ReseedWindow()
 	a.bbrStallSince = 0
 }
 
-// bbrWindowStalled 表示窗口远低于 BBR 自己估的 BDP，且还有在飞字节（空闲不算）。
-func (a *autoSender) bbrWindowStalled() bool {
-	if a.rttStats == nil || a.inflight == 0 {
+// bbrWindowStalled 表示 BBR 处于 recovery、窗口被恢复窗口钉在远低于估计 BDP 的水平，且发送
+// 方向仍活跃。只看 recovery：STARTUP 下恢复窗口不生效，那里的窗口本来就低于 BDP。
+func (a *autoSender) bbrWindowStalled(now monotime.Time) bool {
+	if a.rttStats == nil || !a.bbr.InRecovery() {
+		return false
+	}
+	// 静默超过 1 个 RTT 视为空闲：空闲后 BBR 会走 idle restart，计时不该跨过这段空白累计。
+	if a.lastSent.IsZero() || now.Sub(a.lastSent) >= a.rttStats.MinRTT() {
 		return false
 	}
 	estimate, minRTT := a.estimateBPS(), a.rttStats.MinRTT()
@@ -510,13 +526,6 @@ func (a *autoSender) bbrWindowStalled() bool {
 	}
 	bdp := float64(estimate) * minRTT.Seconds()
 	return float64(a.bbr.GetCongestionWindow()) < bdp*autoBBRStallRatio
-}
-
-// reseedBBRWindow 调 bbr 侧的重播种入口；测试注入的控制器没有该入口时跳过。
-func (a *autoSender) reseedBBRWindow() {
-	if resetter, ok := a.bbr.(interface{ ResetOnHandoff() }); ok {
-		resetter.ResetOnHandoff()
-	}
 }
 
 func (a *autoSender) switchMode(now monotime.Time, to autoMode, reason string, lossRate float64, samples uint64) {
@@ -554,7 +563,7 @@ func (a *autoSender) switchMode(now monotime.Time, to autoMode, reason string, l
 		// Brutal 期间 BBR 一直在吃丢包，窗口可能已被压到最小；不重播种时接管后只能靠
 		// recoveryWindow 慢慢爬回来，表现为回切瞬间速度掉到几十 KB/s。
 		if from == autoModeBrutal {
-			a.reseedBBRWindow()
+			a.bbr.ReseedWindow()
 		}
 	}
 
