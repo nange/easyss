@@ -38,6 +38,8 @@ type Snapshot struct {
 	DeliveredBPS uint64
 	SRTT         time.Duration
 	MinRTT       time.Duration
+	// RTTBase 是 auto 判 RTT 膨胀的基准（最近窗口每秒 srtt 的下四分位）；显式 bbr/brutal 为 0。
+	RTTBase time.Duration
 	// Switches/LastReason 是本连接上 auto 的切换次数与最近一次切换原因。
 	Switches   uint64
 	LastReason string

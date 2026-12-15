@@ -1,6 +1,7 @@
 package congestion
 
 import (
+	"slices"
 	"time"
 
 	quiccongestion "github.com/apernet/quic-go/congestion"
@@ -103,6 +104,11 @@ const (
 	autoRTTHighMargin       = 25 * time.Millisecond
 	autoRTTCongestionFactor = 1.80
 	autoRTTCongestionMargin = 60 * time.Millisecond
+
+	// RTT 基准取最近 autoRTTBaseWindow 秒内每秒 srtt 的下四分位，而不是连接级 minRTT：
+	// minRTT 是连接历史最低，跨境链路分钟级整体抬升后 RTT 门会一直关着（实测 207→330~420ms）；
+	// 分位取法忽略个别排空偏低的秒；持续抬升后低值秒占比降到 1/4 以下即翻转（满窗约 23 秒）。
+	autoRTTBaseWindow = 30
 )
 
 // bbrResetter 是 auto 对 bbr 的完整依赖：接线由编译器校验，方法改名或套一层包装都会编译失败。
@@ -110,6 +116,12 @@ type bbrResetter interface {
 	quiccongestion.CongestionControlEx
 	ReseedWindow()
 	IsAppLimited() bool
+}
+
+// autoRTTSlot 是 1 秒槽位里观察到的最小 srtt，时间戳用来丢弃滑出窗口的旧值。
+type autoRTTSlot struct {
+	timestamp int64
+	srtt      time.Duration
 }
 
 // autoSender 同时维护 BBR 与 Brutal：两者接收全部事件，只有活跃者决定窗口与 pacing。
@@ -149,6 +161,9 @@ type autoSender struct {
 	lastSwitch monotime.Time
 	// entryDelivered 是进 Brutal 时 5 秒窗口的投递速率（接管前 BBR 的），拥塞退出拿它当基准。
 	entryDelivered uint64
+	// rttSlots 是最近 autoRTTBaseWindow 秒的 srtt 每秒最小值；rttBase 是这些值的下四分位。
+	rttSlots [autoRTTBaseWindow]autoRTTSlot
+	rttBase  time.Duration
 }
 
 var _ quiccongestion.CongestionControlEx = (*autoSender)(nil)
@@ -283,6 +298,7 @@ func (a *autoSender) OnCongestionEventEx(priorInFlight quiccongestion.ByteCount,
 }
 
 func (a *autoSender) evaluate(now monotime.Time) {
+	a.noteRTT(now)
 	w := a.brutal.windowStats(now)
 	lossRate, samples := w.lossRate(), w.samples()
 	// 探索上限的抬升不受切换冷却约束：它只改变 brutal 的目标，不改变算法。
@@ -509,15 +525,56 @@ func (a *autoSender) deliveredGainOverEntry(delivered uint64) bool {
 	return float64(delivered) > float64(a.entryDelivered)*autoCongestionGainRatio
 }
 
+// noteRTT 把当前 srtt 记入 1 秒槽位（同秒取最小值），跨秒时重算基准；
+// 窗口为空（冷启动或空闲超过窗口）时由当前事件播种基准。
+func (a *autoSender) noteRTT(now monotime.Time) {
+	if a.rttStats == nil {
+		return
+	}
+	srtt := a.rttStats.SmoothedRTT()
+	if srtt <= 0 {
+		return
+	}
+	sec := int64(time.Duration(now) / time.Second)
+	slot := &a.rttSlots[sec%autoRTTBaseWindow]
+	if slot.timestamp == sec {
+		slot.srtt = min(slot.srtt, srtt)
+		return
+	}
+	*slot = autoRTTSlot{timestamp: sec, srtt: srtt}
+	a.rttBase = a.windowRTTBase(sec)
+}
+
+// windowRTTBase 取窗口内每秒最小 srtt 的下四分位：个别因队列短暂排空而偏低的秒不能把
+// 基准拖低，持续抬升则随窗口滚动成为新基准。
+func (a *autoSender) windowRTTBase(sec int64) time.Duration {
+	values := make([]time.Duration, 0, autoRTTBaseWindow)
+	for _, slot := range a.rttSlots {
+		if slot.srtt > 0 && slot.timestamp <= sec && sec-slot.timestamp < autoRTTBaseWindow {
+			values = append(values, slot.srtt)
+		}
+	}
+	if len(values) == 0 {
+		return 0
+	}
+	slices.Sort(values)
+	return values[len(values)/4]
+}
+
+// rttBaseline 是最近窗口的下四分位，还没有槽位时为 0；连接级 minRTT 不参与基准。
+func (a *autoSender) rttBaseline() time.Duration {
+	return a.rttBase
+}
+
 func (a *autoSender) rttBloated(factor float64, margin time.Duration) bool {
 	if a.rttStats == nil {
 		return false
 	}
-	minRTT := a.rttStats.MinRTT()
-	if minRTT <= 0 {
+	base := a.rttBaseline()
+	if base <= 0 {
 		return false
 	}
-	threshold := time.Duration(float64(minRTT)*factor) + margin
+	threshold := time.Duration(float64(base)*factor) + margin
 	return a.rttStats.SmoothedRTT() > threshold
 }
 
@@ -623,6 +680,7 @@ func (a *autoSender) switchMode(now monotime.Time, to autoMode, reason string, l
 		"samples", samples,
 		"srtt_ms", srtt.Milliseconds(),
 		"min_rtt_ms", minRTT.Milliseconds(),
+		"rtt_base_ms", a.rttBaseline().Milliseconds(),
 		"delivered_mbps", config.BPSToMbps(delivered),
 		"entry_delivered_mbps", config.BPSToMbps(a.entryDelivered),
 		"entry_estimate_mbps", config.BPSToMbps(a.estimateBPS()),
@@ -643,10 +701,12 @@ func (a *autoSender) sample() Snapshot {
 		Inflight:  int64(a.inflight),
 		SlowStart: active.InSlowStart(),
 	}
+	now := monotime.Now()
 	if a.rttStats != nil {
 		s.SRTT, s.MinRTT = a.rttStats.SmoothedRTT(), a.rttStats.MinRTT()
 	}
-	w := a.brutal.windowStats(monotime.Now())
+	s.RTTBase = a.rttBaseline()
+	w := a.brutal.windowStats(now)
 	s.LossPct, s.Samples, s.DeliveredBPS = w.lossRate(), w.samples(), w.deliveredBPS()
 	if m, ok := a.bbr.(bbrMetrics); ok {
 		s.EstimateBPS = a.estimateBPS()

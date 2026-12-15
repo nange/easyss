@@ -225,6 +225,9 @@ func (s *Server) logH3Congestion() {
 		if snap.DeliveredBPS > 0 {
 			args = append(args, "delivered_mbps", config.BPSToMbps(snap.DeliveredBPS))
 		}
+		if snap.RTTBase > 0 {
+			args = append(args, "rtt_base_ms", snap.RTTBase.Milliseconds())
+		}
 		if snap.LastReason != "" {
 			args = append(args, "last_reason", snap.LastReason)
 		}

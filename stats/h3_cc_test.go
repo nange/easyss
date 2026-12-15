@@ -7,7 +7,8 @@ import (
 	"github.com/nange/easyss/v3/transport"
 )
 
-// /stats 的 h3 拥塞快照是运维查询的契约：h3_congestion 以对象形式平铺进快照。
+// /stats 的 h3 拥塞快照是运维查询的契约：h3_congestion 以对象形式平铺进快照，
+// 含 auto 判 RTT 膨胀用的最近窗口基准 rtt_base_ms。
 func TestSnapshotJSONCarriesH3Congestion(t *testing.T) {
 	snap := Collect()
 	snap.TransportStats = transport.TransportStats{
@@ -18,6 +19,7 @@ func TestSnapshotJSONCarriesH3Congestion(t *testing.T) {
 			Active:       "brutal",
 			TargetBPS:    1_000_000,
 			DeliveredBPS: 250_000,
+			RTTBaseMs:    361,
 		},
 	}
 
@@ -41,6 +43,9 @@ func TestSnapshotJSONCarriesH3Congestion(t *testing.T) {
 	}
 	if cc["delivered_bps"] != float64(250_000) {
 		t.Fatalf("delivered_bps = %v", cc["delivered_bps"])
+	}
+	if cc["rtt_base_ms"] != float64(361) {
+		t.Fatalf("rtt_base_ms = %v", cc["rtt_base_ms"])
 	}
 }
 
