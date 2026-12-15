@@ -13,22 +13,29 @@ import (
 
 func TestRadioMenuKeepsOneOptionSelected(t *testing.T) {
 	menu := systray.NewMenu()
-	var applied []string
-	r := NewRadioMenu(menu, []RadioOption{
+	applied := make(chan string, 4)
+	items := NewRadioMenu(menu, []RadioOption{
 		{Key: "auto", Label: "自动", Checked: true},
 		{Key: "direct", Label: "直接连接"},
-	}, func(key string) { applied = append(applied, key) })
+	}, func(key string) { applied <- key })
 
-	r.selectKey("direct")
+	require.True(t, items[0].IsChecked())
+	require.False(t, items[1].IsChecked())
 
-	require.Equal(t, []string{"direct"}, applied)
-	require.False(t, r.items["auto"].IsChecked())
-	require.True(t, r.items["direct"].IsChecked())
+	items[1].InvokeClick()
+	require.Equal(t, "direct", <-applied)
+	require.False(t, items[0].IsChecked())
+	require.True(t, items[1].IsChecked())
 
-	// 点击已选中项：不重复应用，也不能把这一项取消掉。
-	r.selectKey("direct")
-	require.Equal(t, []string{"direct"}, applied)
-	require.True(t, r.items["direct"].IsChecked())
+	// 点击已选中项：仍保持唯一勾选，不能被取消。
+	items[1].InvokeClick()
+	require.Equal(t, "direct", <-applied)
+	require.True(t, items[1].IsChecked())
+
+	items[0].InvokeClick()
+	require.Equal(t, "auto", <-applied)
+	require.True(t, items[0].IsChecked())
+	require.False(t, items[1].IsChecked())
 }
 
 func TestToggleCheckAppliesTheClickedState(t *testing.T) {

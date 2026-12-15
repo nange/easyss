@@ -4,7 +4,7 @@
 
 ## Windows 构建
 
-- 客户端用纯 Go 托盘库 `github.com/gogpu/systray`（零 CGO），go.mod 钉的是上游 main 的伪版本：菜单打开期间的重建请求排队到关闭后再应用是 v0.3.0 之后才有的修复（[#39](https://github.com/gogpu/systray/issues/39)），因此运行时重建菜单树是安全的。服务端禁用 CGO。
+- 客户端用纯 Go 托盘库 `github.com/gogpu/systray`（零 CGO），go.mod 钉的是 v0.4.0：菜单打开期间的重建请求排队到关闭后再应用（[#39](https://github.com/gogpu/systray/issues/39)），因此运行时重建菜单树是安全的。服务端禁用 CGO。
 - `-H windowsgui` 隐藏控制台窗口。
 
 ## 托盘标题排版
