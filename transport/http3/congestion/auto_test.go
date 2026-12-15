@@ -270,21 +270,143 @@ func TestAutoUpgradesWhenTargetBeatsDeliveredDespiteStaleEstimate(t *testing.T) 
 	a.evaluate(t0.Add(2 * time.Second))
 
 	require.Equal(t, autoModeBrutal, a.currentMode(), "目标已高于实际投递时必须能入场，不得等 estimate 衰减")
+	require.Zero(t, a.handle.CapBPS(), "目标未超过实测 125% 时不得额外加上限")
 }
 
-func TestAutoUpgradeBlockedAboveMeasuredBandwidth(t *testing.T) {
+// 目标超过 BBR 实测能力 125%（但仍在 2.5×estimate 内）时不能永远拒绝：以 125% 为
+// 上限入场既避免超发，又让连接能切到 Brutal。
+func TestAutoCapsUpgradeTargetAboveMeasuredBandwidth(t *testing.T) {
 	t.Parallel()
 
-	a := newAutoSender(newHandle(config.MbpsToBPS(30)), nil)
+	target := config.MbpsToBPS(30)
+	estimate := config.MbpsToBPS(15)
+	wantCap := uint64(float64(estimate) * autoUpgradeMaxTargetRatio)
+
+	a := newAutoSender(newHandle(target), nil)
 	a.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
-	a.bbrEstimate = func() uint64 { return config.MbpsToBPS(10) }
+	a.bbrEstimate = func() uint64 { return estimate }
 
 	t0 := monotime.Now()
 	fillLossSlots(a.brutal, t0, 88, 12)
 	a.evaluate(t0)
 	fillLossSlots(a.brutal, t0.Add(2*time.Second), 88, 12)
 	a.evaluate(t0.Add(2 * time.Second))
-	require.Equal(t, autoModeBBR, a.currentMode(), "30 Mbps target must not replace a measured 10 Mbps link")
+	require.Equal(t, autoModeBrutal, a.currentMode(), "目标高于实测能力时必须能以上限入场")
+	require.Equal(t, wantCap, a.handle.CapBPS())
+	require.Equal(t, wantCap, a.handle.TargetBPS(), "入场目标必须被压到实测能力的 125%，不能按配置值超发")
+	require.Equal(t, target, a.handle.RawTargetBPS(), "配置目标本身不得被改写")
+}
+
+// BBR 估计极低时不能按 1.25×estimate 入场：新连接初期 estimate 只有几 Mbps，
+// 压出来的 cap 会把下载钉在极低速率；先留在 BBR 等估计反映实际能力。
+func TestAutoUpgradeWaitsWhenEstimateFarBelowTarget(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name     string
+		target   uint64
+		estimate uint64
+	}{
+		{name: "default target on 10 Mbps link", target: config.MbpsToBPS(30), estimate: config.MbpsToBPS(10)},
+		{name: "new connection with tiny estimate", target: config.MbpsToBPS(45), estimate: config.MbpsToBPS(2)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			a := newAutoSender(newHandle(tc.target), nil)
+			a.SetRTTStatsProvider(fakeRTTStats{srtt: 206 * time.Millisecond, minRTT: 204 * time.Millisecond})
+			a.bbrEstimate = func() uint64 { return tc.estimate }
+
+			t0 := monotime.Now()
+			for _, at := range []time.Duration{0, 2 * time.Second} {
+				fillLossSlotsBytes(a.brutal, t0.Add(at), 88, 12, config.MbpsToBPS(4))
+				a.evaluate(t0.Add(at))
+			}
+			require.Equal(t, autoModeBBR, a.currentMode(), "估计远低于目标时必须继续留在 BBR")
+			require.Zero(t, a.handle.CapBPS(), "未入场不得设置 cap")
+		})
+	}
+}
+
+// 现场日志：target 45、BBR 估计 29，丢包 12% 且 RTT 稳定，旧上限门（45 > 1.25×29）
+// 让该连接永远停在 BBR；现在必须按 36.25 Mbps 的上限进入 Brutal。
+func TestAutoCapsUpgradeTargetForLossyVideoConnection(t *testing.T) {
+	t.Parallel()
+
+	target := config.MbpsToBPS(45)
+	estimate := config.MbpsToBPS(29)
+	wantCap := uint64(float64(estimate) * autoUpgradeMaxTargetRatio)
+
+	a := newAutoSender(newHandle(target), nil)
+	a.SetRTTStatsProvider(fakeRTTStats{srtt: 224 * time.Millisecond, minRTT: 220 * time.Millisecond})
+	a.bbrEstimate = func() uint64 { return estimate }
+
+	t0 := monotime.Now()
+	for _, at := range []time.Duration{0, 2 * time.Second} {
+		fillLossSlotsBytes(a.brutal, t0.Add(at), 88, 12, config.MbpsToBPS(9))
+		a.evaluate(t0.Add(at))
+	}
+	require.Equal(t, autoModeBrutal, a.currentMode())
+	require.Equal(t, wantCap, a.handle.CapBPS())
+	require.Equal(t, wantCap, a.handle.TargetBPS())
+	require.Equal(t, uint64(config.MbpsToBPS(45)), a.handle.RawTargetBPS())
+
+	// 丢包到 20% 时 cap 已经高于链路能力，投递贴近也不得继续抬。
+	held := t0.Add(2*time.Second + a.starvedGrowHold())
+	for range 2 {
+		fillLossSlotsBytes(a.brutal, held, 75, 25, config.MbpsToBPS(35))
+		a.evaluate(held)
+		held = held.Add(a.starvedGrowHold())
+	}
+	require.Equal(t, wantCap, a.handle.CapBPS(), "丢包达到 20% 时不得继续抬升")
+
+	// 投递远离 cap 时不得抬升。
+	for range 2 {
+		fillLossSlotsBytes(a.brutal, held, 88, 12, config.MbpsToBPS(10))
+		a.evaluate(held)
+		held = held.Add(a.starvedGrowHold())
+	}
+	require.Equal(t, wantCap, a.handle.CapBPS(), "投递不到 cap 的 75% 时必须停止抬升")
+
+	// 投递贴近 cap 后按步长抬回配置目标。
+	for range 2 {
+		fillLossSlotsBytes(a.brutal, held, 88, 12, config.MbpsToBPS(35))
+		a.evaluate(held)
+		held = held.Add(a.starvedGrowHold())
+	}
+	require.Zero(t, a.handle.CapBPS(), "投递贴近 cap 后必须抬回配置目标并撤掉上限")
+	require.Equal(t, target, a.handle.TargetBPS())
+}
+
+// 入场 cap 被压到 25 Mbps 后，投递贴近 cap 时必须按步长继续抬升，不能永久钉在低速率。
+func TestAutoUpgradeCapGrowsByStep(t *testing.T) {
+	t.Parallel()
+
+	target := config.MbpsToBPS(45)
+	estimate := config.MbpsToBPS(20)
+	wantCap := uint64(float64(estimate) * autoUpgradeMaxTargetRatio)
+
+	a := newAutoSender(newHandle(target), nil)
+	a.SetRTTStatsProvider(fakeRTTStats{srtt: 224 * time.Millisecond, minRTT: 220 * time.Millisecond})
+	a.bbrEstimate = func() uint64 { return estimate }
+
+	t0 := monotime.Now()
+	for _, at := range []time.Duration{0, 2 * time.Second} {
+		fillLossSlotsBytes(a.brutal, t0.Add(at), 88, 12, config.MbpsToBPS(12))
+		a.evaluate(t0.Add(at))
+	}
+	require.Equal(t, autoModeBrutal, a.currentMode())
+	require.Equal(t, wantCap, a.handle.TargetBPS())
+
+	at := t0.Add(2*time.Second + a.starvedGrowHold())
+	for range 2 {
+		fillLossSlotsBytes(a.brutal, at, 88, 12, config.MbpsToBPS(22))
+		a.evaluate(at)
+		at = at.Add(a.starvedGrowHold())
+	}
+	wantNext := uint64(float64(wantCap) * autoUpgradeCapStep)
+	require.Less(t, wantNext, target, "测试前提：一步还不能到配置目标")
+	require.Equal(t, wantNext, a.handle.TargetBPS(), "投递贴近 cap 时按配置步长抬升")
 }
 
 func TestAutoRevertsWhenTargetFarBelowMeasured(t *testing.T) {
