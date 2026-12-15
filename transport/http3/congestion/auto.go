@@ -107,7 +107,7 @@ const (
 
 	// RTT 基准取最近 autoRTTBaseWindow 秒内每秒 srtt 的下四分位，而不是连接级 minRTT：
 	// minRTT 是连接历史最低，跨境链路分钟级整体抬升后 RTT 门会一直关着（实测 207→330~420ms）；
-	// 分位取法还能忽略个别因队列短暂排空而偏低的秒。持续抬升超过窗口即成为新基准。
+	// 分位取法忽略个别排空偏低的秒；持续抬升后低值秒占比降到 1/4 以下即翻转（满窗约 23 秒）。
 	autoRTTBaseWindow = 30
 )
 
@@ -525,7 +525,8 @@ func (a *autoSender) deliveredGainOverEntry(delivered uint64) bool {
 	return float64(delivered) > float64(a.entryDelivered)*autoCongestionGainRatio
 }
 
-// noteRTT 把当前 srtt 记入 1 秒槽位（同秒取最小值），跨秒时重算基准。
+// noteRTT 把当前 srtt 记入 1 秒槽位（同秒取最小值），跨秒时重算基准；
+// 窗口为空（冷启动或空闲超过窗口）时由当前事件播种基准。
 func (a *autoSender) noteRTT(now monotime.Time) {
 	if a.rttStats == nil {
 		return
@@ -545,7 +546,7 @@ func (a *autoSender) noteRTT(now monotime.Time) {
 }
 
 // windowRTTBase 取窗口内每秒最小 srtt 的下四分位：个别因队列短暂排空而偏低的秒不能把
-// 基准拖回历史最低，持续抬升则随窗口滚动成为新基准。
+// 基准拖低，持续抬升则随窗口滚动成为新基准。
 func (a *autoSender) windowRTTBase(sec int64) time.Duration {
 	values := make([]time.Duration, 0, autoRTTBaseWindow)
 	for _, slot := range a.rttSlots {
@@ -560,15 +561,9 @@ func (a *autoSender) windowRTTBase(sec int64) time.Duration {
 	return values[len(values)/4]
 }
 
-// rttBaseline 是最近窗口的下四分位；窗口里还没有样本时回落到连接级 minRTT。
+// rttBaseline 是最近窗口的下四分位，还没有槽位时为 0；连接级 minRTT 不参与基准。
 func (a *autoSender) rttBaseline() time.Duration {
-	if a.rttBase > 0 {
-		return a.rttBase
-	}
-	if a.rttStats != nil {
-		return a.rttStats.MinRTT()
-	}
-	return 0
+	return a.rttBase
 }
 
 func (a *autoSender) rttBloated(factor float64, margin time.Duration) bool {

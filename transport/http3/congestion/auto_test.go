@@ -339,16 +339,17 @@ func TestAutoRevertsOnRTTInflation(t *testing.T) {
 	require.Equal(t, autoModeBBR, a.currentMode())
 }
 
-// RTT 基准只看最近 30 秒的 srtt：连接级 minRTT 是历史最低，不适合当分钟的链路抬升。
+// RTT 基准只看最近 30 秒的 srtt：连接级 minRTT 是历史最低，不适合当链路分钟级抬升后的基准。
 func TestAutoRTTBaselineUsesRecentWindow(t *testing.T) {
 	t.Parallel()
 
 	a := newAutoSender(newHandle(config.MbpsToBPS(50)), nil)
-	require.Zero(t, a.rttBaseline(), "没有 RTT 统计时基准为 0")
+	require.Zero(t, a.rttBaseline(), "没有槽位时基准为 0")
 	a.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
+	require.Zero(t, a.rttBaseline(), "有 RTT 统计但没有槽位时仍为 0，不回落 minRTT")
 	t0 := monotime.Now()
-	require.Equal(t, 100*time.Millisecond, a.rttBaseline(), "没有槽位时回落到连接级 minRTT")
 	a.noteRTT(t0)
+	require.Equal(t, 100*time.Millisecond, a.rttBaseline())
 
 	a.SetRTTStatsProvider(fakeRTTStats{srtt: 300 * time.Millisecond, minRTT: 100 * time.Millisecond})
 	a.noteRTT(t0.Add(10 * time.Second))
@@ -358,7 +359,7 @@ func TestAutoRTTBaselineUsesRecentWindow(t *testing.T) {
 	require.Equal(t, 300*time.Millisecond, a.rttBaseline(), "滑出窗口后以最近的 srtt 为基准")
 }
 
-// 个别秒的 RTT 因队列短暂排空而偏低时，不能把基准拖回历史最低。
+// 个别秒的 RTT 因队列短暂排空而偏低时，不能把基准拖低。
 func TestAutoRTTBaselineIgnoresBriefLowSeconds(t *testing.T) {
 	t.Parallel()
 
@@ -371,6 +372,40 @@ func TestAutoRTTBaselineIgnoresBriefLowSeconds(t *testing.T) {
 		a.noteRTT(t0.Add(time.Duration(i) * time.Second))
 	}
 	require.Equal(t, 300*time.Millisecond, a.rttBaseline(), "单秒低 RTT 不应拖低基准")
+}
+
+// 首个事件（冷启动或空闲超过窗口）用当前 srtt 播种基准：历史 minRTT 不再参与 RTT 门。
+func TestAutoRTTBaselineSeedsFromCurrentSrtt(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		idle time.Duration
+	}{
+		{name: "cold_start"},
+		{name: "after_idle", idle: autoRTTBaseWindow*time.Second + time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			a := newAutoSender(newHandle(config.MbpsToBPS(45)), nil)
+			a.bbrEstimate = func() uint64 { return config.MbpsToBPS(87) }
+			a.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
+			t0 := monotime.Now()
+			if tc.idle > 0 {
+				a.evaluate(t0)
+				require.Equal(t, 100*time.Millisecond, a.rttBaseline())
+				t0 = t0.Add(tc.idle)
+			}
+			a.SetRTTStatsProvider(fakeRTTStats{srtt: 300 * time.Millisecond, minRTT: 100 * time.Millisecond})
+			fillLossSlotsBytes(a.brutal, t0, 88, 12, config.MbpsToBPS(40))
+			a.evaluate(t0)
+			require.Equal(t, 300*time.Millisecond, a.rttBaseline(), "首个事件用当前 srtt 播种，不回落 minRTT")
+			fillLossSlotsBytes(a.brutal, t0.Add(2*time.Second), 88, 12, config.MbpsToBPS(40))
+			a.evaluate(t0.Add(2 * time.Second))
+			require.Equal(t, autoModeBrutal, a.currentMode(), "基准由首事件播种，不应被历史 minRTT 拦住")
+		})
+	}
 }
 
 // 链路 RTT 在分钟级整体抬升时，RTT 门必须随基准窗口放行；否则连接会一直被挡在 BBR 里。
