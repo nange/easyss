@@ -33,6 +33,9 @@ type brutalSlot struct {
 	// ackBytes 让同一个 5 秒窗口兼作投递吞吐：包数会被 MTU 与 ACK 聚合扭曲，判断"接管
 	// 有没有真把吞吐提上去"只能按字节。
 	ackBytes uint64
+	// sentBytes 与 ackBytes 共用窗口：实际发送速率与 target/ackRate 的比值区分本端超发
+	// 与应用受限；后者 delivered 低只反映需求。
+	sentBytes uint64
 }
 
 // brutalSender 是固定速率拥塞控制：目标速率 / ackRate 作为发送速率，cwnd 按 BDP 的 2 倍
@@ -87,6 +90,13 @@ func (b *brutalSender) OnPacketSent(sentTime monotime.Time, bytesInFlight quicco
 	// fork 的 SentPacket 先把本包计入 bytesInFlight 再回调，入参已经含本包。
 	b.inflight = bytesInFlight
 	b.pacer.SentPacket(sentTime, bytes)
+	currentTimestamp := int64(time.Duration(sentTime) / time.Second)
+	slot := currentTimestamp % brutalSlotCount
+	if b.slots[slot].timestamp == currentTimestamp {
+		b.slots[slot].sentBytes += uint64(bytes)
+	} else {
+		b.slots[slot] = brutalSlot{timestamp: currentTimestamp, sentBytes: uint64(bytes)}
+	}
 }
 
 func (b *brutalSender) CanSend(bytesInFlight quiccongestion.ByteCount) bool {
@@ -188,12 +198,13 @@ func (b *brutalSender) updateAckRate(currentTimestamp int64) {
 	b.ackRate = rate
 }
 
-// windowSample 是一次 5 秒窗口读数：丢包率与样本包数供切换判定，字节数与跨度给出投递
-// 吞吐（goodput）。span 是"有样本的秒数"而不是首尾跨度：按首尾算会把样本之间与末尾的
-// 空秒摊进分母，低速率流量的读数会被按流量形状低估 2~5 倍。
+// windowSample 是一次 5 秒窗口读数：丢包率与样本包数供切换判定，ackBytes/sentBytes 按
+// span（有样本的秒数，不是首尾跨度）给出投递与发送速率。按首尾算会把样本间与末尾的空秒
+// 摊进分母，低速率流量的读数会被按流量形状低估 2~5 倍。
 type windowSample struct {
 	acks, losses uint64
 	ackBytes     uint64
+	sentBytes    uint64
 	span         int64
 }
 
@@ -213,6 +224,13 @@ func (w windowSample) deliveredBPS() uint64 {
 	return w.ackBytes / uint64(w.span)
 }
 
+func (w windowSample) sentBPS() uint64 {
+	if w.span <= 0 {
+		return 0
+	}
+	return w.sentBytes / uint64(w.span)
+}
+
 // windowStats 返回当前 5 秒窗口的丢包与字节统计，供 auto 的切换判定与 /stats 观察使用。
 func (b *brutalSender) windowStats(now monotime.Time) windowSample {
 	return b.windowAt(int64(time.Duration(now) / time.Second))
@@ -229,6 +247,7 @@ func (b *brutalSender) windowAt(currentTimestamp int64) windowSample {
 		w.acks += info.ackCount
 		w.losses += info.lossCount
 		w.ackBytes += info.ackBytes
+		w.sentBytes += info.sentBytes
 		w.span++
 	}
 	return w
