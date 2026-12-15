@@ -63,6 +63,18 @@ func (r *logRecorder) warnings() []slog.Record {
 	return out
 }
 
+func (r *logRecorder) at(level slog.Level) []slog.Record {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []slog.Record
+	for _, rec := range r.records {
+		if rec.Level == level {
+			out = append(out, rec)
+		}
+	}
+	return out
+}
+
 func captureServerLogs(t *testing.T) *logRecorder {
 	t.Helper()
 	rec := &logRecorder{}
@@ -70,6 +82,39 @@ func captureServerLogs(t *testing.T) *logRecorder {
 	log.SetLogger(slog.New(rec))
 	t.Cleanup(func() { log.SetLogger(prev) })
 	return rec
+}
+
+// 客户端握手噪声只影响单个连接，应降为 DEBUG；证书获取失败、panic 等仍是 ERROR。
+func TestStdErrorLogClassifiesTLSHandshakeErrors(t *testing.T) {
+	rec := captureServerLogs(t)
+	writer := slogErrorWriter{}
+
+	clientNoise := []string{
+		`http: TLS handshake error from 198.51.100.20:60966: read tcp 203.0.113.10:443->198.51.100.20:60966: read: connection reset by peer`,
+		`http: TLS handshake error from 198.51.100.20:15040: EOF`,
+		`http: TLS handshake error from 198.51.100.20:47144: tls: client requested unsupported application protocols (["hq" "h2c"])`,
+		`http: TLS handshake error from 198.51.100.20:18704: tls: client offered only unsupported versions: [302 301]`,
+		`http: TLS handshake error from 198.51.100.20:6204: tls: no cipher suite supported by both client and server; client offered: [16 33 67]`,
+		`http: TLS handshake error from 198.51.100.20:33001: tls: first record does not look like a TLS handshake`,
+		`http: TLS handshake error from [2001:db8::1]:443: EOF`,
+	}
+	for _, msg := range clientNoise {
+		_, err := writer.Write([]byte(msg + "\n"))
+		require.NoError(t, err)
+	}
+	require.Len(t, rec.at(slog.LevelDebug), len(clientNoise))
+	require.Empty(t, rec.warnings(), "client-side TLS handshake noise must not be logged at WARN/ERROR")
+
+	serverFaults := []string{
+		`http: TLS handshake error from 203.0.113.9:4444: tls: no certificates configured`,
+		`http: TLS handshake error from 203.0.113.9:4444: acme: error: 500 :: POST :: https://acme.example/directory :: network error: EOF`,
+		`http: panic serving 203.0.113.9:4444: boom`,
+	}
+	for _, msg := range serverFaults {
+		_, err := writer.Write([]byte(msg))
+		require.NoError(t, err)
+	}
+	require.Len(t, rec.at(slog.LevelError), len(serverFaults), "certificate/internal failures and panics must stay ERROR")
 }
 
 func TestCertmagicStoragePathForExecutable(t *testing.T) {

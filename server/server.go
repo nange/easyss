@@ -662,8 +662,61 @@ type slogErrorWriter struct{}
 
 func (slogErrorWriter) Write(p []byte) (int, error) {
 	msg := strings.TrimSpace(string(p))
-	if msg != "" {
+	if msg == "" {
+		return len(p), nil
+	}
+	// 公网扫描、客户端主动断开、协议/套件不匹配都会走到这里，但只影响该连接。
+	if isTLSHandshakeClientNoise(msg) {
+		log.Debug("[HTTP2]", "detail", msg)
+	} else {
 		log.Error("[HTTP2]", "detail", msg)
 	}
 	return len(p), nil
+}
+
+// isTLSHandshakeClientNoise 识别客户端侧握手失败。标准库只把原因作为 ErrorLog 文本
+// 暴露，没有结构化错误；证书获取失败等文本可能也含 EOF，因此这里只匹配握手层前缀。
+func isTLSHandshakeClientNoise(msg string) bool {
+	const prefix = "http: TLS handshake error from "
+	rest, ok := strings.CutPrefix(msg, prefix)
+	if !ok {
+		return false
+	}
+	// 对端地址可能含 IPv6 冒号；地址与握手错误文本之间以 ": " 分隔。
+	_, errText, ok := strings.Cut(rest, ": ")
+	if !ok {
+		return false
+	}
+	switch errText {
+	case "EOF", "unexpected EOF", "use of closed network connection":
+		return true
+	}
+	if strings.HasPrefix(errText, "read tcp") || strings.HasPrefix(errText, "write tcp") {
+		return true
+	}
+	for _, s := range tlsHandshakeClientNoisePrefixes {
+		if strings.HasPrefix(errText, s) {
+			return true
+		}
+	}
+	return false
+}
+
+// 这些前缀都只由客户端输入触发（扫描器、旧客户端、协议参数不兼容），
+// 不包含证书获取、配置或内部错误。
+var tlsHandshakeClientNoisePrefixes = [...]string{
+	"client sent an HTTP request to an HTTPS server",
+	"tls: first record does not look like a TLS handshake",
+	"tls: unsupported SSLv2 handshake received",
+	"tls: oversized record received",
+	"tls: received record with version",
+	"tls: malformed ",
+	"tls: handshake message of length ",
+	"tls: client requested unsupported application protocols",
+	"tls: client offered only unsupported versions",
+	"tls: no cipher suite supported by both client and server",
+	"tls: no key exchanges supported by both client and server",
+	"tls: client does not support uncompressed connections",
+	"tls: client offered only incompatible point formats",
+	"tls: client using inappropriate protocol fallback",
 }
