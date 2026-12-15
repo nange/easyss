@@ -163,8 +163,9 @@ func (c *Conn) TargetBPS() uint64 {
 type Handle struct {
 	maxTxBPS uint64
 	peerBPS  atomic.Uint64
-	// capBPS 是 auto 的探索上限：非 0 时先按它发送，无丢包再逐级抬到配置目标。
-	// 只在 auto 从"实测远低于目标"切入 brutal 时设置，其它模式恒为 0。
+	// capBPS 是 auto 的探索/防超发上限：非 0 时先按它发送，投递贴近上限或无丢包时再
+	// 逐级抬到配置目标。只在 auto 从"实测远低于目标"或目标超过实测 125%（且不超过
+	// 2.5×estimate）切入 brutal 时设置，其它模式恒为 0。
 	capBPS atomic.Uint64
 }
 

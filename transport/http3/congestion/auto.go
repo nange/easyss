@@ -52,8 +52,17 @@ const (
 	// 时拿它比会把本该入场的连接一直挡在 BBR 里。Brutal 的投递上限就是目标，目标不高于
 	// BBR 已跑出的速率时换算法只有代价。
 	autoUpgradeDeliveredRatio = 1.05
-	// 上界仍按实测能力：高于 125%（如默认 30 Mbps 配到 10 Mbps 链路）会在丢包时超发；估计为 0 时不拦截。
+	// 上界按实测能力的 125%：目标更高时不直接拒绝，而是先按这个上限入场，链路干净后
+	// 由爬坡抬回配置目标。直接拒绝会让 BBR 估计被丢包压低的连接永远卡在 BBR。
 	autoUpgradeMaxTargetRatio = 1.25
+	// 估计极低（目标 >2.5×estimate）时先留在 BBR：入场 cap 只有 1.25×estimate，
+	// 会把刚建立的连接钉在几 Mbps，等估计反映实际能力后再判断。
+	autoUpgradeCapMaxEstimateRatio = 2.5
+	// 目标被压到实测上限后，丢包仍高（>5%）但投递贴近 cap 时也要继续抬：建连初期 BBR
+	// 估计偏低，不能把 cap 永久钉死。每步 +50%，投递不到 cap 的 75% 或丢包到 20% 就停。
+	autoUpgradeCapDeliveredRatio = 0.75
+	autoUpgradeCapStep           = 1.5
+	autoUpgradeCapMaxLoss        = 0.20
 
 	// 必须低于目标顶到上限时的自造丢包 1 - brutalAutoMinAckRate/autoUpgradeMaxTargetRatio
 	// （下限 0.7 时 44%），否则目标在上限附近、丢包压在 44% 的连接永远退不出去。
@@ -153,6 +162,8 @@ type autoSender struct {
 	starvedCapSince  monotime.Time
 	starvedLossSince monotime.Time
 	starvedRetryAt   monotime.Time
+	// capRaiseSince 是入场 cap 在丢包链路上按投递逐步抬升的计时。
+	capRaiseSince monotime.Time
 	// starvedStart 记本次接管的起始上限，失败时用来区分"探针就超发"与"爬到目标后才失败"。
 	starvedStart uint64
 	// starvedEntry 表示当前 Brutal 是通过"目标远高于实测"接管进来的：这类接管要粘到
@@ -216,13 +227,25 @@ func (a *autoSender) targetBeatsDelivered(delivered uint64, ratio float64) bool 
 	return float64(a.handle.TargetBPS()) >= float64(delivered)*ratio
 }
 
-// targetAtMost 表示当前目标不高于 BBR 估计的 fraction；估计为 0 时不拦截。
-func (a *autoSender) targetAtMost(fraction float64) bool {
+// targetWithinUpgradeEstimate 在 BBR 估计极低时拒绝入场：此时按 1.25×estimate 压 cap
+// 会把刚建立的连接钉在极低速率，等估计反映实际能力后再判断。
+func (a *autoSender) targetWithinUpgradeEstimate() bool {
+	estimate := a.estimateBPS()
+	return estimate == 0 || float64(a.handle.TargetBPS()) <= float64(estimate)*autoUpgradeCapMaxEstimateRatio
+}
+
+// capUpgradeTarget 把超过 BBR 实测能力上限的目标压回上限再入场：BBR 在丢包链路上的
+// 估计会偏低，直接按目标入场会超发；不设上限又会永远挡住本可改善的连接。
+func (a *autoSender) capUpgradeTarget() {
 	estimate := a.estimateBPS()
 	if estimate == 0 {
-		return true
+		return
 	}
-	return float64(a.handle.TargetBPS()) <= float64(estimate)*fraction
+	limit := uint64(float64(estimate) * autoUpgradeMaxTargetRatio)
+	if limit == 0 || limit >= a.handle.RawTargetBPS() {
+		return
+	}
+	a.handle.SetCapBPS(limit)
 }
 
 func (a *autoSender) active() quiccongestion.CongestionControl {
@@ -307,6 +330,7 @@ func (a *autoSender) evaluate(now monotime.Time) {
 	// 探索上限的抬升不受切换冷却约束：它只改变 brutal 的目标，不改变算法。
 	if a.mode == autoModeBrutal {
 		a.growStarvedCap(now, lossRate, samples)
+		a.growUpgradeCap(now, lossRate, w)
 		// 失败判定不受切换冷却约束：饥饿接管是 0 丢包进来的，接管后立刻出现丢包就是
 		// 强信号；拖过 12s 冷却等于按 1.5× 链路速率超发十几秒。
 		if a.evaluateStarvedFailure(now, lossRate, samples) {
@@ -344,8 +368,8 @@ func (a *autoSender) evaluate(now monotime.Time) {
 			lossRate > autoUpgradeLoss &&
 			lossRate <= autoUpgradeMaxLoss &&
 			!a.rttBloated(autoRTTHighFactor, autoRTTHighMargin) &&
-			a.targetBeatsDelivered(w.deliveredBPS(), autoUpgradeDeliveredRatio) &&
-			a.targetAtMost(autoUpgradeMaxTargetRatio)
+			a.targetWithinUpgradeEstimate() &&
+			a.targetBeatsDelivered(w.deliveredBPS(), autoUpgradeDeliveredRatio)
 		if !randomLoss {
 			a.upgradeSince = 0
 			return
@@ -354,6 +378,7 @@ func (a *autoSender) evaluate(now monotime.Time) {
 			a.upgradeSince = now
 		}
 		if now.Sub(a.upgradeSince) >= a.upgradeHold() {
+			a.capUpgradeTarget()
 			a.switchMode(now, autoModeBrutal, autoReasonRandomLoss, lossRate, samples)
 		}
 	case autoModeBrutal:
@@ -501,6 +526,34 @@ func (a *autoSender) growStarvedCap(now monotime.Time, lossRate float64, samples
 	}
 	a.handle.SetCapBPS(next)
 	a.starvedCapSince = now
+}
+
+// growUpgradeCap 在入场 cap 生效且链路仍有丢包时按投递是否贴近 cap 逐步抬升：建连初期
+// BBR 估计偏低会把 cap 钉死；投递不到 cap 的 75% 或丢包到 20% 说明 cap 已高于链路能力，
+// 停止抬升。
+func (a *autoSender) growUpgradeCap(now monotime.Time, lossRate float64, w windowSample) {
+	cur := a.handle.CapBPS()
+	if cur == 0 || a.starvedEntry || lossRate <= autoStarvedGrowLoss || lossRate >= autoUpgradeCapMaxLoss ||
+		w.samples() < brutalMinSamples ||
+		float64(w.deliveredBPS()) < float64(cur)*autoUpgradeCapDeliveredRatio {
+		a.capRaiseSince = 0
+		return
+	}
+	if a.capRaiseSince.IsZero() {
+		a.capRaiseSince = now
+		return
+	}
+	if now.Sub(a.capRaiseSince) < a.starvedGrowHold() {
+		return
+	}
+	raw := a.handle.RawTargetBPS()
+	next := min(raw, uint64(float64(cur)*autoUpgradeCapStep))
+	if next >= raw {
+		a.handle.SetCapBPS(0)
+	} else {
+		a.handle.SetCapBPS(next)
+	}
+	a.capRaiseSince = now
 }
 
 // starvedGrowHold 是探索上限的翻倍间隔：跟随 RTT，下限 250ms。慢链路上翻倍不该比一个
@@ -668,6 +721,7 @@ func (a *autoSender) switchMode(now monotime.Time, to autoMode, reason string, l
 	a.starvedSince = 0
 	a.starvedCapSince = 0
 	a.starvedLossSince = 0
+	a.capRaiseSince = 0
 	a.starvedEntry = false
 	if to == autoModeBBR {
 		// 回到 BBR 必须撤掉探索上限，否则 BBR 的估算会被自己设的上限压住。
