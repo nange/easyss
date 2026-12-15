@@ -14,30 +14,21 @@ type RadioOption struct {
 	Checked bool
 }
 
-// RadioMenu 是一组互斥勾选项：点击已选中项保持原状，选中新项后取消其他项。
-type RadioMenu struct {
-	items map[string]*systray.MenuItem
-	apply func(key string)
-}
+// 菜单项互斥由 systray 原生单选组维护；同一菜单里只有一组单选，组名固定。
+const radioGroup = "radio"
 
-func NewRadioMenu(m *systray.Menu, options []RadioOption, apply func(string)) *RadioMenu {
-	r := &RadioMenu{items: make(map[string]*systray.MenuItem, len(options)), apply: apply}
+func NewRadioMenu(m *systray.Menu, options []RadioOption, apply func(string)) []*systray.MenuItem {
+	items := make([]*systray.MenuItem, 0, len(options))
 	for _, opt := range options {
 		key := opt.Key
-		r.items[key] = m.AddCheckbox(opt.Label, opt.Checked, func() { go r.selectKey(key) })
+		// 回调运行在平台 UI 线程上，配置写入放到新 goroutine 避免阻塞菜单。
+		item := m.AddRadio(radioGroup, opt.Label, func() { go apply(key) })
+		if opt.Checked {
+			item.SetChecked(true)
+		}
+		items = append(items, item)
 	}
-	return r
-}
-
-// 平台不会自动翻转勾选，因此这里读到的仍是点击前的状态。
-func (r *RadioMenu) selectKey(key string) {
-	if r.items[key].IsChecked() {
-		return
-	}
-	r.apply(key)
-	for k, item := range r.items {
-		item.SetChecked(k == key)
-	}
+	return items
 }
 
 // ObjectMenu 是"代理对象"的两个开关。
