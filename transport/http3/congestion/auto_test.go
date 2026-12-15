@@ -12,20 +12,37 @@ import (
 )
 
 func fillLossSlots(b *brutalSender, at monotime.Time, acked, lost uint64) {
-	sec := int64(time.Duration(at) / time.Second)
-	for i := range int64(brutalSlotCount) {
-		slot := (sec - i) % brutalSlotCount
-		b.slots[slot] = brutalSlot{timestamp: sec - i, ackCount: acked, lossCount: lost}
-	}
+	fillLossSlotsWith(b, at, acked, lost, 0, saturatedSentBytes(b))
 }
 
 // fillLossSlotsBytes 写入带确认字节的样本：deliveredBPS 由 ackBytes/span 得出。
 func fillLossSlotsBytes(b *brutalSender, at monotime.Time, acked, lost, ackBytesPerSlot uint64) {
+	fillLossSlotsWith(b, at, acked, lost, ackBytesPerSlot, saturatedSentBytes(b))
+}
+
+// fillLossSlotsWith 的 sentBytesPerSlot 为 0 时不是饱和连接；应用受限回归用例显式传入实际发送量。
+func fillLossSlotsWith(b *brutalSender, at monotime.Time, acked, lost, ackBytesPerSlot, sentBytesPerSlot uint64) {
 	sec := int64(time.Duration(at) / time.Second)
 	for i := range int64(brutalSlotCount) {
 		slot := (sec - i) % brutalSlotCount
-		b.slots[slot] = brutalSlot{timestamp: sec - i, ackCount: acked, lossCount: lost, ackBytes: ackBytesPerSlot}
+		b.slots[slot] = brutalSlot{
+			timestamp: sec - i,
+			ackCount:  acked,
+			lossCount: lost,
+			ackBytes:  ackBytesPerSlot,
+			sentBytes: sentBytesPerSlot,
+		}
 	}
+}
+
+// saturatedSentBytes 取 target / minAckRate：按补偿上限满发时的每秒字节数，供现有高丢包
+// 退出用例模拟"目标超发"。
+func saturatedSentBytes(b *brutalSender) uint64 {
+	target := b.handle.TargetBPS()
+	if target == 0 {
+		return 0
+	}
+	return uint64(float64(target) / b.minAckRate)
 }
 
 // reseedBBR 只覆盖重播种测试用到的接口，其余方法由嵌入的 nil 接口占位（测试不会调到）。
@@ -1015,4 +1032,26 @@ func TestAutoExitsAtTargetCapWithNoGain(t *testing.T) {
 	}
 
 	require.Equal(t, autoModeBBR, a.currentMode(), "目标在上限、没有增益时高丢包必须还能触发退出")
+}
+
+// 应用受限时 delivered 低于入场值只反映需求下降，不能据此判 brutal 没增益。
+// 复现现场日志：target 45、丢包 43.5%、投递 11、入场 15，实际发送约 20 Mbps（pacing 预算约 64）。
+func TestAutoKeepsBrutalWhenPacingNotSaturated(t *testing.T) {
+	t.Parallel()
+
+	a := newAutoSender(newHandle(config.MbpsToBPS(45)), nil)
+	a.SetRTTStatsProvider(fakeRTTStats{srtt: 210 * time.Millisecond, minRTT: 207 * time.Millisecond})
+	a.bbrEstimate = func() uint64 { return config.MbpsToBPS(86) }
+	a.mode = autoModeBrutal
+	a.entryDelivered = config.MbpsToBPS(15)
+	t0 := monotime.Now()
+	a.lastSwitch = t0.Add(-2 * time.Minute)
+
+	for _, at := range []time.Duration{0, autoCongestionHold} {
+		fillLossSlotsWith(a.brutal, t0.Add(at), 565, 435, config.MbpsToBPS(11), config.MbpsToBPS(20))
+		a.evaluate(t0.Add(at))
+	}
+
+	require.Equal(t, autoModeBrutal, a.currentMode(), "实际发送远未达到 pacing 预算时，高丢包不得按无增益退出")
+	require.True(t, a.congestionSince.IsZero(), "应用受限时不得开始拥塞计时")
 }

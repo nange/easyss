@@ -108,6 +108,27 @@ func TestBrutalWindowCountsAckedBytes(t *testing.T) {
 	require.Zero(t, w.deliveredBPS())
 }
 
+// 同一个窗口还要给出实际发送速率，用来区分本端超发与应用受限。
+func TestBrutalWindowCountsSentBytes(t *testing.T) {
+	t.Parallel()
+
+	b := newBrutalSender(newHandle(config.MbpsToBPS(50)), brutalAutoMinAckRate, nil)
+	now := monotime.Now()
+	acks := make([]quiccongestion.AckedPacketInfo, 10)
+
+	b.OnPacketSent(now, 0, 0, 1200, true)
+	b.OnCongestionEventEx(0, now, acks, nil)
+	w := b.windowStats(now)
+	require.Equal(t, uint64(1200), w.sentBytes)
+	require.Equal(t, uint64(1200), w.sentBPS())
+
+	b.OnPacketSent(now.Add(time.Second), 0, 1, 2400, true)
+	b.OnCongestionEventEx(0, now.Add(time.Second), acks, nil)
+	w = b.windowStats(now.Add(time.Second))
+	require.Equal(t, uint64(3600), w.sentBytes)
+	require.Equal(t, uint64(1800), w.sentBPS(), "发送速率按有样本的秒数平均")
+}
+
 func TestBrutalClampsLossCompensation(t *testing.T) {
 	t.Parallel()
 

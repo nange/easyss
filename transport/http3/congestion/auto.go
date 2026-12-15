@@ -62,6 +62,9 @@ const (
 	// 丢包高不等于该换算法：brutal 的 ackRate 补偿会把丢包推到 30%+（下限 0.7）。只有投递
 	// 没比接管前高 5% 时才回 BBR。
 	autoCongestionGainRatio = 1.05
+	// 高丢包只有在本端按 pacing 发满时才是超发信号：应用受限时 delivered 只反映需求，
+	// 拿它和入场时比会把"需求下降"误判成"brutal 没增益"。
+	autoCongestionPacingRatio = 0.8
 
 	// 5% 丢包视为"链路恢复"：升级阈值 7% 与退出阈值 5% 之间留出迟滞，避免抖动。
 	autoRecoverLoss = 0.05
@@ -354,8 +357,10 @@ func (a *autoSender) evaluate(now monotime.Time) {
 			a.switchMode(now, autoModeBrutal, autoReasonRandomLoss, lossRate, samples)
 		}
 	case autoModeBrutal:
-		// 高丢包只在"换了算法没换来投递"时才算拥塞；RTT 膨胀仍然单独判。
+		// 高丢包只在"本端确实在按 pacing 超发、换了算法也没换来投递"时才算拥塞；
+		// RTT 膨胀仍然单独判。
 		congested := (samples >= brutalMinSamples && lossRate > autoCongestionLoss &&
+			a.pacingSaturated(w) &&
 			!a.deliveredGainOverEntry(w.deliveredBPS())) ||
 			a.rttBloated(autoRTTCongestionFactor, autoRTTCongestionMargin)
 		if congested {
@@ -514,6 +519,13 @@ func (a *autoSender) starvedGrowHold() time.Duration {
 func (a *autoSender) upgradeHold() time.Duration {
 	hold := autoUpgradeHold << min(a.flapStreak, autoFlapStreakMax)
 	return min(hold, autoUpgradeHoldMax)
+}
+
+// pacingSaturated 表示窗口内实际发送接近 target/ackRate：只有这样的连接，高丢包才可能
+// 来自本端超发；应用受限时用 delivered 对比入场值会把需求下降判成没有增益。
+func (a *autoSender) pacingSaturated(w windowSample) bool {
+	rate := a.brutal.sendRate()
+	return rate > 0 && float64(w.sentBPS()) >= float64(rate)*autoCongestionPacingRatio
 }
 
 // deliveredGainOverEntry 表示投递已比接管前高 autoCongestionGainRatio 倍：这时的高丢包是
