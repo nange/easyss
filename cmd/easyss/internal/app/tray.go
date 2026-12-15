@@ -84,7 +84,10 @@ func (a *trayApp) buildTray() {
 	})
 	root.Add("退出", a.exitApp)
 
-	a.shell.Show()
+	if err := a.shell.Show(); err != nil {
+		log.Error("[EASYSS-V3] show tray", "err", err)
+		os.Exit(1)
+	}
 
 	// 子菜单已挂上托盘，此时才能开始填充：refreshItems 会往菜单里追加条目，
 	// 与 show 里的 SetMenu 并发会同时读写 Menu.Items。
@@ -118,7 +121,11 @@ func (a *trayApp) buildTray() {
 // 用临时托盘呈现配置加载失败（真正的托盘尚未构建）。刻意不调用 Run()：没有 GUI 会话时进程
 // 不会挂起，调用方随后仍以失败码退出。
 func NotifyConfigError(err error) {
-	st := systray.New()
+	st, initErr := systray.New(nil)
+	if initErr != nil {
+		log.Error("[EASYSS-V3] init tray for config error", "err", initErr)
+		return
+	}
 	menu := systray.NewMenu()
 	menu.Add("退出", func() { st.Remove() })
 	st.SetIcon(icon.TrayData).

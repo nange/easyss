@@ -27,7 +27,7 @@ type Shell struct {
 	closing   chan struct{}
 	closeOnce sync.Once
 
-	// systray 保护菜单项，但不保护图标/tooltip 字段，二者必须成对串行写。
+	// 图标与 tooltip 各是独立写入，必须成对串行写，否则主题切换可能读到半更新组合。
 	// uiMu 同时保护下面的 tooltip 组成：更新徽标与配置告警来自不同 goroutine，
 	// tray.SetTooltip 只保留最后一次写入，必须合成后再写。
 	uiMu    sync.Mutex
@@ -49,9 +49,13 @@ func (s *Shell) Root() *systray.Menu { return s.root }
 // Closing 在托盘退出时关闭，供统计与更新循环感知。
 func (s *Shell) Closing() <-chan struct{} { return s.closing }
 
-// Show 创建句柄并显示；必须等菜单组装完成后调用。
-func (s *Shell) Show() {
-	s.tray = systray.New()
+// Show 创建句柄并显示；必须等菜单组装完成后调用，失败时托盘句柄保持 nil。
+func (s *Shell) Show() error {
+	st, err := systray.New(nil)
+	if err != nil {
+		return err
+	}
+	s.tray = st
 	if runtime.GOOS == "darwin" {
 		// 模板图标只在 macOS 生效（单色，随菜单栏主题自适应）；Windows/Linux 用 SetIcon。
 		s.tray.SetTemplateIcon(icon.TrayData)
@@ -64,6 +68,7 @@ func (s *Shell) Show() {
 	s.tray.SetTooltip(AppName)
 	s.tray.SetMenu(s.root)
 	s.tray.Show()
+	return nil
 }
 
 func (s *Shell) Run() error { return s.tray.Run() }
