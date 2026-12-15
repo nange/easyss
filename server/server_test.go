@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -19,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -97,6 +99,11 @@ func TestStdErrorLogClassifiesTLSHandshakeErrors(t *testing.T) {
 		`http: TLS handshake error from 198.51.100.20:6204: tls: no cipher suite supported by both client and server; client offered: [16 33 67]`,
 		`http: TLS handshake error from 198.51.100.20:33001: tls: first record does not look like a TLS handshake`,
 		`http: TLS handshake error from [2001:db8::1]:443: EOF`,
+		`http: TLS handshake error from 198.51.100.20:33002: remote error: tls: handshake failure`,
+		`http: TLS handshake error from 198.51.100.20:33003: remote error: tls: user canceled`,
+		`http: TLS handshake error from 198.51.100.20:33004: remote error: tls: protocol version not supported`,
+		`http: TLS handshake error from 198.51.100.20:33005: remote error: tls: unsupported extension`,
+		`http: TLS handshake error from 198.51.100.20:33006: remote error: tls: no application protocol`,
 	}
 	for _, msg := range clientNoise {
 		_, err := writer.Write([]byte(msg + "\n"))
@@ -108,6 +115,9 @@ func TestStdErrorLogClassifiesTLSHandshakeErrors(t *testing.T) {
 	serverFaults := []string{
 		`http: TLS handshake error from 203.0.113.9:4444: tls: no certificates configured`,
 		`http: TLS handshake error from 203.0.113.9:4444: acme: error: 500 :: POST :: https://acme.example/directory :: network error: EOF`,
+		`http: TLS handshake error from 203.0.113.9:4444: remote error: tls: bad certificate`,
+		`http: TLS handshake error from 203.0.113.9:4444: remote error: tls: expired certificate`,
+		`http: TLS handshake error from 203.0.113.9:4444: remote error: tls: unknown certificate authority`,
 		`http: panic serving 203.0.113.9:4444: boom`,
 	}
 	for _, msg := range serverFaults {
@@ -115,6 +125,113 @@ func TestStdErrorLogClassifiesTLSHandshakeErrors(t *testing.T) {
 		require.NoError(t, err)
 	}
 	require.Len(t, rec.at(slog.LevelError), len(serverFaults), "certificate/internal failures and panics must stay ERROR")
+}
+
+// logDetail 返回 slogErrorWriter 写入的 detail 属性。
+func logDetail(rec slog.Record) string {
+	var detail string
+	rec.Attrs(func(a slog.Attr) bool {
+		if a.Key == "detail" {
+			detail = a.Value.String()
+			return false
+		}
+		return true
+	})
+	return detail
+}
+
+func awaitLogDetail(t *testing.T, rec *logRecorder, level slog.Level, want string) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		for _, r := range rec.at(level) {
+			if strings.Contains(logDetail(r), want) {
+				return true
+			}
+		}
+		return false
+	}, 5*time.Second, 20*time.Millisecond, "missing %s log containing %q", level, want)
+}
+
+// TestStdErrorLogRealTLSHandshakeFailures 用真实 http.Server 触发握手失败，避免标准库
+// 日志文案变化后分类静默失效；客户端噪声应为 DEBUG，证书类故障仍为 ERROR。
+func TestStdErrorLogRealTLSHandshakeFailures(t *testing.T) {
+	rec := captureServerLogs(t)
+	cert := selfSignedIPCert(t, "127.0.0.1")
+	var certUnavailable atomic.Bool
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	ts.Config.ErrorLog = stdErrorLog()
+	ts.TLS = &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+			if certUnavailable.Load() {
+				return nil, errors.New("test certificate unavailable")
+			}
+			return &cert, nil
+		},
+		NextProtos: []string{"http/1.1"},
+		MinVersion: tls.VersionTLS12,
+	}
+	ts.StartTLS()
+	t.Cleanup(ts.Close)
+	addr := ts.Listener.Addr().String()
+
+	// 客户端未发送 ClientHello 就断开。
+	conn, err := net.Dial("tcp", addr)
+	require.NoError(t, err)
+	require.NoError(t, conn.Close())
+	awaitLogDetail(t, rec, slog.LevelDebug, ": EOF")
+
+	// 明文 HTTP 请求打到 TLS 端口。
+	conn, err = net.Dial("tcp", addr)
+	require.NoError(t, err)
+	_, err = io.WriteString(conn, "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+	require.NoError(t, err)
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+	_, _ = io.ReadAll(conn)
+	require.NoError(t, conn.Close())
+	awaitLogDetail(t, rec, slog.LevelDebug, "client sent an HTTP request to an HTTPS server")
+
+	tlsClientConfig := &tls.Config{
+		InsecureSkipVerify: true, //nolint:gosec // 测试专用的自签名证书
+		NextProtos:         []string{"h2c"},
+		MinVersion:         tls.VersionTLS12,
+	}
+	_, err = tls.Dial("tcp", addr, tlsClientConfig)
+	require.Error(t, err)
+	awaitLogDetail(t, rec, slog.LevelDebug, "client requested unsupported application protocols")
+
+	// 客户端主动发送的握手失败/取消 alert 只影响当前连接。
+	for _, tc := range []struct {
+		desc byte
+		want string
+	}{
+		{desc: 40, want: "remote error: tls: handshake failure"},
+		{desc: 90, want: "remote error: tls: user canceled"},
+	} {
+		conn, err := net.Dial("tcp", addr)
+		require.NoError(t, err)
+		_, err = conn.Write([]byte{0x15, 0x03, 0x01, 0x00, 0x02, 0x02, tc.desc})
+		require.NoError(t, err)
+		require.NoError(t, conn.Close())
+		awaitLogDetail(t, rec, slog.LevelDebug, tc.want)
+	}
+
+	// 客户端不信任服务端证书时发出的证书类 alert 保持 ERROR。
+	_, err = tls.Dial("tcp", addr, &tls.Config{MinVersion: tls.VersionTLS12})
+	require.Error(t, err)
+	awaitLogDetail(t, rec, slog.LevelError, "remote error: tls: bad certificate")
+
+	// 服务端取证书失败同样必须保持 ERROR。
+	certUnavailable.Store(true)
+	_, err = tls.Dial("tcp", addr, &tls.Config{
+		InsecureSkipVerify: true, //nolint:gosec // 测试专用的自签名证书
+		ServerName:         "example.com",
+		MinVersion:         tls.VersionTLS12,
+	})
+	require.Error(t, err)
+	awaitLogDetail(t, rec, slog.LevelError, "test certificate unavailable")
+
+	require.Len(t, rec.at(slog.LevelError), 2, "only the certificate alert and certificate failure may be ERROR")
 }
 
 func TestCertmagicStoragePathForExecutable(t *testing.T) {

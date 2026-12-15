@@ -699,6 +699,11 @@ func isTLSHandshakeClientNoise(msg string) bool {
 			return true
 		}
 	}
+	for _, s := range tlsRemoteClientAlertPrefixes {
+		if strings.HasPrefix(errText, s) {
+			return true
+		}
+	}
 	return false
 }
 
@@ -719,4 +724,14 @@ var tlsHandshakeClientNoisePrefixes = [...]string{
 	"tls: client does not support uncompressed connections",
 	"tls: client offered only incompatible point formats",
 	"tls: client using inappropriate protocol fallback",
+}
+
+// 只放行客户端不兼容或取消类 alert；坏证书/过期/未知 CA 等证书类 alert
+// 继续留在 ERROR，以免掩盖证书链或续期故障。
+var tlsRemoteClientAlertPrefixes = [...]string{
+	"remote error: tls: handshake failure",
+	"remote error: tls: protocol version not supported",
+	"remote error: tls: user canceled",
+	"remote error: tls: unsupported extension",
+	"remote error: tls: no application protocol",
 }
