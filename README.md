@@ -152,7 +152,7 @@ xattr -cr ./Easyss.app
 
 - **开启 TUN（系统全局流量）需要管理员权限**：Windows 会弹出 UAC，授权后以管理员身份重启并开启；macOS/Linux 会就地请求提权。
 - **网络尚未就绪**：服务端域名解析失败只会变成启动警告，本地代理端口照常监听并在后台重试；若配置了 TUN，本次启动会跳过它，网络恢复后在托盘菜单重新开启即可。
-- **无托盘版（headless）**：`easyss-headless` 或 `easyss --disable-tray` 会在本地代理启动后设置系统代理，并在退出时撤销；不需要时设 `disable_sys_proxy: true`（完整模式为 `local.disable_sys_proxy`）。Linux 以 root/systemd 运行时 `gsettings`/`dbus` 可能不可用，可改用 TUN 或手动配置代理。异常退出可能残留系统代理，GNOME 下可执行 `gsettings set org.gnome.system.proxy mode 'none'` 恢复。
+- **无托盘运行**：`easyss-headless` 会在本地代理启动成功后设置系统代理；桌面版加 `--disable-tray` 时则会在启动核心前设置。两者都在退出时撤销；不需要时设 `disable_sys_proxy: true`（完整模式为 `local.disable_sys_proxy`）。Linux 以 root/systemd 运行时 `gsettings`/`dbus` 可能不可用，可改用 TUN 或手动配置代理。异常退出可能残留系统代理，GNOME 下可执行 `gsettings set org.gnome.system.proxy mode 'none'` 恢复。
 
 **自定义直连/代理规则：**
 
@@ -217,7 +217,7 @@ google.com
 | `server.allowed_methods` | `aes-256-gcm`, `chacha20-poly1305` | 允许的加密方式 |
 | `server.disable_failure_penalty` | false | 关闭解密失败按源 IP 降速；CDN 等共用公网回源地址的部署应开启 |
 | `server.cert_path` / `server.key_path` | 空 | 自定义证书和私钥，必须成对配置 |
-| `server.email` | 随机 | ACME 证书邮箱 |
+| `server.email` | 空（自动） | ACME 证书邮箱；未配置时优先复用已有 ACME 邮箱，找不到时随机生成 |
 | `fallback.target` | 空 | 回落页面目标，见下 |
 | `timeout` | 30 | 基础超时秒数，范围 15–60 |
 | `transport.h3_enabled` | true | 是否在同端口开启 h3；可显式设为 `false` |
@@ -246,8 +246,13 @@ nohup ./easyss-server > easyss-server.log 2>&1 &  # 后台运行
 
 #### Docker 部署
 
+准备 `config.json`，将其挂载到容器内并通过 `-c` 指定；建议同时挂载证书目录，避免重建容器时丢失 ACME 证书：
+
 ```sh
-docker run -d --name easyss --network host nange/docker-easyss:latest -p yourport -k "<服务端口令>" -s yourdomain.com
+docker run -d --name easyss --network host \
+  -v /path/to/config.json:/opt/easyss/config.json:ro \
+  -v easyss-certmagic:/opt/easyss/certmagic \
+  nange/docker-easyss:latest -c /opt/easyss/config.json
 ```
 
 服务端默认同时监听 TCP 和 UDP（h3）。`--network host` 无需额外映射；桥接网络下必须同时映射 `server.port` 的 TCP 和 UDP，例如 `-p 443:443/tcp -p 443:443/udp`。

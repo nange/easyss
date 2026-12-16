@@ -1,7 +1,12 @@
 # easyss server
 # usage:
 #
-# docker run -it -d --name easyss --network host nange/docker-easyss:latest -p 9999 -k "<服务端口令>" -s yourdomain.com
+# Prepare config.json on the host before starting the container.
+#
+# docker run -d --name easyss --network host \
+#   -v /path/to/config.json:/opt/easyss/config.json:ro \
+#   -v easyss-certmagic:/opt/easyss/certmagic \
+#   nange/docker-easyss:latest -c /opt/easyss/config.json
 #
 FROM ubuntu:latest
 
