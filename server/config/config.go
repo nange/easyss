@@ -17,7 +17,7 @@ import (
 	"github.com/nange/easyss/v3/util"
 )
 
-// 0 值表示"使用根 config 包中的默认值"（由 applyDefaults 写回）。每条连接的并发
+// 数值字段的 0 值表示"使用根 config 包中的默认值"（由 applyDefaults 写回）。每条连接的并发
 // 流上限不可配，固定为根 config 包的 HTTP2ServerMaxConcurrentStreams。
 type TransportConfig struct {
 	// H2MaxFrameSize 是服务端愿意接收的最大帧：客户端据此决定每个 DATA 帧的大小，
@@ -28,15 +28,24 @@ type TransportConfig struct {
 	H2RecvBufConn int `json:"h2_recv_buf_conn"`
 	// H2RecvBufStream 决定单条上传流的吞吐上限（≈ 窗口/RTT）。
 	H2RecvBufStream int `json:"h2_recv_buf_stream"`
-	// H3Enabled 开启 UDP 同端口的 HTTP/3（QUIC）监听。实验性：多一个可探测面，
-	// 且依赖服务器 UDP 可达，因此默认关闭。
-	H3Enabled bool `json:"h3_enabled"`
+	// H3Enabled 控制 UDP 同端口的 HTTP/3（QUIC）监听：未配置（nil）默认开启，显式 false 关闭。
+	H3Enabled *bool `json:"h3_enabled"`
 	// H3Congestion 是 h3 拥塞控制模式（auto/bbr/brutal），空值按 auto。
 	H3Congestion string `json:"h3_congestion"`
 	// H3MaxTxMbps 是每条 h3 QUIC 连接的发送目标（Mbps），不是服务端总量；未配置时默认 50。
 	H3MaxTxMbps uint64 `json:"h3_max_tx_mbps"`
 	// H3MaxRxMbps 是每条 h3 QUIC 连接的接收目标（Mbps），不是服务端总量；未配置时默认 50。
 	H3MaxRxMbps uint64 `json:"h3_max_rx_mbps"`
+}
+
+// H3EnabledOrDefault 报告服务端是否应尝试启动 h3：未配置默认开启，显式 false 关闭。
+func (c TransportConfig) H3EnabledOrDefault() bool {
+	return c.H3Enabled == nil || *c.H3Enabled
+}
+
+// H3ExplicitlyEnabled 区分显式 true 与默认开启：只有前者在 h3 初始化失败时中止启动。
+func (c TransportConfig) H3ExplicitlyEnabled() bool {
+	return c.H3Enabled != nil && *c.H3Enabled
 }
 
 type FallbackConfig struct {
@@ -368,7 +377,7 @@ func ExampleConfig() FileConfig {
 			H2MaxFrameSize:  config.HTTP2ServerMaxReadFrameSize,
 			H2RecvBufConn:   config.HTTP2ServerReceiveBufferPerConnection,
 			H2RecvBufStream: config.HTTP2ServerReceiveBufferPerStream,
-			H3Enabled:       false,
+			H3Enabled:       new(true),
 			H3Congestion:    config.DefaultH3Congestion,
 			H3MaxTxMbps:     config.DefaultServerH3MaxTxMbps,
 			H3MaxRxMbps:     config.DefaultServerH3MaxRxMbps,

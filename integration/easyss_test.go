@@ -406,10 +406,9 @@ type testHarness struct {
 	cleanupOnce sync.Once
 }
 
-// harnessOptions 是 harness 的变体选择：零值与引入 h3 之前的行为完全一致。
+// harnessOptions 是 harness 的变体选择：客户端侧零值与引入 h3 之前的行为一致，
+// 服务端使用默认配置（h3 默认开启）。
 type harnessOptions struct {
-	// h3Server 让服务端在同一端口上再开 UDP 的 HTTP/3（并给 TCP 响应加 Alt-Svc）。
-	h3Server bool
 	// protocol 是客户端出站协议；空值等同 "h2"。
 	protocol string
 	// h3Congestion/h3MaxTxMbps/h3MaxRxMbps 同时作用于客户端与服务端；空值/0 即默认 auto。
@@ -475,7 +474,6 @@ func newTestHarnessWith(t *testing.T, opts harnessOptions) *testHarness {
 			KeyPath:  h.keyPath,
 		},
 		Transport: serverconfig.TransportConfig{
-			H3Enabled:    opts.h3Server,
 			H3Congestion: opts.h3Congestion,
 			H3MaxTxMbps:  opts.h3MaxTxMbps,
 			H3MaxRxMbps:  opts.h3MaxRxMbps,
@@ -900,13 +898,12 @@ func TestWaitForReadyRejectsForeignListener(t *testing.T) {
 // QUIC 握手、应用层帧、服务端 handler 与回程都走 UDP。目标必须是公网地址：服务端按设计
 // 拒绝拨号私网/回环目标（SSRF 防护），本机目标只能走直连，覆盖不到隧道。
 func TestH3EndToEnd(t *testing.T) {
-	testH3EndToEnd(t, harnessOptions{h3Server: true, protocol: "h3"})
+	testH3EndToEnd(t, harnessOptions{protocol: "h3"})
 }
 
 // TestH3BrutalEndToEnd 覆盖显式 brutal：两端配置带宽后，协商头与控制器安装都不影响链路。
 func TestH3BrutalEndToEnd(t *testing.T) {
 	testH3EndToEnd(t, harnessOptions{
-		h3Server:     true,
 		protocol:     "h3",
 		h3Congestion: "brutal",
 		h3MaxTxMbps:  100,
@@ -940,7 +937,7 @@ func testH3EndToEnd(t *testing.T, opts harnessOptions) {
 // auto 是新的默认协议：h2 正常时不得回退、也不得在任何路径上等响应头——Open 一旦阻塞，
 // 代理层的 bootstrap（写记录 → 等响应头）就会与它互相等待，每个请求都会空等超时。
 func TestAutoModeEndToEnd(t *testing.T) {
-	h := newTestHarnessWith(t, harnessOptions{h3Server: true, protocol: "auto"})
+	h := newTestHarnessWith(t, harnessOptions{protocol: "auto"})
 
 	client := &http.Client{
 		Transport: &http.Transport{

@@ -113,23 +113,12 @@ func startH3TestServer(t *testing.T) (*Server, int) {
 			CertPath: certPath,
 			KeyPath:  keyPath,
 		},
-		Transport: serverconfig.TransportConfig{H3Enabled: true},
 	})
 	require.NoError(t, err)
 
 	// 预留保持到 Start 前一行：提前放会让并行跑的其他包抢走同一号端口。
 	hold.release()
-	startDone := make(chan error, 1)
-	go func() { startDone <- srv.Start() }()
-	t.Cleanup(func() {
-		require.NoError(t, srv.Shutdown(context.Background()))
-		select {
-		case err := <-startDone:
-			require.ErrorIs(t, err, http.ErrServerClosed)
-		case <-time.After(10 * time.Second):
-			t.Error("Start did not return after Shutdown")
-		}
-	})
+	startTestServer(t, srv)
 
 	deadline := time.Now().Add(5 * time.Second)
 	for {
@@ -150,6 +139,128 @@ func startH3TestServer(t *testing.T) (*Server, int) {
 	srv.mu.Unlock()
 	require.Equal(t, port, udpAddr.(*net.UDPAddr).Port, "h3 must share the TCP port")
 	return srv, port
+}
+
+func startTestServer(t *testing.T, srv *Server) {
+	t.Helper()
+	startDone := make(chan error, 1)
+	go func() { startDone <- srv.Start() }()
+	t.Cleanup(func() {
+		require.NoError(t, srv.Shutdown(context.Background()))
+		select {
+		case err := <-startDone:
+			require.ErrorIs(t, err, http.ErrServerClosed)
+		case <-time.After(10 * time.Second):
+			t.Error("Start did not return after Shutdown")
+		}
+	})
+}
+
+// TestH3ExplicitlyDisabled 守住显式退出路径：false 不绑 UDP，也不挂 Alt-Svc。
+func TestH3ExplicitlyDisabled(t *testing.T) {
+	port, hold := reserveDualPort(t)
+	certPath, keyPath := writeSelfSignedCert(t)
+	disabled := false
+	srv, err := New(&serverconfig.FileConfig{
+		Timeout: 5,
+		Server: serverconfig.ServerConfig{
+			Bind:     "127.0.0.1",
+			Port:     port,
+			Password: "test-password",
+			CertPath: certPath,
+			KeyPath:  keyPath,
+		},
+		Transport: serverconfig.TransportConfig{H3Enabled: &disabled},
+	})
+	require.NoError(t, err)
+	hold.release()
+	startTestServer(t, srv)
+
+	tr := &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}} //nolint:gosec // 测试专用的自签名证书
+	t.Cleanup(tr.CloseIdleConnections)
+	resp := getWithRetry(t, &http.Client{Transport: tr, Timeout: 10 * time.Second}, fmt.Sprintf("https://127.0.0.1:%d/any-path", port))
+	defer resp.Body.Close() //nolint:errcheck
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Empty(t, resp.Header.Get("Alt-Svc"))
+
+	srv.mu.Lock()
+	h3Conn, http3Server := srv.h3Conn, srv.http3Server
+	srv.mu.Unlock()
+	require.Nil(t, h3Conn)
+	require.Nil(t, http3Server)
+
+	pc, err := net.ListenPacket("udp", fmt.Sprintf("127.0.0.1:%d", port))
+	require.NoError(t, err, "explicit false must not bind UDP")
+	require.NoError(t, pc.Close())
+}
+
+// TestH3BindFailureDegradesByDefault 守住默认开启的降级路径：UDP 443 被占用时 TCP 仍能服务，
+// 且不会对外宣告一个不可达的 Alt-Svc。
+func TestH3BindFailureDegradesByDefault(t *testing.T) {
+	port, hold := reserveDualPort(t)
+	certPath, keyPath := writeSelfSignedCert(t)
+	srv, err := New(&serverconfig.FileConfig{
+		Timeout: 5,
+		Server: serverconfig.ServerConfig{
+			Bind:     "127.0.0.1",
+			Port:     port,
+			Password: "test-password",
+			CertPath: certPath,
+			KeyPath:  keyPath,
+		},
+	})
+	require.NoError(t, err)
+
+	// 只释放 TCP、继续占住 UDP，制造同端口 UDP 绑定失败而 TCP 可用的场景。
+	require.NotNil(t, hold.tcp)
+	_ = hold.tcp.Close()
+	hold.tcp = nil
+	startTestServer(t, srv)
+
+	tr := &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}} //nolint:gosec // 测试专用的自签名证书
+	t.Cleanup(tr.CloseIdleConnections)
+	resp := getWithRetry(t, &http.Client{Transport: tr, Timeout: 10 * time.Second}, fmt.Sprintf("https://127.0.0.1:%d/any-path", port))
+	defer resp.Body.Close() //nolint:errcheck
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Empty(t, resp.Header.Get("Alt-Svc"))
+
+	srv.mu.Lock()
+	h3Conn, http3Server := srv.h3Conn, srv.http3Server
+	srv.mu.Unlock()
+	require.Nil(t, h3Conn)
+	require.Nil(t, http3Server)
+}
+
+// TestH3ExplicitEnableFailsOnBindError 守住显式 true 的快速失败：不能静默降级。
+func TestH3ExplicitEnableFailsOnBindError(t *testing.T) {
+	port, hold := reserveDualPort(t)
+	certPath, keyPath := writeSelfSignedCert(t)
+	enabled := true
+	srv, err := New(&serverconfig.FileConfig{
+		Timeout: 5,
+		Server: serverconfig.ServerConfig{
+			Bind:     "127.0.0.1",
+			Port:     port,
+			Password: "test-password",
+			CertPath: certPath,
+			KeyPath:  keyPath,
+		},
+		Transport: serverconfig.TransportConfig{H3Enabled: &enabled},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, hold.tcp)
+	_ = hold.tcp.Close()
+	hold.tcp = nil
+
+	startDone := make(chan error, 1)
+	go func() { startDone <- srv.Start() }()
+	select {
+	case err := <-startDone:
+		require.ErrorContains(t, err, "listen udp")
+	case <-time.After(5 * time.Second):
+		_ = srv.Shutdown(context.Background())
+		t.Fatal("Start did not fail on the occupied UDP port")
+	}
 }
 
 // 用例端口窗口刻意落在各平台动态端口段（Linux 32768+、macOS/Windows 49152+）之下：
