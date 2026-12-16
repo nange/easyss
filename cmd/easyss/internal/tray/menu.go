@@ -46,17 +46,16 @@ func NewObjectMenu(m *systray.Menu, cfg *clientconfig.ClientConfig, onBrowser, o
 
 func (p *ObjectMenu) BrowserChecked() bool { return p.browser.IsChecked() }
 
-// BrowserItem 返回"浏览器"开关，供通用 ToggleCheck 复用。
+// BrowserItem 返回"浏览器"开关，供通用 ApplyCheck 回滚复用。
 func (p *ObjectMenu) BrowserItem() *systray.MenuItem { return p.browser }
 
 func (p *ObjectMenu) TunChecked() bool { return p.tun.IsChecked() }
 
 func (p *ObjectMenu) SetTunChecked(checked bool) { p.tun.SetChecked(checked) }
 
-// ToggleCheck 把一次点击解释为切换：平台不会翻转勾选，因此先乐观更新，失败再回滚。
-func ToggleCheck(item *systray.MenuItem, apply func(on bool) error, onError func(on bool, err error)) {
-	on := !item.IsChecked()
-	item.SetChecked(on)
+// ApplyCheck 执行复选框点击后的开关动作。systray 在回调前已翻转勾选，on 即点击后的
+// 目标状态；失败时回滚到点击前。
+func ApplyCheck(item *systray.MenuItem, on bool, apply func(on bool) error, onError func(on bool, err error)) {
 	if err := apply(on); err != nil {
 		item.SetChecked(!on)
 		onError(on, err)
