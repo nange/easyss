@@ -177,7 +177,7 @@ Easyss v3 支持两种配置模式，自动识别：
 | `transport.h3_max_tx_mbps` | 否 | 30 | 仅 h3；**每条 QUIC 连接**的发送目标，不是传输总量也不是硬上限。BBR 不读它，`brutal` 才按它固定发；未配置时客户端默认 30 Mbps |
 | `transport.h3_max_rx_mbps` | 否 | 50 | 仅 h3；**每条 QUIC 连接**的接收目标，未配置时客户端默认 50 Mbps，并通过 `x-es-rx` 声明给对端。它不是强制限速，影响对端 Brutal/auto 的目标 |
 
-**h3 拥塞控制**：`transport.h3_congestion` 选择 `auto`（默认）、`bbr`（只用 BBR）或 `brutal`（固定速率）。`transport.h3_max_tx_mbps` / `h3_max_rx_mbps` 是**每条 QUIC 连接**的目标：h3 连接数上限固定为 2，与 h2 的 `conn_count_max` 无关，多条连接的目标会叠加；它不是硬上限，BBR 不受它限速，显式 `brutal` 才按它固定发。未配置时客户端按 30/50 Mbps、服务端按 50/50 Mbps 补齐；`brutal` 未显式配置带宽时会使用默认值并打 WARN。auto 在 >10% 丢包且 RTT 稳定时升级 Brutal，要求目标在 BBR 实测的 80%~125% 之间；丢包回落到 5% 会回 BBR；目标低于实测 50% 持续 10s 也会回 BBR，但仅当目标由本端 `h3_max_tx_mbps` 约束（对端 `h3_max_rx_mbps` 更小时保持 Brutal）。这些字段只影响 h3，h2 不使用。
+**h3 拥塞控制**：`transport.h3_congestion` 选择 `auto`（默认）、`bbr`（只用 BBR）或 `brutal`（固定速率）。`transport.h3_max_tx_mbps` / `h3_max_rx_mbps` 是**每条 QUIC 连接**的目标：h3 连接数上限固定为 2，与 h2 的 `conn_count_max` 无关，多条连接的目标会叠加；它不是硬上限，BBR 不受它限速，显式 `brutal` 才按它固定发。未配置时客户端按 30/50 Mbps、服务端按 50/50 Mbps 补齐；`brutal` 未显式配置带宽时会使用默认值并打 WARN。auto 在 >7% 丢包、RTT 未膨胀、目标不低于 BBR 实测投递的 1.05 倍且不超过 BBR 估计的 2.5 倍时，持续 1.5s 升级 Brutal；丢包回落到 5% 连续维持 30s 才回 BBR，目标低于 BBR 估计 50% 也需连续维持 30s（仅当目标由本端 `h3_max_tx_mbps` 约束；对端 `h3_max_rx_mbps` 更小时保持 Brutal；确认期内任一 5 秒窗口超过 5% 即重新计时）。回切时若 BBR 处于 ProbeRTT，会先退出 ProbeRTT，再按 BDP×增益重新播种窗口，避免从 4×MSS 最小窗口起步。这些字段只影响 h3，h2 不使用。
 
 **`timeout`（默认 30，范围 15-60）：** 基础超时，TCP/UDP 空闲、出站拨号与 DNS 响应超时都由它派生。过小会让空闲连接被频繁误杀，过大则让半开连接长时间占用资源；连接轮换到期只影响新流，进行中的流不会被打断。
 
@@ -307,7 +307,7 @@ regexp:^.*\.youtube\..*$
 | `pprof_enabled` | 否 | false | 是否启用 pprof 调试服务（127.0.0.1:6060） |
 | `timeout` | 否 | 30 | 基础超时时间，秒，范围 15-60；各项空闲/拨号/DNS 超时都由它派生，语义同客户端 |
 | `transport.h3_enabled` | 否 | false | 在 `server.port` 的 **UDP** 上同时提供 HTTP/3（QUIC），并让 TCP 响应带上 `Alt-Svc: h3=":<port>"`。实验性：多一个可探测面且依赖服务器 UDP 可达，默认关闭 |
-| `transport.h3_congestion` | 否 | auto | h3 拥塞控制：`auto`（BBR↔Brutal，10% 丢包升级/5% 退出/BBR 实测 guard）、`bbr`、`brutal`（固定速率）。对 h2 无影响 |
+| `transport.h3_congestion` | 否 | auto | h3 拥塞控制：`auto`（BBR↔Brutal；>7% 丢包升级，低丢包或目标偏低需连续 30s 才退出，含 BBR 实测 guard）、`bbr`、`brutal`（固定速率）。对 h2 无影响 |
 | `transport.h3_max_tx_mbps` | 否 | 50 | **每条 h3 QUIC 连接**的服务端→客户端发送目标（Mbps），不是服务端总量；未配置时默认 50 |
 | `transport.h3_max_rx_mbps` | 否 | 50 | **每条 h3 QUIC 连接**的服务端接收目标（Mbps），通过 h3 响应头告诉客户端；未配置时默认 50 |
 
@@ -317,7 +317,7 @@ regexp:^.*\.youtube\..*$
 
 > **窗口与调优**：服务端 HTTP/2 的 `transport.h2_max_frame_size`、`h2_recv_buf_conn` / `h2_recv_buf_stream`（连接级/流级上行窗口）与 `shaper.*`（流量整形）均可配置，默认值适配绝大多数网络，完整字段见 `-show-config-example`。上传速度上不去时可先调大上行窗口，**连接级窗口应 ≥ 流级窗口**；下载窗口由客户端决定，不可配。
 >
-> **HTTP/3（实验性）**：`transport.h3_enabled` 开启后服务端在同一端口的 UDP 上提供 QUIC。客户端 `outbound_proto` 选 `h3` 即只用 h3（失败不回退，便于验证），选 `auto`（默认）则 h2 优先、h2 传输层失败时才切到 h3 并在恢复后切回；h3 连续救援失败会暂停一个冷却期，避免每个请求都白等一次握手超时。h3 的 QUIC 握手由客户端库按 Chrome 的形态伪装（ClientHello、transport parameters、Initial 包），因此**客户端接收窗口的初始值、并发流数、空闲超时不可配**（仍由伪装固定；自动调窗的上限是代码常量，不是配置项）；拥塞算法由 `transport.h3_congestion` 单独选择（默认 auto：先跑 BBR，>10% 丢包且 RTT 稳定、且目标不低于 BBR 实测 80% 时切到 Brutal；丢包回落到 5%、RTT 膨胀、高丢包或目标低于实测 50% 持续 10s 时切回。带宽字段是每条 QUIC 连接的目标，不是总量也不是硬上限）；0-RTT 关闭（请求可被重放），只保留会话复用。UDP 被封锁时选 `auto` 即可，选 `h3` 会直接连不上。
+> **HTTP/3（实验性）**：`transport.h3_enabled` 开启后服务端在同一端口的 UDP 上提供 QUIC。客户端 `outbound_proto` 选 `h3` 即只用 h3（失败不回退，便于验证），选 `auto`（默认）则 h2 优先、h2 传输层失败时才切到 h3 并在恢复后切回；h3 连续救援失败会暂停一个冷却期，避免每个请求都白等一次握手超时。h3 的 QUIC 握手由客户端库按 Chrome 的形态伪装（ClientHello、transport parameters、Initial 包），因此**客户端接收窗口的初始值、并发流数、空闲超时不可配**（仍由伪装固定；自动调窗的上限是代码常量，不是配置项）；拥塞算法由 `transport.h3_congestion` 单独选择（默认 auto：先跑 BBR，>7% 丢包、RTT 未膨胀、目标不低于 BBR 实测投递的 1.05 倍且不超过估计的 2.5 倍时，持续 1.5s 切到 Brutal；丢包回落到 5% 连续 30s、RTT 膨胀、高丢包且投递无增益，或目标低于 BBR 估计 50% 连续 30s 时切回，确认期内任一 5 秒窗口超阈值即重新计时；回切时若 BBR 处于 ProbeRTT 会先退出再按 BDP×增益抬窗。带宽字段是每条 QUIC 连接的目标，不是总量也不是硬上限）；0-RTT 关闭（请求可被重放），只保留会话复用。UDP 被封锁时选 `auto` 即可，选 `h3` 会直接连不上。
 
 > **fallback 示例**：
 >

@@ -997,7 +997,7 @@ func TestAutoEscalationRequiresCleanSignals(t *testing.T) {
 	})
 }
 
-// link_clear 打回后的再入场要求更长的持续丢包：5%~7% 的边缘抖动不该以 ~20s 周期来回锯齿。
+// 接管后 60s 内发生 link_clear 会抬高下一次入场的确认时长，避免边缘抖动反复切换。
 func TestAutoLinkClearFlapBacksOffUpgrade(t *testing.T) {
 	t.Parallel()
 
@@ -1005,16 +1005,17 @@ func TestAutoLinkClearFlapBacksOffUpgrade(t *testing.T) {
 	a.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
 	a.bbrEstimate = func() uint64 { return config.MbpsToBPS(50) }
 	a.mode = autoModeBrutal
-	// 接管只活了 5s：link_clear 回退落在抖动窗口内，算一次边缘抖动。
 	t0 := monotime.Now()
+	// 接管发生在 t0 前 5s；到 cleanStart 时 12s 冷却已经结束。
 	a.lastSwitch = t0.Add(-5 * time.Second)
 
-	// 切换冷却还没过，此时不会做 link_clear 判定。
+	// 干净窗口开始累计确认期。
 	cleanStart := t0.Add(8 * time.Second)
 	fillLossSlots(a.brutal, cleanStart, 99, 1)
 	a.evaluate(cleanStart)
 	require.False(t, a.recoverSince.IsZero())
 
+	// 回切时距接管 43s，仍小于 60s 的抖动判定窗口，计数一次。
 	recoveredAt := cleanStart.Add(autoRecoverHold)
 	fillLossSlots(a.brutal, recoveredAt, 99, 1)
 	a.evaluate(recoveredAt)
