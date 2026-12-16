@@ -134,7 +134,7 @@ func (p *slotProber) probe(ctx context.Context, slot *transportSlot) (float64, p
 	if resp.StatusCode != http.StatusOK {
 		return 0, probeInconclusive
 	}
-	if resp.Header.Get("Content-Type") != "application/octet-stream" {
+	if !isProbePayloadResponse(resp) {
 		// 200 但不是探测载荷类型（例如回落到 fallback HTML 页面）：端点不存在。
 		return 0, probeUnsupported
 	}

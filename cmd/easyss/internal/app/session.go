@@ -504,14 +504,44 @@ func (s *session) logStatsOnce() {
 	log.Info("[STATS]", attrs...)
 }
 
-// h3StatsAttrs 只在实际有 QUIC 连接时补最关键的两三个字段（实测带宽只在有值时出现）：
-// h2-only 部署的周期日志保持原样，窗口/丢包/RTT 等细节留在 /stats 里。
+// h3StatsAttrs 补非待命状态、升级相位及退出/冷却/空闲跳过等排障字段（质量值只在 trial/upgraded 时出现）：
+// h2-only 部署（升级开关关闭，H3Upgrade 为 nil）的周期日志保持原样，细节留在 /stats 里。
 func h3StatsAttrs(snap stats.Snapshot) []any {
+	var attrs []any
+	if state := snap.H3State; state != "" && state != "off" && state != "standby" {
+		attrs = append(attrs, "h3_state", state)
+	}
+	if up := snap.H3Upgrade; up != nil {
+		attrs = append(attrs, "h3_upgrade_phase", up.Phase)
+		if up.Reason != "" && up.Reason != "none" {
+			attrs = append(attrs, "h3_upgrade_reason", up.Reason)
+		}
+		if up.Phase == "trial" || up.Phase == "upgraded" {
+			attrs = append(attrs,
+				"h2_goodput_kb_s", int64(up.H2GoodputBPS/1024),
+				"h3_goodput_kb_s", int64(up.H3GoodputBPS/1024),
+				"h2_rtt_ms", int64(up.H2RTTMs),
+				"h3_rtt_ms", int64(up.H3RTTMs),
+			)
+		}
+		if up.ProbeUnsupported {
+			attrs = append(attrs, "h3_upgrade_probe_unsupported", true)
+		}
+		if up.ProbeIdleSkips > 0 {
+			attrs = append(attrs, "h3_upgrade_idle_skips", up.ProbeIdleSkips)
+		}
+		if up.CooldownMS > 0 {
+			attrs = append(attrs, "h3_upgrade_cooldown_ms", up.CooldownMS)
+		}
+		if up.LastExitReason != "" {
+			attrs = append(attrs, "h3_upgrade_last_exit", up.LastExitReason)
+		}
+	}
 	cc := snap.H3Congestion
 	if cc == nil || snap.H3Conns == 0 {
-		return nil
+		return attrs
 	}
-	attrs := []any{"h3_cc", cc.Active}
+	attrs = append(attrs, "h3_cc", cc.Active)
 	// bbr 没有发送目标，brutal 没有实测带宽：这两处的 0 都会被读成真实读数，缺省更好。
 	if cc.TargetBPS > 0 {
 		attrs = append(attrs, "h3_target_mbps", config.BPSToMbps(cc.TargetBPS))

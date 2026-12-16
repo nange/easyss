@@ -191,6 +191,31 @@ func TestIsWebPageResponse(t *testing.T) {
 	}
 }
 
+func TestIsProbePayloadResponse(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		ct   string
+		want bool
+	}{
+		{ct: "", want: false},
+		{ct: "application/octet-stream", want: true},
+		{ct: "application/octet-stream; charset=binary", want: true},
+		{ct: "text/plain; charset=utf-8", want: false},
+		{ct: "application/json", want: false},
+		{ct: "text/html", want: false},
+	}
+	for _, tt := range tests {
+		resp := &http.Response{Header: make(http.Header)}
+		if tt.ct != "" {
+			resp.Header.Set("Content-Type", tt.ct)
+		}
+		if got := isProbePayloadResponse(resp); got != tt.want {
+			t.Errorf("isProbePayloadResponse(%q) = %v, want %v", tt.ct, got, tt.want)
+		}
+	}
+}
+
 // GotConn 是流的连接身份来源：它必须在本传输上触发，回报的 self 就是这一代登记的身份，
 // 复用同一连接的流拿到同一个身份。标准库若不再把 DialTLSContext 的返回值原样交回，
 // 这条测试会先失败，而不是让失效静默退化成空操作。

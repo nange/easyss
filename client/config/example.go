@@ -45,6 +45,7 @@ func ExampleConfig() ClientConfig {
 			H3Congestion:      config.DefaultH3Congestion,
 			H3MaxTxMbps:       config.DefaultClientH3MaxTxMbps,
 			H3MaxRxMbps:       config.DefaultClientH3MaxRxMbps,
+			H3AutoUpgrade:     false,
 		},
 		Shaper: shaper.Config{
 			BatchWindowMS: config.DefaultBatchWindowMS,

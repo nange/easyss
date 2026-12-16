@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -14,6 +15,8 @@ import (
 	"time"
 
 	"github.com/apernet/quic-go/http3"
+	"github.com/nange/easyss/v3/config"
+	"github.com/nange/easyss/v3/crypto"
 	serverconfig "github.com/nange/easyss/v3/server/config"
 	"github.com/stretchr/testify/require"
 )
@@ -49,6 +52,50 @@ func TestAltSvcAdvertisedOverTCP(t *testing.T) {
 
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	require.Contains(t, resp.Header.Get("Alt-Svc"), fmt.Sprintf(`h3=":%d"`, port))
+}
+
+// TestProbeEndpointServedOverH3 守住 h3 侧也能提供 /v3/probe：客户端 h3 升级探针走同一
+// 端点测 TTFB/goodput，若 h3 只接了代理端点而漏了 probe，机会型/修复型升级都会失效。
+// 请求形态必须与 failover.probeTransport 一致（POST + 打开的流式 body）。
+func TestProbeEndpointServedOverH3(t *testing.T) {
+	_, port := startH3TestServer(t)
+	masterKey, err := crypto.DeriveMasterKey("test-password")
+	require.NoError(t, err)
+	token, err := crypto.ProbeToken(masterKey)
+	require.NoError(t, err)
+
+	tr := &http3.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}} //nolint:gosec // 测试专用的自签名证书
+	t.Cleanup(func() { _ = tr.Close() })
+	client := &http.Client{Transport: tr, Timeout: 10 * time.Second}
+	url := fmt.Sprintf("https://127.0.0.1:%d%s", port, config.EndpointProbe)
+
+	// 与 failover 的质量探针同形：POST /v3/probe，请求体是保持打开的流（不写任何字节），
+	// 服务端不读请求体就应答；客户端必须能在不关闭请求体的情况下收到响应并读完载荷。
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		pr, pw := io.Pipe()
+		req, err := http.NewRequest(http.MethodPost, url, pr)
+		require.NoError(t, err)
+		req.Header.Set("x-es", token)
+		req.Header.Set("Content-Type", "application/octet-stream")
+		req.Header.Set("Cache-Control", "no-store")
+		resp, err := client.Do(req)
+		if err == nil {
+			body, readErr := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			_ = pw.Close()
+			require.NoError(t, readErr)
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+			require.Equal(t, "application/octet-stream", resp.Header.Get("Content-Type"))
+			require.Len(t, body, config.ProbePayloadSize)
+			return
+		}
+		_ = pw.Close()
+		if time.Now().After(deadline) {
+			t.Fatalf("h3 probe request: %v", err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }
 
 // startH3TestServer 起一个 h3 与 TCP 共端口的 Server。Start 阻塞在 ServeTLS，因此放后台

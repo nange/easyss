@@ -65,4 +65,18 @@ func TestExampleConfigH3Fields(t *testing.T) {
 	require.Equal(t, config.DefaultH3Congestion, cfg.Transport.H3Congestion)
 	require.Equal(t, uint64(config.DefaultClientH3MaxTxMbps), cfg.Transport.H3MaxTxMbps)
 	require.Equal(t, uint64(config.DefaultClientH3MaxRxMbps), cfg.Transport.H3MaxRxMbps)
+	require.False(t, cfg.Transport.H3AutoUpgrade)
+}
+
+func TestH3AutoUpgradeConfig(t *testing.T) {
+	t.Parallel()
+
+	base := `{"version":3,"servers":[{"host":"example.com","default":true}],"transport":%s}`
+	off, err := ParseConfigJSON(fmt.Sprintf(base, `{}`))
+	require.NoError(t, err)
+	require.False(t, off.Transport.H3AutoUpgrade, "h3_auto_upgrade must default to false")
+
+	on, err := ParseConfigJSON(fmt.Sprintf(base, `{"h3_auto_upgrade":true}`))
+	require.NoError(t, err)
+	require.True(t, on.Transport.H3AutoUpgrade)
 }

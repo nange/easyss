@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strconv"
 
+	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/crypto"
 	"github.com/nange/easyss/v3/log"
 	"github.com/nange/easyss/v3/stats"
@@ -76,20 +77,37 @@ func (h *ProbeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	stats.RecordServerProbe()
+	mult := parseProbeMultiplier(r)
+	total := len(h.payload) * mult
 
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Content-Length", strconv.Itoa(len(h.payload)))
+	w.Header().Set("Content-Length", strconv.Itoa(total))
 	w.WriteHeader(http.StatusOK)
 
 	rc := http.NewResponseController(w)
 	_ = rc.Flush()
 
-	for off := 0; off < len(h.payload); off += probeChunkSize {
-		end := min(off+probeChunkSize, len(h.payload))
-		if _, err := w.Write(h.payload[off:end]); err != nil {
-			return
+	for range mult {
+		for off := 0; off < len(h.payload); off += probeChunkSize {
+			end := min(off+probeChunkSize, len(h.payload))
+			if _, err := w.Write(h.payload[off:end]); err != nil {
+				return
+			}
+			_ = rc.Flush()
 		}
-		_ = rc.Flush()
 	}
+}
+
+// parseProbeMultiplier 解析 /v3/probe 的载荷倍率：缺省/非法按 1，超过上限按上限截断。
+func parseProbeMultiplier(r *http.Request) int {
+	raw := r.URL.Query().Get(config.ProbeMultiplierQueryParam)
+	if raw == "" {
+		return 1
+	}
+	mult, err := strconv.Atoi(raw)
+	if err != nil || mult < 1 {
+		return 1
+	}
+	return min(mult, config.ProbeMaxMultiplier)
 }

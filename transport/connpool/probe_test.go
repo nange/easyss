@@ -16,6 +16,7 @@ import (
 	"github.com/nange/easyss/v3/crypto"
 	"github.com/nange/easyss/v3/server/handler"
 	"github.com/nange/easyss/v3/stats"
+	"github.com/nange/easyss/v3/transport"
 )
 
 const testProbePayloadSize = 64 * 1024
@@ -56,6 +57,46 @@ func newProbeSlot() *transportSlot {
 		MaxConnsPerHost:   1,
 	}
 	return probeSlotWithPool(tr)
+}
+
+// TestProbeStreamRejectsNonPayloadContentType 守住质量探针流与槽位探针同一契约：
+// 200 响应的 Content-Type 不是 application/octet-stream 时不能作为路径 goodput 读取。
+func TestProbeStreamRejectsNonPayloadContentType(t *testing.T) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(make([]byte, config.H3UpgradeProbeMinBody+1024))
+	}))
+	srv.EnableHTTP2 = true
+	srv.Config.Protocols = &http.Protocols{}
+	srv.Config.Protocols.SetHTTP2(true)
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+
+	tr, err := newH2(Config{
+		ServerURL: srv.URL,
+		Factory:   realFactory{tlsCfg: &tls.Config{InsecureSkipVerify: true}}, //nolint:gosec // 测试服务器证书
+		Timeouts:  config.Timeouts{Base: time.Second},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tr.Close() })
+
+	stream, err := tr.Open(context.Background(), transport.OpenRequest{
+		Endpoint: config.EndpointProbe,
+		Salt:     "dGVzdHNhbHR0ZXN0c2FsdA",
+		Probe:    true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close() //nolint:errcheck
+
+	err = stream.(transport.ResponseAwaiter).AwaitResponse(context.Background())
+	if !transport.IsProbeContentTypeMismatch(err) {
+		t.Fatalf("AwaitResponse err = %v, want ProbeContentTypeError", err)
+	}
 }
 
 func TestSlotProberFast(t *testing.T) {

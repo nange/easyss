@@ -62,6 +62,13 @@ func isWebPageResponse(ct string) bool {
 	return false
 }
 
+// isProbePayloadResponse 判定 200 响应是否为 /v3/probe 的二进制载荷；媒体类型匹配即可，
+// 允许中间设备附加 charset 等参数。
+func isProbePayloadResponse(resp *http.Response) bool {
+	mediaType, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	return err == nil && mediaType == "application/octet-stream"
+}
+
 // Config 是引擎的共享输入：超时、轮换预算与协议适配工厂；形状参数在 H2Config 里。
 type Config struct {
 	Factory Factory
@@ -300,6 +307,7 @@ func (t *poolTransport) Open(ctx context.Context, req transport.OpenRequest) (tr
 		cancel:     cancel,
 		done:       doneOnce,
 		slot:       slot,
+		probe:      req.Probe,
 		liveness:   t.liveness,
 		onResponse: t.onResponse,
 		slowRTT:    t.slowRTT,
@@ -357,6 +365,13 @@ func (t *poolTransport) Open(ctx context.Context, req transport.OpenRequest) (tr
 			_ = resp.Body.Close()
 			resp = nil
 			err = pageErr
+		}
+		// 质量探针只接受二进制载荷：网关或替代端点返回的 200 非载荷响应不能计为路径 goodput。
+		if err == nil && req.Probe && !isProbePayloadResponse(resp) {
+			probeErr := &transport.ProbeContentTypeError{ContentType: resp.Header.Get("Content-Type")}
+			_ = resp.Body.Close()
+			resp = nil
+			err = probeErr
 		}
 		// 结果必须先落定再关管道：io.Pipe 的写方被 CloseWithError 唤醒时只会拿到
 		// ErrClosedPipe（只有读方带错误关闭时才回传那个错误），它要靠 rtErr 才能认出
