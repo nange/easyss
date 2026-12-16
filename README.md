@@ -68,7 +68,7 @@ Easyss v3 支持两种配置模式，自动识别：
 | `bind_all` | 否 | false | 是否将监听端口绑定到所有本地 IP；开启时监听 `[::]`，系统代理与 TUN 等本机自用端点改用同族回环 `[::1]` 访问本地代理。**开启后请同时设置 `auth_username` 与 `auth_password`**：未启用鉴权时会打印安全警告（托盘版还会弹出系统通知），此时局域网内任何设备都能经它访问本机与内网服务 |
 | `auth_username` | 否 | 空 | 本地代理认证的用户名；与 `auth_password` 同时非空才启用，且只对非回环来源生效（同机自用路径免认证）。开启 `bind_all` 时局域网客户端需在代理软件里填写这组凭据 |
 | `auth_password` | 否 | 空 | 本地代理认证的密码；与 `auth_username` 需成对配置 |
-| `outbound_proto` | 否 | auto | 出口协议，可选: `auto`（默认：h2 优先，h2 不通时自动改用 h3 把流量救回来）、`h2`、`h3`（实验性，只用 QUIC、不回退，需服务端开启 `transport.h3_enabled`）；`native` 等同 `auto`，`quic` 等同 `h3` |
+| `outbound_proto` | 否 | auto | 出口协议，可选: `auto`（默认：h2 优先，h2 不通时自动改用 h3 把流量救回来）、`h2`、`h3`（实验性，只用 QUIC、不回退，需服务端提供 h3；服务端默认开启，可用 `transport.h3_enabled: false` 关闭）；`native` 等同 `auto`，`quic` 等同 `h3` |
 | `log_level` | 否 | info | 日志级别，可选: `debug`, `info`, `warn`, `error` |
 | `log_file_path` | 否 | 空 | 日志文件路径，为空则输出到标准输出 |
 | `direct_file` | 否 | 空 | 自定义直连文件路径（IP/CIDR/域名/正则混写，每行一条，支持 `regexp:` 和 `*` 通配符） |
@@ -168,7 +168,7 @@ Easyss v3 支持两种配置模式，自动识别：
 
 | 参数 | 必填 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `transport.protocol` | 否 | auto | 客户端到服务端的出站协议，可选: `auto`（默认：h2 优先，h2 传输层不通时改用 h3 救回流量；打开 `transport.h3_auto_upgrade` 后按路径质量在 h2 劣化或 h3 明确更优时升级 h3）、`h2`、`h3`（实验性，只用 QUIC、不回退，需服务端开启 `transport.h3_enabled`）。简化模式对应 `outbound_proto` |
+| `transport.protocol` | 否 | auto | 客户端到服务端的出站协议，可选: `auto`（默认：h2 优先，h2 传输层不通时改用 h3 救回流量；打开 `transport.h3_auto_upgrade` 后按路径质量在 h2 劣化或 h3 明确更优时升级 h3）、`h2`、`h3`（实验性，只用 QUIC、不回退，需服务端提供 h3；服务端默认开启，可用 `transport.h3_enabled: false` 关闭）。简化模式对应 `outbound_proto` |
 | `transport.conn_count_max` | 否 | 15 | **仅 h2**：连接池最大槽位数，夹取到 [2, 64]。h3 不读它——h3 常态一条 QUIC 连接、峰值两条 |
 | `transport.stream_threshold` | 否 | 4 | **仅 h2**：单连接承载的流数阈值（重流按 4 倍计），达到后触发扩容；上限 64。h3 的并发依据是固定常量 128（`HTTP3PerConnStreamBaseline`） |
 | `transport.priority_slot_ratio` | 否 | 0.4 | **仅 h2**：优先池槽位比例，有效范围 (0, 1]；非法值回落到默认 0.4。h3 不区分 priority/bulk |
@@ -307,7 +307,7 @@ regexp:^.*\.youtube\..*$
 | `fallback.cdn_domains` | 否 | [] | 仅 URL 模式生效。需经代理中转的 CDN 域名列表，HTML/CSP 中这些域名的绝对 URL 会被重写为 `/__cdn__/<host>/...` |
 | `pprof_enabled` | 否 | false | 是否启用 pprof 调试服务（127.0.0.1:6060） |
 | `timeout` | 否 | 30 | 基础超时时间，秒，范围 15-60；各项空闲/拨号/DNS 超时都由它派生，语义同客户端 |
-| `transport.h3_enabled` | 否 | false | 在 `server.port` 的 **UDP** 上同时提供 HTTP/3（QUIC），并让 TCP 响应带上 `Alt-Svc: h3=":<port>"`。实验性：多一个可探测面且依赖服务器 UDP 可达，默认关闭 |
+| `transport.h3_enabled` | 否 | true | 在 `server.port` 的 **UDP** 上同时提供 HTTP/3（QUIC），并让 TCP 响应带上 `Alt-Svc: h3=":<port>"`。未配置默认开启，显式 `false` 关闭。默认开启时 UDP 绑定失败只记 WARN 并降级为仅 TCP（不挂 `Alt-Svc`）；显式 `true` 时绑定失败则启动失败。依赖服务器 UDP 可达，需放行/映射该端口的 UDP |
 | `transport.h3_congestion` | 否 | auto | h3 拥塞控制：`auto`（BBR↔Brutal；>7% 丢包升级，低丢包或目标偏低需连续 30s 才退出，含 BBR 实测 guard）、`bbr`、`brutal`（固定速率）。对 h2 无影响 |
 | `transport.h3_max_tx_mbps` | 否 | 50 | **每条 h3 QUIC 连接**的服务端→客户端发送目标（Mbps），不是服务端总量；未配置时默认 50 |
 | `transport.h3_max_rx_mbps` | 否 | 50 | **每条 h3 QUIC 连接**的服务端接收目标（Mbps），通过 h3 响应头告诉客户端；未配置时默认 50 |
@@ -318,7 +318,7 @@ regexp:^.*\.youtube\..*$
 
 > **窗口与调优**：服务端 HTTP/2 的 `transport.h2_max_frame_size`、`h2_recv_buf_conn` / `h2_recv_buf_stream`（连接级/流级上行窗口）与 `shaper.*`（流量整形）均可配置，默认值适配绝大多数网络，完整字段见 `-show-config-example`。上传速度上不去时可先调大上行窗口，**连接级窗口应 ≥ 流级窗口**；下载窗口由客户端决定，不可配。
 >
-> **HTTP/3（实验性）**：`transport.h3_enabled` 开启后服务端在同一端口的 UDP 上提供 QUIC。客户端 `outbound_proto` 选 `h3` 即只用 h3（失败不回退，便于验证），选 `auto`（默认）则 h2 优先、h2 传输层失败时才切到 h3 并在恢复后切回；h3 连续救援失败会暂停一个冷却期，避免每个请求都白等一次握手超时。`transport.h3_auto_upgrade`（默认关闭）按路径质量控制升级 h3：服务端用 `Alt-Svc` 宣告同端口 h3 后，客户端常态每 30 分钟（首次出现 Alt-Svc 立即触发一轮；trial 内 15 秒）用 `/v3/probe` 成对测量 h2/h3 的吞吐与 RTT（仅两条路径都相对空闲时采信：每条路径活跃流 ≤16、隧道上传 ≤16KB/s、下载 ≤64KB/s；目标路径 goodput 低于 256KB/s 时不做质量切换，故障回退不受此限；trial 的空闲等待不消耗 2 分钟超时）；质量判定只信 `/v3/probe`（服务端本地载荷），不采样真实流量质量，不受源站快慢影响；真实流只把首个响应的传输失败作为存活信号（成功清零，连续 2 次失败立即退回 h2，伪装页/拒绝/调用方取消不算失败），不参与质量比较；h2 探针劣化（低于 80KB/s 或失败）时修复型升级，h2 健康但 h3 在吞吐与 RTT 上都明确更优时用 1/4 新流 canary 机会型升级。h3 必须用 `/v3/probe` 确认达标才保留（机会型只由成对探针确认，修复型由成对探针或 h2 探针失败时的健康 h3 探针确认），h2 新鲜探针恢复到 80KB/s 健康线且 h3 不再明显更优时自动回退；过期/无结论探针不算恢复；无结论的探针轮不计为恢复证据；在飞流不迁移，也不会按固定间隔强制切回 h2。h3 的 QUIC 握手由客户端库按 Chrome 的形态伪装（ClientHello、transport parameters、Initial 包），因此**客户端接收窗口的初始值、并发流数、空闲超时不可配**（仍由伪装固定；自动调窗的上限是代码常量，不是配置项）；拥塞算法由 `transport.h3_congestion` 单独选择（默认 auto：先跑 BBR，>7% 丢包、RTT 未膨胀、目标不低于 BBR 实测投递的 1.05 倍且不超过估计的 2.5 倍时，持续 1.5s 切到 Brutal；丢包回落到 5% 连续 30s、RTT 膨胀、高丢包且投递无增益，或目标低于 BBR 估计 50% 连续 30s 时切回，确认期内任一 5 秒窗口超阈值即重新计时；回切时若 BBR 处于 ProbeRTT 会先退出再按 BDP×增益抬窗。带宽字段是每条 QUIC 连接的目标，不是总量也不是硬上限）；0-RTT 关闭（请求可被重放），只保留会话复用。UDP 被封锁时选 `auto` 即可，选 `h3` 会直接连不上。
+> **HTTP/3（实验性）**：服务端默认在同一端口的 UDP 上提供 QUIC（`transport.h3_enabled: false` 可关闭）；UDP 绑定失败且未显式开启时只记 WARN 并继续提供 TCP（不挂 `Alt-Svc`），显式 `true` 时绑定失败则启动失败。须放行/映射 `server.port` 的 UDP（默认 443/udp）。客户端 `outbound_proto` 选 `h3` 即只用 h3（失败不回退，便于验证），选 `auto`（默认）则 h2 优先、h2 传输层失败时才切到 h3 并在恢复后切回；h3 连续救援失败会暂停一个冷却期，避免每个请求都白等一次握手超时。`transport.h3_auto_upgrade`（默认关闭）按路径质量控制升级 h3：服务端用 `Alt-Svc` 宣告同端口 h3 后，客户端常态每 30 分钟（首次出现 Alt-Svc 立即触发一轮；trial 内 15 秒）用 `/v3/probe` 成对测量 h2/h3 的吞吐与 RTT（仅两条路径都相对空闲时采信：每条路径活跃流 ≤16、隧道上传 ≤16KB/s、下载 ≤64KB/s；目标路径 goodput 低于 256KB/s 时不做质量切换，故障回退不受此限；trial 的空闲等待不消耗 2 分钟超时）；质量判定只信 `/v3/probe`（服务端本地载荷），不采样真实流量质量，不受源站快慢影响；真实流只把首个响应的传输失败作为存活信号（成功清零，连续 2 次失败立即退回 h2，伪装页/拒绝/调用方取消不算失败），不参与质量比较；h2 探针劣化（低于 80KB/s 或失败）时修复型升级，h2 健康但 h3 在吞吐与 RTT 上都明确更优时用 1/4 新流 canary 机会型升级。h3 必须用 `/v3/probe` 确认达标才保留（机会型只由成对探针确认，修复型由成对探针或 h2 探针失败时的健康 h3 探针确认），h2 新鲜探针恢复到 80KB/s 健康线且 h3 不再明显更优时自动回退；过期/无结论探针不算恢复；无结论的探针轮不计为恢复证据；在飞流不迁移，也不会按固定间隔强制切回 h2。h3 的 QUIC 握手由客户端库按 Chrome 的形态伪装（ClientHello、transport parameters、Initial 包），因此**客户端接收窗口的初始值、并发流数、空闲超时不可配**（仍由伪装固定；自动调窗的上限是代码常量，不是配置项）；拥塞算法由 `transport.h3_congestion` 单独选择（默认 auto：先跑 BBR，>7% 丢包、RTT 未膨胀、目标不低于 BBR 实测投递的 1.05 倍且不超过估计的 2.5 倍时，持续 1.5s 切到 Brutal；丢包回落到 5% 连续 30s、RTT 膨胀、高丢包且投递无增益，或目标低于 BBR 估计 50% 连续 30s 时切回，确认期内任一 5 秒窗口超阈值即重新计时；回切时若 BBR 处于 ProbeRTT 会先退出再按 BDP×增益抬窗。带宽字段是每条 QUIC 连接的目标，不是总量也不是硬上限）；0-RTT 关闭（请求可被重放），只保留会话复用。UDP 被封锁时选 `auto` 即可，选 `h3` 会直接连不上。
 
 > **fallback 示例**：
 >
@@ -377,11 +377,13 @@ Let's Encrypt 对 IP 证书的几条硬性规定：
 docker run -d --name easyss --network host nange/docker-easyss:latest -p yourport -k "<服务端口令>" -s yourdomain.com
 ```
 
+> **UDP 端口**：服务端默认开启 HTTP/3（`transport.h3_enabled` 未配置即为 true），除 TCP 外还需要放行/映射 `server.port` 的 **UDP**（默认 443/udp）。`--network host` 不需要端口映射；桥接网络下必须同时映射 TCP 与 UDP，例如 `-p 443:443/tcp -p 443:443/udp`。只映射 TCP 时服务端仍会监听 UDP，但外部不可达，h3 客户端无法连接。
+
 ## 高级用法
 
 ### 服务器部署在反向代理（或 CDN）之后
 
-Easyss v3 以 HTTP/2 作为传输层，天然兼容反向代理和 CDN 部署：把 Nginx、Cloudflare 等反向代理的流量转发到 `easyss-server` 的监听端口，客户端填反向代理的地址和端口即可，无需额外设置。
+Easyss v3 以 HTTP/2 作为传输层，天然兼容反向代理和 CDN 部署：把 Nginx、Cloudflare 等反向代理的流量转发到 `easyss-server` 的监听端口，客户端填反向代理的地址和端口即可，无需额外设置。服务端默认开启的 h3 需要客户端到服务端端到端 UDP，只转发 TCP 的反向代理/CDN 无法承载 h3（客户端 `auto` 模式仍走 h2）。
 
 > **失败降速**：服务端对「解密失败」按源 IP 降速（连续 3 次后降到 5 次/秒，成功握手立即恢复）。同机/私网反向代理（回环、私网、CGNAT 来源）已自动排除；**CDN 的回源地址是公网地址**，这类部署请设 `"disable_failure_penalty": true`，否则一个陌生人的错误握手会让共用该回源地址的用户一起被降速。
 

@@ -434,71 +434,22 @@ func (s *Server) Start() error {
 
 	srv := buildHTTPServer(cfg, tlsConfig, s.mux, timeout)
 
-	var (
-		h3srv   *http3.Server
-		udpConn net.PacketConn
-		h3CC    *h3congestion.Factory
-	)
-	if cfg.Transport.H3Enabled {
-		// 与 TCP 共用一个端口号；h3 侧挂裸 mux，Alt-Svc 只加在 TCP 响应上。
-		altPort := srvCfg.Port
-		if altPort == 0 {
-			altPort = config.DefaultServerPort
-		}
-		srv.Handler = altSvcHandler{next: s.mux, port: altPort}
-
-		udpAddr, err := net.ResolveUDPAddr("udp", srvCfg.ListenAddr())
+	var h3 *h3Runtime
+	if cfg.Transport.H3EnabledOrDefault() {
+		h3, err = s.initH3(tlsConfig, timeout)
 		if err != nil {
-			return fmt.Errorf("resolve h3 address %s: %w", srvCfg.ListenAddr(), err)
-		}
-		// 配置说开却绑不上就启动失败：静默降级会让人以为 h3 已经生效。
-		conn, err := net.ListenUDP("udp", udpAddr)
-		if err != nil {
-			return fmt.Errorf("listen udp %s: %w", srvCfg.ListenAddr(), err)
-		}
-		udpConn = conn
-		txBPS, rxBPS := config.ResolveServerH3BandwidthBPS(
-			config.MbpsToBPS(cfg.Transport.H3MaxTxMbps),
-			config.MbpsToBPS(cfg.Transport.H3MaxRxMbps),
-		)
-		cc, err := h3congestion.New(h3congestion.Config{
-			Mode:     h3congestion.Mode(cfg.Transport.H3Congestion),
-			MaxTxBPS: txBPS,
-			MaxRxBPS: rxBPS,
-		})
-		if err != nil {
-			_ = udpConn.Close()
-			return fmt.Errorf("h3 congestion: %w", err)
-		}
-		h3CC = cc
-		// 服务端没有 /stats：ConnContext 登记连接，[SERVER_STATS] 每 30s 打一次快照。
-		monitor := h3congestion.NewMonitor()
-		s.h3Monitor = monitor
-		// TLSConfig 原样交给 http3.Server：它自行克隆并把 ALPN 换成 h3，TCP 侧的 ALPN 不受影响。
-		h3srv = &http3.Server{
-			Handler:        s.mux,
-			TLSConfig:      tlsConfig,
-			MaxHeaderBytes: config.ServerMaxHeaderBytes,
-			IdleTimeout:    8 * timeout,
-			ConnContext: func(ctx context.Context, conn *quic.Conn) context.Context {
-				c := cc.NewConn()
-				c.Install(conn)
-				monitor.Track(conn.Context(), c)
-				// 握手完成即可触发，此时还没做首记录认证：用 Debug，认证后的路径才是 INFO。
-				snap := c.Snapshot()
-				log.Debug("[SERVER] h3 connection congestion",
-					"remote", conn.RemoteAddr().String(),
-					"mode", snap.Mode,
-					"active", snap.Active,
-					"target_mbps", config.BPSToMbps(snap.TargetBPS))
-				return h3congestion.WithNegotiator(ctx, c)
-			},
-			QUICConfig: &quic.Config{
-				MaxIdleTimeout:     config.HTTP3ServerMaxIdleTimeout,
-				MaxIncomingStreams: config.HTTP3ServerMaxConcurrentStreams,
-				// 只抬高连接窗口上限：初始额度留在库默认，自动调窗按消费速度向上增长。
-				MaxConnectionReceiveWindow: config.HTTP3ServerMaxConnRecvWindow,
-			},
+			if cfg.Transport.H3ExplicitlyEnabled() {
+				return err
+			}
+			h3 = nil
+			log.Warn("[SERVER] h3 disabled: initialize failed", "err", err)
+		} else {
+			// 与 TCP 共用一个端口号；h3 侧挂裸 mux，Alt-Svc 只加在 TCP 响应上。
+			altPort := srvCfg.Port
+			if altPort == 0 {
+				altPort = config.DefaultServerPort
+			}
+			srv.Handler = altSvcHandler{next: s.mux, port: altPort}
 		}
 	}
 
@@ -506,14 +457,17 @@ func (s *Server) Start() error {
 	s.mu.Lock()
 	if s.stopped {
 		s.mu.Unlock()
-		if udpConn != nil {
-			_ = udpConn.Close()
+		if h3 != nil {
+			_ = h3.conn.Close()
 		}
 		return http.ErrServerClosed
 	}
 	s.httpServer = srv
-	s.http3Server = h3srv
-	s.h3Conn = udpConn
+	if h3 != nil {
+		s.http3Server = h3.server
+		s.h3Conn = h3.conn
+		s.h3Monitor = h3.monitor
+	}
 	s.certCache = certCache
 	s.statsDone = statsDone
 	committed = true
@@ -522,8 +476,8 @@ func (s *Server) Start() error {
 	ln, err := listenTCP(srvCfg.ListenAddr())
 	if err != nil {
 		// UDP 端口此时已归 Server 所有，但 h3 的 Serve 还没起，Shutdown 未必会被调用。
-		if udpConn != nil {
-			_ = udpConn.Close()
+		if h3 != nil {
+			_ = h3.conn.Close()
 		}
 		return fmt.Errorf("listen %s: %w", srvCfg.ListenAddr(), err)
 	}
@@ -539,11 +493,11 @@ func (s *Server) Start() error {
 		"h2_recv_buf_conn", srv.HTTP2.MaxReceiveBufferPerConnection,
 		"h2_max_concurrent_streams", srv.HTTP2.MaxConcurrentStreams)
 
-	if h3srv != nil {
-		log.Info("[SERVER] listening (h3)", "addr", udpConn.LocalAddr().String(), "max_concurrent_streams", config.HTTP3ServerMaxConcurrentStreams, "conn_recv_window_max", config.HTTP3ServerMaxConnRecvWindow, "idle_timeout", config.HTTP3ServerMaxIdleTimeout, "congestion", h3CC.Mode(), "effective_max_tx_mbps", config.BPSToMbps(h3CC.EffectiveMaxTxBPS()), "max_rx_mbps", config.BPSToMbps(h3CC.MaxRxBPS()))
+	if h3 != nil {
+		log.Info("[SERVER] listening (h3)", "addr", h3.conn.LocalAddr().String(), "max_concurrent_streams", config.HTTP3ServerMaxConcurrentStreams, "conn_recv_window_max", config.HTTP3ServerMaxConnRecvWindow, "idle_timeout", config.HTTP3ServerMaxIdleTimeout, "congestion", h3.cc.Mode(), "effective_max_tx_mbps", config.BPSToMbps(h3.cc.EffectiveMaxTxBPS()), "max_rx_mbps", config.BPSToMbps(h3.cc.MaxRxBPS()))
 		go func() {
 			// h3 失败不连坐 TCP：同端口的 TCP 伪装与代理必须继续服务。
-			if err := h3srv.Serve(udpConn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			if err := h3.server.Serve(h3.conn); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				log.Error("[SERVER] h3 serve stopped", "err", err)
 			}
 		}()
@@ -605,6 +559,69 @@ func effectiveH2(v, def int) int {
 		return def
 	}
 	return v
+}
+
+type h3Runtime struct {
+	server  *http3.Server
+	conn    net.PacketConn
+	cc      *h3congestion.Factory
+	monitor *h3congestion.Monitor
+}
+
+// initH3 绑定 UDP 并构造与 TCP 共端口的 h3 server；失败时不发布任何字段。
+func (s *Server) initH3(tlsConfig *tls.Config, timeout time.Duration) (*h3Runtime, error) {
+	cfg := s.cfg
+	srvCfg := cfg.Server
+	udpAddr, err := net.ResolveUDPAddr("udp", srvCfg.ListenAddr())
+	if err != nil {
+		return nil, fmt.Errorf("resolve h3 address %s: %w", srvCfg.ListenAddr(), err)
+	}
+	conn, err := net.ListenUDP("udp", udpAddr)
+	if err != nil {
+		return nil, fmt.Errorf("listen udp %s: %w", srvCfg.ListenAddr(), err)
+	}
+	txBPS, rxBPS := config.ResolveServerH3BandwidthBPS(
+		config.MbpsToBPS(cfg.Transport.H3MaxTxMbps),
+		config.MbpsToBPS(cfg.Transport.H3MaxRxMbps),
+	)
+	cc, err := h3congestion.New(h3congestion.Config{
+		Mode:     h3congestion.Mode(cfg.Transport.H3Congestion),
+		MaxTxBPS: txBPS,
+		MaxRxBPS: rxBPS,
+	})
+	if err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("h3 congestion: %w", err)
+	}
+	// 服务端没有 /stats：ConnContext 登记连接，[SERVER_STATS] 每 30s 打一次快照。
+	monitor := h3congestion.NewMonitor()
+	// TLSConfig 原样交给 http3.Server：它自行克隆并把 ALPN 换成 h3，TCP 侧的 ALPN 不受影响。
+	h3srv := &http3.Server{
+		Handler:        s.mux,
+		TLSConfig:      tlsConfig,
+		MaxHeaderBytes: config.ServerMaxHeaderBytes,
+		IdleTimeout:    8 * timeout,
+		ConnContext: func(ctx context.Context, conn *quic.Conn) context.Context {
+			c := cc.NewConn()
+			c.Install(conn)
+			monitor.Track(conn.Context(), c)
+			// 握手完成即可触发，此时还没做首记录认证：用 Debug，认证后的路径才是 INFO。
+			snap := c.Snapshot()
+			log.Debug("[SERVER] h3 connection congestion",
+				"remote", conn.RemoteAddr().String(),
+				"mode", snap.Mode,
+				"active", snap.Active,
+				"target_mbps", config.BPSToMbps(snap.TargetBPS))
+			return h3congestion.WithNegotiator(ctx, c)
+		},
+		QUICConfig: &quic.Config{
+			MaxIdleTimeout:     config.HTTP3ServerMaxIdleTimeout,
+			MaxIncomingStreams: config.HTTP3ServerMaxConcurrentStreams,
+			// 只抬高连接窗口上限：初始额度留在库默认，自动调窗按消费速度向上增长。
+			MaxConnectionReceiveWindow: config.HTTP3ServerMaxConnRecvWindow,
+		},
+	}
+	return &h3Runtime{server: h3srv, conn: conn, cc: cc, monitor: monitor}, nil
 }
 
 // altSvcHandler 把 TCP 响应指到同端口的 h3；h3 侧直接用裸 mux，避免 h3 响应自己声明自己。
