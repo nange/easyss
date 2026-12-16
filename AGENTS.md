@@ -54,7 +54,7 @@ config/                             共享常量（默认端口、端点路径�
 log/                                基于 slog 的日志，默认时区 Asia/Shanghai
 util/                               工具函数（网络、文件、DNS、系统命令）
 util/bytespool/                     字节缓冲池（2 的幂次分配器，最大 128KB）
-docs/                               架构/配置不变量（architecture.md）、平台与 TUN 约束（platform.md）、README 截图（images/）
+docs/                               架构接口与配置契约（architecture.md）、平台与 TUN 约束（platform.md）、README 截图（images/）
 build/                              构建/打包资源与工具（darwin bundle/icns/plist、windows manifest/ico/syso、图标源图、证书示例）
 pprof/                              可选 pprof HTTP 服务（127.0.0.1:6060）
 version/                            构建版本信息（GitTag、BuildDate 等）
@@ -112,14 +112,16 @@ make lint                               # golangci-lint + go fix 检查
 ## 配置相关
 
 - 显示完整配置示例：`./easyss -show-config-example`
-- 配置加载、字段语义与归一化不变量以 [docs/architecture.md](docs/architecture.md) 的「配置相关」一节为准。
+- 配置加载、鉴权与归一化约束见 [docs/architecture.md](docs/architecture.md) 的「配置相关」一节；字段清单可参考 `-show-config-example`，默认值与归一化以配置代码为准。
 
 ## 深入阅读
 
-`AGENTS.md` 只保留目录、构建/测试命令与规范约定；改动前按子系统读对应文档，代码契约变化时同步更新（冲突以代码为准）：
+`AGENTS.md` 只保留目录、构建/测试命令与规范约定。改动前按子系统读对应文档；公开行为、跨包接口、配置语义、权限边界或平台生命周期变化时，同步更新对应文档。docs 只写接口级稳定契约，算法、阈值、字段布局与日志格式以代码和测试为准（冲突以代码为准）：
 
-- [docs/architecture.md](docs/architecture.md)：架构要点（按子系统分节：传输、协议、加密、fallback、DNS、规则）与配置不变量。
-- [docs/platform.md](docs/platform.md)：Windows 打包、启动路径/系统代理、TUN 脚本参数与 teardown 生命周期。
+- [docs/architecture.md](docs/architecture.md)：配置、传输、协议、加密、回落、DNS 与规则的接口级契约。
+- [docs/platform.md](docs/platform.md)：Windows 权限、启动路径/系统代理、TUN 脚本入口与生命周期。
+
+README 面向使用者，只保留安装、配置、部署和使用限制，不记录内部实现与调优细节。
 
 ## 版本信息注入
 
