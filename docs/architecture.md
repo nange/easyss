@@ -14,7 +14,7 @@
 
 - `App` 持有不可变配置快照和串行化的服务生命周期；实际 TUN 状态等运行期信息不能写回配置。服务器切换的停止、启动与回滚由同一路径串行处理，托盘只读会话状态。
 - 服务端域名预解析失败不阻止进程监听和重试；TUN 启动以预解析就绪为前提。重试和 helper 启动前需清 DNS 熔断/发现缓存；拨号优先使用预解析 IP，TLS 仍用原域名。
-- `transport.Transport` 统一提供 `Open`/`CloseIdle`/`Stats`/`Close` 与 `Stream`；`failover` 负责协议选择，`connpool` 管理流、代和失效，`Scheduler` 决定槽位与健康策略，协议适配器实现 `Pool`/`Factory`。调用方不依赖 h2/h3 内部实现。
+- `transport` 包定义 `Transport`（`Open`/`CloseIdle`/`Stats`/`Close`）与单独的 `Stream` 接口；`failover` 负责协议选择，`connpool` 管理流、代和失效，`Scheduler` 决定槽位与健康策略，协议适配器实现 `Pool`/`Factory`。调用方不依赖 h2/h3 内部实现。
 - 协议默认 `auto`：以 HTTP/2 为主，h3 作为传输层失败后的救援路径；服务端握手拒绝与调用方取消不触发降级。`h3` 可以显式选择；质量驱动的升级（`h3_auto_upgrade`，仅 `protocol=auto` 生效）默认关闭，要求服务端经 Alt-Svc 宣告同端口 h3，试用/保留的质量判据只来自 `/v3/probe`，真实流仅用于可用性回退。
 - 连接判死必须匹配可观测的连接身份/代；挂起导致的时钟离差只能产生嫌疑，在飞连接须经真实往返复核后才能失效。所有网络写入和收尾都必须有超时上界。
 
@@ -26,9 +26,9 @@
 
 ## 服务端、端点与回落
 
-- 业务端点是 `POST /v3/tcp`、`/v3/udp`、`/v3/icmp`，走强制 HTTP/2；`GET/POST /v3/probe` 需要能力令牌，成功返回 `application/octet-stream`，供路径质量探测。其余请求由 fallback 作为普通静态站/反代响应，允许 HTTP/1.1。
+- 业务端点是 `POST /v3/tcp`、`/v3/udp`、`/v3/icmp`，要求 HTTP/2 及以上（拒绝 HTTP/1.1）；`GET/POST /v3/probe` 需要能力令牌，成功返回 `application/octet-stream`，供路径质量探测。其余请求由 fallback 作为普通静态站/反代响应，允许 HTTP/1.1。
 - fallback 的未认证失败必须共用同一张回退页，不能按失败原因泄露可区分状态；只有已证明持有主密钥的拒绝，或普通静态站也会给出的状态，才可使用真实错误码，且错误页须保持普通静态站的响应形状。自动生成页面还须保持静态站的条件请求、Range、缓存头和未知路径行为（客户端用 200 + 非 `application/octet-stream` 判定 `/v3/probe` 不存在）。`/v3/probe` 的载荷尺寸由服务端决定，客户端按媒体类型而非固定长度识别。
-- 服务端在握手阶段解析目标地址一次，拒绝私网、环回和保留地址，后续只拨已校验的 IP，防止 DNS rebinding；`next_proxy` 把域名交给上游解析是已接受的例外。
+- 服务端在握手阶段解析并校验目标地址，成功时后续只拨已校验的 IP；解析失败时由拨号层重新解析并再次校验。两条路径都拒绝私网、环回和保留地址，避免 DNS rebinding；`next_proxy` 把域名交给上游解析是已接受的例外。
 
 ## DNS 与规则
 
