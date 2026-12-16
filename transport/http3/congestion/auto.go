@@ -42,9 +42,9 @@ const (
 	autoUpgradeLoss       = 0.07 // 5% 丢包是常态；7% 起就考虑固定速率
 	autoUpgradeMaxLoss    = 0.45
 	autoUpgradeHold       = 1500 * time.Millisecond
-	// link_clear 回退若发生在接管后 autoRecoverFlapWindow 内，说明入场只踩到了 5%~7% 的边缘
-	// 丢包：之后的入场确认时长按次数翻倍（1.5s→3s→6s→12s），边缘丢包越来越攒不够确认窗口，
-	// 锯齿因此收敛；持续高丢包的链路仍在 12s 内进得来。
+	// link_clear 回退发生在接管后 autoRecoverFlapWindow 内（含 12s 冷却 + 30s 确认期，
+	// 即 42~60s 内的回切）仍按边缘抖动处理：入场确认时长按次数翻倍到 3/6/12s，
+	// 边缘丢包越来越攒不够确认窗口，锯齿收敛。
 	autoRecoverFlapWindow = 60 * time.Second
 	autoUpgradeHoldMax    = 12 * time.Second
 	autoFlapStreakMax     = 3
@@ -77,12 +77,14 @@ const (
 
 	// 5% 丢包视为"链路恢复"：升级阈值 7% 与退出阈值 5% 之间留出迟滞，避免抖动。
 	autoRecoverLoss = 0.05
-	autoRecoverHold = 10 * time.Second
+	// 国际链路的短时低丢包很常见：必须连续一个完整观察期都低于阈值才回切 BBR，
+	// 中途任一窗口超过阈值都会清零重新计时。
+	autoRecoverHold = 30 * time.Second
 
-	// 已在 Brutal 时，本端目标配得远低于实测能力并持续 10s 就回 BBR；对端声明的
-	// x-es-rx 更小时属于协商结果，不触发该回退。
+	// 目标被本端上限压到 BBR 估计的一半以下时，也必须持续整个观察期低丢包才回 BBR；
+	// 对端声明的 x-es-rx 更小时属于协商结果，不触发该回退。
 	autoTargetLowRatio = 0.5
-	autoTargetLowHold  = 10 * time.Second
+	autoTargetLowHold  = autoRecoverHold
 
 	// BBR 被空闲/小流量压塌后投递远低于目标，而干净链路上没有丢包可等；此时用固定速率
 	// 接管：目标 ≥ 投递 2.5 倍才接管，有效目标先压到投递的 1.5 倍，之后按 RTT 翻倍到
@@ -690,8 +692,8 @@ func (a *autoSender) switchMode(now monotime.Time, to autoMode, reason string, l
 	if a.starvedEntry && from == autoModeBrutal && (reason == autoReasonCongestion || reason == autoReasonStarvedLoss) {
 		a.starvedRetryAt = now.Add(a.starvedRetryBackoff())
 	}
-	// 短命接管（进 Brutal 不到 autoRecoverFlapWindow 就被判链路恢复）只踩到了边缘丢包：
-	// 记住次数，抬高下一次入场的确认成本；接管活过这个窗口说明有效，计数复位。
+	// 接管后 autoRecoverFlapWindow 内发生 link_clear 视为边缘抖动，抬高下一次入场
+	// 确认成本；接管活过这个窗口说明有效，计数复位。
 	if from == autoModeBrutal && reason == autoReasonLinkClear && !a.starvedEntry {
 		if now.Sub(a.lastSwitch) < autoRecoverFlapWindow {
 			a.flapStreak = min(a.flapStreak+1, autoFlapStreakMax)

@@ -549,6 +549,19 @@ func (b *bbrSender) GetCongestionWindow() congestion.ByteCount {
 func (b *bbrSender) ReseedWindow() {
 	b.recoveryState = bbrRecoveryStateNotInRecovery
 	b.recoveryWindow = 0
+	if b.mode == bbrModeProbeRtt {
+		// ProbeRTT 下 GetCongestionWindow 恒为最小窗口；不退出的话，即使重播种了
+		// congestionWindow，接管后的有效发送窗口也仍被钉在最小。
+		now := b.clock.Now()
+		b.minRttTimestamp = now
+		b.exitProbeRttAt = 0
+		b.probeRttRoundPassed = false
+		if b.isAtFullBandwidth {
+			b.enterProbeBandwidthMode(now)
+		} else {
+			b.enterStartupMode(now)
+		}
+	}
 	if target := b.getTargetCongestionWindow(b.congestionWindowGain); target > b.congestionWindow {
 		b.congestionWindow = target
 	}
