@@ -11,8 +11,8 @@ import (
 )
 
 // slotTransport 是连接池的一"代"：一个 Pool 加它拨出的连接。通常一代一条连接、连接一关
-// 即换代；但同代内可能重拨并顶替身份（见 docs/architecture.md 的例外），所以代不单独等于
-// 连接身份，流要自己记 GotConn 回报的那一条。
+// 即换代；但同代内可能重拨并顶替身份，所以代不单独等于连接身份，流要自己记 GotConn 回报的
+// 那一条。
 type slotTransport struct {
 	slot *transportSlot
 	// 使用方必须持有这一代本身，而不是反复读槽位当前一代。

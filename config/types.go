@@ -141,7 +141,7 @@ const (
 
 	// 质量驱动的 h3 升级（客户端 transport.h3_auto_upgrade）：h2 默认，按路径质量在 h2 劣化或
 	// h3 明确更优时升级；吞吐/RTT 质量判据只信 /v3/probe（服务端本地载荷），真实流仅上报首个
-	// 响应的传输失败作为存活信号。判据与状态机契约见 docs/architecture.md；升级只影响新开流。
+	// 响应的传输失败作为存活信号。升级只影响新开流，判据与状态机以代码和测试为准。
 	H3UpgradeCheckInterval           = HealthCheckInterval
 	H3UpgradeProbeInterval           = 30 * time.Minute // 常态发现节奏；首次出现 Alt-Svc 会立即触发一轮
 	H3UpgradeTrialProbeInterval      = 15 * time.Second
