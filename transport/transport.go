@@ -45,6 +45,22 @@ func IsServerAnsweredWithPage(err error) bool {
 	return errors.As(err, &e)
 }
 
+// ProbeContentTypeError 表示质量探针的 200 响应不是 application/octet-stream 载荷：
+// 端点被前置代理/网关替换，响应体不能计为路径 goodput。
+type ProbeContentTypeError struct {
+	ContentType string
+}
+
+func (e *ProbeContentTypeError) Error() string {
+	return fmt.Sprintf("probe response has content type %q, want application/octet-stream", e.ContentType)
+}
+
+// IsProbeContentTypeMismatch 报告 err 是否为探针载荷的 Content-Type 不匹配。
+func IsProbeContentTypeMismatch(err error) bool {
+	var e *ProbeContentTypeError
+	return errors.As(err, &e)
+}
+
 // ServerAddrDescriber 由能报出所配置服务端地址的传输层实现，客户端据此把握手失败
 // 归因到具体服务器（多服务器配置时日志才有用）。
 type ServerAddrDescriber interface {
@@ -97,7 +113,8 @@ type OpenRequest struct {
 	Endpoint     string
 	Salt         string
 	HighPriority bool
-	// Probe 标记质量探针流：不进入槽位健康、重流与槽位字节统计，只用于路径测量。
+	// Probe 标记质量探针流：不进入槽位健康、重流与槽位字节统计，只用于路径测量；
+	// 200 响应须为 application/octet-stream，否则按端点不可用报错。
 	Probe bool
 	// Target 是目标地址 "host:port"，从不参与调度，只用于把槽位增长事件归因到触发它的请求。
 	Target string

@@ -108,6 +108,11 @@ func TestProbeTransportClassifiesFailures(t *testing.T) {
 			want:   probeUnsupported,
 		},
 		{
+			name:   "unexpected payload content type",
+			stream: &probeTestStream{awaitErr: &transport.ProbeContentTypeError{ContentType: "application/json"}},
+			want:   probeUnsupported,
+		},
+		{
 			name:   "rate limited",
 			stream: &probeTestStream{readErr: &transport.HandshakeRejectedError{StatusCode: http.StatusTooManyRequests, Status: "429"}},
 			want:   probeRateLimited,

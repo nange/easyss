@@ -114,7 +114,7 @@ func classifyProbeError(err error) probeOutcome {
 	switch {
 	case err == nil:
 		return probeOutcome{status: probeOK}
-	case transport.IsServerAnsweredWithPage(err):
+	case transport.IsServerAnsweredWithPage(err), transport.IsProbeContentTypeMismatch(err):
 		return probeOutcome{status: probeUnsupported}
 	case errors.Is(err, context.Canceled):
 		return probeOutcome{status: probeInconclusive}
