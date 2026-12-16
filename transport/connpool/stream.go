@@ -51,6 +51,9 @@ type poolStream struct {
 	// onResponse 观察响应头（服务端能力发现），nil 表示不观察。
 	onResponse func(*http.Response)
 
+	// probe 表示质量探针流：不进入槽位健康、重流与槽位字节统计。
+	probe bool
+
 	// liveness 为 nil 时 ConnAlive 报无法判定。
 	liveness func(ctx context.Context, gen *slotTransport) (alive, ok bool)
 
@@ -80,9 +83,12 @@ const (
 	heavyReleased              // 已关闭：若曾标记则 slot.heavy 已递减
 )
 
-// 累计下载字节数：计入槽位（健康与轮换信号）和 heavy 检测器。
+// 累计下载字节数：计入槽位（健康与轮换信号）和 heavy 检测器；探针流不参与这些统计。
 func (s *poolStream) trackRead(n int) {
-	if s.slot == nil || n <= 0 {
+	if n <= 0 {
+		return
+	}
+	if s.probe || s.slot == nil {
 		return
 	}
 	s.slot.bytesRecv.Add(int64(n))
@@ -92,7 +98,10 @@ func (s *poolStream) trackRead(n int) {
 
 // 中间设备按任一方向的总字节数限速，上传密集的连接也必须触发轮换。
 func (s *poolStream) trackWrite(n int) {
-	if s.slot == nil || n <= 0 {
+	if n <= 0 {
+		return
+	}
+	if s.probe || s.slot == nil {
 		return
 	}
 	s.slot.connBytes.Add(int64(n))
@@ -235,6 +244,8 @@ func (s *poolStream) wrapRetired(err error) error {
 
 // 流若已在上层被放弃，响应体不会有人读取，必须在这里关闭，避免遗留一条无人读取的流。
 func (s *poolStream) deliver(res roundTripResult) {
+	// 探针流也观察响应头：h2 的 /v3/probe 响应同样携带 Alt-Svc，升级后的后台复核需要它
+	// 保持宣告不过期；RTT/字节质量仍由 s.probe 排除在统计之外。
 	if res.resp != nil && s.onResponse != nil {
 		s.onResponse(res.resp)
 	}
@@ -255,7 +266,7 @@ func (s *poolStream) deliver(res roundTripResult) {
 	s.mu.Unlock()
 
 	s.setRoundTripErr(res.err)
-	if res.err == nil && res.resp != nil {
+	if res.err == nil && res.resp != nil && !s.probe {
 		// 在结果落定的时刻采样，避免把代理层的等待与调度算进路径 RTT。
 		if t0 := s.bootstrapSentAt.Load(); t0 > 0 {
 			d := time.Since(time.Unix(0, t0))

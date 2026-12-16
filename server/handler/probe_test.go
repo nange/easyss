@@ -6,9 +6,11 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/crypto"
 )
 
@@ -75,6 +77,41 @@ func TestProbeHandlerValidToken(t *testing.T) {
 	h.ServeHTTP(rr2, req2)
 	if !bytes.Equal(rr2.Body.Bytes(), payload) {
 		t.Fatal("second response differs from the pre-generated payload")
+	}
+}
+
+func TestProbeHandlerMultiplier(t *testing.T) {
+	h, token, payload := newTestProbeHandler(t)
+	cases := []struct {
+		name  string
+		query string
+		want  int
+	}{
+		{"default", "", 1},
+		{"explicit", "?mult=3", 3},
+		{"invalid falls back to 1", "?mult=abc", 1},
+		{"non-positive falls back to 1", "?mult=0", 1},
+		{"capped", "?mult=" + strconv.Itoa(config.ProbeMaxMultiplier+1), config.ProbeMaxMultiplier},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := h2Request(http.MethodGet, "/v3/probe"+tc.query)
+			req.Header.Set("x-es", token)
+			rr := httptest.NewRecorder()
+
+			h.ServeHTTP(rr, req)
+
+			if rr.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200", rr.Code)
+			}
+			want := bytes.Repeat(payload, tc.want)
+			if !bytes.Equal(rr.Body.Bytes(), want) {
+				t.Fatalf("body length = %d, want %d (%dx payload)", rr.Body.Len(), len(want), tc.want)
+			}
+			if cl := rr.Header().Get("Content-Length"); cl != strconv.Itoa(len(want)) {
+				t.Fatalf("Content-Length = %q, want %d", cl, len(want))
+			}
+		})
 	}
 }
 

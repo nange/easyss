@@ -300,6 +300,7 @@ func (t *poolTransport) Open(ctx context.Context, req transport.OpenRequest) (tr
 		cancel:     cancel,
 		done:       doneOnce,
 		slot:       slot,
+		probe:      req.Probe,
 		liveness:   t.liveness,
 		onResponse: t.onResponse,
 		slowRTT:    t.slowRTT,

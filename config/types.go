@@ -123,11 +123,14 @@ const (
 	// 被怀疑降级的槽位通过在自身连接上下载预生成的随机负载确认，因此只测客户端到服务端的
 	// 路径，慢源站或停滞的流不会引发误判。取值按"载荷/阈值 ≈ 1.6s ≪ ProbeTimeout"，改阈值
 	// 或超时需重算；客户端只把 64KB–1MB 当身份护栏，载荷大到必然超时时，截断判定让位于超时。
-	ProbePayloadSize    = 128 * 1024       // 128KB，服务端启动时预生成
+	ProbePayloadSize    = 128 * 1024       // 默认/基础载荷，服务端启动时预生成
 	ProbeTimeout        = 3 * time.Second  // 单次探测超时（含透明重拨）
 	ProbeConfirmCycles  = 2                // 连续慢探测次数 → 标记 degraded
 	ProbeCooldown       = 15 * time.Second // 同一 slot 两次探测最小间隔
 	ProbeMaxPerInterval = 2                // 每个健康周期最多探测数
+	// ProbeMultiplierQueryParam 是 /v3/probe 的载荷倍率参数：缺省/非法为 1，上限 ProbeMaxMultiplier。
+	ProbeMultiplierQueryParam = "mult"
+	ProbeMaxMultiplier        = 8
 
 	// ProbeHoldWindow 是探测判定"该槽位无责"（连接健康）后的静默期：慢源站会稳定复现，
 	// 没有它会按 ProbeCooldown 的节拍无限重探；代价是真实劣化最多晚一个静默期才进入探测。
@@ -135,6 +138,39 @@ const (
 	ProbeHoldWindow = 4 * DegradedPersistCycles * HealthCheckInterval
 	// ProbeMaxBackoff 是"探测得不出结论"时的最大重试间隔（按连续次数翻倍退避）。
 	ProbeMaxBackoff = 10 * time.Minute
+
+	// 质量驱动的 h3 升级（客户端 transport.h3_auto_upgrade）：h2 默认，按路径质量在 h2 劣化或
+	// h3 明确更优时升级；所有质量判据只信 /v3/probe（服务端本地载荷），不使用真实流量质量。
+	// 判据与状态机契约见 docs/architecture.md；升级只影响新开流，在飞流不迁移。
+	H3UpgradeCheckInterval           = HealthCheckInterval
+	H3UpgradeProbeInterval           = 30 * time.Minute // 常态发现节奏；首次出现 Alt-Svc 会立即触发一轮
+	H3UpgradeTrialProbeInterval      = 15 * time.Second
+	H3UpgradeProbeMultiplier         = 4                                       // trial 确认用 4×128KB，降低首块占比
+	H3UpgradeProbePeriodicMultiplier = 1                                       // 周期探针用基础载荷，先预热再计时
+	H3UpgradeProbeTimeout            = ProbeTimeout * H3UpgradeProbeMultiplier // 载荷放大后同比例放大，保持 80KB/s 可测
+	H3UpgradeProbeMinBody            = 64 << 10
+	H3UpgradeProbeMaxBody            = ProbePayloadSize * ProbeMaxMultiplier
+	H3UpgradeProbeTTL                = 5 * time.Minute
+	H3UpgradeProbeMaxBackoff         = 2 * H3UpgradeProbeInterval
+	H3UpgradeSpeedupFactor           = 1.2
+	H3UpgradeRTTFactor               = 1.15
+	H3UpgradeRTTMargin               = 20 * time.Millisecond
+	H3UpgradeLatencyFactor           = 0.8
+	H3UpgradeLatencyGoodputFactor    = 0.95
+	H3UpgradeRepairRTTFactor         = 2.0
+	H3UpgradeRepairRTTFloor          = 300 * time.Millisecond
+	H3UpgradeConfirmSamples          = 2
+	H3UpgradeRevertSamples           = 2
+	H3UpgradeTrialTimeout            = 2 * time.Minute
+	H3UpgradeCooldown                = 5 * time.Minute
+	H3UpgradeCanaryDivisor           = 4
+	// 质量判定的空闲与绝对下限：h2/h3 活跃流、隧道上下行速度都在阈值内才采信探针；
+	// 目标路径 goodput 低于下限时不做质量驱动的切换，故障路径不受此限。
+	H3UpgradeIdleMaxStreams           = 16
+	H3UpgradeIdleMaxUploadBPS         = 16 << 10
+	H3UpgradeIdleMaxDownloadBPS       = 64 << 10
+	H3UpgradeMinGoodput               = 256 << 10
+	H3UpgradeProbeUnsupportedCooldown = 30 * time.Minute
 
 	// 挂起复核：墙上时钟推进与单调钟推进之差即挂起时长。超阈值对在飞连接只标记待复核；
 	// 空闲且已越过 net/http 空闲阈值的连接直接退役（h2 的墙钟 tooIdle 不会再复用）。

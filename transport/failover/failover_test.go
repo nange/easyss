@@ -56,6 +56,7 @@ type fakeTransport struct {
 	openErr error
 	stream  *fakeStream
 	opened  atomic.Int32
+	closed  atomic.Int32
 	stats   transport.TransportStats
 }
 
@@ -70,7 +71,7 @@ func (f *fakeTransport) Open(context.Context, transport.OpenRequest) (transport.
 	return f.stream, nil
 }
 func (f *fakeTransport) CloseIdle()                      {}
-func (f *fakeTransport) Close() error                    { return nil }
+func (f *fakeTransport) Close() error                    { f.closed.Add(1); return nil }
 func (f *fakeTransport) Stats() transport.TransportStats { return f.stats }
 
 func newTestTransport(primary, secondary *fakeTransport, backoff []time.Duration) *Transport {
@@ -85,6 +86,44 @@ func newTestTransport(primary, secondary *fakeTransport, backoff []time.Duration
 			return secondary, nil
 		},
 	})
+}
+
+// Close 与惰性构造竞态时，已经进入 BuildSecondary 的 h3 传输仍会被 Close 收走；之后的构造请求直接失败。
+func TestCloseClosesSecondaryBuiltDuringShutdown(t *testing.T) {
+	primary := &fakeTransport{}
+	secondary := &fakeTransport{}
+	buildStarted := make(chan struct{})
+	releaseBuild := make(chan struct{})
+	tr := newTransport(Config{
+		Primary: primary,
+		BuildSecondary: func() (transport.Transport, error) {
+			close(buildStarted)
+			<-releaseBuild
+			return secondary, nil
+		},
+	}, time.Hour)
+
+	built := make(chan error, 1)
+	go func() {
+		_, err := tr.secondaryTransport()
+		built <- err
+	}()
+	<-buildStarted
+	closed := make(chan error, 1)
+	go func() { closed <- tr.Close() }()
+	close(releaseBuild)
+	if err := <-built; err != nil {
+		t.Fatalf("secondaryTransport: %v", err)
+	}
+	if err := <-closed; err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if got := secondary.closed.Load(); got != 1 {
+		t.Fatalf("secondary closed %d times, want 1", got)
+	}
+	if _, err := tr.secondaryTransport(); !errors.Is(err, errClosed) {
+		t.Fatalf("secondaryTransport after Close = %v, want %v", err, errClosed)
+	}
 }
 
 // Open 绝不能在返回流之前等响应头：响应头依赖调用方写出 bootstrap 记录，而 bootstrap

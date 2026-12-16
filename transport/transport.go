@@ -97,6 +97,8 @@ type OpenRequest struct {
 	Endpoint     string
 	Salt         string
 	HighPriority bool
+	// Probe 标记质量探针流：不进入槽位健康、重流与槽位字节统计，只用于路径测量。
+	Probe bool
 	// Target 是目标地址 "host:port"，从不参与调度，只用于把槽位增长事件归因到触发它的请求。
 	Target string
 }
@@ -111,16 +113,38 @@ type TransportStats struct {
 	// PriorityConnsStatus 是 priority 池逐连接状态摘要，元素形如 "<index>:<active>:<status>"。
 	PriorityConnsStatus string `json:"priority_conns_status,omitempty"`
 	BulkConnsStatus     string `json:"bulk_conns_status,omitempty"`
-	// HTTP/3 传输：仅在 protocol=h3 或 auto 救援时为非零。H3State 取 standby（h3 池尚未建立）/
-	// active（h2 已判死、流量正在走 h3）/unsupported（服务端没有 h3）/cooling（连续救援失败后
-	// 暂停）/off（没有 h3 能力）。
+	// HTTP/3 传输：仅在 protocol=h3 或 auto 使用 h3 时为非零。H3State 取 standby（h3 池尚未建立）/
+	// active（h2 已判死、流量正在走 h3）/trial（路径质量满足条件，正在用探针试用 h3）/
+	// upgraded（质量确认后保留 h3）/unsupported（服务端没有 h3）/cooling（连续 h3 失败后暂停）/
+	// off（没有 h3 能力）。
 	H3Conns         int    `json:"h3_conns,omitempty"`
 	H3ActiveStreams int    `json:"h3_active_streams,omitempty"`
 	H3State         string `json:"h3_state,omitempty"`
 	// H3Congestion 是当前存活 QUIC 连接上拥塞控制器的时点快照，h3 没建连接时为 nil。
 	H3Congestion *CongestionStats `json:"h3_congestion,omitempty"`
+	// H3Upgrade 是 auto 模式 h3 升级判定的时点依据；升级开关未开启时为 nil。
+	H3Upgrade *H3UpgradeStats `json:"h3_upgrade,omitempty"`
 	// GrowEvents 是最近的槽位增长事件，最新在前，使连接数的突然跳升可以归因到触发它的流量。
 	GrowEvents []GrowEvent `json:"recent_grow_events,omitempty"`
+}
+
+// H3UpgradeStats 是 h2/h3 路径质量与升级状态的时点快照，字段名只服务诊断，不是稳定契约。
+// 速率单位是 bytes/sec，RTT 是毫秒。
+type H3UpgradeStats struct {
+	Phase            string  `json:"phase,omitempty"`
+	Reason           string  `json:"reason,omitempty"`
+	H2GoodputBPS     float64 `json:"h2_goodput_bps,omitempty"`
+	H3GoodputBPS     float64 `json:"h3_goodput_bps,omitempty"`
+	H2RTTMs          float64 `json:"h2_rtt_ms,omitempty"`
+	H3RTTMs          float64 `json:"h3_rtt_ms,omitempty"`
+	H2ProbeStatus    string  `json:"h2_probe_status,omitempty"`
+	H3ProbeStatus    string  `json:"h3_probe_status,omitempty"`
+	ProbePaired      bool    `json:"probe_paired,omitempty"`
+	ProbeFloorBPS    int64   `json:"probe_floor_bps,omitempty"`
+	ProbeIdleSkips   uint64  `json:"probe_idle_skips,omitempty"`
+	ProbeUnsupported bool    `json:"probe_unsupported,omitempty"`
+	LastExitReason   string  `json:"last_exit_reason,omitempty"`
+	CooldownMS       int64   `json:"cooldown_ms,omitempty"`
 }
 
 // CongestionStats 是一条 QUIC 连接上拥塞控制器的时点快照：模式与当前活跃算法、发送目标

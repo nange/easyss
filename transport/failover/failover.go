@@ -15,22 +15,30 @@ import (
 	"github.com/nange/easyss/v3/transport"
 )
 
-// Config 组合 h2 与 h3 两条传输：h2 是默认路径，只有它被判死时才启用 h3 救援。
+// Config 组合 h2 与 h3 两条传输：h2 是默认路径，被判死时启用 h3 救援；Upgrade 打开时，
+// 按路径质量（h2 劣化或 h3 明确更优）试用 h3 并在确认后保留。
 type Config struct {
 	// Primary 是 h2 传输，始终存在。
 	Primary transport.Transport
 	// BuildSecondary 惰性创建 h3 传输：h2 正常的常规路径不占 UDP socket。
 	BuildSecondary func() (transport.Transport, error)
-	// ProbeEndpoint/ProbeToken 用于 h2 恢复探测；token 为空时放弃恢复，h2 保持判死。
+	// ProbeEndpoint/ProbeToken 同时用于 h2 恢复探测与 h2/h3 质量探针；token 为空时二者都不可用，
+	// h2 判死后不再尝试恢复。
 	ProbeEndpoint string
 	ProbeToken    string
 	// RescueTimeout 是恢复探测等待首个响应头的上限。
 	RescueTimeout time.Duration
 	// ProbeBackoff 覆盖恢复探测的退避序列；为空时用 config.H3ProbeBackoff。
 	ProbeBackoff []time.Duration
+	// Upgrade 打开质量驱动的 h3 升级（客户端 transport.h3_auto_upgrade），默认关闭；
+	// 只有 AltSvc 正宣告本端口 h3 时才可能启动。
+	Upgrade bool
+	// AltSvc 记录服务端响应里的 Alt-Svc 宣告，由 h2 传输的 OnResponse 回调写入。
+	AltSvc *AltSvc
 }
 
-// Transport 是 auto 模式的降级状态机：h2 判死后走 h3，h2 恢复后切回。
+// Transport 是 auto 模式的状态机：h2 判死后走 h3，h2 恢复后切回；Config.Upgrade 打开时
+// 按路径质量在 h2 劣化或 h3 明确更优时试用并保留 h3（见 upgrade.go）。
 //
 // Open 绝不等响应头。响应头依赖调用方写出 bootstrap 记录，而 bootstrap 只能在 Open 返回
 // 之后写——在 Open 里等会与协议本身死锁（服务端读完首记录才提交 200）。判死因此放在流的
@@ -46,20 +54,84 @@ type Transport struct {
 	// 留下一个永远对已关闭传输重试的 goroutine。
 	done      chan struct{}
 	closeOnce sync.Once
+	ctx       context.Context
+	cancel    context.CancelFunc
 
 	h2Down        atomic.Bool
+	h2DownMu      sync.Mutex
+	h2DownGen     atomic.Uint64
 	h3Unsupported atomic.Bool
 	recovering    atomic.Bool
 	warnedH3      atomic.Bool
 
-	// h3Failures 是连续救援失败次数，达到阈值后按 h3CooldownUntil 暂停 h3：救援流的
-	// Open 只表示"流已交出"，握手失败在首写/等响应时才出现（见 observeRescue）。
-	h3Failures      atomic.Int32
-	h3CooldownUntil atomic.Int64
+	// h3Failures 是救援路径的连续 h3 失败次数，达到阈值后按 h3CooldownUntil 暂停 h3：
+	// 流的 Open 只表示"流已交出"，握手失败在首写/等响应时才出现（见 observeRescue）。
+	h3Failures           atomic.Int32
+	h3CooldownUntil      atomic.Int64
+	h3ProbeCooldownUntil atomic.Int64
+
+	// 升级到 h3 的状态：upgrade/upgradeReason/probeUnsupportedUntil 是原子镜像（Open/Stats 只读），
+	// 其余字段由 stateMu 保护。
+	upgrade               atomic.Int32
+	upgradeReason         atomic.Int32
+	upgradeEpoch          atomic.Uint64
+	probeUnsupportedUntil atomic.Int64
+	canaryCounter         atomic.Uint64
+	stateMu               sync.Mutex
+	cooldownUntil         time.Time
+	trial                 trialState
+	upgraded              upgradedState
+	quality               qualityTracker
+	probeInFlight         bool
+	probeRound            uint64
+	nextProbeAt           time.Time
+	probeBackoff          time.Duration
+	h3ProbeFailStreak     int
+	probeIdleSkips        uint64
+	lastExitReason        string
+	// upgradeCheck 是升级判定循环的周期（测试可传大值让循环只由手动 tick 驱动）。
+	upgradeCheck       time.Duration
+	probeInterval      time.Duration
+	trialProbeInterval time.Duration
+	// probeFn 测量单条传输的 /v3/probe 质量；测试可替换为确定性桩，生产默认走 probeTransport。
+	probeFn func(context.Context, transport.Transport) probeOutcome
+	// probeSpeed 返回当前隧道上传/下载速度（字节/秒），只含真实代理流；测试可注入。
+	probeSpeed func() (uploadBPS, downloadBPS int64)
 }
 
 func New(cfg Config) *Transport {
-	return &Transport{cfg: cfg, done: make(chan struct{})}
+	return newTransport(cfg, config.H3UpgradeCheckInterval)
+}
+
+// newTransport 是带判定周期的构造器；周期只由 New 与包内测试指定，不暴露成配置。
+func newTransport(cfg Config, upgradeCheck time.Duration) *Transport {
+	if upgradeCheck <= 0 {
+		upgradeCheck = config.H3UpgradeCheckInterval
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t := &Transport{
+		cfg:                cfg,
+		done:               make(chan struct{}),
+		ctx:                ctx,
+		cancel:             cancel,
+		upgradeCheck:       upgradeCheck,
+		probeInterval:      config.H3UpgradeProbeInterval,
+		trialProbeInterval: config.H3UpgradeTrialProbeInterval,
+	}
+	t.probeFn = func(ctx context.Context, tr transport.Transport) probeOutcome {
+		if upgradePhase(t.upgrade.Load()) == upgradeTrial {
+			return probeTransport(ctx, tr, cfg.ProbeEndpoint, cfg.ProbeToken)
+		}
+		return probePeriodicTransport(ctx, tr, cfg.ProbeEndpoint, cfg.ProbeToken)
+	}
+	t.probeSpeed = func() (int64, int64) {
+		snap := stats.Collect()
+		return snap.UploadSpeed, snap.DownloadSpeed
+	}
+	if cfg.Upgrade {
+		go t.runUpgrade()
+	}
+	return t
 }
 
 // closing 报告传输是否已关闭。
@@ -78,21 +150,68 @@ func (t *Transport) Open(ctx context.Context, req transport.OpenRequest) (transp
 	if t.closing() {
 		return nil, errClosed
 	}
-	if t.h2Down.Load() {
+	// epoch 在相位读取前捕获：期间若相位切换，旧 epoch 的结果/失败只会被忽略，
+	// 不会撤销新相位。
+	epoch := t.upgradeEpoch.Load()
+	switch {
+	case t.h2Down.Load():
 		return t.openSecondary(ctx, req, errH2Unavailable)
+	case upgradePhase(t.upgrade.Load()) != upgradeOff:
+		return t.openUpgraded(ctx, req, epoch)
+	default:
+		return t.openPrimary(ctx, req)
 	}
+}
 
+// openPrimary 在 h2 上开流：开流阶段失败就是 h2 不可用，本次把错误如实返回，代理层按自己的
+// 重试预算重来时会直接走 h3。
+func (t *Transport) openPrimary(ctx context.Context, req transport.OpenRequest) (transport.Stream, error) {
 	stream, err := t.cfg.Primary.Open(ctx, req)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, err
 		}
-		// 开流阶段失败就是 h2 不可用：本次把错误如实返回，代理层按自己的重试预算重来时
-		// 会直接走 h3。
 		t.markH2Down(err)
 		return nil, err
 	}
 	return &watchStream{inner: stream, onDead: t.markH2Down, onWriteError: t.markH2Down}, nil
+}
+
+// shouldRouteH2 决定 trial 里的新流是否仍走 h2：机会型 trial 只把 1/4 新流作为 canary 交给
+// h3，其余留在 h2 控制影响面。
+func (t *Transport) shouldRouteH2() bool {
+	if upgradePhase(t.upgrade.Load()) != upgradeTrial || upgradeReason(t.upgradeReason.Load()) != reasonOpportunity {
+		return false
+	}
+	return t.canaryCounter.Add(1)%config.H3UpgradeCanaryDivisor != 0
+}
+
+// openUpgraded 在升级到 h3 的相位里开流：机会型 trial 的 h2 canary 走主传输；h3 不可用或
+// 开流失败时撤销升级并让本次请求回到 h2，不能把请求交给一条不可用的 h3。
+func (t *Transport) openUpgraded(ctx context.Context, req transport.OpenRequest, epoch uint64) (transport.Stream, error) {
+	if t.shouldRouteH2() {
+		return t.openPrimary(ctx, req)
+	}
+	if t.h3Skipped() {
+		t.abandonUpgrade(epoch, "h3 unavailable during the upgrade")
+		return t.openPrimary(ctx, req)
+	}
+	secondary, err := t.secondaryTransport()
+	if err != nil {
+		t.markH3Unsupported(err)
+		t.abandonUpgrade(epoch, "h3 transport unavailable")
+		return t.openPrimary(ctx, req)
+	}
+	t.warnH3Once()
+	stream, err := secondary.Open(ctx, req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, err
+		}
+		t.abandonUpgrade(epoch, "h3 open failed")
+		return t.openPrimary(ctx, req)
+	}
+	return &watchStream{inner: stream}, nil
 }
 
 func (t *Transport) openSecondary(ctx context.Context, req transport.OpenRequest, cause error) (transport.Stream, error) {
@@ -101,6 +220,7 @@ func (t *Transport) openSecondary(ctx context.Context, req transport.OpenRequest
 	}
 	// 服务端明确没有 h3，或连续救援失败后的冷却期内：按 h2 不可用直接报错。继续尝试
 	// 会让每个请求都白等一次握手超时（最长 5s），负反馈的全部意义就在于此。
+	gen := t.h2DownGen.Load()
 	if t.h3Skipped() {
 		return nil, cause
 	}
@@ -110,9 +230,7 @@ func (t *Transport) openSecondary(ctx context.Context, req transport.OpenRequest
 		return nil, cause
 	}
 	stats.RecordH3Rescue()
-	if t.warnedH3.CompareAndSwap(false, true) {
-		log.Warn("[TRANSPORT] h3 is an experimental transport: it is only used while h2 is down")
-	}
+	t.warnH3Once()
 	stream, err := secondary.Open(ctx, req)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -123,12 +241,15 @@ func (t *Transport) openSecondary(ctx context.Context, req transport.OpenRequest
 	}
 	// 这里不挂 onDead：某条 QUIC 连接死掉由连接池自己换代重拨，判成"服务端不支持 h3"
 	// 会让一次网络切换永久关掉救援路径。onRescue 只消费首个真实结果。
-	return &watchStream{inner: stream, onRescue: t.observeRescue}, nil
+	return &watchStream{inner: stream, onRescue: func(ok bool) { t.observeRescue(gen, ok) }}, nil
 }
 
 func (t *Transport) secondaryTransport() (transport.Transport, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.closing() {
+		return nil, errClosed
+	}
 	if t.secondary != nil {
 		return t.secondary, nil
 	}
@@ -148,10 +269,26 @@ func (t *Transport) secondaryTransport() (transport.Transport, error) {
 	return secondary, nil
 }
 
+// warnH3Once 在首次真正走 h3 时打一条实验性提示。
+func (t *Transport) warnH3Once() {
+	if t.warnedH3.CompareAndSwap(false, true) {
+		log.Warn("[TRANSPORT] h3 is an experimental transport: used when h2 fails or a quality-checked upgrade selects h3")
+	}
+}
+
 func (t *Transport) markH2Down(cause error) {
-	if !t.h2Down.CompareAndSwap(false, true) {
+	t.h2DownMu.Lock()
+	if t.h2Down.Load() {
+		t.h2DownMu.Unlock()
 		return
 	}
+	t.h2DownGen.Add(1)
+	t.h2Down.Store(true)
+	t.h2DownMu.Unlock()
+	t.stateMu.Lock()
+	t.cooldownUntil = time.Time{}
+	t.revertUpgradeLocked(time.Now(), "h2 transport failed", 0)
+	t.stateMu.Unlock()
 	stats.RecordH2Down()
 	log.Warn("[TRANSPORT] h2 transport failed, falling back to h3", "err", cause.Error())
 	t.startRecovery()
@@ -178,7 +315,14 @@ func (t *Transport) h3Skipped() bool {
 // observeRescue 把救援流的首个结果变成 h3 的可用性信号：拿到响应即清零，连续失败
 // 达到阈值就暂停 h3。救援流的 Open 不等握手，没有这一层的话服务端没开 h3 或 UDP 被
 // 封锁时，负缓存永远不生效。
-func (t *Transport) observeRescue(ok bool) {
+func (t *Transport) observeRescue(gen uint64, ok bool) {
+	// 相位、h2Down 与代次检查必须和计数在同一把锁内完成：否则旧 h2Down 阶段的救援结果
+	// 会插进新 trial 计数，或在 h2 恢复后累加失败并触发救援冷却。
+	t.stateMu.Lock()
+	defer t.stateMu.Unlock()
+	if upgradePhase(t.upgrade.Load()) != upgradeOff || !t.h2Down.Load() || t.h2DownGen.Load() != gen {
+		return
+	}
 	if ok {
 		t.h3Failures.Store(0)
 		stats.RecordH3RescueOK()
@@ -229,7 +373,10 @@ func (t *Transport) recoveryLoop() {
 			break
 		}
 		if t.probePrimary() {
+			t.h2DownMu.Lock()
 			t.h2Down.Store(false)
+			t.h2DownMu.Unlock()
+			t.noteH2Recovered()
 			stats.RecordH2Recovered()
 			log.Info("[TRANSPORT] h2 transport recovered, switching back")
 			break
@@ -251,8 +398,11 @@ func (t *Transport) probePrimary() bool {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	stream, err := t.cfg.Primary.Open(ctx, transport.OpenRequest{
-		Endpoint: t.cfg.ProbeEndpoint,
-		Salt:     t.cfg.ProbeToken,
+		Endpoint:     t.cfg.ProbeEndpoint,
+		Salt:         t.cfg.ProbeToken,
+		HighPriority: true,
+		Probe:        true,
+		Target:       "probe",
 	})
 	if err != nil {
 		return false
@@ -273,9 +423,15 @@ func (t *Transport) CloseIdle() {
 }
 
 func (t *Transport) Close() error {
-	t.closeOnce.Do(func() { close(t.done) })
+	t.closeOnce.Do(func() {
+		close(t.done)
+		t.cancel()
+	})
+	t.mu.Lock()
+	secondary := t.secondary
+	t.mu.Unlock()
 	err := t.cfg.Primary.Close()
-	if secondary := t.loadSecondary(); secondary != nil {
+	if secondary != nil {
 		if cerr := secondary.Close(); err == nil {
 			err = cerr
 		}
@@ -291,7 +447,9 @@ func (t *Transport) loadSecondary() transport.Transport {
 
 func (t *Transport) Stats() transport.TransportStats {
 	ts := t.cfg.Primary.Stats()
+	ts.H3Upgrade = t.upgradeStats()
 	secondary := t.loadSecondary()
+	phase := upgradePhase(t.upgrade.Load())
 	if secondary == nil {
 		// h3 池是惰性创建的：还没建就仍是待命状态。判死与冷却必须在提前返回之前判，
 		// 否则它们恰好发生在池没建出来的时候（构建立即失败、救援先失败）会被遮成 standby。
@@ -300,6 +458,10 @@ func (t *Transport) Stats() transport.TransportStats {
 			ts.H3State = "unsupported"
 		case t.h3CoolingDown():
 			ts.H3State = "cooling"
+		case phase == upgradeTrial:
+			ts.H3State = "trial"
+		case phase == upgradeUpgraded:
+			ts.H3State = "upgraded"
 		case t.cfg.BuildSecondary == nil:
 			ts.H3State = "off"
 		default:
@@ -318,6 +480,10 @@ func (t *Transport) Stats() transport.TransportStats {
 		ts.H3State = "cooling"
 	case t.h2Down.Load():
 		ts.H3State = "active"
+	case phase == upgradeTrial:
+		ts.H3State = "trial"
+	case phase == upgradeUpgraded:
+		ts.H3State = "upgraded"
 	default:
 		ts.H3State = "standby"
 	}
@@ -347,9 +513,9 @@ type watchStream struct {
 	onRescue func(ok bool)
 	// bootstrapped 由代理层在首记录冲刷完成后标记。
 	bootstrapped atomic.Bool
-	// rescueReported 让一条流只上报首个结果：代理层会对同一条流等两次响应（引导窗口
-	// 与判死前的收尾），第二次的结论属于同一条流。
-	rescueReported atomic.Bool
+	// reported 让一条流只上报首个结果：代理层会对同一条流等两次响应（引导窗口与
+	// 判死前的收尾），第二次的结论属于同一条流。
+	reported atomic.Bool
 }
 
 func (s *watchStream) Read(p []byte) (int, error) {
@@ -384,9 +550,9 @@ func isStreamTeardown(err error) bool {
 	return errors.Is(err, io.EOF) || errors.Is(err, context.Canceled)
 }
 
-// reportRescue 上报救援流的首个结果；非救援流与重复调用都是空操作。
+// reportRescue 上报 h3 流的首个结果；无回调与重复调用都是空操作。
 func (s *watchStream) reportRescue(ok bool) {
-	if s.onRescue == nil || s.rescueReported.Swap(true) {
+	if s.onRescue == nil || s.reported.Swap(true) {
 		return
 	}
 	s.onRescue(ok)
@@ -416,6 +582,8 @@ func (s *watchStream) AwaitResponse(ctx context.Context) error {
 	case err == nil || transport.IsServerAnsweredWithPage(err):
 		// 拿到任何响应都证明救援通路可用：网页应答是配置问题，不是传输问题。
 		s.reportRescue(true)
+	case errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled):
+		// 调用方取消不是路径失败；与 Write 路径的 isStreamTeardown 口径一致。
 	case !transport.IsHandshakeRejected(err):
 		s.reportRescue(false)
 	}
