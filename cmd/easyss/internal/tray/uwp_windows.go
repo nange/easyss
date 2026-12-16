@@ -27,6 +27,9 @@ type UWP struct {
 	items    []*uwpItem
 	elevated bool
 	rebuild  func() // 由托盘外壳注入：条目增长后重建整棵菜单树
+
+	addExempt    func(string) error
+	removeExempt func(string) error
 }
 
 // App 由刷新与点击两个 goroutine 共同读写，故单独加锁。
@@ -47,6 +50,8 @@ func (u *UWP) install(root *systray.Menu, rebuild func(), elevated bool) {
 	u.menu = systray.NewMenu()
 	u.elevated = elevated
 	u.rebuild = rebuild
+	u.addExempt = addLoopbackExempt
+	u.removeExempt = removeLoopbackExempt
 	root.AddSubmenu("商店应用代理", u.menu)
 	root.AddSeparator()
 
@@ -147,6 +152,9 @@ func (u *UWP) refresh() {
 }
 
 func (u *UWP) onItemClicked(entry *uwpItem) {
+	// systray 在回调前已翻转勾选；在 UI 线程同步记下目标状态，后台命令期间刷新列表
+	// 也不会改变这次点击的意图。
+	exempt := entry.MenuItem.IsChecked()
 	go func() {
 		entry.Mu.RLock()
 		targetApp := entry.App
@@ -156,31 +164,29 @@ func (u *UWP) onItemClicked(entry *uwpItem) {
 			return
 		}
 
-		if entry.MenuItem.IsChecked() {
-			if err := removeLoopbackExempt(targetApp.PackageFamilyName); err != nil {
-				log.Error("[UWP] Failed to remove exemption", "app", targetApp.Name, "err", err)
-			} else {
-				entry.MenuItem.SetChecked(false)
-				log.Info("[UWP] Removed exemption", "app", targetApp.Name)
-				entry.Mu.Lock()
-				if entry.App != nil {
-					entry.App.Exempt = false
-				}
-				entry.Mu.Unlock()
-			}
+		var err error
+		if exempt {
+			err = u.addExempt(targetApp.PackageFamilyName)
 		} else {
-			if err := addLoopbackExempt(targetApp.PackageFamilyName); err != nil {
-				log.Error("[UWP] Failed to add exemption", "app", targetApp.Name, "err", err)
-			} else {
-				entry.MenuItem.SetChecked(true)
-				log.Info("[UWP] Added exemption", "app", targetApp.Name)
-				entry.Mu.Lock()
-				if entry.App != nil {
-					entry.App.Exempt = true
-				}
-				entry.Mu.Unlock()
-			}
+			err = u.removeExempt(targetApp.PackageFamilyName)
 		}
+		if err != nil {
+			entry.MenuItem.SetChecked(!exempt)
+			log.Error("[UWP] Failed to update exemption", "app", targetApp.Name, "exempt", exempt, "err", err)
+			return
+		}
+
+		entry.MenuItem.SetChecked(exempt)
+		entry.Mu.Lock()
+		if entry.App != nil {
+			entry.App.Exempt = exempt
+		}
+		entry.Mu.Unlock()
+		if exempt {
+			log.Info("[UWP] Added exemption", "app", targetApp.Name)
+			return
+		}
+		log.Info("[UWP] Removed exemption", "app", targetApp.Name)
 	}()
 }
 

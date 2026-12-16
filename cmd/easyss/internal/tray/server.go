@@ -19,8 +19,8 @@ import (
 // 服务器身份，切换与匹配默认服务器都用它；labels 是配置里的名字（通知文案要用），shown 是它
 // 截断到显示上限后的菜单标签。
 type ServerMenu struct {
-	// mu 保护 metrics 与标题写入，持有期间会做平台的同步写入（darwin 是主线程 waitUntilDone
-	// 往返），因此调用方不得是托盘回调/UI 线程。
+	// mu 保护 metrics 与标题写入，持有期间会做 darwin 主线程同步写入，
+	// 因此调用方不得是托盘回调/UI 线程。
 	mu sync.Mutex
 	// setLabel 是条目标题的下发路径，单独成字段便于测试统计重写次数。
 	setLabel func(*systray.MenuItem, string)
@@ -57,8 +57,13 @@ func NewServerMenu(m *systray.Menu, cfg *clientconfig.ClientConfig, onSelect fun
 		setLabel: (*systray.MenuItem).SetLabel,
 		items:    make([]*systray.MenuItem, 0, len(addrs)),
 	}
+	// 服务器项是原生单选组：点击时 systray 先勾上目标并取消其它项，再回调 onSelect。
 	for idx, addr := range addrs {
-		s.items = append(s.items, m.AddCheckbox(shown[idx], addr == def, func() { onSelect(idx) }))
+		item := m.AddRadio(radioGroup, shown[idx], func() { onSelect(idx) })
+		if addr == def {
+			item.SetChecked(true)
+		}
+		s.items = append(s.items, item)
 	}
 	return s
 }
@@ -113,7 +118,7 @@ func (s *ServerMenu) updateMetrics(rttMs float64, downSpeed string) {
 }
 
 // refreshLocked 只把标题变了的条目下发到原生菜单：统计循环每 2s 跑一轮，全量重写会让
-// darwin 每轮做 N 次主线程同步往返（setTitle: 的 waitUntilDone:YES）。
+// darwin 每轮做 N 次主线程同步往返。
 func (s *ServerMenu) refreshLocked() {
 	for i, item := range s.items {
 		title := s.titleLocked(i)

@@ -38,34 +38,87 @@ func TestRadioMenuKeepsOneOptionSelected(t *testing.T) {
 	require.False(t, items[1].IsChecked())
 }
 
-func TestToggleCheckAppliesTheClickedState(t *testing.T) {
-	item := systray.NewMenu().AddCheckbox("开关", false, nil)
+func TestCheckboxClickTogglesBeforeHandler(t *testing.T) {
+	seen := make(chan bool, 2)
+	var item *systray.MenuItem
+	item = systray.NewMenu().AddCheckbox("开关", false, func() { seen <- item.IsChecked() })
 
+	item.InvokeClick()
+	require.True(t, <-seen)
+	require.True(t, item.IsChecked())
+
+	item.InvokeClick()
+	require.False(t, <-seen)
+	require.False(t, item.IsChecked())
+}
+
+func TestApplyCheckAppliesTheClickedState(t *testing.T) {
+	var item *systray.MenuItem
+	done := make(chan struct{})
 	var got bool
-	ToggleCheck(item, func(on bool) error {
-		got = on
-		return nil
-	}, func(bool, error) {
-		t.Fatal("apply must succeed")
+	item = systray.NewMenu().AddCheckbox("开关", false, func() {
+		checked := item.IsChecked()
+		go func() {
+			ApplyCheck(item, checked, func(on bool) error {
+				got = on
+				return nil
+			}, func(bool, error) {
+				t.Error("apply must succeed")
+			})
+			close(done)
+		}()
 	})
+
+	item.InvokeClick()
+	<-done
 
 	require.True(t, got)
 	require.True(t, item.IsChecked())
 }
 
-func TestToggleCheckRollsBackOnFailure(t *testing.T) {
-	item := systray.NewMenu().AddCheckbox("开关", false, nil)
+func TestApplyCheckRollsBackOnFailure(t *testing.T) {
+	var item *systray.MenuItem
+	done := make(chan struct{})
 	failure := errors.New("boom")
 	var gotOn bool
 	var gotErr error
-
-	ToggleCheck(item, func(bool) error { return failure }, func(on bool, err error) {
-		gotOn, gotErr = on, err
+	item = systray.NewMenu().AddCheckbox("开关", false, func() {
+		checked := item.IsChecked()
+		go func() {
+			ApplyCheck(item, checked, func(bool) error { return failure }, func(on bool, err error) {
+				gotOn, gotErr = on, err
+			})
+			close(done)
+		}()
 	})
+
+	item.InvokeClick()
+	<-done
 
 	require.False(t, item.IsChecked(), "失败后必须回到点击前的状态")
 	require.True(t, gotOn)
 	require.ErrorIs(t, gotErr, failure)
+}
+
+func TestServerMenuClickSelectsOnlyClickedServer(t *testing.T) {
+	cfg := &clientconfig.ClientConfig{Servers: []*clientconfig.ServerProfile{
+		{Host: "a.example", Port: 443, Default: true},
+		{Host: "b.example", Port: 443},
+	}}
+	selected := make(chan int, 2)
+	s := NewServerMenu(systray.NewMenu(), cfg, func(idx int) { selected <- idx })
+
+	require.True(t, s.Checked(0))
+	s.items[1].InvokeClick()
+	require.Equal(t, 1, <-selected)
+	require.False(t, s.Checked(0), "单选组必须取消旧服务器")
+	require.True(t, s.Checked(1))
+
+	// 再次点击当前项：原生单选组保持选中，回调仍会触发，由调用方忽略重复选择。
+	s.items[1].InvokeClick()
+	require.Equal(t, 1, <-selected)
+	require.False(t, s.Checked(0))
+	require.True(t, s.Checked(1))
 }
 
 func TestServerMenuShowsConfiguredName(t *testing.T) {

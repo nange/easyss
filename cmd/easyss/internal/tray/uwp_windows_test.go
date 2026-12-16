@@ -3,8 +3,10 @@
 package tray
 
 import (
+	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/gogpu/systray"
 	"github.com/stretchr/testify/require"
@@ -184,4 +186,65 @@ func TestUWPInstallKeepsTheRefreshEntryWhenElevated(t *testing.T) {
 
 	require.True(t, u.elevated)
 	require.NotNil(t, u.menu)
+}
+
+func TestUWPItemClickTogglesExemption(t *testing.T) {
+	added := make(chan string, 1)
+	removed := make(chan string, 1)
+	u := &UWP{
+		menu:         systray.NewMenu(),
+		addExempt:    func(pfn string) error { added <- pfn; return nil },
+		removeExempt: func(pfn string) error { removed <- pfn; return nil },
+	}
+	u.refreshItems([]UWPApp{{Name: "App", PackageFamilyName: "Fake.App_pkg"}})
+	entry := u.items[0]
+
+	entry.MenuItem.InvokeClick()
+	require.Equal(t, "Fake.App_pkg", <-added, "勾选后应添加豁免")
+	require.True(t, entry.MenuItem.IsChecked())
+	require.Eventually(t, func() bool {
+		entry.Mu.RLock()
+		defer entry.Mu.RUnlock()
+		return entry.App != nil && entry.App.Exempt
+	}, 2*time.Second, 5*time.Millisecond)
+
+	entry.MenuItem.InvokeClick()
+	require.Equal(t, "Fake.App_pkg", <-removed, "取消勾选后应移除豁免")
+	require.False(t, entry.MenuItem.IsChecked())
+	require.Eventually(t, func() bool {
+		entry.Mu.RLock()
+		defer entry.Mu.RUnlock()
+		return entry.App != nil && !entry.App.Exempt
+	}, 2*time.Second, 5*time.Millisecond)
+}
+
+func TestUWPItemClickRollsBackOnFailure(t *testing.T) {
+	failure := errors.New("boom")
+	called := make(chan struct{}, 1)
+	u := &UWP{
+		menu:         systray.NewMenu(),
+		addExempt:    func(string) error { called <- struct{}{}; return failure },
+		removeExempt: func(string) error { called <- struct{}{}; return failure },
+	}
+	u.refreshItems([]UWPApp{{Name: "App", PackageFamilyName: "Fake.App_pkg"}})
+	entry := u.items[0]
+
+	entry.MenuItem.InvokeClick()
+	require.True(t, entry.MenuItem.IsChecked())
+	<-called
+	require.Eventually(t, func() bool { return !entry.MenuItem.IsChecked() },
+		2*time.Second, 5*time.Millisecond, "添加失败后必须回滚到点击前")
+
+	entry.MenuItem.SetChecked(true)
+	entry.Mu.Lock()
+	entry.App.Exempt = true
+	entry.Mu.Unlock()
+	entry.MenuItem.InvokeClick()
+	require.False(t, entry.MenuItem.IsChecked())
+	<-called
+	require.Eventually(t, func() bool { return entry.MenuItem.IsChecked() },
+		2*time.Second, 5*time.Millisecond, "移除失败后必须回滚到点击前")
+	entry.Mu.RLock()
+	require.True(t, entry.App.Exempt)
+	entry.Mu.RUnlock()
 }
