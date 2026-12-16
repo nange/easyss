@@ -70,6 +70,25 @@ func TestReseedWindowRaisesWindowToTarget(t *testing.T) {
 	require.Equal(t, bigger, b.congestionWindow, "已在目标之上的窗口不得下调")
 }
 
+func TestReseedWindowExitsProbeRtt(t *testing.T) {
+	b := NewBbrSender(DefaultClock{}, 1500, ProfileStandard)
+	b.minRtt = 100 * time.Millisecond
+	b.maxBandwidth.Update(Bandwidth(40_000_000), 0)
+	b.isAtFullBandwidth = true
+	b.congestionWindow = b.minCongestionWindow
+	b.mode = bbrModeProbeRtt
+	b.exitProbeRttAt = DefaultClock{}.Now()
+	b.probeRttRoundPassed = true
+
+	b.ReseedWindow()
+
+	require.NotEqual(t, bbrModeProbeRtt, b.mode, "handoff must leave ProbeRTT")
+	require.False(t, b.InRecovery())
+	require.Equal(t, b.getTargetCongestionWindow(b.congestionWindowGain), b.GetCongestionWindow())
+	require.Greater(t, b.GetCongestionWindow(), b.minCongestionWindow,
+		"effective window returned after handoff must be the reseeded BDP window")
+}
+
 func TestNewBbrSenderAppliesProfiles(t *testing.T) {
 	testCases := []struct {
 		name                                string
