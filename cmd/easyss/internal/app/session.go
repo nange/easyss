@@ -267,7 +267,27 @@ func (s *session) adoptTunManager(mgr *tun.Manager, dev *tun.DeviceConfig, owner
 	s.tunSession = dev
 	s.tunOwner = owner
 	s.tunActive = false
+	// 引擎读侧失效后路由仍指向一个没人读的设备，必须由这里负责拆除。
+	mgr.SetEngineFailureHandler(s.onTunEngineFailure)
 	s.syncTunStateLocked()
+}
+
+// 读循环退出后 engine.Start 的成功返回值不再代表隧道可用：不拆除就等于把全机流量
+// 送进黑洞。身份校验与拆除在同一个 tunMu 临界区内完成，迟到的回调拆不掉新会话。
+func (s *session) onTunEngineFailure(mgr *tun.Manager, err error) {
+	s.run(func() {
+		s.tunMu.Lock()
+		if s.tunMgr != mgr {
+			s.tunMu.Unlock()
+			return
+		}
+		log.Error("[EASYSS-V3] tun engine stopped forwarding; tearing the tunnel down", "err", err)
+		s.tunDownLocked(mgr)
+		s.tunMu.Unlock()
+
+		s.app.setTunMenuChecked(false)
+		s.app.notifyTunEngineFailed(err)
+	})
 }
 
 // syncTunStateLocked 把两个 TUN 运行期状态发布给 client，必须在 tunMu 内调用。两者安全方向
