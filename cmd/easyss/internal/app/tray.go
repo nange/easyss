@@ -293,7 +293,8 @@ func (a *trayApp) buildSelectServerMenu() *systray.Menu {
 
 func (a *trayApp) selectServer(idx int) {
 	go func() {
-		if a.server.Checked(idx) {
+		// 服务器项是单选组：点击后条目已勾在目标上，是否重复选择按当前运行配置下标判断。
+		if a.currentCore() != nil && a.currentConfig().DefaultServerIndex() == idx {
 			return
 		}
 		addr := a.server.Addr(idx)
@@ -312,7 +313,7 @@ func (a *trayApp) selectServer(idx int) {
 func (a *trayApp) switchServer(idx int, restart func(*clientconfig.ClientConfig) error) error {
 	return a.sess.runErr(func() error {
 		// 排队期间可能已经切到目标服务器：把勾选确认回来即可，不必再停一次、起一次。
-		if a.currentCore() != nil && a.server.IndexOf(a.currentConfig().DefaultServerAddr()) == idx {
+		if a.currentCore() != nil && a.currentConfig().DefaultServerIndex() == idx {
 			a.server.SetChecked(idx)
 			return nil
 		}
@@ -326,7 +327,7 @@ func (a *trayApp) switchServer(idx int, restart func(*clientconfig.ClientConfig)
 			// restartService 已尽力回滚：还有 core 在运行就按当前配置勾回它；彻底没有服务在运行
 			// 时留空——菜单不能声称一个没在工作的服务器已选中。
 			if a.currentCore() != nil {
-				a.server.SetChecked(a.server.IndexOf(a.currentConfig().DefaultServerAddr()))
+				a.server.SetChecked(a.currentConfig().DefaultServerIndex())
 			}
 			return err
 		}
@@ -375,7 +376,8 @@ func (a *trayApp) buildProxyObjectMenu() *systray.Menu {
 
 func (a *trayApp) toggleSysProxy() {
 	addr := sysproxy.Addr(a.currentConfig())
-	go tray.ToggleCheck(a.object.BrowserItem(), func(on bool) error {
+	checked := a.object.BrowserChecked()
+	go tray.ApplyCheck(a.object.BrowserItem(), checked, func(on bool) error {
 		if on {
 			return a.setSysProxyOn(addr)
 		}
@@ -387,16 +389,14 @@ func (a *trayApp) toggleSysProxy() {
 }
 
 func (a *trayApp) toggleTun2socks() {
+	checked := a.object.TunChecked()
 	go func() {
-		on := a.object.TunChecked()
-		log.Info("[SYSTRAY] tun menu clicked", "checked", on)
-		if on {
-			a.object.SetTunChecked(false)
-			a.disableTun2socks()
+		log.Info("[SYSTRAY] tun menu clicked", "checked", checked)
+		if checked {
+			a.enableTun2socks()
 			return
 		}
-		a.object.SetTunChecked(true)
-		a.enableTun2socks()
+		a.disableTun2socks()
 	}()
 }
 
@@ -443,7 +443,8 @@ func (a *trayApp) catLogs() {
 }
 
 func (a *trayApp) toggleAutoStart() {
-	go tray.ToggleCheck(a.autoStartItem, func(on bool) error {
+	checked := a.autoStartItem.IsChecked()
+	go tray.ApplyCheck(a.autoStartItem, checked, func(on bool) error {
 		if on {
 			if err := autostart.EnableAutoStart(); err != nil {
 				return err

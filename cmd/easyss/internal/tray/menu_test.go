@@ -38,34 +38,104 @@ func TestRadioMenuKeepsOneOptionSelected(t *testing.T) {
 	require.False(t, items[1].IsChecked())
 }
 
-func TestToggleCheckAppliesTheClickedState(t *testing.T) {
-	item := systray.NewMenu().AddCheckbox("开关", false, nil)
+func TestCheckboxClickTogglesBeforeHandler(t *testing.T) {
+	seen := make(chan bool, 2)
+	var item *systray.MenuItem
+	item = systray.NewMenu().AddCheckbox("开关", false, func() { seen <- item.IsChecked() })
 
+	item.InvokeClick()
+	require.True(t, <-seen)
+	require.True(t, item.IsChecked())
+
+	item.InvokeClick()
+	require.False(t, <-seen)
+	require.False(t, item.IsChecked())
+}
+
+func TestApplyCheckAppliesTheClickedState(t *testing.T) {
+	var item *systray.MenuItem
+	done := make(chan struct{})
 	var got bool
-	ToggleCheck(item, func(on bool) error {
-		got = on
-		return nil
-	}, func(bool, error) {
-		t.Fatal("apply must succeed")
+	item = systray.NewMenu().AddCheckbox("开关", false, func() {
+		checked := item.IsChecked()
+		go func() {
+			ApplyCheck(item, checked, func(on bool) error {
+				got = on
+				return nil
+			}, func(bool, error) {
+				t.Error("apply must succeed")
+			})
+			close(done)
+		}()
 	})
+
+	item.InvokeClick()
+	<-done
 
 	require.True(t, got)
 	require.True(t, item.IsChecked())
 }
 
-func TestToggleCheckRollsBackOnFailure(t *testing.T) {
-	item := systray.NewMenu().AddCheckbox("开关", false, nil)
+func TestApplyCheckRollsBackOnFailure(t *testing.T) {
+	var item *systray.MenuItem
+	done := make(chan struct{})
 	failure := errors.New("boom")
 	var gotOn bool
 	var gotErr error
-
-	ToggleCheck(item, func(bool) error { return failure }, func(on bool, err error) {
-		gotOn, gotErr = on, err
+	item = systray.NewMenu().AddCheckbox("开关", false, func() {
+		checked := item.IsChecked()
+		go func() {
+			ApplyCheck(item, checked, func(bool) error { return failure }, func(on bool, err error) {
+				gotOn, gotErr = on, err
+			})
+			close(done)
+		}()
 	})
+
+	item.InvokeClick()
+	<-done
 
 	require.False(t, item.IsChecked(), "失败后必须回到点击前的状态")
 	require.True(t, gotOn)
 	require.ErrorIs(t, gotErr, failure)
+}
+
+func TestServerMenuClickSelectsOnlyClickedServer(t *testing.T) {
+	cfg := &clientconfig.ClientConfig{Servers: []*clientconfig.ServerProfile{
+		{Host: "a.example", Port: 443, Default: true},
+		{Host: "b.example", Port: 443},
+	}}
+	selected := make(chan int, 2)
+	s := NewServerMenu(systray.NewMenu(), cfg, func(idx int) { selected <- idx })
+
+	require.True(t, s.Checked(0))
+	s.items[1].InvokeClick()
+	require.Equal(t, 1, <-selected)
+	require.False(t, s.Checked(0), "单选组必须取消旧服务器")
+	require.True(t, s.Checked(1))
+
+	// 再次点击当前项：原生单选组保持选中，回调仍会触发，由调用方忽略重复选择。
+	s.items[1].InvokeClick()
+	require.Equal(t, 1, <-selected)
+	require.False(t, s.Checked(0))
+	require.True(t, s.Checked(1))
+}
+
+func TestServerMenuUsesConfiguredDefaultIndexForDuplicateAddresses(t *testing.T) {
+	cfg := &clientconfig.ClientConfig{Servers: []*clientconfig.ServerProfile{
+		{Host: "same.example", Port: 443, Name: "第一条"},
+		{Host: "same.example", Port: 443, Name: "第二条", Default: true},
+	}}
+	selected := make(chan int, 1)
+	s := NewServerMenu(systray.NewMenu(), cfg, func(idx int) { selected <- idx })
+
+	require.False(t, s.Checked(0), "同地址但非默认配置不能同时被选中")
+	require.True(t, s.Checked(1))
+
+	s.items[0].InvokeClick()
+	require.Equal(t, 0, <-selected)
+	require.True(t, s.Checked(0))
+	require.False(t, s.Checked(1))
 }
 
 func TestServerMenuShowsConfiguredName(t *testing.T) {
@@ -79,8 +149,6 @@ func TestServerMenuShowsConfiguredName(t *testing.T) {
 	// 通知文案同时给出展示名与身份，未配 name 时不重复地址。
 	require.Equal(t, "香港节点 (a.example:443)", s.DisplayName(0))
 	require.Equal(t, "b.example:443", s.DisplayName(1))
-	// name 只影响展示：勾选与切换仍按地址匹配。
-	require.Equal(t, 0, s.IndexOf("a.example:443"))
 	require.Equal(t, "a.example:443", s.Addr(0))
 }
 
@@ -91,9 +159,6 @@ func TestServerMenuTracksSelection(t *testing.T) {
 	}}
 	s := NewServerMenu(systray.NewMenu(), cfg, func(int) {})
 
-	require.Equal(t, 0, s.IndexOf("a.example:443"))
-	require.Equal(t, 1, s.IndexOf("b.example:443"))
-	require.Equal(t, -1, s.IndexOf("missing.example:443"))
 	require.True(t, s.Checked(0))
 
 	s.SetChecked(1)

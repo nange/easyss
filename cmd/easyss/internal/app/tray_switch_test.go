@@ -100,6 +100,55 @@ func TestSwitchServerSkipsAServerThatIsAlreadyRunning(t *testing.T) {
 	require.True(t, a.server.Checked(0))
 }
 
+// TestSwitchServerDistinguishesDuplicateAddresses 守住同 host:port 的多条配置按下标区分：
+// 地址相同的另一条服务器同样能被切换，不能因地址查重命中第一条而被当成重复选择。
+func TestSwitchServerDistinguishesDuplicateAddresses(t *testing.T) {
+	cfg := &clientconfig.ClientConfig{Servers: []*clientconfig.ServerProfile{
+		{Host: "same.example", Port: 443, Name: "第一条"},
+		{Host: "same.example", Port: 443, Name: "第二条", Default: true},
+	}}
+	a := &trayApp{App: New(cfg, "")}
+	a.ui = a
+	a.server = tray.NewServerMenu(systray.NewMenu(), cfg, func(int) {})
+	a.object = tray.NewObjectMenu(systray.NewMenu(), cfg, func() {}, func() {})
+	a.sess.installCore(&runner.Core{})
+
+	called := false
+	require.NoError(t, a.switchServer(0, func(c *clientconfig.ClientConfig) error {
+		called = true
+		targetIdx := c.DefaultServerIndex()
+		a.updateConfig(func(cfg *clientconfig.ClientConfig) { cfg.SetDefaultServerIndex(targetIdx) })
+		return nil
+	}))
+
+	require.True(t, called, "同地址的另一条配置也必须触发切换")
+	require.Equal(t, 0, a.currentConfig().DefaultServerIndex())
+	require.True(t, a.server.Checked(0))
+	require.False(t, a.server.Checked(1))
+}
+
+// TestSwitchServerRestoresDuplicateAddressByIndex 守住失败回滚按配置下标勾回原服务器，
+// 而不是按地址反查命中第一条同地址配置。
+func TestSwitchServerRestoresDuplicateAddressByIndex(t *testing.T) {
+	cfg := &clientconfig.ClientConfig{Servers: []*clientconfig.ServerProfile{
+		{Host: "same.example", Port: 443, Name: "第一条"},
+		{Host: "same.example", Port: 443, Name: "第二条", Default: true},
+	}}
+	a := &trayApp{App: New(cfg, "")}
+	a.ui = a
+	a.server = tray.NewServerMenu(systray.NewMenu(), cfg, func(int) {})
+	a.object = tray.NewObjectMenu(systray.NewMenu(), cfg, func() {}, func() {})
+	a.sess.installCore(&runner.Core{})
+
+	errBoom := errors.New("boom")
+	require.ErrorIs(t, a.switchServer(0, func(*clientconfig.ClientConfig) error {
+		return errBoom
+	}), errBoom)
+
+	require.False(t, a.server.Checked(0))
+	require.True(t, a.server.Checked(1), "失败回滚必须按配置下标勾回原服务器")
+}
+
 // TestSwitchServerSerializesConcurrentSwitches 守住串行化：托盘每次点击都新起 goroutine，
 // 并发执行两套"停服务 → 起服务"会让配置互相覆盖，甚至留下没有 core 在运行的状态。
 func TestSwitchServerSerializesConcurrentSwitches(t *testing.T) {

@@ -27,6 +27,9 @@ type UWP struct {
 	items    []*uwpItem
 	elevated bool
 	rebuild  func() // 由托盘外壳注入：条目增长后重建整棵菜单树
+
+	addExempt    func(string) error
+	removeExempt func(string) error
 }
 
 // App 由刷新与点击两个 goroutine 共同读写，故单独加锁。
@@ -47,6 +50,8 @@ func (u *UWP) install(root *systray.Menu, rebuild func(), elevated bool) {
 	u.menu = systray.NewMenu()
 	u.elevated = elevated
 	u.rebuild = rebuild
+	u.addExempt = addLoopbackExempt
+	u.removeExempt = removeLoopbackExempt
 	root.AddSubmenu("商店应用代理", u.menu)
 	root.AddSeparator()
 
@@ -147,41 +152,53 @@ func (u *UWP) refresh() {
 }
 
 func (u *UWP) onItemClicked(entry *uwpItem) {
-	go func() {
-		entry.Mu.RLock()
-		targetApp := entry.App
-		entry.Mu.RUnlock()
+	// systray 在回调前已翻转勾选；在 UI 线程同步锁定点击目标和目标状态，
+	// 刷新列表重排或复用条目不会改变这次点击的意图。
+	exempt := entry.MenuItem.IsChecked()
+	entry.Mu.RLock()
+	targetApp := entry.App
+	entry.Mu.RUnlock()
+	if targetApp == nil {
+		entry.MenuItem.SetChecked(!exempt)
+		return
+	}
 
-		if targetApp == nil {
-			return
-		}
+	go u.applyClicked(entry, targetApp, exempt)
+}
 
-		if entry.MenuItem.IsChecked() {
-			if err := removeLoopbackExempt(targetApp.PackageFamilyName); err != nil {
-				log.Error("[UWP] Failed to remove exemption", "app", targetApp.Name, "err", err)
-			} else {
-				entry.MenuItem.SetChecked(false)
-				log.Info("[UWP] Removed exemption", "app", targetApp.Name)
-				entry.Mu.Lock()
-				if entry.App != nil {
-					entry.App.Exempt = false
-				}
-				entry.Mu.Unlock()
-			}
-		} else {
-			if err := addLoopbackExempt(targetApp.PackageFamilyName); err != nil {
-				log.Error("[UWP] Failed to add exemption", "app", targetApp.Name, "err", err)
-			} else {
-				entry.MenuItem.SetChecked(true)
-				log.Info("[UWP] Added exemption", "app", targetApp.Name)
-				entry.Mu.Lock()
-				if entry.App != nil {
-					entry.App.Exempt = true
-				}
-				entry.Mu.Unlock()
-			}
-		}
-	}()
+func (u *UWP) applyClicked(entry *uwpItem, targetApp *UWPApp, exempt bool) {
+	var err error
+	if exempt {
+		err = u.addExempt(targetApp.PackageFamilyName)
+	} else {
+		err = u.removeExempt(targetApp.PackageFamilyName)
+	}
+	if err != nil {
+		log.Error("[UWP] Failed to update exemption", "app", targetApp.Name, "exempt", exempt, "err", err)
+	}
+
+	// 后台命令期间刷新可能已把条目换给别的应用：只在仍指向同一应用时回写界面。
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	entry.Mu.Lock()
+	same := entry.App != nil && entry.App.PackageFamilyName == targetApp.PackageFamilyName
+	if same && err == nil {
+		entry.App.Exempt = exempt
+	}
+	entry.Mu.Unlock()
+	if !same {
+		return
+	}
+	if err != nil {
+		entry.MenuItem.SetChecked(!exempt)
+		return
+	}
+	entry.MenuItem.SetChecked(exempt)
+	if exempt {
+		log.Info("[UWP] Added exemption", "app", targetApp.Name)
+		return
+	}
+	log.Info("[UWP] Removed exemption", "app", targetApp.Name)
 }
 
 func getInstalledUWPApps() ([]UWPApp, error) {
