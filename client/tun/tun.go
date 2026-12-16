@@ -108,6 +108,9 @@ type Manager struct {
 	dnsTouched bool // 系统 DNS 已被本进程改动
 	tornDown   bool // teardown 已执行（关脚本与恢复 DNS 只能做一次）
 
+	// 引擎读侧失效的上报点，由上层注册；回调在独立 goroutine 上执行。
+	onEngineFailure func(*Manager, error)
+
 	// 整个 Stop 串行化：并发的第二个 Stop 必须等第一次拆除完成，否则调用方会以为 TUN 已经停了。
 	stopMu sync.Mutex
 
@@ -383,9 +386,10 @@ func (m *Manager) prepareEngine(device string) (*engine.Key, error) {
 	return key, nil
 }
 
-// startEngine 把 key 插入引擎并启动；失败时 engine.Stop 是唯一能关闭已打开设备的路径。
+// startEngine 把 key 插入引擎并登记读循环失效回调；失败时 engine.Stop 是唯一能关闭已打开设备的路径。
 func (m *Manager) startEngine(key *engine.Key) error {
 	engine.Insert(key)
+	engine.SetDeviceErrorHandler(func(err error) { m.reportEngineFailure(err) })
 
 	// 上游 engine.Start 返回错误而不是 log.Fatalf，失败时它可能已打开 TUN 设备。
 	if err := m.plat.engineStart(); err != nil {
@@ -469,6 +473,22 @@ func stopEngine(reason string) {
 	if err := engine.Stop(); err != nil {
 		log.Warn("[TUN] engine stop", "reason", reason, "err", err)
 	}
+}
+
+func (m *Manager) reportEngineFailure(err error) {
+	m.mu.Lock()
+	fn := m.onEngineFailure
+	m.mu.Unlock()
+	if fn != nil {
+		fn(m, err)
+	}
+}
+
+// SetEngineFailureHandler 注册引擎读循环失效回调；回调在独立 goroutine 上执行，拆除由接收方负责。
+func (m *Manager) SetEngineFailureHandler(fn func(*Manager, error)) {
+	m.mu.Lock()
+	m.onEngineFailure = fn
+	m.mu.Unlock()
 }
 
 func (m *Manager) IsRunning() bool {
