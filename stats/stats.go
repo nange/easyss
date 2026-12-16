@@ -64,7 +64,7 @@ type stats struct {
 	streamsDrained atomic.Int64
 	// secondConnInGeneration 统计 net/http 在同一代连接池里再拨一条连接的次数（达到服务端并发流
 	// 上限时它会让出 MaxConnsPerHost 计数）。非 0 表示这一代发生过身份顶替，判死必须按流记下的
-	// GotConn 身份而不是这一代的当前身份（见 docs/architecture.md）。
+	// GotConn 身份而不是这一代的当前身份。
 	secondConnInGeneration atomic.Int64
 	// HTTP/3 降级与救援：h2 判死、救援尝试与结果、服务端不支持 h3 的负缓存、h2 恢复。
 	h2Down        atomic.Int64
