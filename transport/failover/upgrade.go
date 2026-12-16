@@ -240,8 +240,12 @@ func (t *Transport) applyProbeRoundLocked(now time.Time, round uint64, h2, h3 pr
 	}
 	t.probeUnsupportedUntil.Store(0)
 	if h2.status == probeRateLimited || h3.status == probeRateLimited {
+		interval := t.probeInterval
+		if upgradePhase(t.upgrade.Load()) == upgradeTrial {
+			interval = t.trialProbeInterval
+		}
 		if t.probeBackoff == 0 {
-			t.probeBackoff = min(t.probeInterval*2, config.H3UpgradeProbeMaxBackoff)
+			t.probeBackoff = interval
 		} else {
 			t.probeBackoff = min(t.probeBackoff*2, config.H3UpgradeProbeMaxBackoff)
 		}
@@ -331,6 +335,7 @@ func (t *Transport) startTrialLocked(now time.Time, reason upgradeReason) {
 	}
 	trial.lastProbeRound = max(t.quality.h2.probe.round, t.quality.h3.probe.round)
 	t.trial = trial
+	t.upgradeFailStreak = 0
 	t.h3Failures.Store(0)
 	t.upgradeEpoch.Add(1)
 	t.upgradeReason.Store(int32(reason))
@@ -463,6 +468,7 @@ func (t *Transport) revertUpgradeLocked(now time.Time, reason string, cooldown t
 	t.upgradeReason.Store(int32(reasonNone))
 	t.trial = trialState{}
 	t.upgraded = upgradedState{}
+	t.upgradeFailStreak = 0
 	t.h3Failures.Store(0)
 	t.upgradeEpoch.Add(1)
 	if cooldown > 0 {
@@ -486,6 +492,28 @@ func (t *Transport) abandonUpgrade(epoch uint64, reason string) {
 		return
 	}
 	t.revertUpgradeLocked(time.Now(), reason, config.H3UpgradeCooldown)
+}
+
+// observeUpgradeResult 消费升级流的首个真实结果：成功清零，连续传输失败达到阈值就退回 h2。
+// 这里只做路径存活判定（epoch 校验防止旧流撤销新相位），不进入吞吐/RTT 质量比较。
+func (t *Transport) observeUpgradeResult(epoch uint64, ok bool) {
+	t.stateMu.Lock()
+	defer t.stateMu.Unlock()
+	if upgradePhase(t.upgrade.Load()) == upgradeOff || t.upgradeEpoch.Load() != epoch || t.h2Down.Load() {
+		return
+	}
+	if ok {
+		t.upgradeFailStreak = 0
+		return
+	}
+	t.upgradeFailStreak++
+	if t.upgradeFailStreak < config.H3UpgradeStreamFailThreshold {
+		return
+	}
+	now := time.Now()
+	t.revertUpgradeLocked(now, "h3 upgrade streams keep failing", config.H3UpgradeCooldown)
+	// 存活失败常由网络切换/UDP 临时封锁引起：冷却后立即用探针复核，不必等常态的 30 分钟。
+	t.nextProbeAt = now.Add(config.H3UpgradeCooldown)
 }
 
 // noteH2Recovered 在 h2 救援探测成功后清掉旧的 h2 探针证据，让升级判定尽快重新采样。

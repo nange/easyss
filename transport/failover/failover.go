@@ -82,6 +82,7 @@ type Transport struct {
 	trial                 trialState
 	upgraded              upgradedState
 	quality               qualityTracker
+	upgradeFailStreak     int // 升级流首响应传输失败连续次数；只用于可用性回退，不参与质量判定
 	probeInFlight         bool
 	probeRound            uint64
 	nextProbeAt           time.Time
@@ -211,7 +212,10 @@ func (t *Transport) openUpgraded(ctx context.Context, req transport.OpenRequest,
 		t.abandonUpgrade(epoch, "h3 open failed")
 		return t.openPrimary(ctx, req)
 	}
-	return &watchStream{inner: stream}, nil
+	return &watchStream{
+		inner:    stream,
+		onRescue: func(ok bool) { t.observeUpgradeResult(epoch, ok) },
+	}, nil
 }
 
 func (t *Transport) openSecondary(ctx context.Context, req transport.OpenRequest, cause error) (transport.Stream, error) {
@@ -509,7 +513,7 @@ type watchStream struct {
 	// 说明这一代连接根本建不起来；bootstrap 之后写失败属于流级收尾（目标先关、服务端
 	// handler 返回），是常规事件，判死会误伤整条传输。
 	onWriteError func(error)
-	// onRescue 只在 h3 救援流上设置：消费首个真实结果（是否拿到响应）给负反馈用。
+	// onRescue 只在 h3 流上设置：消费首个真实结果（是否拿到响应）给救援负反馈/升级存活判定用。
 	onRescue func(ok bool)
 	// bootstrapped 由代理层在首记录冲刷完成后标记。
 	bootstrapped atomic.Bool

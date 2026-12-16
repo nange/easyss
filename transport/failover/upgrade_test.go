@@ -107,6 +107,21 @@ func (h *upgradeHarness) startOpportunityTrial(t *testing.T, base time.Time) tim
 	return start
 }
 
+// startUpgraded 启动修复型 trial 并用两轮成对探针确认升级到 upgraded 相位。
+func (h *upgradeHarness) startUpgraded(t *testing.T, base time.Time) time.Time {
+	t.Helper()
+	start := h.startRepairTrial(t, base)
+	at := start
+	for range config.H3UpgradeConfirmSamples {
+		at = at.Add(15 * time.Second)
+		h.injectProbe(at, outcomeOK(20<<10, 60*time.Millisecond), outcomeOK(400<<10, 80*time.Millisecond))
+	}
+	if phase := phaseOf(h.tr); phase != upgradeUpgraded {
+		t.Fatalf("phase = %v, want upgraded", phase)
+	}
+	return start
+}
+
 func TestUpgradeDisabledByDefault(t *testing.T) {
 	h := newUpgradeHarness(t, false)
 	base := time.Now()
@@ -502,31 +517,134 @@ func TestUpgradeOpenFailureFallsBackToH2(t *testing.T) {
 	}
 }
 
-// 升级相位不再消费真实流首响应结果（源站延迟会体现在响应头上）：h3 流超时或取消都不计入
-// 升级失败、不触发回退/冷却，升级结论只来自 /v3/probe。
-func TestUpgradeIgnoresRealStreamResults(t *testing.T) {
+// 升级流的首个真实响应只作为路径存活信号：取消不算失败、成功清零连续失败、连续失败两次退回 h2；
+// 不进入质量样本，也不触发 h3 救援冷却。
+func TestUpgradeStreamLivenessFeedback(t *testing.T) {
 	h := newUpgradeHarness(t, true)
 	h.startRepairTrial(t, time.Now())
 
-	for _, awaitErr := range []error{context.DeadlineExceeded, context.Canceled} {
+	awaitH3 := func(awaitErr error) {
+		t.Helper()
 		h.secondary.stream = &fakeStream{awaitErr: awaitErr}
-		for range config.HTTP3RescueFailThreshold {
-			stream, err := h.tr.Open(context.Background(), transport.OpenRequest{})
-			if err != nil {
-				t.Fatalf("Open during trial: %v", err)
-			}
-			_ = stream.(transport.ResponseAwaiter).AwaitResponse(context.Background())
-			_ = stream.Close()
+		stream, err := h.tr.Open(context.Background(), transport.OpenRequest{})
+		if err != nil {
+			t.Fatalf("Open during trial: %v", err)
 		}
+		_ = stream.(transport.ResponseAwaiter).AwaitResponse(context.Background())
+		_ = stream.Close()
 	}
-	if phase := phaseOf(h.tr); phase != upgradeTrial {
-		t.Fatalf("phase = %v, want trial; real stream results must not decide the upgrade", phase)
+	streak := func() int {
+		h.tr.stateMu.Lock()
+		defer h.tr.stateMu.Unlock()
+		return h.tr.upgradeFailStreak
+	}
+
+	for range config.H3UpgradeStreamFailThreshold {
+		awaitH3(context.Canceled)
+	}
+	if phase := phaseOf(h.tr); phase != upgradeTrial || streak() != 0 {
+		t.Fatalf("phase = %v streak = %d, want trial with no failure for canceled streams", phase, streak())
+	}
+
+	awaitH3(context.DeadlineExceeded)
+	if phase := phaseOf(h.tr); phase != upgradeTrial || streak() != 1 {
+		t.Fatalf("phase = %v streak = %d, want trial with one failure", phase, streak())
+	}
+	awaitH3(nil)
+	if streak() != 0 {
+		t.Fatalf("successful response must reset the failure streak, got %d", streak())
+	}
+
+	awaitH3(context.DeadlineExceeded)
+	awaitH3(context.DeadlineExceeded)
+	if phase := phaseOf(h.tr); phase != upgradeOff {
+		t.Fatalf("phase = %v, want off after consecutive h3 first-response failures", phase)
 	}
 	if got := h.tr.h3Failures.Load(); got != 0 {
-		t.Fatalf("h3Failures = %d, want 0 for real stream results during upgrade", got)
+		t.Fatalf("h3Failures = %d, want 0; liveness failures are not rescue failures", got)
+	}
+	if h.tr.h3CoolingDown() || h.tr.h3ProbeCoolingDown(time.Now()) {
+		t.Fatal("upgrade stream failures must not trigger rescue or quality-probe cooldown")
+	}
+	h.tr.stateMu.Lock()
+	cool, next := h.tr.cooldownUntil, h.tr.nextProbeAt
+	h.tr.stateMu.Unlock()
+	if cool.IsZero() || !next.Equal(cool) {
+		t.Fatalf("cooldown = %v nextProbeAt = %v, want probe retry when the cooldown ends", cool, next)
+	}
+	if up := h.tr.Stats().H3Upgrade; up == nil || up.LastExitReason != "h3 upgrade streams keep failing" {
+		t.Fatalf("H3Upgrade stats = %+v, want liveness exit reason", up)
+	}
+
+	before := h.primary.opened.Load()
+	stream, err := h.tr.Open(context.Background(), transport.OpenRequest{})
+	if err != nil {
+		t.Fatalf("Open after liveness revert: %v", err)
+	}
+	_ = stream.Close()
+	if h.primary.opened.Load() != before+1 {
+		t.Fatal("new streams must return to h2 after liveness revert")
+	}
+}
+
+// 已升级相位同样消费升级流首响应失败：连续两次立即退回 h2，不再等 30 分钟后台探针。
+func TestUpgradedStreamFailureRevertsToH2(t *testing.T) {
+	h := newUpgradeHarness(t, true)
+	h.startUpgraded(t, time.Now())
+
+	for i := 1; i <= config.H3UpgradeStreamFailThreshold; i++ {
+		h.secondary.stream = &fakeStream{awaitErr: context.DeadlineExceeded}
+		stream, err := h.tr.Open(context.Background(), transport.OpenRequest{})
+		if err != nil {
+			t.Fatalf("Open during upgraded phase: %v", err)
+		}
+		_ = stream.(transport.ResponseAwaiter).AwaitResponse(context.Background())
+		_ = stream.Close()
+		if i < config.H3UpgradeStreamFailThreshold {
+			if phase := phaseOf(h.tr); phase != upgradeUpgraded {
+				t.Fatalf("phase = %v after %d failure(s), want upgraded until the threshold", phase, i)
+			}
+		}
+	}
+	if phase := phaseOf(h.tr); phase != upgradeOff {
+		t.Fatalf("phase = %v, want off after consecutive h3 stream failures in upgraded phase", phase)
+	}
+	h.tr.stateMu.Lock()
+	cool, next := h.tr.cooldownUntil, h.tr.nextProbeAt
+	h.tr.stateMu.Unlock()
+	if cool.IsZero() || !next.Equal(cool) {
+		t.Fatalf("cooldown = %v nextProbeAt = %v, want probe retry when the cooldown ends", cool, next)
 	}
 	if h.tr.h3CoolingDown() {
-		t.Fatal("real stream results must not trigger h3 rescue cooldown during upgrade")
+		t.Fatal("stream failures must not trigger the rescue cooldown")
+	}
+}
+
+// 旧 epoch/已 off 相位的升级流结果不能撤销当前升级相位或累加失败计数。
+func TestUpgradeStreamFailureRequiresCurrentEpoch(t *testing.T) {
+	h := newUpgradeHarness(t, true)
+	h.startUpgraded(t, time.Now())
+	epoch := h.tr.upgradeEpoch.Load()
+
+	for range config.H3UpgradeStreamFailThreshold {
+		h.tr.observeUpgradeResult(epoch-1, false)
+	}
+	if phase := phaseOf(h.tr); phase != upgradeUpgraded {
+		t.Fatalf("phase = %v, want upgraded after stale stream failures", phase)
+	}
+	h.tr.stateMu.Lock()
+	streak := h.tr.upgradeFailStreak
+	h.tr.stateMu.Unlock()
+	if streak != 0 {
+		t.Fatalf("stale stream failures must not accumulate, streak = %d", streak)
+	}
+
+	h.tr.observeUpgradeResult(epoch, false)
+	h.tr.stateMu.Lock()
+	streak = h.tr.upgradeFailStreak
+	h.tr.stateMu.Unlock()
+	if phase := phaseOf(h.tr); phase != upgradeUpgraded || streak != 1 {
+		t.Fatalf("current stream failure phase = %v streak = %d, want upgraded with 1 failure", phase, streak)
 	}
 }
 
@@ -641,6 +759,7 @@ func TestProbeUnsupportedAbortsTrial(t *testing.T) {
 // 429 限速不记路径失败，只拉长探针间隔；探针不会把限速误判成 h3 不可用。
 func TestProbeRateLimitBacksOff(t *testing.T) {
 	h := newUpgradeHarness(t, true)
+	h.tr.probeInterval = config.H3UpgradeProbeInterval
 	base := time.Now()
 	h.prime(base)
 	h.advertise()
@@ -656,18 +775,58 @@ func TestProbeRateLimitBacksOff(t *testing.T) {
 	backoff := h.tr.probeBackoff
 	next := h.tr.nextProbeAt
 	h.tr.stateMu.Unlock()
-	if backoff <= 0 || !next.After(at) {
-		t.Fatalf("rate limit backoff = %v next=%v, want delayed probe", backoff, next)
+	if backoff != config.H3UpgradeProbeInterval || !next.Equal(at.Add(backoff)) {
+		t.Fatalf("rate limit backoff = %v next=%v, want first backoff at the probe interval", backoff, next)
 	}
 
-	// 常态相位 probeInterval 为 30 分钟，退避上限必须覆盖 2×间隔；连续 429 不得缩短等待。
+	// 常态相位 probeInterval 为 30 分钟：连续 429 翻倍到上限 60 分钟，之后不再增长。
 	secondAt := at.Add(2 * time.Hour)
 	h.injectProbe(secondAt, probeOutcome{status: probeRateLimited}, probeOutcome{status: probeRateLimited})
 	h.tr.stateMu.Lock()
 	secondBackoff := h.tr.probeBackoff
 	h.tr.stateMu.Unlock()
-	if secondBackoff < backoff {
-		t.Fatalf("rate limit backoff shrank: first=%v second=%v", backoff, secondBackoff)
+	if secondBackoff != config.H3UpgradeProbeMaxBackoff {
+		t.Fatalf("second rate limit backoff = %v, want %v", secondBackoff, config.H3UpgradeProbeMaxBackoff)
+	}
+	thirdAt := secondAt.Add(3 * time.Hour)
+	h.injectProbe(thirdAt, probeOutcome{status: probeRateLimited}, probeOutcome{status: probeRateLimited})
+	h.tr.stateMu.Lock()
+	thirdBackoff := h.tr.probeBackoff
+	h.tr.stateMu.Unlock()
+	if thirdBackoff != config.H3UpgradeProbeMaxBackoff {
+		t.Fatalf("capped rate limit backoff = %v, want %v", thirdBackoff, config.H3UpgradeProbeMaxBackoff)
+	}
+}
+
+// trial 内的 429 按 trial 探针间隔退避并翻倍，不能被常态的 30 分钟间隔拖成 60 分钟。
+func TestProbeRateLimitBackoffUsesTrialInterval(t *testing.T) {
+	h := newUpgradeHarness(t, true)
+	h.tr.trialProbeInterval = config.H3UpgradeTrialProbeInterval
+	base := time.Now()
+	start := h.startRepairTrial(t, base)
+	at := start.Add(time.Second)
+	h.injectProbe(at, probeOutcome{status: probeRateLimited}, probeOutcome{status: probeRateLimited})
+	if phase := phaseOf(h.tr); phase != upgradeTrial {
+		t.Fatalf("phase = %v, want trial after a 429 during trial", phase)
+	}
+	h.tr.stateMu.Lock()
+	first := h.tr.probeBackoff
+	next := h.tr.nextProbeAt
+	h.tr.stateMu.Unlock()
+	if first != config.H3UpgradeTrialProbeInterval || !next.Equal(at.Add(first)) {
+		t.Fatalf("trial rate limit backoff = %v next=%v, want %v", first, next, config.H3UpgradeTrialProbeInterval)
+	}
+
+	secondAt := at.Add(config.H3UpgradeTrialProbeInterval)
+	h.injectProbe(secondAt, probeOutcome{status: probeRateLimited}, probeOutcome{status: probeRateLimited})
+	h.tr.stateMu.Lock()
+	second := h.tr.probeBackoff
+	h.tr.stateMu.Unlock()
+	if second != 2*config.H3UpgradeTrialProbeInterval {
+		t.Fatalf("trial rate limit backoff = %v, want %v", second, 2*config.H3UpgradeTrialProbeInterval)
+	}
+	if phase := phaseOf(h.tr); phase != upgradeTrial {
+		t.Fatalf("phase = %v, want trial after rate-limited probes", phase)
 	}
 }
 

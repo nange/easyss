@@ -140,8 +140,8 @@ const (
 	ProbeMaxBackoff = 10 * time.Minute
 
 	// 质量驱动的 h3 升级（客户端 transport.h3_auto_upgrade）：h2 默认，按路径质量在 h2 劣化或
-	// h3 明确更优时升级；所有质量判据只信 /v3/probe（服务端本地载荷），不使用真实流量质量。
-	// 判据与状态机契约见 docs/architecture.md；升级只影响新开流，在飞流不迁移。
+	// h3 明确更优时升级；吞吐/RTT 质量判据只信 /v3/probe（服务端本地载荷），真实流仅上报首个
+	// 响应的传输失败作为存活信号。判据与状态机契约见 docs/architecture.md；升级只影响新开流。
 	H3UpgradeCheckInterval           = HealthCheckInterval
 	H3UpgradeProbeInterval           = 30 * time.Minute // 常态发现节奏；首次出现 Alt-Svc 会立即触发一轮
 	H3UpgradeTrialProbeInterval      = 15 * time.Second
@@ -163,6 +163,7 @@ const (
 	H3UpgradeRevertSamples           = 2
 	H3UpgradeTrialTimeout            = 2 * time.Minute
 	H3UpgradeCooldown                = 5 * time.Minute
+	H3UpgradeStreamFailThreshold     = 2 // 升级流首响应传输失败连续阈值，达到后退回 h2 并冷却
 	H3UpgradeCanaryDivisor           = 4
 	// 质量判定的空闲与绝对下限：h2/h3 活跃流、隧道上下行速度都在阈值内才采信探针；
 	// 目标路径 goodput 低于下限时不做质量驱动的切换，故障路径不受此限。
