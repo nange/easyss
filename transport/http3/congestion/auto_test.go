@@ -198,10 +198,50 @@ func TestAutoRevertsWhenLinkClears(t *testing.T) {
 	fillLossSlots(clear.brutal, start, 99, 1)
 	clear.evaluate(start)
 	require.False(t, clear.recoverSince.IsZero())
-	fillLossSlots(clear.brutal, start.Add(10*time.Second), 99, 1)
-	clear.evaluate(start.Add(10 * time.Second))
-	require.Equal(t, autoModeBBR, clear.currentMode(), "link clear must revert to BBR")
+	fillLossSlots(clear.brutal, start.Add(autoRecoverHold/2), 99, 1)
+	clear.evaluate(start.Add(autoRecoverHold / 2))
+	require.Equal(t, autoModeBrutal, clear.currentMode(), "short clean stretch must not revert")
+	fillLossSlots(clear.brutal, start.Add(autoRecoverHold), 99, 1)
+	clear.evaluate(start.Add(autoRecoverHold))
+	require.Equal(t, autoModeBBR, clear.currentMode(), "sustained link clear must revert to BBR")
 
+}
+
+// 国际链路的短时低丢包不能直接触发回切：确认期内出现一次超过阈值的窗口就清零。
+func TestAutoLinkClearNeedsSustainedLowLoss(t *testing.T) {
+	t.Parallel()
+
+	a := newAutoSender(newHandle(config.MbpsToBPS(50)), nil)
+	a.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
+	a.bbrEstimate = func() uint64 { return config.MbpsToBPS(50) }
+	a.mode = autoModeBrutal
+	a.lastSwitch = monotime.Now().Add(-2 * time.Minute)
+
+	t0 := monotime.Now()
+	fillLossSlots(a.brutal, t0, 99, 1)
+	a.evaluate(t0)
+	require.False(t, a.recoverSince.IsZero())
+
+	// 确认期快到时插入一个丢包窗口：观察必须从头开始。
+	lossy := t0.Add(autoRecoverHold - 5*time.Second)
+	fillLossSlots(a.brutal, lossy, 90, 10)
+	a.evaluate(lossy)
+	require.True(t, a.recoverSince.IsZero())
+	require.Equal(t, autoModeBrutal, a.currentMode())
+
+	restart := lossy.Add(time.Second)
+	fillLossSlots(a.brutal, restart, 99, 1)
+	a.evaluate(restart)
+	require.False(t, a.recoverSince.IsZero())
+	early := restart.Add(autoRecoverHold - time.Second)
+	fillLossSlots(a.brutal, early, 99, 1)
+	a.evaluate(early)
+	require.Equal(t, autoModeBrutal, a.currentMode(), "low loss must persist for the whole confirmation period")
+
+	at := restart.Add(autoRecoverHold)
+	fillLossSlots(a.brutal, at, 99, 1)
+	a.evaluate(at)
+	require.Equal(t, autoModeBBR, a.currentMode())
 }
 
 // 低速率窗口（样本不足）既不能判链路恢复，也不该被当成"空闲"拆掉固定速率：真正空闲的
@@ -422,6 +462,9 @@ func TestAutoRevertsWhenTargetFarBelowMeasured(t *testing.T) {
 	fillLossSlots(a.brutal, start, 99, 1)
 	a.evaluate(start)
 	require.False(t, a.lowTargetSince.IsZero())
+	fillLossSlots(a.brutal, start.Add(autoTargetLowHold/2), 99, 1)
+	a.evaluate(start.Add(autoTargetLowHold / 2))
+	require.Equal(t, autoModeBrutal, a.currentMode(), "short clean stretch must not revert")
 	fillLossSlots(a.brutal, start.Add(autoTargetLowHold), 99, 1)
 	a.evaluate(start.Add(autoTargetLowHold))
 	require.Equal(t, autoModeBBR, a.currentMode())
@@ -456,9 +499,12 @@ func TestAutoRevertsAtFivePercentLoss(t *testing.T) {
 	fillLossSlots(a.brutal, start, 95, 5)
 	a.evaluate(start)
 	require.False(t, a.recoverSince.IsZero())
-	fillLossSlots(a.brutal, start.Add(10*time.Second), 95, 5)
-	a.evaluate(start.Add(10 * time.Second))
-	require.Equal(t, autoModeBBR, a.currentMode(), "5% loss must be treated as link recovery")
+	fillLossSlots(a.brutal, start.Add(autoRecoverHold-5*time.Second), 95, 5)
+	a.evaluate(start.Add(autoRecoverHold - 5*time.Second))
+	require.Equal(t, autoModeBrutal, a.currentMode(), "5% loss must be sustained before recovery")
+	fillLossSlots(a.brutal, start.Add(autoRecoverHold), 95, 5)
+	a.evaluate(start.Add(autoRecoverHold))
+	require.Equal(t, autoModeBBR, a.currentMode(), "sustained 5% loss must be treated as link recovery")
 }
 
 func TestAutoRevertsOnRTTInflation(t *testing.T) {
@@ -964,18 +1010,20 @@ func TestAutoLinkClearFlapBacksOffUpgrade(t *testing.T) {
 	a.lastSwitch = t0.Add(-5 * time.Second)
 
 	// 切换冷却还没过，此时不会做 link_clear 判定。
-	fillLossSlots(a.brutal, t0.Add(8*time.Second), 99, 1)
-	a.evaluate(t0.Add(8 * time.Second))
+	cleanStart := t0.Add(8 * time.Second)
+	fillLossSlots(a.brutal, cleanStart, 99, 1)
+	a.evaluate(cleanStart)
 	require.False(t, a.recoverSince.IsZero())
 
-	fillLossSlots(a.brutal, t0.Add(18*time.Second), 99, 1)
-	a.evaluate(t0.Add(18 * time.Second))
+	recoveredAt := cleanStart.Add(autoRecoverHold)
+	fillLossSlots(a.brutal, recoveredAt, 99, 1)
+	a.evaluate(recoveredAt)
 	require.Equal(t, autoModeBBR, a.currentMode())
 	require.Equal(t, uint8(1), a.flapStreak)
 	require.Equal(t, 2*autoUpgradeHold, a.upgradeHold(), "抖动一次，确认时长翻倍")
 
 	// 冷却结束后重新出现 8% 丢包：3s 确认期内不得再进。
-	back := t0.Add(18*time.Second + autoCooldown)
+	back := recoveredAt.Add(autoCooldown)
 	fillLossSlots(a.brutal, back, 92, 8)
 	a.evaluate(back)
 	fillLossSlots(a.brutal, back.Add(autoUpgradeHold), 92, 8)
@@ -1084,7 +1132,7 @@ func TestAutoKeepsBrutalOnLowTargetWhenLinkIsLossy(t *testing.T) {
 	}
 	require.Equal(t, autoModeBrutal, a.currentMode(), "有丢包时 estimate 不足以证明目标配低了")
 
-	// 干净窗口持续 10s：这时 estimate 可信，按"目标配得太低"回 BBR。
+	// 干净窗口持续整个确认期：这时 estimate 可信，按"目标配得太低"回 BBR。
 	clean := t0.Add(30 * time.Second)
 	fillLossSlotsBytes(a.brutal, clean, 99, 1, config.MbpsToBPS(34))
 	a.evaluate(clean)

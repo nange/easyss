@@ -77,12 +77,14 @@ const (
 
 	// 5% 丢包视为"链路恢复"：升级阈值 7% 与退出阈值 5% 之间留出迟滞，避免抖动。
 	autoRecoverLoss = 0.05
-	autoRecoverHold = 10 * time.Second
+	// 国际链路的短时低丢包很常见：必须连续一个完整观察期都低于阈值才回切 BBR，
+	// 中途任一窗口超过阈值都会清零重新计时。
+	autoRecoverHold = 30 * time.Second
 
-	// 已在 Brutal 时，本端目标配得远低于实测能力并持续 10s 就回 BBR；对端声明的
-	// x-es-rx 更小时属于协商结果，不触发该回退。
+	// 目标被本端上限压到 BBR 估计的一半以下时，也必须持续整个观察期低丢包才回 BBR；
+	// 对端声明的 x-es-rx 更小时属于协商结果，不触发该回退。
 	autoTargetLowRatio = 0.5
-	autoTargetLowHold  = 10 * time.Second
+	autoTargetLowHold  = autoRecoverHold
 
 	// BBR 被空闲/小流量压塌后投递远低于目标，而干净链路上没有丢包可等；此时用固定速率
 	// 接管：目标 ≥ 投递 2.5 倍才接管，有效目标先压到投递的 1.5 倍，之后按 RTT 翻倍到
