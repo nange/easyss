@@ -41,7 +41,7 @@ func NewServerMenu(m *systray.Menu, cfg *clientconfig.ClientConfig, onSelect fun
 		addrs = []string{cfg.DefaultServerAddr()}
 		labels = addrs
 	}
-	def := cfg.DefaultServerAddr()
+	defIdx := cfg.DefaultServerIndex()
 	// 每一行都要截断：菜单宽度由最宽的行决定，Windows 的加速键列（指标）跟着菜单右边缘走，
 	// 只要有一行超长，选中行的指标就会被它推到很右边。
 	shown := make([]string, len(labels))
@@ -58,9 +58,9 @@ func NewServerMenu(m *systray.Menu, cfg *clientconfig.ClientConfig, onSelect fun
 		items:    make([]*systray.MenuItem, 0, len(addrs)),
 	}
 	// 服务器项是原生单选组：点击时 systray 先勾上目标并取消其它项，再回调 onSelect。
-	for idx, addr := range addrs {
+	for idx := range addrs {
 		item := m.AddRadio(radioGroup, shown[idx], func() { onSelect(idx) })
-		if addr == def {
+		if idx == defIdx {
 			item.SetChecked(true)
 		}
 		s.items = append(s.items, item)
@@ -79,15 +79,6 @@ func (s *ServerMenu) DisplayName(idx int) string {
 		return label + " (" + s.addrs[idx] + ")"
 	}
 	return s.addrs[idx]
-}
-
-func (s *ServerMenu) IndexOf(addr string) int {
-	for i, candidate := range s.addrs {
-		if candidate == addr {
-			return i
-		}
-	}
-	return -1
 }
 
 func (s *ServerMenu) SetChecked(idx int) {

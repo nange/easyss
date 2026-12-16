@@ -152,42 +152,53 @@ func (u *UWP) refresh() {
 }
 
 func (u *UWP) onItemClicked(entry *uwpItem) {
-	// systray 在回调前已翻转勾选；在 UI 线程同步记下目标状态，后台命令期间刷新列表
-	// 也不会改变这次点击的意图。
+	// systray 在回调前已翻转勾选；在 UI 线程同步锁定点击目标和目标状态，
+	// 刷新列表重排或复用条目不会改变这次点击的意图。
 	exempt := entry.MenuItem.IsChecked()
-	go func() {
-		entry.Mu.RLock()
-		targetApp := entry.App
-		entry.Mu.RUnlock()
+	entry.Mu.RLock()
+	targetApp := entry.App
+	entry.Mu.RUnlock()
+	if targetApp == nil {
+		entry.MenuItem.SetChecked(!exempt)
+		return
+	}
 
-		if targetApp == nil {
-			return
-		}
+	go u.applyClicked(entry, targetApp, exempt)
+}
 
-		var err error
-		if exempt {
-			err = u.addExempt(targetApp.PackageFamilyName)
-		} else {
-			err = u.removeExempt(targetApp.PackageFamilyName)
-		}
-		if err != nil {
-			entry.MenuItem.SetChecked(!exempt)
-			log.Error("[UWP] Failed to update exemption", "app", targetApp.Name, "exempt", exempt, "err", err)
-			return
-		}
+func (u *UWP) applyClicked(entry *uwpItem, targetApp *UWPApp, exempt bool) {
+	var err error
+	if exempt {
+		err = u.addExempt(targetApp.PackageFamilyName)
+	} else {
+		err = u.removeExempt(targetApp.PackageFamilyName)
+	}
+	if err != nil {
+		log.Error("[UWP] Failed to update exemption", "app", targetApp.Name, "exempt", exempt, "err", err)
+	}
 
-		entry.MenuItem.SetChecked(exempt)
-		entry.Mu.Lock()
-		if entry.App != nil {
-			entry.App.Exempt = exempt
-		}
-		entry.Mu.Unlock()
-		if exempt {
-			log.Info("[UWP] Added exemption", "app", targetApp.Name)
-			return
-		}
-		log.Info("[UWP] Removed exemption", "app", targetApp.Name)
-	}()
+	// 后台命令期间刷新可能已把条目换给别的应用：只在仍指向同一应用时回写界面。
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	entry.Mu.Lock()
+	same := entry.App != nil && entry.App.PackageFamilyName == targetApp.PackageFamilyName
+	if same && err == nil {
+		entry.App.Exempt = exempt
+	}
+	entry.Mu.Unlock()
+	if !same {
+		return
+	}
+	if err != nil {
+		entry.MenuItem.SetChecked(!exempt)
+		return
+	}
+	entry.MenuItem.SetChecked(exempt)
+	if exempt {
+		log.Info("[UWP] Added exemption", "app", targetApp.Name)
+		return
+	}
+	log.Info("[UWP] Removed exemption", "app", targetApp.Name)
 }
 
 func getInstalledUWPApps() ([]UWPApp, error) {

@@ -121,6 +121,23 @@ func TestServerMenuClickSelectsOnlyClickedServer(t *testing.T) {
 	require.True(t, s.Checked(1))
 }
 
+func TestServerMenuUsesConfiguredDefaultIndexForDuplicateAddresses(t *testing.T) {
+	cfg := &clientconfig.ClientConfig{Servers: []*clientconfig.ServerProfile{
+		{Host: "same.example", Port: 443, Name: "第一条"},
+		{Host: "same.example", Port: 443, Name: "第二条", Default: true},
+	}}
+	selected := make(chan int, 1)
+	s := NewServerMenu(systray.NewMenu(), cfg, func(idx int) { selected <- idx })
+
+	require.False(t, s.Checked(0), "同地址但非默认配置不能同时被选中")
+	require.True(t, s.Checked(1))
+
+	s.items[0].InvokeClick()
+	require.Equal(t, 0, <-selected)
+	require.True(t, s.Checked(0))
+	require.False(t, s.Checked(1))
+}
+
 func TestServerMenuShowsConfiguredName(t *testing.T) {
 	cfg := &clientconfig.ClientConfig{Servers: []*clientconfig.ServerProfile{
 		{Host: "a.example", Port: 443, Name: "香港节点", Default: true},
@@ -132,8 +149,6 @@ func TestServerMenuShowsConfiguredName(t *testing.T) {
 	// 通知文案同时给出展示名与身份，未配 name 时不重复地址。
 	require.Equal(t, "香港节点 (a.example:443)", s.DisplayName(0))
 	require.Equal(t, "b.example:443", s.DisplayName(1))
-	// name 只影响展示：勾选与切换仍按地址匹配。
-	require.Equal(t, 0, s.IndexOf("a.example:443"))
 	require.Equal(t, "a.example:443", s.Addr(0))
 }
 
@@ -144,9 +159,6 @@ func TestServerMenuTracksSelection(t *testing.T) {
 	}}
 	s := NewServerMenu(systray.NewMenu(), cfg, func(int) {})
 
-	require.Equal(t, 0, s.IndexOf("a.example:443"))
-	require.Equal(t, 1, s.IndexOf("b.example:443"))
-	require.Equal(t, -1, s.IndexOf("missing.example:443"))
 	require.True(t, s.Checked(0))
 
 	s.SetChecked(1)

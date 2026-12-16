@@ -220,18 +220,30 @@ func TestUWPItemClickTogglesExemption(t *testing.T) {
 
 func TestUWPItemClickRollsBackOnFailure(t *testing.T) {
 	failure := errors.New("boom")
-	called := make(chan struct{}, 1)
+	enteredAdd := make(chan struct{})
+	releaseAdd := make(chan struct{})
+	enteredRemove := make(chan struct{})
+	releaseRemove := make(chan struct{})
 	u := &UWP{
-		menu:         systray.NewMenu(),
-		addExempt:    func(string) error { called <- struct{}{}; return failure },
-		removeExempt: func(string) error { called <- struct{}{}; return failure },
+		menu: systray.NewMenu(),
+		addExempt: func(string) error {
+			close(enteredAdd)
+			<-releaseAdd
+			return failure
+		},
+		removeExempt: func(string) error {
+			close(enteredRemove)
+			<-releaseRemove
+			return failure
+		},
 	}
 	u.refreshItems([]UWPApp{{Name: "App", PackageFamilyName: "Fake.App_pkg"}})
 	entry := u.items[0]
 
 	entry.MenuItem.InvokeClick()
-	require.True(t, entry.MenuItem.IsChecked())
-	<-called
+	require.True(t, entry.MenuItem.IsChecked(), "点击后应先显示新状态")
+	<-enteredAdd
+	close(releaseAdd)
 	require.Eventually(t, func() bool { return !entry.MenuItem.IsChecked() },
 		2*time.Second, 5*time.Millisecond, "添加失败后必须回滚到点击前")
 
@@ -240,11 +252,55 @@ func TestUWPItemClickRollsBackOnFailure(t *testing.T) {
 	entry.App.Exempt = true
 	entry.Mu.Unlock()
 	entry.MenuItem.InvokeClick()
-	require.False(t, entry.MenuItem.IsChecked())
-	<-called
+	require.False(t, entry.MenuItem.IsChecked(), "取消勾选后应先显示新状态")
+	<-enteredRemove
+	close(releaseRemove)
 	require.Eventually(t, func() bool { return entry.MenuItem.IsChecked() },
 		2*time.Second, 5*time.Millisecond, "移除失败后必须回滚到点击前")
 	entry.Mu.RLock()
 	require.True(t, entry.App.Exempt)
+	entry.Mu.RUnlock()
+}
+
+func TestUWPItemClickRollsBackWhenTargetIsGone(t *testing.T) {
+	u := &UWP{menu: systray.NewMenu()}
+	u.refreshItems([]UWPApp{{Name: "App", PackageFamilyName: "Fake.App_pkg"}})
+	entry := u.items[0]
+	u.refreshItems(nil)
+	require.Nil(t, entry.App)
+	require.False(t, entry.MenuItem.IsChecked())
+
+	entry.MenuItem.InvokeClick()
+	require.False(t, entry.MenuItem.IsChecked(), "目标应用已消失时必须立即回滚点击")
+}
+
+func TestUWPItemClickDoesNotWriteBackToReusedEntry(t *testing.T) {
+	var called []string
+	u := &UWP{
+		menu:      systray.NewMenu(),
+		addExempt: func(pfn string) error { called = append(called, pfn); return nil },
+	}
+	u.refreshItems([]UWPApp{
+		{Name: "App A", PackageFamilyName: "Fake.A_pkg"},
+		{Name: "App B", PackageFamilyName: "Fake.B_pkg"},
+	})
+	entry := u.items[0]
+	entry.Mu.RLock()
+	target := entry.App
+	entry.Mu.RUnlock()
+
+	// 命令执行期间刷新列表，原条目被复用给另一个应用。
+	u.refreshItems([]UWPApp{
+		{Name: "App C", PackageFamilyName: "Fake.C_pkg"},
+		{Name: "App D", PackageFamilyName: "Fake.D_pkg"},
+	})
+	u.applyClicked(entry, target, true)
+
+	require.Equal(t, []string{"Fake.A_pkg"}, called)
+	require.False(t, entry.MenuItem.IsChecked(), "完成回写不能污染已被复用的条目")
+	entry.Mu.RLock()
+	require.Equal(t, "App C", entry.App.Name)
+	require.False(t, entry.App.Exempt)
+	require.Equal(t, "Fake.C_pkg", entry.App.PackageFamilyName)
 	entry.Mu.RUnlock()
 }
