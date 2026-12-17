@@ -597,9 +597,10 @@ func (t *Transport) noteH2Recovered() {
 }
 
 // probeScheduleAtLocked 计算对外可见的下一次质量探针时间：与 maybeLaunchProbeLocked 使用同一组
-// 门禁，取内部节流点与各冷却截止时间的较晚者；没有排期时返回零值。调用方必须持有 stateMu。
+// 门禁，取内部节流点与各冷却截止时间的较晚者。探针执行中或已到期待空闲门控时没有未来排期，
+// 返回零值；调用方必须持有 stateMu。
 func (t *Transport) probeScheduleAtLocked(now time.Time) time.Time {
-	if !t.cfg.Upgrade || t.h2Down.Load() || t.h3Unsupported.Load() ||
+	if !t.cfg.Upgrade || t.probeInFlight || t.h2Down.Load() || t.h3Unsupported.Load() ||
 		t.cfg.ProbeEndpoint == "" || t.cfg.ProbeToken == "" {
 		return time.Time{}
 	}
@@ -620,6 +621,9 @@ func (t *Transport) probeScheduleAtLocked(now time.Time) time.Time {
 		if deadline := time.Unix(0, until); at.IsZero() || deadline.After(at) {
 			at = deadline
 		}
+	}
+	if !at.After(now) {
+		return time.Time{}
 	}
 	return at
 }

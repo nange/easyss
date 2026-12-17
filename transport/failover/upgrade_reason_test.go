@@ -1,6 +1,7 @@
 package failover
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
@@ -188,6 +189,68 @@ func TestUpgradeStatsNextProbeAt(t *testing.T) {
 	if up := h.tr.Stats().H3Upgrade; up == nil || up.NextProbeAt != nil {
 		t.Fatalf("unset next probe must be omitted, got %+v", up)
 	}
+}
+
+// 排期已到但空闲门控不通过时，旧时间点不再是未来排期，必须省略。
+func TestUpgradeStatsNextProbeAtHiddenWhenProbeIdleGateBlocks(t *testing.T) {
+	base := time.Now()
+	h := newUpgradeHarness(t, true)
+	start := h.startRepairTrial(t, base)
+	h.tr.probeSpeed = func() (int64, int64) {
+		return config.H3UpgradeIdleMaxUploadBPS + 1, 0
+	}
+	h.tr.stateMu.Lock()
+	h.tr.nextProbeAt = start.Add(-time.Minute)
+	h.tr.stateMu.Unlock()
+
+	h.tr.upgradeTick(start.Add(time.Second))
+	up := h.tr.Stats().H3Upgrade
+	if up == nil || up.ProbeIdleSkips != 1 {
+		t.Fatalf("upgrade stats after idle skip = %+v, want 1 idle skip", up)
+	}
+	if up.NextProbeAt != nil {
+		t.Fatalf("next probe while idle-gated = %v, want nil", *up.NextProbeAt)
+	}
+}
+
+// 探针执行中下一轮排期尚未确定，不能把内部节流点当作未来排期输出。
+func TestUpgradeStatsNextProbeAtHiddenWhileProbeInFlight(t *testing.T) {
+	base := time.Now()
+	h := newUpgradeHarness(t, true)
+	h.startRepairTrial(t, base)
+	release := make(chan struct{})
+	h.tr.probeFn = func(context.Context, transport.Transport) probeOutcome {
+		<-release
+		return probeOutcome{status: probeInconclusive}
+	}
+	h.tr.stateMu.Lock()
+	h.tr.nextProbeAt = time.Time{}
+	h.tr.stateMu.Unlock()
+
+	h.tr.upgradeTick(time.Now())
+	h.tr.stateMu.Lock()
+	inFlight := h.tr.probeInFlight
+	next := h.tr.nextProbeAt
+	h.tr.stateMu.Unlock()
+	if !inFlight || next.IsZero() {
+		t.Fatalf("test setup: inFlight=%v nextProbeAt=%v, want a running probe with an internal throttle", inFlight, next)
+	}
+	if up := h.tr.Stats().H3Upgrade; up == nil || up.NextProbeAt != nil {
+		t.Fatalf("next probe while a probe is running = %+v, want nil", up)
+	}
+
+	close(release)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		h.tr.stateMu.Lock()
+		done := !h.tr.probeInFlight
+		h.tr.stateMu.Unlock()
+		if done {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("probe round did not finish")
 }
 
 // 探针被门禁挡住时必须省略 next_probe_at，不能继续暴露内部节流时间。
