@@ -60,8 +60,6 @@ type trialState struct {
 	reject  int
 	// lastProbeRound 记录已消费的探针轮次，避免触发本次试用的轮次被重复计为确认。
 	lastProbeRound uint64
-	// lastTick 是上一次判定时刻；空闲门控阻塞时用它暂停试用超时，避免忙导致无证据回退。
-	lastTick time.Time
 }
 
 type upgradedState struct {
@@ -140,10 +138,12 @@ func (t *Transport) probeEndpointUnsupported(now time.Time) bool {
 }
 
 // probeLaunchGate 是探针发起门禁的判定结果：ready 表示公共门禁都通过且排期已到；
-// urgent 不使用 idleBlock/startupForce，非 urgent 时 idleBlock 为空表示空闲门控也通过。
+// bypassIdle 表示本轮探针豁免空闲门控；非 urgent 且未豁免时 idleBlock 必须为空才放行。
 type probeLaunchGate struct {
 	ready        bool
 	startupForce bool
+	retryForce   bool
+	bypassIdle   bool
 	idleBlock    string
 }
 
@@ -163,7 +163,7 @@ func (t *Transport) probeLaunchGateLocked(now time.Time, urgent bool) probeLaunc
 		if now.Before(t.probeBackoffUntil) {
 			return probeLaunchGate{}
 		}
-		return probeLaunchGate{ready: true}
+		return probeLaunchGate{ready: true, bypassIdle: true}
 	}
 	if t.probeUrgentPending {
 		return probeLaunchGate{}
@@ -175,15 +175,23 @@ func (t *Transport) probeLaunchGateLocked(now time.Time, urgent bool) probeLaunc
 	if !next.IsZero() && now.Before(next) {
 		return probeLaunchGate{}
 	}
-	if phase == upgradeOff && t.startupProbePending {
-		return probeLaunchGate{ready: true, startupForce: true}
+	if phase == upgradeOff && (t.startupProbePending || t.retryProbePending) {
+		return probeLaunchGate{
+			ready:        true,
+			startupForce: t.startupProbePending,
+			retryForce:   t.retryProbePending,
+			bypassIdle:   true,
+		}
+	}
+	if phase == upgradeTrial {
+		return probeLaunchGate{ready: true, bypassIdle: true}
 	}
 	return probeLaunchGate{ready: true, idleBlock: t.probeIdleBlock()}
 }
 
 // maybeLaunchProbeLocked 在需要时异步发起 h2/h3 成对探针：首次出现 Alt-Svc 会立即触发，
 // 常态按 probeInterval，trial 内 15 秒以在超时前拿到两轮确认；故障归因探针跳过空闲门控。
-// 启动后的首轮质量探针也跳过空闲门控一次；没有探针证据时不能用空闲门控把能力验证一直挡在门外。
+// 启动首轮、trial 确认与试用冷却后的重试也跳过空闲门控，避免繁忙流量挡住能力验证、确认和重试。
 func (t *Transport) maybeLaunchProbeLocked(now time.Time) {
 	urgent := t.probeUrgentPending
 	gate := t.probeLaunchGateLocked(now, urgent)
@@ -205,28 +213,42 @@ func (t *Transport) maybeLaunchProbeLocked(now time.Time) {
 	if gate.startupForce {
 		t.startupProbePending = false
 	}
+	if gate.retryForce {
+		t.retryProbePending = false
+	}
 	t.probeInFlight = true
 	t.probeRound++
 	round := t.probeRound
 	t.lastProbeAt = now
 	t.nextProbeAt = now.Add(interval)
-	go t.runProbeRound(round, urgent, urgent || gate.startupForce)
+	go t.runProbeRound(round, urgent, gate.bypassIdle)
 }
 
 // runProbeRound 成对探测 h2/h3 并在完成后更新质量状态。交替先后顺序减少时间偏差；探针结果
 // 到达后立即推进一次状态判定，不必等下一个 5s 周期。urgent 只做故障归因，绕过空闲门控且不写质量样本；
-// bypassIdle 只豁免探针前后的空闲检查，启动首轮探针仍写入质量样本。
+// bypassIdle 只豁免空闲检查，启动首轮仍写入质量样本；整轮测量模式按开始时的相位确定，飞行中进入 trial 即豁免。
 func (t *Transport) runProbeRound(round uint64, urgent, bypassIdle bool) {
+	t.stateMu.Lock()
+	mode := probeRoundPeriodic
+	if upgradePhase(t.upgrade.Load()) == upgradeTrial {
+		mode = probeRoundTrial
+	}
+	t.stateMu.Unlock()
+
 	// 周期探针一次包含预热+测量两次请求，总预算按 4 次单请求超时计；Close 会取消 ctx。
 	ctx, cancel := context.WithTimeout(t.ctx, 4*config.H3UpgradeProbeTimeout+time.Second)
 	defer cancel()
+	ctx = context.WithValue(ctx, probeRoundModeKey{}, mode)
+	skipIdleChecks := func() bool {
+		return bypassIdle || upgradePhase(t.upgrade.Load()) == upgradeTrial
+	}
 
 	gatedProbe := func(tr transport.Transport) (probeOutcome, bool) {
-		if t.closing() || (!bypassIdle && !t.probeIdle()) {
+		if t.closing() || (!skipIdleChecks() && !t.probeIdle()) {
 			return probeOutcome{}, false
 		}
 		out := t.probeFn(ctx, tr)
-		if t.closing() || (!bypassIdle && !t.probeIdle()) {
+		if t.closing() || (!skipIdleChecks() && !t.probeIdle()) {
 			return probeOutcome{}, false
 		}
 		return out, true
@@ -235,7 +257,7 @@ func (t *Transport) runProbeRound(round uint64, urgent, bypassIdle bool) {
 		return gatedProbe(t.cfg.Primary)
 	}
 	probeH3 := func() (probeOutcome, bool) {
-		if t.closing() || (!bypassIdle && !t.probeIdle()) {
+		if t.closing() || (!skipIdleChecks() && !t.probeIdle()) {
 			return probeOutcome{}, false
 		}
 		secondary, err := t.secondaryTransport()
@@ -466,7 +488,7 @@ func (t *Transport) upgradeProbeIdleBlockLocked(now time.Time) string {
 		return ""
 	}
 	gate := t.probeLaunchGateLocked(now, false)
-	if !gate.ready || gate.startupForce {
+	if !gate.ready || gate.startupForce || gate.retryForce {
 		return ""
 	}
 	return gate.idleBlock
@@ -512,13 +534,13 @@ func pairProbeBlockedReason(h2, h3 *pathState, now time.Time) string {
 // 探针被立即重复计为第一次确认。
 func (t *Transport) startTrialLocked(now time.Time, reason upgradeReason) {
 	trial := trialState{
-		reason:   reason,
-		until:    now.Add(config.H3UpgradeTrialTimeout),
-		lastTick: now,
+		reason: reason,
+		until:  now.Add(config.H3UpgradeTrialTimeout),
 	}
 	trial.lastProbeRound = max(t.quality.h2.probe.round, t.quality.h3.probe.round)
 	t.trial = trial
 	t.upgradeFailStreak = 0
+	t.retryProbePending = false
 	t.h3Failures.Store(0)
 	t.upgradeEpoch.Add(1)
 	t.upgradeReason.Store(int32(reason))
@@ -538,15 +560,6 @@ func (t *Transport) evaluateTrialLocked(now time.Time) {
 		t.revertUpgradeLocked(now, "h2 probe recovered during repair trial", 0)
 		return
 	}
-	// 空闲门控关闭时探针无法取得证据：按实际忙时长顺延 deadline，别把“用户正在用”算成试用到时。
-	if !t.probeIdle() {
-		if !t.trial.lastTick.IsZero() {
-			if elapsed := now.Sub(t.trial.lastTick); elapsed > 0 {
-				t.trial.until = t.trial.until.Add(elapsed)
-			}
-		}
-	}
-	t.trial.lastTick = now
 	if !now.Before(t.trial.until) {
 		t.revertUpgradeLocked(now, "trial ended without enough evidence", config.H3UpgradeCooldown)
 		return
@@ -619,6 +632,7 @@ func (t *Transport) promoteUpgradeLocked(now time.Time, h3 qualitySample) {
 	t.upgraded = upgradedState{lastProbeRound: t.trial.lastProbeRound}
 	t.h3Failures.Store(0)
 	t.trial = trialState{}
+	t.retryProbePending = false
 	t.nextProbeAt = now.Add(t.probeInterval)
 	log.Info("[TRANSPORT] h3 upgrade confirmed by quality",
 		"reason", reason.String(),
@@ -646,7 +660,9 @@ func (t *Transport) evaluateUpgradedLocked(now time.Time) {
 	}
 }
 
-// revertUpgradeLocked 回到 h2：清空 trial/upgraded 状态，cooldown>0 时进入升级冷却。调用方必须持有 stateMu。
+// revertUpgradeLocked 回到 h2：清空 trial/upgraded 状态。cooldown>0 时进入升级冷却，
+// 下一次质量探针取冷却结束与常态节拍的较早者并豁免一次空闲门控；冷却只阻止进入 trial，探针仍可先取证。
+// 调用方必须持有 stateMu。
 func (t *Transport) revertUpgradeLocked(now time.Time, reason string, cooldown time.Duration) {
 	phase := upgradePhase(t.upgrade.Swap(int32(upgradeOff)))
 	t.upgradeReason.Store(int32(reasonNone))
@@ -656,10 +672,17 @@ func (t *Transport) revertUpgradeLocked(now time.Time, reason string, cooldown t
 	t.probeUrgentPending = false
 	t.h3Failures.Store(0)
 	t.upgradeEpoch.Add(1)
+	t.retryProbePending = false
+	nextProbeAt := now.Add(t.probeInterval)
 	if cooldown > 0 {
-		t.cooldownUntil = now.Add(cooldown)
+		deadline := now.Add(cooldown)
+		t.cooldownUntil = deadline
+		if deadline.Before(nextProbeAt) {
+			nextProbeAt = deadline
+		}
+		t.retryProbePending = true
 	}
-	t.nextProbeAt = now.Add(t.probeInterval)
+	t.nextProbeAt = nextProbeAt
 	if phase == upgradeOff {
 		return
 	}

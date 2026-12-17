@@ -191,19 +191,21 @@ func TestUpgradeStatsNextProbeAt(t *testing.T) {
 	}
 }
 
-// 排期已到但空闲门控不通过时，旧时间点不再是未来排期，必须省略。
+// 常态探针排期已到但空闲门控不通过时，旧时间点不再是未来排期，必须省略。
 func TestUpgradeStatsNextProbeAtHiddenWhenProbeIdleGateBlocks(t *testing.T) {
 	base := time.Now()
 	h := newUpgradeHarness(t)
-	start := h.startRepairTrial(t, base)
+	h.prime(base)
+	h.advertise()
+	h.tr.startupProbePending = false
 	h.tr.probeSpeed = func() (int64, int64) {
 		return config.H3UpgradeIdleMaxUploadBPS + 1, 0
 	}
 	h.tr.stateMu.Lock()
-	h.tr.nextProbeAt = start.Add(-time.Minute)
+	h.tr.nextProbeAt = base.Add(-time.Minute)
 	h.tr.stateMu.Unlock()
 
-	h.tr.upgradeTick(start.Add(time.Second))
+	h.tr.upgradeTick(base.Add(time.Second))
 	up := h.tr.Stats().H3Upgrade
 	if up == nil || up.ProbeIdleSkips != 1 {
 		t.Fatalf("upgrade stats after idle skip = %+v, want 1 idle skip", up)
