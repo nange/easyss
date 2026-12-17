@@ -322,6 +322,9 @@ func (t *Transport) tryStartUpgradeLocked(now time.Time) {
 func (t *Transport) upgradeDecisionLocked(now time.Time) (blocked string, startReason upgradeReason) {
 	switch {
 	case t.h2Down.Load():
+		if t.h3Skipped() {
+			return "h2 is down; h3 rescue unavailable", reasonNone
+		}
 		return "h2 is down; using h3 rescue", reasonNone
 	case t.probeEndpointUnsupported(now):
 		return "probe endpoint unavailable", reasonNone
@@ -593,29 +596,61 @@ func (t *Transport) noteH2Recovered() {
 	t.stateMu.Unlock()
 }
 
+// probeScheduleAtLocked 计算对外可见的下一次质量探针时间：与 maybeLaunchProbeLocked 使用同一组
+// 门禁，取内部节流点与各冷却截止时间的较晚者；没有排期时返回零值。调用方必须持有 stateMu。
+func (t *Transport) probeScheduleAtLocked(now time.Time) time.Time {
+	if !t.cfg.Upgrade || t.h2Down.Load() || t.h3Unsupported.Load() ||
+		t.cfg.ProbeEndpoint == "" || t.cfg.ProbeToken == "" {
+		return time.Time{}
+	}
+	if upgradePhase(t.upgrade.Load()) == upgradeOff &&
+		(t.cfg.AltSvc == nil || !t.cfg.AltSvc.AdvertisedH3(now)) {
+		return time.Time{}
+	}
+	at := t.nextProbeAt
+	nowNano := now.UnixNano()
+	for _, until := range []int64{
+		t.probeUnsupportedUntil.Load(),
+		t.h3CooldownUntil.Load(),
+		t.h3ProbeCooldownUntil.Load(),
+	} {
+		if until == 0 || nowNano >= until {
+			continue
+		}
+		if deadline := time.Unix(0, until); at.IsZero() || deadline.After(at) {
+			at = deadline
+		}
+	}
+	return at
+}
+
 // upgradeStats 导出 /stats 的升级诊断快照；开关未开启时返回 nil。
 func (t *Transport) upgradeStats() *transport.H3UpgradeStats {
 	if !t.cfg.Upgrade {
 		return nil
 	}
 	now := time.Now()
+	t.stateMu.Lock()
 	phase := upgradePhase(t.upgrade.Load())
 	reason := upgradeReason(t.upgradeReason.Load())
-	st := &transport.H3UpgradeStats{
-		Phase:            phase.String(),
-		Reason:           reason.String(),
-		ProbeUnsupported: t.probeEndpointUnsupported(now),
-		ProbeFloorBPS:    int64(config.H3UpgradeMinGoodput),
-	}
-	t.stateMu.Lock()
 	h2, h3 := t.quality.h2, t.quality.h3
 	idleSkips := t.probeIdleSkips
 	lastExit := t.lastExitReason
-	blocked := t.blockedReason
-	nextProbeAt := t.nextProbeAt
+	blocked := ""
+	if phase == upgradeOff {
+		blocked, _ = t.upgradeDecisionLocked(now)
+	}
+	nextProbeAt := t.probeScheduleAtLocked(now)
 	cooldownUntil := t.cooldownUntil
+	probeUnsupported := t.probeEndpointUnsupported(now)
 	t.stateMu.Unlock()
 
+	st := &transport.H3UpgradeStats{
+		Phase:            phase.String(),
+		Reason:           reason.String(),
+		ProbeUnsupported: probeUnsupported,
+		ProbeFloorBPS:    int64(config.H3UpgradeMinGoodput),
+	}
 	st.H2ProbeStatus = h2.probeState(now)
 	st.H3ProbeStatus = h3.probeState(now)
 	st.ProbeIdleSkips = idleSkips

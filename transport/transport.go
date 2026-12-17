@@ -161,8 +161,8 @@ type H3UpgradeStats struct {
 	ProbeIdleSkips   uint64     `json:"probe_idle_skips,omitempty"`
 	ProbeUnsupported bool       `json:"probe_unsupported,omitempty"`
 	LastExitReason   string     `json:"last_exit_reason,omitempty"`
-	BlockedReason    string     `json:"blocked_reason,omitempty"` // 当前未进入 trial 的最近原因；进入 trial 后清空
-	NextProbeAt      *time.Time `json:"next_probe_at,omitempty"`  // 计划的下一次质量探针时间；到点仍受空闲门控约束
+	BlockedReason    string     `json:"blocked_reason,omitempty"` // 当前未进入 trial 的阻塞原因；进入 trial 后清空
+	NextProbeAt      *time.Time `json:"next_probe_at,omitempty"`  // 下一次质量探针的排期；无排期时省略，到点仍受空闲门控约束
 	CooldownMS       int64      `json:"cooldown_ms,omitempty"`
 }
 
