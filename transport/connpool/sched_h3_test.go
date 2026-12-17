@@ -442,3 +442,24 @@ func TestH3StatsConns(t *testing.T) {
 		t.Errorf("h3 must not report a bulk pool: %+v", st.Bulk)
 	}
 }
+
+// h3 的逐槽位状态既要进调度器的 Priority 视图，也要以 h3_conns_status 暴露；
+// auto 的 failover 汇总依赖后者，不能只留下连接计数。
+func TestH3StatsReportsSlotStatus(t *testing.T) {
+	sched, f := newH3Fixture(t, 8)
+	f.pool(0).alive.Store(true)
+	slot := sched.Acquire(true)
+	defer slot.releaseStream()
+
+	ts := (&poolTransport{protocol: config.ProtocolH3, sched: sched}).Stats()
+	const want = "[0:1:active]"
+	if ts.H3ConnsStatus != want {
+		t.Fatalf("h3 slot status = %q, want %q", ts.H3ConnsStatus, want)
+	}
+	if ts.PriorityConnsStatus != want {
+		t.Fatalf("priority alias = %q, want %q", ts.PriorityConnsStatus, want)
+	}
+	if ts.H3Conns != 1 || ts.H3ActiveStreams != 1 {
+		t.Fatalf("h3 counts = conns %d active %d, want 1/1", ts.H3Conns, ts.H3ActiveStreams)
+	}
+}

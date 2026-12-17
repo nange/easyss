@@ -69,4 +69,12 @@ func TestH3StatsAttrsUpgradeDiagnostics(t *testing.T) {
 	if attrs := h3StatsAttrs(disabled); len(attrs) != 0 {
 		t.Fatalf("disabled upgrade must not add attrs: %v", attrs)
 	}
+
+	withStatus := stats.Snapshot{
+		H3State:       "upgraded",
+		H3ConnsStatus: "[0:2:active, 1:0:idle]",
+	}
+	if got := attrsMap(h3StatsAttrs(withStatus)); got["h3_conns_status"] != "[0:2:active, 1:0:idle]" {
+		t.Fatalf("h3 slot status missing from periodic stats: %v", got)
+	}
 }
