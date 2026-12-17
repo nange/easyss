@@ -171,17 +171,21 @@ func (c *periodicPayloadConn) SetDeadline(time.Time) error {
 func (c *periodicPayloadConn) SetReadDeadline(time.Time) error  { return nil }
 func (c *periodicPayloadConn) SetWriteDeadline(time.Time) error { return nil }
 
-// blockingConn 的 Read 只在 Close 后返回，让客户端帧读取真的卡在 ReadFrame 上。
+// blockingConn 的 Read 只在 Close 后返回，让客户端帧读取真的卡在 ReadFrame 上；
+// started 在首次进入 Read 时关闭，供测试确认该 reader 已注册。
 type blockingConn struct {
-	closed chan struct{}
-	once   sync.Once
+	closed    chan struct{}
+	started   chan struct{}
+	once      sync.Once
+	startOnce sync.Once
 }
 
 func newBlockingConn() *blockingConn {
-	return &blockingConn{closed: make(chan struct{})}
+	return &blockingConn{closed: make(chan struct{}), started: make(chan struct{})}
 }
 
 func (c *blockingConn) Read([]byte) (int, error) {
+	c.startOnce.Do(func() { close(c.started) })
 	<-c.closed
 	return 0, io.EOF
 }
@@ -357,12 +361,17 @@ func TestUDPSessionCloseExitsReaderGoroutines(t *testing.T) {
 	runDone := make(chan streamResult, 1)
 	go func() { runDone <- s.run() }()
 
-	// 等读取 goroutine 真正开始（说明 readers.Add 已完成），再测 close 的唤醒；
-	// 否则 Wait 会与 Add 竞争，测到的是测试自己的竞态而不是关闭路径。
+	// 等两条 reader 都真正开始，说明 run 里的两次 readers.Go 都已完成，再测 close 的唤醒。
+	// 只等 target reader 不够：它可能在第二个 reader 注册前结束，让 Wait 与 Add 竞争。
 	select {
 	case <-conn.started:
 	case <-time.After(time.Second):
 		t.Fatal("target reader did not start")
+	}
+	select {
+	case <-body.started:
+	case <-time.After(time.Second):
+		t.Fatal("client frame reader did not start")
 	}
 
 	start := time.Now()
@@ -447,17 +456,23 @@ func TestUDPSessionTargetReadHasNoIdleDeadline(t *testing.T) {
 // 下行动作也必须刷新空闲计时器：目标持续推送而客户端沉默的会话是活的。
 func TestUDPSessionDownlinkActivityRefreshesIdle(t *testing.T) {
 	conn := newPeriodicPayloadConn(15*time.Millisecond, []byte("x"))
-	s, _ := newUDPSessionFixture(t, conn, "example.com:443", 60*time.Millisecond, nil, newBlockingConn())
+	body := newBlockingConn()
+	s, _ := newUDPSessionFixture(t, conn, "example.com:443", 60*time.Millisecond, nil, body)
 
 	runDone := make(chan streamResult, 1)
 	go func() { runDone <- s.run() }()
 
-	// 等读取 goroutine 真正开始（说明 readers.Add 已完成）再计时：否则 close 的 Wait
-	// 会和首次 Add 竞争，测到的是测试自己的 WaitGroup 误用。
+	// 等两条 reader 都真正开始（两次 readers.Go 已完成）再计时：只等 target reader 时，
+	// 它可能在第二个 reader 注册前结束，让后续 close 的 Wait 与 Add 竞争。
 	select {
 	case <-conn.started:
 	case <-time.After(time.Second):
 		t.Fatal("target reader did not start")
+	}
+	select {
+	case <-body.started:
+	case <-time.After(time.Second):
+		t.Fatal("client frame reader did not start")
 	}
 
 	select {
@@ -1852,19 +1867,25 @@ func TestUDPTargetReadErrorCarriesSource(t *testing.T) {
 func TestUDPSessionIgnoresRetiredConnReadError(t *testing.T) {
 	current := newDNSTargetConn()
 	current.reading = make(chan struct{}, 1)
-	s, _ := newUDPSessionFixture(t, current, "8.8.8.8:53", time.Second, nil, newBlockingConn())
+	body := newBlockingConn()
+	s, _ := newUDPSessionFixture(t, current, "8.8.8.8:53", time.Second, nil, body)
 	retired := newDNSTargetConn()
 	s.resultCh <- udpDatagram{conn: retired, err: errors.New("retired read failed")}
 
 	done := make(chan streamResult, 1)
 	go func() { done <- s.run() }()
 
-	// 等读取 goroutine 真正开始（说明 readers.Add 已完成）再计时，避免 close 的 Wait
-	// 与首次 Add 竞争。
+	// 等两条 reader 都真正开始（两次 readers.Go 已完成）再计时，避免 close 的 Wait
+	// 与后续 Add 竞争。
 	select {
 	case <-current.reading:
 	case <-time.After(time.Second):
 		t.Fatal("target reader did not start")
+	}
+	select {
+	case <-body.started:
+	case <-time.After(time.Second):
+		t.Fatal("client frame reader did not start")
 	}
 
 	select {
