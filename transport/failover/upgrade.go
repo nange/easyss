@@ -139,52 +139,70 @@ func (t *Transport) probeEndpointUnsupported(now time.Time) bool {
 	return until != 0 && now.UnixNano() < until
 }
 
-// maybeLaunchProbeLocked 在需要时异步发起 h2/h3 成对探针：首次出现 Alt-Svc 会立即触发，
-// 常态按 probeInterval，trial 内 15 秒以在超时前拿到两轮确认；故障归因探针跳过空闲门控。
-// 启动后的首轮质量探针也跳过空闲门控一次；没有探针证据时不能用空闲门控把能力验证一直挡在门外。
-func (t *Transport) maybeLaunchProbeLocked(now time.Time) {
-	if t.probeInFlight || t.probeEndpointUnsupported(now) {
-		return
+// probeLaunchGate 是探针发起门禁的判定结果：ready 表示公共门禁都通过且排期已到；
+// urgent 不使用 idleBlock/startupForce，非 urgent 时 idleBlock 为空表示空闲门控也通过。
+type probeLaunchGate struct {
+	ready        bool
+	startupForce bool
+	idleBlock    string
+}
+
+// probeLaunchGateLocked 同时服务探针发起与升级阻塞诊断，避免两处门禁判断漂移；
+// urgent 只看公共门禁与节流退避，不看周期排期和空闲门控。调用方必须持有 stateMu。
+func (t *Transport) probeLaunchGateLocked(now time.Time, urgent bool) probeLaunchGate {
+	if t.probeInFlight || t.probeEndpointUnsupported(now) || t.h3ProbeCoolingDown(now) ||
+		t.h2Down.Load() || t.h3Skipped() || t.cfg.ProbeEndpoint == "" || t.cfg.ProbeToken == "" {
+		return probeLaunchGate{}
 	}
 	phase := upgradePhase(t.upgrade.Load())
 	// Alt-Svc 只是从 h2 进入 h3 的能力标记；trial/upgraded 已经证明并使用 h3，不能因宣告过期停掉复核。
 	if phase == upgradeOff && (t.cfg.AltSvc == nil || !t.cfg.AltSvc.AdvertisedH3(now)) {
-		return
+		return probeLaunchGate{}
 	}
-	if t.h2Down.Load() || t.h3Skipped() || t.h3ProbeCoolingDown(now) {
-		return
+	if urgent {
+		if now.Before(t.probeBackoffUntil) {
+			return probeLaunchGate{}
+		}
+		return probeLaunchGate{ready: true}
 	}
-	if t.cfg.ProbeEndpoint == "" || t.cfg.ProbeToken == "" {
-		return
+	if t.probeUrgentPending {
+		return probeLaunchGate{}
 	}
+	next := t.nextProbeAt
+	if t.probeBackoffUntil.After(next) {
+		next = t.probeBackoffUntil
+	}
+	if !next.IsZero() && now.Before(next) {
+		return probeLaunchGate{}
+	}
+	if phase == upgradeOff && t.startupProbePending {
+		return probeLaunchGate{ready: true, startupForce: true}
+	}
+	return probeLaunchGate{ready: true, idleBlock: t.probeIdleBlock()}
+}
+
+// maybeLaunchProbeLocked 在需要时异步发起 h2/h3 成对探针：首次出现 Alt-Svc 会立即触发，
+// 常态按 probeInterval，trial 内 15 秒以在超时前拿到两轮确认；故障归因探针跳过空闲门控。
+// 启动后的首轮质量探针也跳过空闲门控一次；没有探针证据时不能用空闲门控把能力验证一直挡在门外。
+func (t *Transport) maybeLaunchProbeLocked(now time.Time) {
 	urgent := t.probeUrgentPending
-	if urgent && now.Before(t.probeBackoffUntil) {
+	gate := t.probeLaunchGateLocked(now, urgent)
+	if !gate.ready {
+		return
+	}
+	if gate.idleBlock != "" {
+		t.probeIdleSkips++
 		return
 	}
 	interval := t.probeInterval
-	if phase == upgradeTrial {
+	if upgradePhase(t.upgrade.Load()) == upgradeTrial {
 		interval = t.trialProbeInterval
-	}
-	forceStartup := false
-	if !urgent {
-		next := t.nextProbeAt
-		if t.probeBackoffUntil.After(next) {
-			next = t.probeBackoffUntil
-		}
-		if !next.IsZero() && now.Before(next) {
-			return
-		}
-		forceStartup = phase == upgradeOff && t.startupProbePending
-		if !forceStartup && !t.probeIdle() {
-			t.probeIdleSkips++
-			return
-		}
 	}
 	if urgent {
 		t.probeUrgentPending = false
 		t.upgradeFailStreak = 0
 	}
-	if forceStartup {
+	if gate.startupForce {
 		t.startupProbePending = false
 	}
 	t.probeInFlight = true
@@ -192,7 +210,7 @@ func (t *Transport) maybeLaunchProbeLocked(now time.Time) {
 	round := t.probeRound
 	t.lastProbeAt = now
 	t.nextProbeAt = now.Add(interval)
-	go t.runProbeRound(round, urgent, urgent || forceStartup)
+	go t.runProbeRound(round, urgent, urgent || gate.startupForce)
 }
 
 // runProbeRound 成对探测 h2/h3 并在完成后更新质量状态。交替先后顺序减少时间偏差；探针结果
@@ -444,22 +462,14 @@ func (t *Transport) upgradeDecisionLocked(now time.Time) (blocked string, startR
 // upgradeProbeIdleBlockLocked 返回等待新质量探针时被空闲门控挡住的具体原因；探针已到期且
 // 没有其它调度阻塞时才归因到空闲门控。调用方必须持有 stateMu。
 func (t *Transport) upgradeProbeIdleBlockLocked(now time.Time) string {
-	if upgradePhase(t.upgrade.Load()) != upgradeOff || t.startupProbePending || t.probeInFlight ||
-		t.probeUrgentPending || t.probeEndpointUnsupported(now) || t.h3ProbeCoolingDown(now) ||
-		t.h2Down.Load() || t.h3Skipped() || t.cfg.ProbeEndpoint == "" || t.cfg.ProbeToken == "" {
+	if upgradePhase(t.upgrade.Load()) != upgradeOff {
 		return ""
 	}
-	if t.cfg.AltSvc == nil || !t.cfg.AltSvc.AdvertisedH3(now) {
+	gate := t.probeLaunchGateLocked(now, false)
+	if !gate.ready || gate.startupForce {
 		return ""
 	}
-	next := t.nextProbeAt
-	if t.probeBackoffUntil.After(next) {
-		next = t.probeBackoffUntil
-	}
-	if !next.IsZero() && now.Before(next) {
-		return ""
-	}
-	return t.probeIdleBlock()
+	return gate.idleBlock
 }
 
 // h3ProbeBlockedReason 复述 h3ProbeReady 拒绝的那份探针证据；调用方已确认 h3ProbeReady 为 false。
