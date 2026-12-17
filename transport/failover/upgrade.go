@@ -266,6 +266,10 @@ func (t *Transport) applyProbeRoundLocked(now time.Time, round uint64, h2, h3 pr
 		}
 		t.nextProbeAt = now.Add(t.probeBackoff)
 		t.probeBackoffUntil = t.nextProbeAt
+		if urgent && upgradePhase(t.upgrade.Load()) != upgradeOff {
+			// 限流不是故障归因结果：保留已请求的 urgent 探针，退避到期后自动重试。
+			t.probeUrgentPending = true
+		}
 		log.Debug("[TRANSPORT] h3 upgrade probe rate limited", "backoff", t.probeBackoff)
 		return
 	}

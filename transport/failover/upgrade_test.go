@@ -883,6 +883,75 @@ func TestUpgradeStreamFailureHonorsProbeRateLimitBackoff(t *testing.T) {
 	}
 }
 
+// urgent 探针命中 429 时不能丢掉待办：退避期间不重试，到期后无需新的真实流失败也能自动发起。
+func TestUrgentProbeRateLimitedRetriesAfterBackoff(t *testing.T) {
+	h := newUpgradeHarness(t)
+	h.startUpgraded(t, time.Now())
+	h.tr.probeInterval = config.H3UpgradeProbeInterval
+	h.primary.stats.ActiveStreams = config.H3UpgradeIdleMaxStreams + 1
+	epoch := h.tr.upgradeEpoch.Load()
+	var calls atomic.Int32
+	h.tr.probeFn = func(context.Context, transport.Transport) probeOutcome {
+		calls.Add(1)
+		return probeOutcome{status: probeRateLimited}
+	}
+	for range config.H3UpgradeStreamFailThreshold {
+		h.tr.observeUpgradeResult(epoch, false)
+	}
+	waitProbe := func(wantCalls int32, wantPending bool) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			h.tr.stateMu.Lock()
+			done := !h.tr.probeInFlight && calls.Load() == wantCalls && h.tr.probeUrgentPending == wantPending
+			h.tr.stateMu.Unlock()
+			if done {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		h.tr.stateMu.Lock()
+		gotCalls, inFlight, pending := calls.Load(), h.tr.probeInFlight, h.tr.probeUrgentPending
+		h.tr.stateMu.Unlock()
+		t.Fatalf("probe calls=%d inFlight=%v pending=%v, want calls=%d pending=%v", gotCalls, inFlight, pending, wantCalls, wantPending)
+	}
+
+	h.tr.upgradeTick(time.Now())
+	waitProbe(2, true)
+	h.tr.stateMu.Lock()
+	phase, backoffUntil := phaseOf(h.tr), h.tr.probeBackoffUntil
+	h.tr.stateMu.Unlock()
+	if phase != upgradeUpgraded || !backoffUntil.After(time.Now()) {
+		t.Fatalf("phase=%v backoffUntil=%v, want upgraded with future rate-limit backoff", phase, backoffUntil)
+	}
+
+	h.tr.upgradeTick(time.Now())
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("probe calls=%d during rate-limit backoff, want 2", got)
+	}
+
+	now := time.Now()
+	h.tr.stateMu.Lock()
+	h.tr.probeBackoffUntil = now.Add(-time.Second)
+	h.tr.nextProbeAt = now.Add(-time.Second)
+	h.tr.stateMu.Unlock()
+	h.tr.probeFn = func(_ context.Context, tr transport.Transport) probeOutcome {
+		calls.Add(1)
+		if tr == h.primary {
+			return outcomeOK(20<<10, 60*time.Millisecond)
+		}
+		return outcomeFailed()
+	}
+	h.tr.upgradeTick(now)
+	waitProbe(4, false)
+	h.tr.stateMu.Lock()
+	phase, h3Streak := phaseOf(h.tr), h.tr.h3ProbeFailStreak
+	h.tr.stateMu.Unlock()
+	if phase != upgradeUpgraded || h3Streak != 1 {
+		t.Fatalf("phase=%v h3ProbeFailStreak=%d, want upgraded with one h3-only failure", phase, h3Streak)
+	}
+}
+
 // 旧 h2Down 阶段的救援流结果在 trial 中必须被忽略：observeRescue 与 trial 的相位切换
 // 共用 stateMu，不能在检查相位后被新 trial 的清零/计数窗口插入。
 func TestRescueResultsDoNotPolluteTrial(t *testing.T) {
