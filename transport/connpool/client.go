@@ -504,6 +504,7 @@ func (t *poolTransport) Stats() transport.TransportStats {
 		ts.H3Conns = ts.Conns
 		ts.H3ActiveStreams = ts.ActiveStreams
 		ts.H3State = "active"
+		ts.H3ConnsStatus = ts.PriorityConnsStatus
 		ts.H3Congestion = t.h3CongestionStats()
 	}
 

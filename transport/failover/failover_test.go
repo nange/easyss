@@ -205,6 +205,33 @@ func TestStatsCarriesH3Congestion(t *testing.T) {
 	}
 }
 
+// h3 的逐槽位状态来自 secondary 自己的 Stats；failover 汇总不能只留下计数而丢掉列表。
+func TestStatsCarriesH3SlotStatus(t *testing.T) {
+	const status = "[0:2:active, 1:0:idle]"
+	primary := &fakeTransport{stats: transport.TransportStats{
+		PriorityConnsStatus: "[0:1:active]",
+	}}
+	secondary := &fakeTransport{stats: transport.TransportStats{
+		H3Conns:       2,
+		H3ConnsStatus: status,
+	}}
+	tr := newTestTransport(primary, secondary, nil)
+
+	if got := tr.Stats().H3ConnsStatus; got != "" {
+		t.Fatalf("h3 slot status before the pool is built = %q, want empty", got)
+	}
+	if _, err := tr.secondaryTransport(); err != nil {
+		t.Fatalf("build secondary: %v", err)
+	}
+	got := tr.Stats()
+	if got.H3ConnsStatus != status {
+		t.Fatalf("h3 slot status = %q, want %q", got.H3ConnsStatus, status)
+	}
+	if got.PriorityConnsStatus != "[0:1:active]" {
+		t.Fatalf("primary slot status = %q, must stay the h2 pool's", got.PriorityConnsStatus)
+	}
+}
+
 // 开流阶段失败同样说明 h2 不可用：本次如实报错，下一次直接走 h3。
 func TestPrimaryOpenErrorSwitchesNextRequest(t *testing.T) {
 	primary := &fakeTransport{openErr: errors.New("tcp blocked")}

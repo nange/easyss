@@ -137,6 +137,8 @@ type TransportStats struct {
 	H3Conns         int    `json:"h3_conns,omitempty"`
 	H3ActiveStreams int    `json:"h3_active_streams,omitempty"`
 	H3State         string `json:"h3_state,omitempty"`
+	// H3ConnsStatus 是 h3 存活槽位的状态摘要，元素形如 "<index>:<active>:<status>"；没有 h3 池时省略。
+	H3ConnsStatus string `json:"h3_conns_status,omitempty"`
 	// H3Congestion 是当前存活 QUIC 连接上拥塞控制器的时点快照，h3 没建连接时为 nil。
 	H3Congestion *CongestionStats `json:"h3_congestion,omitempty"`
 	// H3Upgrade 是 auto 模式 h3 升级判定的时点依据；显式 h2/h3 模式没有该快照。

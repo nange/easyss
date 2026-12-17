@@ -531,6 +531,9 @@ func h3StatsAttrs(snap stats.Snapshot) []any {
 	if state := snap.H3State; state != "" && state != "off" && state != "standby" {
 		attrs = append(attrs, "h3_state", state)
 	}
+	if snap.H3ConnsStatus != "" {
+		attrs = append(attrs, "h3_conns_status", snap.H3ConnsStatus)
+	}
 	if up := snap.H3Upgrade; up != nil {
 		attrs = append(attrs, "h3_upgrade_phase", up.Phase)
 		if up.Reason != "" && up.Reason != "none" {
