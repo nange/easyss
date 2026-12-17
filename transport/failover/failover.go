@@ -34,6 +34,16 @@ type Config struct {
 	AltSvc *AltSvc
 }
 
+type probeRoundMode uint8
+
+const (
+	probeRoundPeriodic probeRoundMode = iota
+	probeRoundTrial
+)
+
+// probeRoundModeKey 将整轮测量模式随 ctx 传入默认 probeFn；测试替换的 probeFn 可忽略。
+type probeRoundModeKey struct{}
+
 // Transport 是 auto 模式的状态机：h2 判死后走 h3，h2 恢复后切回；按路径质量在 h2 劣化或
 // h3 明确更优时试用并保留 h3（见 upgrade.go）。
 //
@@ -82,6 +92,7 @@ type Transport struct {
 	upgradeFailStreak     int // 升级流首响应传输失败连续次数；达到阈值只请求即时探针
 	probeInFlight         bool
 	startupProbePending   bool // 启动后首轮质量探针绕过空闲门控；发起即消费
+	retryProbePending     bool // 试用失败进入冷却后的下一次质量探针绕过空闲门控；发起或进入新 trial 即消费
 	probeRound            uint64
 	nextProbeAt           time.Time
 	lastProbeAt           time.Time // 上次探针发起时间，用于节流真实流失败触发的探测
@@ -123,7 +134,7 @@ func newTransport(cfg Config, upgradeCheck time.Duration) *Transport {
 		startupProbePending: true,
 	}
 	t.probeFn = func(ctx context.Context, tr transport.Transport) probeOutcome {
-		if upgradePhase(t.upgrade.Load()) == upgradeTrial {
+		if mode, _ := ctx.Value(probeRoundModeKey{}).(probeRoundMode); mode == probeRoundTrial {
 			return probeTransport(ctx, tr, cfg.ProbeEndpoint, cfg.ProbeToken)
 		}
 		return probePeriodicTransport(ctx, tr, cfg.ProbeEndpoint, cfg.ProbeToken)

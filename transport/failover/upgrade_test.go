@@ -1865,7 +1865,7 @@ func TestTrialProbesBypassIdleGate(t *testing.T) {
 }
 
 // trial 超时进入冷却后，下一次质量探针排在冷却结束，而不是被 30 分钟常态间隔覆盖；
-// 冷却未结束前不发起，结束后下一判定周期立即发起一轮。
+// 冷却未结束前不发起，结束后繁忙流量下也会豁免一次空闲门控发起重试，之后恢复常态门控。
 func TestUpgradeCooldownRetryScheduledAtCooldownEnd(t *testing.T) {
 	h := newUpgradeHarness(t)
 	base := time.Now()
@@ -1888,6 +1888,9 @@ func TestUpgradeCooldownRetryScheduledAtCooldownEnd(t *testing.T) {
 		t.Fatalf("next probe = %v, want cooldown end %v", next, cooldownEnd)
 	}
 
+	h.tr.probeSpeed = func() (int64, int64) {
+		return config.H3UpgradeIdleMaxUploadBPS + 1, 0
+	}
 	var calls atomic.Int32
 	h.tr.probeFn = func(context.Context, transport.Transport) probeOutcome {
 		calls.Add(1)
@@ -1899,6 +1902,21 @@ func TestUpgradeCooldownRetryScheduledAtCooldownEnd(t *testing.T) {
 	}
 	h.tr.upgradeTick(cooldownEnd)
 	h.waitProbeCalls(t, &calls, 2)
+
+	h.tr.stateMu.Lock()
+	pending := h.tr.retryProbePending
+	h.tr.nextProbeAt = cooldownEnd.Add(-time.Second)
+	h.tr.stateMu.Unlock()
+	if pending {
+		t.Fatal("retry idle exemption must be consumed after launch")
+	}
+	h.tr.upgradeTick(cooldownEnd.Add(time.Second))
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("probe calls after consumed busy retry = %d, want 2", got)
+	}
+	if up := h.tr.Stats().H3Upgrade; up == nil || up.ProbeIdleSkips != 1 {
+		t.Fatalf("upgrade stats after consumed busy retry = %+v, want one idle skip", up)
+	}
 }
 
 // 冷却只阻止进入 trial，不让常态探针节拍更慢：常态间隔短于冷却时仍按常态间隔排期。
@@ -1914,6 +1932,87 @@ func TestUpgradeCooldownRetryDoesNotDelayRegularCadence(t *testing.T) {
 	h.tr.stateMu.Unlock()
 	if want := at.Add(time.Minute); !next.Equal(want) {
 		t.Fatalf("next probe = %v, want regular cadence %v", next, want)
+	}
+}
+
+// off 相位发起的探针在飞行中进入 trial 时，本轮也按 trial 豁免空闲门控；
+// 整轮 h2/h3 共用开始时的 trial 测量模式，不能一侧预热一侧不预热。
+func TestInFlightOffProbeUsesTrialBypassAndMode(t *testing.T) {
+	h := newUpgradeHarness(t)
+	base := time.Now()
+	h.prime(base)
+	h.injectProbe(base.Add(time.Second),
+		outcomeOK(1<<20, 60*time.Millisecond),
+		outcomeOK(2<<20, 60*time.Millisecond))
+	if phase := phaseOf(h.tr); phase != upgradeOff {
+		t.Fatalf("phase = %v, want off without Alt-Svc", phase)
+	}
+	h.advertise()
+	h.tr.startupProbePending = false
+	h.tr.stateMu.Lock()
+	h.tr.nextProbeAt = time.Now().Add(-time.Second)
+	h.tr.stateMu.Unlock()
+
+	var busy atomic.Bool
+	h.tr.probeSpeed = func() (int64, int64) {
+		if busy.Load() {
+			return config.H3UpgradeIdleMaxUploadBPS + 1, 0
+		}
+		return 0, 0
+	}
+	started := make(chan struct{})
+	release := make(chan struct{}, 1)
+	t.Cleanup(func() {
+		select {
+		case release <- struct{}{}:
+		default:
+		}
+	})
+	var calls atomic.Int32
+	var modes [2]probeRoundMode
+	h.tr.probeFn = func(ctx context.Context, tr transport.Transport) probeOutcome {
+		n := calls.Add(1)
+		mode, ok := ctx.Value(probeRoundModeKey{}).(probeRoundMode)
+		if !ok {
+			t.Errorf("probe context is missing measurement mode")
+		}
+		if n <= int32(len(modes)) {
+			modes[n-1] = mode
+		}
+		if n == 1 {
+			close(started)
+			<-release
+		}
+		if tr == h.primary {
+			return outcomeOK(1<<20, 60*time.Millisecond)
+		}
+		return outcomeOK(2<<20, 60*time.Millisecond)
+	}
+
+	h.tr.upgradeTick(time.Now())
+	if phase := phaseOf(h.tr); phase != upgradeTrial {
+		t.Fatalf("phase after probe launch tick = %v, want trial", phase)
+	}
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("off-phase probe did not start before phase transition")
+	}
+	busy.Store(true)
+	release <- struct{}{}
+	h.waitProbeCalls(t, &calls, 2)
+
+	if modes[0] != probeRoundTrial || modes[1] != probeRoundTrial {
+		t.Fatalf("probe modes = %v, want both trial", modes)
+	}
+	if up := h.tr.Stats().H3Upgrade; up == nil || up.ProbeIdleSkips != 0 {
+		t.Fatalf("upgrade stats after in-flight trial probe = %+v, want no idle skips", up)
+	}
+	h.tr.stateMu.Lock()
+	confirm := h.tr.trial.confirm
+	h.tr.stateMu.Unlock()
+	if confirm != 1 {
+		t.Fatalf("trial confirm = %d, want 1 for in-flight trial pair", confirm)
 	}
 }
 
