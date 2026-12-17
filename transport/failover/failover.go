@@ -79,10 +79,11 @@ type Transport struct {
 	trial                 trialState
 	upgraded              upgradedState
 	quality               qualityTracker
-	upgradeFailStreak     int // 升级流首响应传输失败连续次数；只用于可用性回退，不参与质量判定
+	upgradeFailStreak     int // 升级流首响应传输失败连续次数；达到阈值只请求即时探针
 	probeInFlight         bool
 	probeRound            uint64
 	nextProbeAt           time.Time
+	lastProbeAt           time.Time // 上次质量探针发起时间，用于节流真实流失败触发的探测
 	probeBackoff          time.Duration
 	h3ProbeFailStreak     int
 	probeIdleSkips        uint64
@@ -184,7 +185,7 @@ func (t *Transport) shouldRouteH2() bool {
 }
 
 // openUpgraded 在升级到 h3 的相位里开流：机会型 trial 的 h2 canary 走主传输；h3 不可用或
-// 开流失败时撤销升级并让本次请求回到 h2，不能把请求交给一条不可用的 h3。
+// 开流失败时让本次请求回到 h2。开流失败计入真实流失败信号，是否撤销升级由成对探针判定。
 func (t *Transport) openUpgraded(ctx context.Context, req transport.OpenRequest, epoch uint64) (transport.Stream, error) {
 	if t.shouldRouteH2() {
 		return t.openPrimary(ctx, req)
@@ -205,7 +206,7 @@ func (t *Transport) openUpgraded(ctx context.Context, req transport.OpenRequest,
 		if ctx.Err() != nil {
 			return nil, err
 		}
-		t.abandonUpgrade(epoch, "h3 open failed")
+		t.observeUpgradeResult(epoch, false)
 		return t.openPrimary(ctx, req)
 	}
 	return &watchStream{
@@ -509,7 +510,7 @@ type watchStream struct {
 	// 说明这一代连接根本建不起来；bootstrap 之后写失败属于流级收尾（目标先关、服务端
 	// handler 返回），是常规事件，判死会误伤整条传输。
 	onWriteError func(error)
-	// onRescue 只在 h3 流上设置：消费首个真实结果（是否拿到响应）给救援负反馈/升级存活判定用。
+	// onRescue 只在 h3 流上设置：消费首个真实结果（是否拿到响应）给救援负反馈/触发升级探测用。
 	onRescue func(ok bool)
 	// bootstrapped 由代理层在首记录冲刷完成后标记。
 	bootstrapped atomic.Bool

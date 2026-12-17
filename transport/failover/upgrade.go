@@ -155,6 +155,7 @@ func (t *Transport) maybeLaunchProbeLocked(now time.Time) {
 	t.probeInFlight = true
 	t.probeRound++
 	round := t.probeRound
+	t.lastProbeAt = now
 	t.nextProbeAt = now.Add(interval)
 	go t.runProbeRound(round)
 }
@@ -270,6 +271,11 @@ func (t *Transport) applyProbeRoundLocked(now time.Time, round uint64, h2, h3 pr
 		t.probeBackoff = 0
 	case probeFailed:
 		t.quality.h3.recordProbeFailure(now, round)
+		if h2.status != probeOK {
+			// 同轮 h2 也未成功时无法归因到 h3 单侧；两个路径同时失败不能撤销升级。
+			t.h3ProbeFailStreak = 0
+			break
+		}
 		t.h3ProbeFailStreak++
 		if t.h3ProbeFailStreak >= config.HTTP3RescueFailThreshold {
 			t.h3ProbeFailStreak = 0
@@ -560,8 +566,8 @@ func (t *Transport) abandonUpgrade(epoch uint64, reason string) {
 	t.revertUpgradeLocked(time.Now(), reason, config.H3UpgradeCooldown)
 }
 
-// observeUpgradeResult 消费升级流的首个真实结果：成功清零，连续传输失败达到阈值就退回 h2。
-// 这里只做路径存活判定（epoch 校验防止旧流撤销新相位），不进入吞吐/RTT 质量比较。
+// observeUpgradeResult 消费升级流的首个真实结果：成功清零，连续传输失败达到阈值只请求即时探针；
+// 不直接撤销升级或设置冷却，是否降级由成对探针的归因结果决定。
 func (t *Transport) observeUpgradeResult(epoch uint64, ok bool) {
 	t.stateMu.Lock()
 	defer t.stateMu.Unlock()
@@ -576,10 +582,23 @@ func (t *Transport) observeUpgradeResult(epoch uint64, ok bool) {
 	if t.upgradeFailStreak < config.H3UpgradeStreamFailThreshold {
 		return
 	}
-	now := time.Now()
-	t.revertUpgradeLocked(now, "h3 upgrade streams keep failing", config.H3UpgradeCooldown)
-	// 存活失败常由网络切换/UDP 临时封锁引起：冷却后立即用探针复核，不必等常态的 30 分钟。
-	t.nextProbeAt = now.Add(config.H3UpgradeCooldown)
+	t.upgradeFailStreak = 0
+	t.requestUpgradeProbeLocked(time.Now())
+}
+
+// requestUpgradeProbeLocked 把远期的常态探针排期提前到下一个判定周期；在飞探针、错误冷却与
+// 空闲门控仍由 maybeLaunchProbeLocked 统一约束。最小间隔避免真实流持续失败而探针成功时反复重探。
+func (t *Transport) requestUpgradeProbeLocked(now time.Time) {
+	if t.probeInFlight {
+		return
+	}
+	if !t.lastProbeAt.IsZero() && now.Sub(t.lastProbeAt) < config.H3UpgradeStreamProbeMinInterval {
+		return
+	}
+	if t.nextProbeAt.IsZero() || !t.nextProbeAt.After(now) {
+		return
+	}
+	t.nextProbeAt = time.Time{}
 }
 
 // noteH2Recovered 在 h2 救援探测成功后清掉旧的 h2 探针证据，让升级判定尽快重新采样。
