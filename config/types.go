@@ -89,8 +89,8 @@ const (
 	// client/config.normalizeHTTPPort 一处实现。
 	DefaultHTTPPortOffset = 1000
 
-	// DefaultProtocol 是客户端出站协议的默认值。auto 在 h2 不通时才尝试 h3，
-	// h3 因此不被任何默认路径使用。可选值为 auto / h2 / h3。
+	// DefaultProtocol 是客户端出站协议的默认值。auto 以 h2 为主，按路径质量试用并保留 h3，
+	// h2 不可用时用 h3 救援。可选值为 auto / h2 / h3。
 	DefaultProtocol = "auto"
 	// ProtocolAuto/ProtocolH2/ProtocolH3 是 config.Transport.Protocol 的全部合法取值。
 	ProtocolAuto             = "auto"

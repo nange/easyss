@@ -200,7 +200,7 @@ func jsonTunConfig(s string) (json.RawMessage, error) {
 }
 
 // NormalizeProtocol 把配置里的出站协议归一化成 auto/h2/h3 三者之一。
-// native 与空值视为 auto（保持旧配置的行为：默认不做 h3）；quic 是 h3 的别名。
+// native 与空值按 auto 处理；quic 是 h3 的别名。
 func NormalizeProtocol(proto string) (string, error) {
 	switch proto {
 	case "", "native", config.ProtocolAuto:
