@@ -90,6 +90,7 @@ type Transport struct {
 	h3ProbeFailStreak     int
 	probeIdleSkips        uint64
 	lastExitReason        string
+	blockedReason         string
 	// upgradeCheck 是升级判定循环的周期（测试可传大值让循环只由手动 tick 驱动）。
 	upgradeCheck       time.Duration
 	probeInterval      time.Duration
