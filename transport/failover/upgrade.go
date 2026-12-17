@@ -2,6 +2,8 @@ package failover
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"time"
 
 	"github.com/nange/easyss/v3/config"
@@ -95,21 +97,34 @@ func (t *Transport) upgradeTick(now time.Time) {
 	t.evaluatePhaseLocked(now)
 }
 
-// probeIdle 报告 h2/h3 是否都相对空闲：每条传输的活跃流与隧道上下行速度都不超过阈值。
+const probeIdleBusyPrefix = "client busy: "
+
+// probeIdleBlock 返回空闲门控拒绝质量探针的具体原因；空串表示 h2/h3 都相对空闲，可以发起探针。
 // 速度只含真实代理流；调用点都在探针流的生命周期之外，不会把探针自身算成活跃流。
-func (t *Transport) probeIdle() bool {
+func (t *Transport) probeIdleBlock() string {
 	up, down := t.probeSpeed()
-	if up > config.H3UpgradeIdleMaxUploadBPS || down > config.H3UpgradeIdleMaxDownloadBPS {
-		return false
+	if up > config.H3UpgradeIdleMaxUploadBPS {
+		return fmt.Sprintf("%supload above %d KiB/s", probeIdleBusyPrefix, config.H3UpgradeIdleMaxUploadBPS>>10)
+	}
+	if down > config.H3UpgradeIdleMaxDownloadBPS {
+		return fmt.Sprintf("%sdownload above %d KiB/s", probeIdleBusyPrefix, config.H3UpgradeIdleMaxDownloadBPS>>10)
 	}
 	if t.cfg.Primary.Stats().ActiveStreams > config.H3UpgradeIdleMaxStreams {
-		return false
+		return fmt.Sprintf("%sh2 active streams above %d", probeIdleBusyPrefix, config.H3UpgradeIdleMaxStreams)
 	}
 	if secondary := t.loadSecondary(); secondary != nil &&
 		secondary.Stats().ActiveStreams > config.H3UpgradeIdleMaxStreams {
-		return false
+		return fmt.Sprintf("%sh3 active streams above %d", probeIdleBusyPrefix, config.H3UpgradeIdleMaxStreams)
 	}
-	return true
+	return ""
+}
+
+func (t *Transport) probeIdle() bool {
+	return t.probeIdleBlock() == ""
+}
+
+func isProbeIdleBlockedReason(reason string) bool {
+	return strings.HasPrefix(reason, probeIdleBusyPrefix)
 }
 
 // h3ProbeCoolingDown 报告质量探针的连续失败冷却是否还没过；救援冷却由 h3CoolingDown 独立维护。
@@ -126,6 +141,7 @@ func (t *Transport) probeEndpointUnsupported(now time.Time) bool {
 
 // maybeLaunchProbeLocked 在需要时异步发起 h2/h3 成对探针：首次出现 Alt-Svc 会立即触发，
 // 常态按 probeInterval，trial 内 15 秒以在超时前拿到两轮确认；故障归因探针跳过空闲门控。
+// 启动后的首轮质量探针也跳过空闲门控一次；没有探针证据时不能用空闲门控把能力验证一直挡在门外。
 func (t *Transport) maybeLaunchProbeLocked(now time.Time) {
 	if t.probeInFlight || t.probeEndpointUnsupported(now) {
 		return
@@ -149,6 +165,7 @@ func (t *Transport) maybeLaunchProbeLocked(now time.Time) {
 	if phase == upgradeTrial {
 		interval = t.trialProbeInterval
 	}
+	forceStartup := false
 	if !urgent {
 		next := t.nextProbeAt
 		if t.probeBackoffUntil.After(next) {
@@ -157,7 +174,8 @@ func (t *Transport) maybeLaunchProbeLocked(now time.Time) {
 		if !next.IsZero() && now.Before(next) {
 			return
 		}
-		if !t.probeIdle() {
+		forceStartup = phase == upgradeOff && t.startupProbePending
+		if !forceStartup && !t.probeIdle() {
 			t.probeIdleSkips++
 			return
 		}
@@ -166,27 +184,31 @@ func (t *Transport) maybeLaunchProbeLocked(now time.Time) {
 		t.probeUrgentPending = false
 		t.upgradeFailStreak = 0
 	}
+	if forceStartup {
+		t.startupProbePending = false
+	}
 	t.probeInFlight = true
 	t.probeRound++
 	round := t.probeRound
 	t.lastProbeAt = now
 	t.nextProbeAt = now.Add(interval)
-	go t.runProbeRound(round, urgent)
+	go t.runProbeRound(round, urgent, urgent || forceStartup)
 }
 
 // runProbeRound 成对探测 h2/h3 并在完成后更新质量状态。交替先后顺序减少时间偏差；探针结果
-// 到达后立即推进一次状态判定，不必等下一个 5s 周期。urgent 只做故障归因，绕过空闲门控且不写质量样本。
-func (t *Transport) runProbeRound(round uint64, urgent bool) {
+// 到达后立即推进一次状态判定，不必等下一个 5s 周期。urgent 只做故障归因，绕过空闲门控且不写质量样本；
+// bypassIdle 只豁免探针前后的空闲检查，启动首轮探针仍写入质量样本。
+func (t *Transport) runProbeRound(round uint64, urgent, bypassIdle bool) {
 	// 周期探针一次包含预热+测量两次请求，总预算按 4 次单请求超时计；Close 会取消 ctx。
 	ctx, cancel := context.WithTimeout(t.ctx, 4*config.H3UpgradeProbeTimeout+time.Second)
 	defer cancel()
 
 	gatedProbe := func(tr transport.Transport) (probeOutcome, bool) {
-		if t.closing() || (!urgent && !t.probeIdle()) {
+		if t.closing() || (!bypassIdle && !t.probeIdle()) {
 			return probeOutcome{}, false
 		}
 		out := t.probeFn(ctx, tr)
-		if t.closing() || (!urgent && !t.probeIdle()) {
+		if t.closing() || (!bypassIdle && !t.probeIdle()) {
 			return probeOutcome{}, false
 		}
 		return out, true
@@ -195,7 +217,7 @@ func (t *Transport) runProbeRound(round uint64, urgent bool) {
 		return gatedProbe(t.cfg.Primary)
 	}
 	probeH3 := func() (probeOutcome, bool) {
-		if t.closing() || (!urgent && !t.probeIdle()) {
+		if t.closing() || (!bypassIdle && !t.probeIdle()) {
 			return probeOutcome{}, false
 		}
 		secondary, err := t.secondaryTransport()
@@ -362,8 +384,11 @@ func (t *Transport) tryStartUpgradeLocked(now time.Time) {
 	blocked, startReason := t.upgradeDecisionLocked(now)
 	if blocked != "" {
 		if t.blockedReason != blocked {
+			// 空闲门控的具体子原因随流量抖动，只在进入/离开 busy 时记日志；最新原因仍在统计快照里。
+			if !isProbeIdleBlockedReason(t.blockedReason) || !isProbeIdleBlockedReason(blocked) {
+				log.Info("[TRANSPORT] h3 upgrade blocked", "reason", blocked)
+			}
 			t.blockedReason = blocked
-			log.Info("[TRANSPORT] h3 upgrade blocked", "reason", blocked)
 		}
 		return
 	}
@@ -393,12 +418,18 @@ func (t *Transport) upgradeDecisionLocked(now time.Time) (blocked string, startR
 	if h2ProbeDegraded(&t.quality.h2, now) {
 		// 升级判定以 /v3/probe 为前提：必须已有 h3 的健康探针结果，不能把新流交给未经验证的路径。
 		if !h3ProbeReady(&t.quality.h3, now) {
+			if reason := t.upgradeProbeIdleBlockLocked(now); reason != "" {
+				return reason, reasonNone
+			}
 			return h3ProbeBlockedReason(&t.quality.h3, now), reasonNone
 		}
 		return "", reasonRepair
 	}
 	p2, p3, ok := probePairFresh(t.quality.h2, t.quality.h3, now)
 	if !ok {
+		if reason := t.upgradeProbeIdleBlockLocked(now); reason != "" {
+			return reason, reasonNone
+		}
 		return pairProbeBlockedReason(&t.quality.h2, &t.quality.h3, now), reasonNone
 	}
 	if !probeAboveFloor(p3) {
@@ -408,6 +439,27 @@ func (t *Transport) upgradeDecisionLocked(now time.Time) (blocked string, startR
 		return "h3 is not clearly better than h2", reasonNone
 	}
 	return "", reasonOpportunity
+}
+
+// upgradeProbeIdleBlockLocked 返回等待新质量探针时被空闲门控挡住的具体原因；探针已到期且
+// 没有其它调度阻塞时才归因到空闲门控。调用方必须持有 stateMu。
+func (t *Transport) upgradeProbeIdleBlockLocked(now time.Time) string {
+	if upgradePhase(t.upgrade.Load()) != upgradeOff || t.startupProbePending || t.probeInFlight ||
+		t.probeUrgentPending || t.probeEndpointUnsupported(now) || t.h3ProbeCoolingDown(now) ||
+		t.h2Down.Load() || t.h3Skipped() || t.cfg.ProbeEndpoint == "" || t.cfg.ProbeToken == "" {
+		return ""
+	}
+	if t.cfg.AltSvc == nil || !t.cfg.AltSvc.AdvertisedH3(now) {
+		return ""
+	}
+	next := t.nextProbeAt
+	if t.probeBackoffUntil.After(next) {
+		next = t.probeBackoffUntil
+	}
+	if !next.IsZero() && now.Before(next) {
+		return ""
+	}
+	return t.probeIdleBlock()
 }
 
 // h3ProbeBlockedReason 复述 h3ProbeReady 拒绝的那份探针证据；调用方已确认 h3ProbeReady 为 false。

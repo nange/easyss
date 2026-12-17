@@ -140,37 +140,37 @@ const (
 	ProbeMaxBackoff = 10 * time.Minute
 
 	// 质量驱动的 h3 升级（auto 模式）：h2 默认，按路径质量在 h2 劣化或
-	// h3 明确更优时升级；吞吐/RTT 质量判据只信成对探针。真实流只上报首个响应结果，
-	// 失败用于触发及时探针，不直接改变相位。升级只影响新开流，以代码和测试为准。
-	H3UpgradeCheckInterval           = HealthCheckInterval
-	H3UpgradeProbeInterval           = 30 * time.Minute // 常态发现节奏；首次出现 Alt-Svc 会立即触发一轮
-	H3UpgradeTrialProbeInterval      = 15 * time.Second
-	H3UpgradeProbeMultiplier         = 4                                       // trial 确认用 4×128KB，降低首块占比
-	H3UpgradeProbePeriodicMultiplier = 1                                       // 周期探针用基础载荷，先预热再计时
-	H3UpgradeProbeTimeout            = ProbeTimeout * H3UpgradeProbeMultiplier // 载荷放大后同比例放大，保持 80KB/s 可测
-	H3UpgradeProbeMinBody            = 64 << 10
-	H3UpgradeProbeMaxBody            = ProbePayloadSize * ProbeMaxMultiplier
-	H3UpgradeProbeTTL                = 5 * time.Minute
-	H3UpgradeProbeMaxBackoff         = 2 * H3UpgradeProbeInterval
-	H3UpgradeSpeedupFactor           = 1.2
-	H3UpgradeRTTFactor               = 1.15
-	H3UpgradeRTTMargin               = 20 * time.Millisecond
-	H3UpgradeLatencyFactor           = 0.8
-	H3UpgradeLatencyGoodputFactor    = 0.95
-	H3UpgradeRepairRTTFactor         = 2.0
-	H3UpgradeRepairRTTFloor          = 300 * time.Millisecond
-	H3UpgradeConfirmSamples          = 2
-	H3UpgradeRevertSamples           = 2
-	H3UpgradeTrialTimeout            = 2 * time.Minute
-	H3UpgradeCooldown                = 5 * time.Minute
-	H3UpgradeStreamFailThreshold     = 2                // 升级流首响应传输失败连续阈值，达到后请求即时探针
-	H3UpgradeStreamProbeMinInterval  = 30 * time.Second // 真实流失败触发即时探针的最小间隔
-	H3UpgradeCanaryDivisor           = 4
-	// 质量判定的空闲与绝对下限：h2/h3 活跃流、隧道上下行速度都在阈值内才采信探针；
-	// 目标路径 goodput 低于下限时不做质量驱动的切换，故障路径不受此限。
-	H3UpgradeIdleMaxStreams           = 16
-	H3UpgradeIdleMaxUploadBPS         = 16 << 10
-	H3UpgradeIdleMaxDownloadBPS       = 64 << 10
+	// h3 明确更优时升级；吞吐/RTT 质量判据只信成对探针。启动后首轮质量探针豁免空闲门控，
+	// 之后只在路径相对空闲时采信探针。真实流失败只触发及时探针，不直接改变相位。
+	H3UpgradeCheckInterval          = HealthCheckInterval
+	H3UpgradeProbeInterval          = 30 * time.Minute // 常态发现节奏；首次出现 Alt-Svc 会立即触发一轮
+	H3UpgradeTrialProbeInterval     = 15 * time.Second
+	H3UpgradeProbeMultiplier        = 4                                       // 质量测量统一用 4×128KB，降低首块占比
+	H3UpgradeProbeWarmupMultiplier  = 1                                       // 周期探针先以基础载荷预热建连，不计入结果
+	H3UpgradeProbeTimeout           = ProbeTimeout * H3UpgradeProbeMultiplier // 载荷放大后同比例放大，保持 80KB/s 可测
+	H3UpgradeProbeMinBody           = 64 << 10
+	H3UpgradeProbeMaxBody           = ProbePayloadSize * ProbeMaxMultiplier
+	H3UpgradeProbeTTL               = 5 * time.Minute
+	H3UpgradeProbeMaxBackoff        = 2 * H3UpgradeProbeInterval
+	H3UpgradeSpeedupFactor          = 1.2
+	H3UpgradeRTTFactor              = 1.15
+	H3UpgradeRTTMargin              = 20 * time.Millisecond
+	H3UpgradeLatencyFactor          = 0.8
+	H3UpgradeLatencyGoodputFactor   = 0.95
+	H3UpgradeRepairRTTFactor        = 2.0
+	H3UpgradeRepairRTTFloor         = 300 * time.Millisecond
+	H3UpgradeConfirmSamples         = 2
+	H3UpgradeRevertSamples          = 2
+	H3UpgradeTrialTimeout           = 2 * time.Minute
+	H3UpgradeCooldown               = 5 * time.Minute
+	H3UpgradeStreamFailThreshold    = 2                // 升级流首响应传输失败连续阈值，达到后请求即时探针
+	H3UpgradeStreamProbeMinInterval = 30 * time.Second // 真实流失败触发即时探针的最小间隔
+	H3UpgradeCanaryDivisor          = 4
+	// 质量判定的空闲与绝对下限：h2/h3 活跃流、隧道上下行速度都在阈值内才采信周期探针
+	//（启动后首轮强制探针除外）；目标路径 goodput 低于下限时不做质量驱动的切换，故障路径不受此限。
+	H3UpgradeIdleMaxStreams           = 64
+	H3UpgradeIdleMaxUploadBPS         = 64 << 10
+	H3UpgradeIdleMaxDownloadBPS       = 256 << 10
 	H3UpgradeMinGoodput               = 256 << 10
 	H3UpgradeProbeUnsupportedCooldown = 30 * time.Minute
 
