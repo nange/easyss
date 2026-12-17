@@ -81,6 +81,7 @@ type Transport struct {
 	quality               qualityTracker
 	upgradeFailStreak     int // 升级流首响应传输失败连续次数；达到阈值只请求即时探针
 	probeInFlight         bool
+	startupProbePending   bool // 启动后首轮质量探针绕过空闲门控；发起即消费
 	probeRound            uint64
 	nextProbeAt           time.Time
 	lastProbeAt           time.Time // 上次探针发起时间，用于节流真实流失败触发的探测
@@ -112,13 +113,14 @@ func newTransport(cfg Config, upgradeCheck time.Duration) *Transport {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	t := &Transport{
-		cfg:                cfg,
-		done:               make(chan struct{}),
-		ctx:                ctx,
-		cancel:             cancel,
-		upgradeCheck:       upgradeCheck,
-		probeInterval:      config.H3UpgradeProbeInterval,
-		trialProbeInterval: config.H3UpgradeTrialProbeInterval,
+		cfg:                 cfg,
+		done:                make(chan struct{}),
+		ctx:                 ctx,
+		cancel:              cancel,
+		upgradeCheck:        upgradeCheck,
+		probeInterval:       config.H3UpgradeProbeInterval,
+		trialProbeInterval:  config.H3UpgradeTrialProbeInterval,
+		startupProbePending: true,
 	}
 	t.probeFn = func(ctx context.Context, tr transport.Transport) probeOutcome {
 		if upgradePhase(t.upgrade.Load()) == upgradeTrial {

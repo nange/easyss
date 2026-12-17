@@ -31,21 +31,20 @@ type probeOutcome struct {
 	bps    float64
 }
 
-// probeTransport 用 /v3/probe 的放大载荷（H3UpgradeProbeMultiplier）测量一条传输的 TTFB
+// probeTransport 用 /v3/probe 的质量测量载荷（H3UpgradeProbeMultiplier）测量一条传输的 TTFB
 // 与 goodput（首块不计时，放大载荷降低首块占比）。它走传输层 Open 而不是 slotProber：h2/h3
 // 共用同一路径与同一请求形态，OpenRequest.Probe 标记使探针流量不进入槽位统计。
 func probeTransport(ctx context.Context, tr transport.Transport, endpoint, token string) probeOutcome {
 	return probeTransportMultiplier(ctx, tr, endpoint, token, config.H3UpgradeProbeMultiplier)
 }
 
-// probePeriodicTransport 先做一次不采信的预热请求，再复用已建立的连接测量，避免把建连/握手和
-// 慢启动算进周期探针；周期探针只用基础载荷以限制常驻流量。
+// probePeriodicTransport 先做一次不采信的基础载荷预热请求，再复用已建立的连接做正式测量，
+// 避免把建连/握手和慢启动算进周期探针；正式测量与 trial 确认使用同一个放大载荷。
 func probePeriodicTransport(ctx context.Context, tr transport.Transport, endpoint, token string) probeOutcome {
-	mult := config.H3UpgradeProbePeriodicMultiplier
-	if out := probeTransportMultiplier(ctx, tr, endpoint, token, mult); out.status != probeOK {
+	if out := probeTransportMultiplier(ctx, tr, endpoint, token, config.H3UpgradeProbeWarmupMultiplier); out.status != probeOK {
 		return out
 	}
-	return probeTransportMultiplier(ctx, tr, endpoint, token, mult)
+	return probeTransport(ctx, tr, endpoint, token)
 }
 
 func probeTransportMultiplier(ctx context.Context, tr transport.Transport, endpoint, token string, mult int) probeOutcome {

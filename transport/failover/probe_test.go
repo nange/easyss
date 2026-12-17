@@ -148,8 +148,12 @@ func TestProbeTransportClassifiesFailures(t *testing.T) {
 	}
 }
 
-// 周期探针先预热建立连接，再用基础载荷（1×128KB）计时测量。
+// 周期探针先以基础载荷预热建立连接，再用与 trial 相同的放大载荷（4×128KB）计时测量。
 func TestProbePeriodicTransportWarmsThenMeasures(t *testing.T) {
+	if config.H3UpgradeProbeMultiplier != 4 || config.H3UpgradeProbeWarmupMultiplier != 1 {
+		t.Fatalf("probe multipliers = measure %d, warmup %d; want 4 / 1",
+			config.H3UpgradeProbeMultiplier, config.H3UpgradeProbeWarmupMultiplier)
+	}
 	first := &probeTestStream{data: make([]byte, config.H3UpgradeProbeMinBody+1024)}
 	second := &probeTestStream{data: make([]byte, config.H3UpgradeProbeMinBody+1024)}
 	tr := &probeSequenceTransport{streams: []transport.Stream{first, second}}
@@ -161,8 +165,12 @@ func TestProbePeriodicTransportWarmsThenMeasures(t *testing.T) {
 	if len(tr.reqs) != 2 {
 		t.Fatalf("probe opens = %d, want warmup + measurement", len(tr.reqs))
 	}
-	wantEndpoint := config.EndpointProbe + "?" + config.ProbeMultiplierQueryParam + "=" + strconv.Itoa(config.H3UpgradeProbePeriodicMultiplier)
+	wantEndpoints := []string{
+		config.EndpointProbe + "?" + config.ProbeMultiplierQueryParam + "=" + strconv.Itoa(config.H3UpgradeProbeWarmupMultiplier),
+		config.EndpointProbe + "?" + config.ProbeMultiplierQueryParam + "=" + strconv.Itoa(config.H3UpgradeProbeMultiplier),
+	}
 	for i, req := range tr.reqs {
+		wantEndpoint := wantEndpoints[i]
 		if !req.Probe || req.Endpoint != wantEndpoint || req.Salt != "token" || !req.HighPriority {
 			t.Fatalf("probe request %d = %+v, want Probe + endpoint %q + salt + priority", i, req, wantEndpoint)
 		}

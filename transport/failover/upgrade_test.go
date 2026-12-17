@@ -1220,6 +1220,251 @@ func TestUpgradeLoopLaunchesInitialProbe(t *testing.T) {
 	}
 }
 
+// 启动后的首轮质量探针不等空闲：h2/h3 都超过空闲上限时也完成成对测量并写入质量样本；
+// 消耗后恢复空闲门控，下一轮到期仍忙时只累计跳过，不再重复强制。
+func TestStartupProbeBypassesIdleGateOnce(t *testing.T) {
+	h := newUpgradeHarness(t)
+	base := time.Now()
+	h.prime(base)
+	h.advertise()
+	h.tr.stateMu.Lock()
+	h.tr.nextProbeAt = time.Time{}
+	h.tr.stateMu.Unlock()
+	h.primary.stats.ActiveStreams = config.H3UpgradeIdleMaxStreams + 1
+	if _, err := h.tr.secondaryTransport(); err != nil {
+		t.Fatalf("secondaryTransport: %v", err)
+	}
+	h.secondary.stats.ActiveStreams = config.H3UpgradeIdleMaxStreams + 1
+	h.tr.probeSpeed = func() (int64, int64) {
+		return config.H3UpgradeIdleMaxUploadBPS + 1, config.H3UpgradeIdleMaxDownloadBPS + 1
+	}
+	var calls atomic.Int32
+	h.tr.probeFn = func(context.Context, transport.Transport) probeOutcome {
+		calls.Add(1)
+		return outcomeOK(20<<20, 60*time.Millisecond)
+	}
+
+	h.tr.upgradeTick(base.Add(2 * time.Second))
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		h.tr.stateMu.Lock()
+		done := !h.tr.probeInFlight && h.tr.quality.h2.probe.valid && h.tr.quality.h3.probe.valid
+		h.tr.stateMu.Unlock()
+		if done {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("startup probe calls = %d, want one h2/h3 pair while busy", got)
+	}
+	up := h.tr.Stats().H3Upgrade
+	if up == nil || !up.ProbePaired || up.ProbeIdleSkips != 0 {
+		t.Fatalf("startup probe stats = %+v, want paired samples and no idle skip", up)
+	}
+	if phase := phaseOf(h.tr); phase != upgradeOff {
+		t.Fatalf("phase = %v, want off with equal h2/h3 quality", phase)
+	}
+	h.tr.stateMu.Lock()
+	pending := h.tr.startupProbePending
+	next := h.tr.nextProbeAt
+	h.tr.stateMu.Unlock()
+	if pending {
+		t.Fatal("startup probe must be consumed after its first launch")
+	}
+	if !next.After(time.Now()) {
+		t.Fatalf("next probe = %v, want a scheduled future probe", next)
+	}
+
+	h.tr.stateMu.Lock()
+	h.tr.nextProbeAt = time.Now().Add(-time.Second)
+	h.tr.stateMu.Unlock()
+	h.tr.upgradeTick(time.Now())
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("probe calls after due while busy = %d, want the idle gate to hold the next round", got)
+	}
+	if up = h.tr.Stats().H3Upgrade; up == nil || up.ProbeIdleSkips != 1 {
+		t.Fatalf("stats after the second busy round = %+v, want one idle skip", up)
+	}
+}
+
+// 启动强制探针仍以 Alt-Svc 为前提：能力还没宣告时不能盲探，也不能提前消费这一次机会。
+func TestStartupProbeWaitsForAltSvcAdvertisement(t *testing.T) {
+	h := newUpgradeHarness(t)
+	base := time.Now()
+	h.prime(base)
+	h.tr.stateMu.Lock()
+	h.tr.nextProbeAt = time.Time{}
+	h.tr.stateMu.Unlock()
+	h.primary.stats.ActiveStreams = config.H3UpgradeIdleMaxStreams + 1
+	var calls atomic.Int32
+	h.tr.probeFn = func(context.Context, transport.Transport) probeOutcome {
+		calls.Add(1)
+		return outcomeOK(1<<20, 60*time.Millisecond)
+	}
+
+	h.tr.upgradeTick(base.Add(time.Second))
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("probe calls without Alt-Svc = %d, want 0", got)
+	}
+	if up := h.tr.Stats().H3Upgrade; up == nil || up.BlockedReason != "server does not advertise h3" {
+		t.Fatalf("blocked reason before Alt-Svc = %+v", up)
+	}
+	h.tr.stateMu.Lock()
+	pending := h.tr.startupProbePending
+	h.tr.stateMu.Unlock()
+	if !pending {
+		t.Fatal("startup probe must not be consumed before the server advertises h3")
+	}
+
+	h.advertise()
+	h.tr.upgradeTick(base.Add(2 * time.Second))
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		h.tr.stateMu.Lock()
+		done := !h.tr.probeInFlight && h.tr.quality.h2.probe.valid && h.tr.quality.h3.probe.valid
+		h.tr.stateMu.Unlock()
+		if done {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("startup probe calls after Alt-Svc = %d, want one h2/h3 pair while busy", got)
+	}
+	if up := h.tr.Stats().H3Upgrade; up == nil || !up.ProbePaired {
+		t.Fatalf("startup probe stats after Alt-Svc = %+v, want paired samples", up)
+	}
+}
+
+// 启动强制探针失败同样只执行一次：下一轮按常规节拍排期，不能在繁忙时立即重试。
+func TestStartupProbeFailureIsNotRetriedImmediately(t *testing.T) {
+	h := newUpgradeHarness(t)
+	base := time.Now()
+	h.prime(base)
+	h.advertise()
+	h.tr.stateMu.Lock()
+	h.tr.nextProbeAt = time.Time{}
+	h.tr.stateMu.Unlock()
+	h.primary.stats.ActiveStreams = config.H3UpgradeIdleMaxStreams + 1
+	var calls atomic.Int32
+	h.tr.probeFn = func(_ context.Context, tr transport.Transport) probeOutcome {
+		calls.Add(1)
+		if tr == h.primary {
+			return outcomeOK(20<<20, 60*time.Millisecond)
+		}
+		return outcomeFailed()
+	}
+
+	h.tr.upgradeTick(base.Add(time.Second))
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		h.tr.stateMu.Lock()
+		done := !h.tr.probeInFlight && h.tr.quality.h2.probe.valid && h.tr.quality.h3.probeFailed
+		h.tr.stateMu.Unlock()
+		if done {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("startup probe calls = %d, want one failed h2/h3 pair", got)
+	}
+	if phase := phaseOf(h.tr); phase != upgradeOff {
+		t.Fatalf("phase = %v, want off after the failed h3 probe", phase)
+	}
+	h.tr.stateMu.Lock()
+	pending := h.tr.startupProbePending
+	next := h.tr.nextProbeAt
+	h.tr.stateMu.Unlock()
+	if pending {
+		t.Fatal("failed startup probe must still consume its one-time opportunity")
+	}
+	if !next.After(time.Now()) {
+		t.Fatalf("next probe = %v, want the regular future schedule", next)
+	}
+	h.tr.upgradeTick(time.Now())
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("probe calls after the failed startup probe = %d, want no immediate retry", got)
+	}
+}
+
+// 空闲门控上限放宽为每条路径 64 条活跃流、上传 64 KiB/s、下载 256 KiB/s；等于上限放行，超过才拦截。
+func TestProbeIdleGateLimitsAndReasons(t *testing.T) {
+	if config.H3UpgradeIdleMaxStreams != 64 ||
+		config.H3UpgradeIdleMaxUploadBPS != 64<<10 ||
+		config.H3UpgradeIdleMaxDownloadBPS != 256<<10 {
+		t.Fatalf("idle limits = streams %d, upload %d, download %d; want 64 / 64KiB / 256KiB",
+			config.H3UpgradeIdleMaxStreams, config.H3UpgradeIdleMaxUploadBPS, config.H3UpgradeIdleMaxDownloadBPS)
+	}
+	h := newUpgradeHarness(t)
+	if _, err := h.tr.secondaryTransport(); err != nil {
+		t.Fatalf("secondaryTransport: %v", err)
+	}
+	if got := h.tr.probeIdleBlock(); got != "" {
+		t.Fatalf("idle block at zero load = %q", got)
+	}
+	h.primary.stats.ActiveStreams = config.H3UpgradeIdleMaxStreams
+	if got := h.tr.probeIdleBlock(); got != "" {
+		t.Fatalf("idle block at the h2 stream limit = %q", got)
+	}
+	h.primary.stats.ActiveStreams++
+	if got, want := h.tr.probeIdleBlock(), "client busy: h2 active streams above 64"; got != want {
+		t.Fatalf("h2 stream busy reason = %q, want %q", got, want)
+	}
+	h.primary.stats.ActiveStreams = 0
+	h.secondary.stats.ActiveStreams = config.H3UpgradeIdleMaxStreams + 1
+	if got, want := h.tr.probeIdleBlock(), "client busy: h3 active streams above 64"; got != want {
+		t.Fatalf("h3 stream busy reason = %q, want %q", got, want)
+	}
+	h.secondary.stats.ActiveStreams = 0
+	h.tr.probeSpeed = func() (int64, int64) {
+		return config.H3UpgradeIdleMaxUploadBPS, config.H3UpgradeIdleMaxDownloadBPS
+	}
+	if got := h.tr.probeIdleBlock(); got != "" {
+		t.Fatalf("idle block at the speed limits = %q", got)
+	}
+	h.tr.probeSpeed = func() (int64, int64) { return config.H3UpgradeIdleMaxUploadBPS + 1, 0 }
+	if got, want := h.tr.probeIdleBlock(), "client busy: upload above 64 KiB/s"; got != want {
+		t.Fatalf("upload busy reason = %q, want %q", got, want)
+	}
+	h.tr.probeSpeed = func() (int64, int64) { return 0, config.H3UpgradeIdleMaxDownloadBPS + 1 }
+	if got, want := h.tr.probeIdleBlock(), "client busy: download above 256 KiB/s"; got != want {
+		t.Fatalf("download busy reason = %q, want %q", got, want)
+	}
+}
+
+// blocked_reason 要把空闲门控显示为当前阻塞原因，并随门控条件实时变化；恢复空闲后回到等待探针证据。
+func TestUpgradeBlockedReasonShowsProbeIdleGate(t *testing.T) {
+	h := newUpgradeHarness(t)
+	base := time.Now()
+	h.prime(base)
+	h.advertise()
+	h.tr.stateMu.Lock()
+	h.tr.startupProbePending = false
+	h.tr.nextProbeAt = time.Time{}
+	h.tr.stateMu.Unlock()
+	h.primary.stats.ActiveStreams = config.H3UpgradeIdleMaxStreams + 1
+	h.tr.upgradeTick(base.Add(time.Second))
+
+	up := h.tr.Stats().H3Upgrade
+	if up == nil || up.BlockedReason != "client busy: h2 active streams above 64" {
+		t.Fatalf("blocked reason with busy h2 = %+v", up)
+	}
+	if up.ProbeIdleSkips != 1 || up.NextProbeAt != nil {
+		t.Fatalf("idle-gated stats = %+v, want one skip and no future schedule", up)
+	}
+	h.primary.stats.ActiveStreams = 0
+	h.tr.probeSpeed = func() (int64, int64) { return config.H3UpgradeIdleMaxUploadBPS + 1, 0 }
+	if got := h.tr.Stats().H3Upgrade.BlockedReason; got != "client busy: upload above 64 KiB/s" {
+		t.Fatalf("blocked reason after gate changes to upload = %q", got)
+	}
+	h.tr.probeSpeed = func() (int64, int64) { return 0, 0 }
+	if got := h.tr.Stats().H3Upgrade.BlockedReason; got != "waiting for a fresh h2 probe" {
+		t.Fatalf("blocked reason once idle = %q, want waiting for a fresh h2 probe", got)
+	}
+}
+
 // h2 判死会终止升级相位，沿用原有 h3 救援路径。
 func TestH2DownAbortsUpgrade(t *testing.T) {
 	h := newUpgradeHarness(t)
@@ -1245,6 +1490,7 @@ func TestH2DownAbortsUpgrade(t *testing.T) {
 // 只有 h2/h3 都相对空闲才发起探针：活跃流或隧道速度超阈值时等待下个判定周期重试。
 func TestProbeLaunchWaitsForIdle(t *testing.T) {
 	h := newUpgradeHarness(t)
+	h.tr.startupProbePending = false // 启动首轮的强制探针见 TestStartupProbeBypassesIdleGateOnce
 	h.advertise()
 	h.tr.nextProbeAt = time.Time{}
 	var calls atomic.Int32
@@ -1307,6 +1553,7 @@ func TestProbeLaunchWaitsForIdle(t *testing.T) {
 // 探针期间开始有真实流量：整轮作废、不写入质量状态，并留待下个判定周期重试。
 func TestProbeRoundDiscardedWhenBusyStarts(t *testing.T) {
 	h := newUpgradeHarness(t)
+	h.tr.startupProbePending = false // 这里验证常规空闲门控，不触发启动首轮的强制探针
 	h.advertise()
 	h.tr.nextProbeAt = time.Time{}
 	var calls atomic.Int32
