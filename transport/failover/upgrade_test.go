@@ -68,7 +68,7 @@ func (h *upgradeHarness) injectProbe(at time.Time, h2, h3 probeOutcome) {
 	h.tr.stateMu.Lock()
 	h.tr.probeRound++
 	round := h.tr.probeRound
-	h.tr.applyProbeRoundLocked(at, round, h2, h3)
+	h.tr.applyProbeRoundLocked(at, round, h2, h3, false)
 	h.tr.evaluatePhaseLocked(at)
 	h.tr.stateMu.Unlock()
 }
@@ -687,24 +687,199 @@ func TestUpgradeStreamProbeTriggerThrottled(t *testing.T) {
 		h.tr.observeUpgradeResult(epoch, false)
 	}
 	h.tr.stateMu.Lock()
-	next := h.tr.nextProbeAt
+	streak, next, pending := h.tr.upgradeFailStreak, h.tr.nextProbeAt, h.tr.probeUrgentPending
 	h.tr.stateMu.Unlock()
-	if !next.Equal(now.Add(time.Hour)) {
-		t.Fatalf("nextProbeAt = %v, want throttled while the last probe is within the minimum interval", next)
+	if !next.Equal(now.Add(time.Hour)) || streak != config.H3UpgradeStreamFailThreshold || pending {
+		t.Fatalf("next=%v streak=%d pending=%v, want throttled with the failure evidence retained", next, streak, pending)
 	}
 
 	h.tr.stateMu.Lock()
 	h.tr.lastProbeAt = now.Add(-config.H3UpgradeStreamProbeMinInterval - time.Second)
 	h.tr.nextProbeAt = now.Add(time.Hour)
 	h.tr.stateMu.Unlock()
+	h.tr.observeUpgradeResult(epoch, false)
+	h.tr.stateMu.Lock()
+	streak, next, pending = h.tr.upgradeFailStreak, h.tr.nextProbeAt, h.tr.probeUrgentPending
+	h.tr.stateMu.Unlock()
+	if !next.IsZero() || streak != 0 || !pending {
+		t.Fatalf("next=%v streak=%d pending=%v, want immediate probe from the retained evidence", next, streak, pending)
+	}
+}
+
+// 故障归因探针绕过空闲门控且不写质量样本；持续繁忙时也能凭 h2 成功、h3 失败退出升级。
+func TestUrgentProbeRunsWhileBusyAndReverts(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		start func(*upgradeHarness, time.Time)
+	}{
+		{name: "trial", start: func(h *upgradeHarness, base time.Time) { h.startRepairTrial(t, base) }},
+		{name: "upgraded", start: func(h *upgradeHarness, base time.Time) { h.startUpgraded(t, base) }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			base := time.Now()
+			h := newUpgradeHarness(t)
+			tt.start(h, base)
+			wantPhase := phaseOf(h.tr)
+			h.primary.stats.ActiveStreams = config.H3UpgradeIdleMaxStreams + 1
+			h.tr.probeSpeed = func() (int64, int64) {
+				return config.H3UpgradeIdleMaxUploadBPS + 1, config.H3UpgradeIdleMaxDownloadBPS + 1
+			}
+			var calls atomic.Int32
+			h.tr.probeFn = func(_ context.Context, tr transport.Transport) probeOutcome {
+				calls.Add(1)
+				if tr == h.primary {
+					return outcomeOK(20<<10, 60*time.Millisecond)
+				}
+				return outcomeFailed()
+			}
+			failStreams := func() {
+				t.Helper()
+				h.secondary.stream = &fakeStream{awaitErr: context.DeadlineExceeded}
+				for range config.H3UpgradeStreamFailThreshold {
+					stream, err := h.tr.Open(context.Background(), transport.OpenRequest{})
+					if err != nil {
+						t.Fatalf("Open during %v: %v", wantPhase, err)
+					}
+					_ = stream.(transport.ResponseAwaiter).AwaitResponse(context.Background())
+					_ = stream.Close()
+				}
+			}
+			waitProbe := func(wantCalls int32, want upgradePhase) {
+				t.Helper()
+				deadline := time.Now().Add(3 * time.Second)
+				for time.Now().Before(deadline) {
+					h.tr.stateMu.Lock()
+					done := !h.tr.probeInFlight && calls.Load() == wantCalls && phaseOf(h.tr) == want
+					h.tr.stateMu.Unlock()
+					if done {
+						return
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
+				h.tr.stateMu.Lock()
+				gotCalls, inFlight, gotPhase := calls.Load(), h.tr.probeInFlight, phaseOf(h.tr)
+				h.tr.stateMu.Unlock()
+				t.Fatalf("probe calls=%d inFlight=%v phase=%v, want calls=%d phase=%v", gotCalls, inFlight, gotPhase, wantCalls, want)
+			}
+
+			failStreams()
+			h.tr.stateMu.Lock()
+			pending := h.tr.probeUrgentPending
+			h.tr.stateMu.Unlock()
+			if !pending {
+				t.Fatal("stream failures must request an urgent probe")
+			}
+			h.tr.upgradeTick(time.Now())
+			waitProbe(2, wantPhase)
+			h.tr.stateMu.Lock()
+			h3Streak := h.tr.h3ProbeFailStreak
+			qualityFailed := h.tr.quality.h2.probeFailed || h.tr.quality.h3.probeFailed
+			h.tr.stateMu.Unlock()
+			if h3Streak != 1 {
+				t.Fatalf("h3ProbeFailStreak = %d, want 1 after the first h2-ok/h3-fail urgent probe", h3Streak)
+			}
+			if qualityFailed {
+				t.Fatal("urgent probe must not update quality samples")
+			}
+
+			h.tr.stateMu.Lock()
+			h.tr.lastProbeAt = time.Now().Add(-config.H3UpgradeStreamProbeMinInterval - time.Second)
+			h.tr.stateMu.Unlock()
+			failStreams()
+			h.tr.upgradeTick(time.Now())
+			waitProbe(4, upgradeOff)
+			if !h.tr.h3ProbeCoolingDown(time.Now()) {
+				t.Fatal("consecutive h3-only probe failures must pause quality probes")
+			}
+			if h.tr.h3CoolingDown() {
+				t.Fatal("h3-only probe failures must not pause h3 rescue")
+			}
+		})
+	}
+}
+
+// 探针在飞时拒绝故障探针请求不能丢掉已累计的失败证据；下一轮判定后再次失败要能立刻触发。
+func TestUpgradeStreamFailureEvidenceRetainedWhileProbeInFlight(t *testing.T) {
+	h := newUpgradeHarness(t)
+	h.startUpgraded(t, time.Now())
+	epoch := h.tr.upgradeEpoch.Load()
+	now := time.Now()
+	h.tr.stateMu.Lock()
+	h.tr.probeInFlight = true
+	h.tr.nextProbeAt = now.Add(time.Hour)
+	h.tr.stateMu.Unlock()
 	for range config.H3UpgradeStreamFailThreshold {
 		h.tr.observeUpgradeResult(epoch, false)
 	}
 	h.tr.stateMu.Lock()
-	next = h.tr.nextProbeAt
+	streak, next, pending := h.tr.upgradeFailStreak, h.tr.nextProbeAt, h.tr.probeUrgentPending
 	h.tr.stateMu.Unlock()
-	if !next.IsZero() {
-		t.Fatalf("nextProbeAt = %v, want immediate probe after the minimum interval", next)
+	if streak != config.H3UpgradeStreamFailThreshold || !next.Equal(now.Add(time.Hour)) || pending {
+		t.Fatalf("streak=%d next=%v pending=%v, want rejected evidence retained", streak, next, pending)
+	}
+	h.tr.stateMu.Lock()
+	h.tr.probeInFlight = false
+	h.tr.stateMu.Unlock()
+	h.tr.observeUpgradeResult(epoch, false)
+	h.tr.stateMu.Lock()
+	streak, next, pending = h.tr.upgradeFailStreak, h.tr.nextProbeAt, h.tr.probeUrgentPending
+	h.tr.stateMu.Unlock()
+	if streak != 0 || !next.IsZero() || !pending {
+		t.Fatalf("streak=%d next=%v pending=%v, want retained evidence to trigger once the probe finishes", streak, next, pending)
+	}
+}
+
+// 真实流失败请求探针不能绕过探针端点 429 退避；退避由独立截止时间约束，清空 nextProbeAt 也不生效。
+func TestUpgradeStreamFailureHonorsProbeRateLimitBackoff(t *testing.T) {
+	h := newUpgradeHarness(t)
+	base := time.Now()
+	h.startUpgraded(t, base)
+	h.tr.probeInterval = config.H3UpgradeProbeInterval
+	at := base.Add(time.Second)
+	h.injectProbe(at, probeOutcome{status: probeRateLimited}, probeOutcome{status: probeRateLimited})
+	epoch := h.tr.upgradeEpoch.Load()
+	backoffUntil := at.Add(config.H3UpgradeProbeInterval)
+	h.tr.stateMu.Lock()
+	if !h.tr.probeBackoffUntil.Equal(backoffUntil) {
+		t.Fatalf("probeBackoffUntil = %v, want %v", h.tr.probeBackoffUntil, backoffUntil)
+	}
+	h.tr.lastProbeAt = at.Add(-config.H3UpgradeStreamProbeMinInterval - time.Second)
+	h.tr.stateMu.Unlock()
+
+	for range config.H3UpgradeStreamFailThreshold {
+		h.tr.observeUpgradeResult(epoch, false)
+	}
+	h.tr.stateMu.Lock()
+	streak, next, pending := h.tr.upgradeFailStreak, h.tr.nextProbeAt, h.tr.probeUrgentPending
+	h.tr.stateMu.Unlock()
+	if streak != config.H3UpgradeStreamFailThreshold || !next.Equal(backoffUntil) || pending {
+		t.Fatalf("streak=%d next=%v pending=%v, want request rejected during rate-limit backoff", streak, next, pending)
+	}
+
+	var calls atomic.Int32
+	h.tr.probeFn = func(context.Context, transport.Transport) probeOutcome {
+		calls.Add(1)
+		return outcomeOK(1<<20, 60*time.Millisecond)
+	}
+	h.tr.stateMu.Lock()
+	h.tr.nextProbeAt = time.Time{}
+	h.tr.stateMu.Unlock()
+	h.tr.upgradeTick(time.Now())
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("probe calls = %d, want 0 while the probe endpoint is rate-limit backed off", got)
+	}
+
+	now := time.Now()
+	h.tr.stateMu.Lock()
+	h.tr.probeBackoffUntil = now.Add(-time.Second)
+	h.tr.nextProbeAt = now.Add(-time.Second)
+	h.tr.stateMu.Unlock()
+	h.tr.observeUpgradeResult(epoch, false)
+	h.tr.stateMu.Lock()
+	streak, next, pending = h.tr.upgradeFailStreak, h.tr.nextProbeAt, h.tr.probeUrgentPending
+	h.tr.stateMu.Unlock()
+	if streak != 0 || !next.IsZero() || !pending {
+		t.Fatalf("streak=%d next=%v pending=%v, want retained failures to trigger after backoff expires", streak, next, pending)
 	}
 }
 

@@ -83,7 +83,9 @@ type Transport struct {
 	probeInFlight         bool
 	probeRound            uint64
 	nextProbeAt           time.Time
-	lastProbeAt           time.Time // 上次质量探针发起时间，用于节流真实流失败触发的探测
+	lastProbeAt           time.Time // 上次探针发起时间，用于节流真实流失败触发的探测
+	probeUrgentPending    bool      // 真实流失败请求的故障归因探针，等待下一判定周期发起
+	probeBackoffUntil     time.Time // 探针端点限流退避截止，独立于可被提前的 nextProbeAt
 	probeBackoff          time.Duration
 	h3ProbeFailStreak     int
 	probeIdleSkips        uint64
@@ -93,7 +95,7 @@ type Transport struct {
 	upgradeCheck       time.Duration
 	probeInterval      time.Duration
 	trialProbeInterval time.Duration
-	// probeFn 测量单条传输的 /v3/probe 质量；测试可替换为确定性桩，生产默认走 probeTransport。
+	// probeFn 执行单条传输的质量测量或故障归因探针；测试可替换为确定性桩，生产默认走 probeTransport。
 	probeFn func(context.Context, transport.Transport) probeOutcome
 	// probeSpeed 返回当前隧道上传/下载速度（字节/秒），只含真实代理流；测试可注入。
 	probeSpeed func() (uploadBPS, downloadBPS int64)
