@@ -320,7 +320,7 @@ func New(cfg *clientconfig.ClientConfig) (*Client, error) {
 
 	client.transport = tr
 
-	log.Info("[CLIENT] transport initialized", "server_url", cfg.ServerURL(), "proto", cfg.Transport.Protocol, "cfg_max_slots", cfg.Transport.ConnCountMax, "cfg_stream_threshold", cfg.Transport.StreamThreshold, "server_addr", cfg.DefaultServerAddr(), "direct_iface", directIface, "h3_congestion", cfg.Transport.H3Congestion, "h3_max_tx_mbps", cfg.Transport.H3MaxTxMbps, "h3_max_rx_mbps", cfg.Transport.H3MaxRxMbps, "h3_auto_upgrade", cfg.Transport.H3AutoUpgrade, "elapsed_ms", time.Since(start).Milliseconds())
+	log.Info("[CLIENT] transport initialized", "server_url", cfg.ServerURL(), "proto", cfg.Transport.Protocol, "cfg_max_slots", cfg.Transport.ConnCountMax, "cfg_stream_threshold", cfg.Transport.StreamThreshold, "server_addr", cfg.DefaultServerAddr(), "direct_iface", directIface, "h3_congestion", cfg.Transport.H3Congestion, "h3_max_tx_mbps", cfg.Transport.H3MaxTxMbps, "h3_max_rx_mbps", cfg.Transport.H3MaxRxMbps, "elapsed_ms", time.Since(start).Milliseconds())
 
 	go client.closeIdleLoop()
 	go client.dialerRefreshLoop()
@@ -331,8 +331,8 @@ func New(cfg *clientconfig.ClientConfig) (*Client, error) {
 // newTransport 按 transport.protocol 组装出站传输：
 //   - h2：只用 h2（与引入 h3 之前完全一致）
 //   - h3：只用 h3，失败不回落（实验性开关，便于验证与压测）
-//   - auto：h2 优先，h2 传输层失败时启用 h3 救援并在恢复后切回；transport.h3_auto_upgrade
-//     打开时，按 /v3/probe 的路径质量在 h2 劣化或 h3 明确更优时试用并保留 h3
+//   - auto：h2 优先，h2 传输层失败时启用 h3 救援并在恢复后切回；按 /v3/probe 的路径质量
+//     在 h2 劣化或 h3 明确更优时试用并保留 h3
 //
 // h3 池在 auto 的常规路径上是惰性创建的，不占 UDP socket。
 func (c *Client) newTransport(utlsCfg *utls.Config, probeToken string) (transport.Transport, error) {
@@ -385,14 +385,8 @@ func (c *Client) newTransport(utlsCfg *utls.Config, probeToken string) (transpor
 	}
 
 	// Alt-Svc 只认配置服务端的端口：服务端在同一端口的 UDP 上开 h3 时才会宣告它。
-	// 只有打开升级开关才需要解析响应头；关闭时保持 h2-only 路径零额外开销。
-	var altSvc *failover.AltSvc
-	var onResponse func(*http.Response)
-	if c.cfg.Transport.H3AutoUpgrade {
-		altSvc = failover.NewAltSvc(c.serverPort())
-		onResponse = altSvc.Observe
-	}
-	primary, err := newH2(onResponse)
+	altSvc := failover.NewAltSvc(c.serverPort())
+	primary, err := newH2(altSvc.Observe)
 	if err != nil {
 		return nil, err
 	}
@@ -402,7 +396,6 @@ func (c *Client) newTransport(utlsCfg *utls.Config, probeToken string) (transpor
 		ProbeEndpoint:  config.EndpointProbe,
 		ProbeToken:     probeToken,
 		RescueTimeout:  config.HTTP3RescueTimeout,
-		Upgrade:        c.cfg.Transport.H3AutoUpgrade,
 		AltSvc:         altSvc,
 	}), nil
 }

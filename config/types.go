@@ -89,8 +89,8 @@ const (
 	// client/config.normalizeHTTPPort 一处实现。
 	DefaultHTTPPortOffset = 1000
 
-	// DefaultProtocol 是客户端出站协议的默认值。auto 在 h2 不通时才尝试 h3，
-	// h3 因此不被任何默认路径使用。可选值为 auto / h2 / h3。
+	// DefaultProtocol 是客户端出站协议的默认值。auto 以 h2 为主，按路径质量试用并保留 h3，
+	// h2 不可用时用 h3 救援。可选值为 auto / h2 / h3。
 	DefaultProtocol = "auto"
 	// ProtocolAuto/ProtocolH2/ProtocolH3 是 config.Transport.Protocol 的全部合法取值。
 	ProtocolAuto             = "auto"
@@ -139,7 +139,7 @@ const (
 	// ProbeMaxBackoff 是"探测得不出结论"时的最大重试间隔（按连续次数翻倍退避）。
 	ProbeMaxBackoff = 10 * time.Minute
 
-	// 质量驱动的 h3 升级（客户端 transport.h3_auto_upgrade）：h2 默认，按路径质量在 h2 劣化或
+	// 质量驱动的 h3 升级（auto 模式）：h2 默认，按路径质量在 h2 劣化或
 	// h3 明确更优时升级；吞吐/RTT 质量判据只信 /v3/probe（服务端本地载荷），真实流仅上报首个
 	// 响应的传输失败作为存活信号。升级只影响新开流，判据与状态机以代码和测试为准。
 	H3UpgradeCheckInterval           = HealthCheckInterval

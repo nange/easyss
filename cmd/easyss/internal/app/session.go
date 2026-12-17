@@ -525,7 +525,7 @@ func (s *session) logStatsOnce() {
 }
 
 // h3StatsAttrs 补非待命状态、升级相位及退出/冷却/空闲跳过等排障字段（质量值只在 trial/upgraded 时出现）：
-// h2-only 部署（升级开关关闭，H3Upgrade 为 nil）的周期日志保持原样，细节留在 /stats 里。
+// 显式 h2/h3 部署没有升级快照（H3Upgrade 为 nil）时，周期日志保持原样，细节留在 /stats 里。
 func h3StatsAttrs(snap stats.Snapshot) []any {
 	var attrs []any
 	if state := snap.H3State; state != "" && state != "off" && state != "standby" {

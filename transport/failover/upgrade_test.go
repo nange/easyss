@@ -20,7 +20,7 @@ type upgradeHarness struct {
 
 // newUpgradeHarness 的判定循环周期设为一小时：测试用 upgradeTick 手动驱动状态机；
 // 探针调度推迟到 24h 后，探针结果由 injectProbe 直接注入，避免异步 goroutine 干扰断言。
-func newUpgradeHarness(t *testing.T, upgrade bool) *upgradeHarness {
+func newUpgradeHarness(t *testing.T) *upgradeHarness {
 	t.Helper()
 	primary := &fakeTransport{stream: &fakeStream{}}
 	secondary := &fakeTransport{stream: &fakeStream{}}
@@ -31,7 +31,6 @@ func newUpgradeHarness(t *testing.T, upgrade bool) *upgradeHarness {
 		ProbeEndpoint:  "/v3/probe",
 		ProbeToken:     "token",
 		ProbeBackoff:   []time.Duration{time.Hour},
-		Upgrade:        upgrade,
 		AltSvc:         altSvc,
 	}, time.Hour)
 	tr.probeInterval = time.Hour
@@ -122,26 +121,9 @@ func (h *upgradeHarness) startUpgraded(t *testing.T, base time.Time) time.Time {
 	return start
 }
 
-func TestUpgradeDisabledByDefault(t *testing.T) {
-	h := newUpgradeHarness(t, false)
-	base := time.Now()
-	h.prime(base)
-	h.advertise()
-	h.injectProbe(base.Add(time.Second), outcomeOK(20<<10, 60*time.Millisecond), outcomeOK(400<<10, 80*time.Millisecond))
-	if phaseOf(h.tr) != upgradeOff {
-		t.Fatalf("phase = %v, want off when disabled", phaseOf(h.tr))
-	}
-	if h.tr.Stats().H3Upgrade != nil {
-		t.Fatal("upgrade diagnostics must be nil while the switch is off")
-	}
-	if state := h.tr.Stats().H3State; state != "standby" {
-		t.Fatalf("H3State = %q, want standby", state)
-	}
-}
-
 func TestUpgradeRequiresAltSvcAndHealthyH3Probe(t *testing.T) {
 	// 有 h2 劣化探针但没有 Alt-Svc：不试用。
-	noAdvert := newUpgradeHarness(t, true)
+	noAdvert := newUpgradeHarness(t)
 	base := time.Now()
 	noAdvert.prime(base)
 	noAdvert.injectProbe(base.Add(time.Second), outcomeOK(20<<10, 60*time.Millisecond), outcomeOK(400<<10, 80*time.Millisecond))
@@ -150,7 +132,7 @@ func TestUpgradeRequiresAltSvcAndHealthyH3Probe(t *testing.T) {
 	}
 
 	// 有 Alt-Svc 与 h2 劣化，但 h3 探针失败：不把新流交给未知路径。
-	h := newUpgradeHarness(t, true)
+	h := newUpgradeHarness(t)
 	h.prime(base)
 	h.advertise()
 	h.injectProbe(base.Add(time.Second), outcomeOK(20<<10, 60*time.Millisecond), outcomeFailed())
@@ -159,7 +141,7 @@ func TestUpgradeRequiresAltSvcAndHealthyH3Probe(t *testing.T) {
 	}
 
 	// 有 Alt-Svc、h2 探针劣化、h3 探针健康：进入 trial。
-	h2 := newUpgradeHarness(t, true)
+	h2 := newUpgradeHarness(t)
 	h2.prime(base)
 	h2.advertise()
 	h2.injectProbe(base.Add(time.Second), outcomeOK(20<<10, 60*time.Millisecond), outcomeOK(400<<10, 80*time.Millisecond))
@@ -176,7 +158,7 @@ func TestUpgradeRequiresAltSvcAndHealthyH3Probe(t *testing.T) {
 func TestHealthyH2StaysWhenH3RTTWorse(t *testing.T) {
 	base := time.Now()
 	for _, h3bps := range []float64{22 << 20, 26 << 20, 30 << 20} {
-		h := newUpgradeHarness(t, true)
+		h := newUpgradeHarness(t)
 		h.prime(base)
 		h.advertise()
 		h.injectProbe(base.Add(time.Second), outcomeOK(20<<20, 60*time.Millisecond), outcomeOK(h3bps, 100*time.Millisecond))
@@ -188,7 +170,7 @@ func TestHealthyH2StaysWhenH3RTTWorse(t *testing.T) {
 
 // 机会型升级只在探针吞吐与 RTT 同时更优时启动，并用 1/4 新流 canary，其余仍走 h2。
 func TestOpportunityTrialUsesCanary(t *testing.T) {
-	h := newUpgradeHarness(t, true)
+	h := newUpgradeHarness(t)
 	h.startOpportunityTrial(t, time.Now())
 	for range 4 {
 		stream, err := h.tr.Open(context.Background(), transport.OpenRequest{})
@@ -206,7 +188,7 @@ func TestOpportunityTrialUsesCanary(t *testing.T) {
 }
 
 func TestRepairTrialRoutesAllNewStreamsToH3(t *testing.T) {
-	h := newUpgradeHarness(t, true)
+	h := newUpgradeHarness(t)
 	h.startRepairTrial(t, time.Now())
 	stream, err := h.tr.Open(context.Background(), transport.OpenRequest{})
 	if err != nil {
@@ -224,7 +206,7 @@ func TestRepairTrialRoutesAllNewStreamsToH3(t *testing.T) {
 // 修复型只由 /v3/probe 确认：未消费到新探针轮次前不会晋升，成对探针确认
 // 两轮后才保留 h3。
 func TestRepairTrialConfirmsByProbes(t *testing.T) {
-	h := newUpgradeHarness(t, true)
+	h := newUpgradeHarness(t)
 	base := time.Now()
 	start := h.startRepairTrial(t, base)
 	h.tr.upgradeTick(start.Add(10 * time.Second))
@@ -258,7 +240,7 @@ func TestRepairTrialConfirmsByProbes(t *testing.T) {
 
 // h3 探针 RTT 超过修复型允许范围：连续两个样本拒绝后退回 h2 并冷却；冷却后新证据可再次试用。
 func TestRepairTrialRejectsSlowH3AndCoolsDown(t *testing.T) {
-	h := newUpgradeHarness(t, true)
+	h := newUpgradeHarness(t)
 	base := time.Now()
 	h.prime(base)
 	h.advertise()
@@ -295,7 +277,7 @@ func TestRepairTrialRejectsSlowH3AndCoolsDown(t *testing.T) {
 }
 
 func TestTrialTimesOutWithoutEvidence(t *testing.T) {
-	h := newUpgradeHarness(t, true)
+	h := newUpgradeHarness(t)
 	base := time.Now()
 	start := h.startRepairTrial(t, base)
 	h.tr.upgradeTick(start.Add(config.H3UpgradeTrialTimeout + time.Second))
@@ -306,7 +288,7 @@ func TestTrialTimesOutWithoutEvidence(t *testing.T) {
 
 // 机会型升级只由成对探针确认：两轮健康探针才保留 h3，canary 分流比例不参与判定。
 func TestOpportunityConfirmsByPairedProbes(t *testing.T) {
-	h := newUpgradeHarness(t, true)
+	h := newUpgradeHarness(t)
 	base := time.Now()
 	start := h.startOpportunityTrial(t, base)
 
@@ -325,7 +307,7 @@ func TestOpportunityConfirmsByPairedProbes(t *testing.T) {
 // h2 探针持续失败时，修复型试用的配对探针永远不成立；低流量/空闲用户应能用健康的 h3
 // 探针（h2 劣化仍成立）连续两轮确认升级，而不是反复超时。
 func TestRepairTrialConfirmsWithFailedH2Probe(t *testing.T) {
-	h := newUpgradeHarness(t, true)
+	h := newUpgradeHarness(t)
 	base := time.Now()
 	h.prime(base)
 	h.advertise()
@@ -356,7 +338,7 @@ func TestRepairTrialConfirmsWithFailedH2Probe(t *testing.T) {
 // h2 探针一次瞬时失败触发修复型 trial 后，下一轮 h2 探针已恢复健康且明显快于 h3：
 // 试用应立即结束、不应把新流切到更慢的 h3，也不应触发冷却。
 func TestRepairTrialStopsWhenH2ProbeRecovers(t *testing.T) {
-	h := newUpgradeHarness(t, true)
+	h := newUpgradeHarness(t)
 	base := time.Now()
 	h.prime(base)
 	h.advertise()
@@ -388,7 +370,7 @@ func TestRepairTrialStopsWhenH2ProbeRecovers(t *testing.T) {
 // 修复型确认以当前 h2 探针的 RTT 为基线：h2 劣化时 RTT 很高，h3 的 RTT 上限随基线放大；
 // 若沿用冻结零基线（上限 300ms）会误拒绝。
 func TestRepairTrialUsesCurrentH2ProbeAsBaseline(t *testing.T) {
-	h := newUpgradeHarness(t, true)
+	h := newUpgradeHarness(t)
 	base := time.Now()
 	h.prime(base)
 	h.advertise()
@@ -411,7 +393,7 @@ func TestRepairTrialUsesCurrentH2ProbeAsBaseline(t *testing.T) {
 // 探针证据过期不是 h2 恢复：试用被空闲门控顺延时，过期样本不能让 trial 提前退出；
 // 只有新的健康 h2 探针才能结束修复型试用且不触发冷却。
 func TestRepairTrialStaleProbeIsNotRecovery(t *testing.T) {
-	h := newUpgradeHarness(t, true)
+	h := newUpgradeHarness(t)
 	base := time.Now()
 	h.prime(base)
 	h.advertise()
@@ -442,7 +424,7 @@ func TestRepairTrialStaleProbeIsNotRecovery(t *testing.T) {
 
 // 保留 h3 后不再强制定时切回 h2；只有 h2 探针恢复且 h3 不再明显更优（连续两轮）才回退。
 func TestUpgradedRevertsWhenH2Recovers(t *testing.T) {
-	h := newUpgradeHarness(t, true)
+	h := newUpgradeHarness(t)
 	base := time.Now()
 	start := h.startRepairTrial(t, base)
 	at := start.Add(time.Second)
@@ -479,7 +461,7 @@ func TestUpgradedRevertsWhenH2Recovers(t *testing.T) {
 
 // 若 h2 恢复后 h3 仍明显更快（吞吐与 RTT 都满足条件），不应回退。
 func TestUpgradedStaysWhenH3StillBetter(t *testing.T) {
-	h := newUpgradeHarness(t, true)
+	h := newUpgradeHarness(t)
 	base := time.Now()
 	start := h.startRepairTrial(t, base)
 	at := start.Add(time.Second)
@@ -497,7 +479,7 @@ func TestUpgradedStaysWhenH3StillBetter(t *testing.T) {
 
 // h3 开流失败：本次请求让回 h2，并撤销升级。
 func TestUpgradeOpenFailureFallsBackToH2(t *testing.T) {
-	h := newUpgradeHarness(t, true)
+	h := newUpgradeHarness(t)
 	h.startRepairTrial(t, time.Now())
 	h.secondary.openErr = errors.New("udp blocked")
 
@@ -520,7 +502,7 @@ func TestUpgradeOpenFailureFallsBackToH2(t *testing.T) {
 // 升级流的首个真实响应只作为路径存活信号：取消不算失败、成功清零连续失败、连续失败两次退回 h2；
 // 不进入质量样本，也不触发 h3 救援冷却。
 func TestUpgradeStreamLivenessFeedback(t *testing.T) {
-	h := newUpgradeHarness(t, true)
+	h := newUpgradeHarness(t)
 	h.startRepairTrial(t, time.Now())
 
 	awaitH3 := func(awaitErr error) {
@@ -589,7 +571,7 @@ func TestUpgradeStreamLivenessFeedback(t *testing.T) {
 
 // 已升级相位同样消费升级流首响应失败：连续两次立即退回 h2，不再等 30 分钟后台探针。
 func TestUpgradedStreamFailureRevertsToH2(t *testing.T) {
-	h := newUpgradeHarness(t, true)
+	h := newUpgradeHarness(t)
 	h.startUpgraded(t, time.Now())
 
 	for i := 1; i <= config.H3UpgradeStreamFailThreshold; i++ {
@@ -622,7 +604,7 @@ func TestUpgradedStreamFailureRevertsToH2(t *testing.T) {
 
 // 旧 epoch/已 off 相位的升级流结果不能撤销当前升级相位或累加失败计数。
 func TestUpgradeStreamFailureRequiresCurrentEpoch(t *testing.T) {
-	h := newUpgradeHarness(t, true)
+	h := newUpgradeHarness(t)
 	h.startUpgraded(t, time.Now())
 	epoch := h.tr.upgradeEpoch.Load()
 
@@ -651,7 +633,7 @@ func TestUpgradeStreamFailureRequiresCurrentEpoch(t *testing.T) {
 // 旧 h2Down 阶段的救援流结果在 trial 中必须被忽略：observeRescue 与 trial 的相位切换
 // 共用 stateMu，不能在检查相位后被新 trial 的清零/计数窗口插入。
 func TestRescueResultsDoNotPolluteTrial(t *testing.T) {
-	h := newUpgradeHarness(t, true)
+	h := newUpgradeHarness(t)
 	h.startRepairTrial(t, time.Now())
 	gen := h.tr.h2DownGen.Load()
 	h.tr.observeRescue(gen, false)
@@ -670,7 +652,7 @@ func TestRescueResultsDoNotPolluteTrial(t *testing.T) {
 // 旧 h2Down 阶段的救援流结果在 h2 恢复或进入新的 h2Down 代次后必须被忽略：
 // 旧代次失败没有资格触发 h3 冷却。
 func TestStaleRescueResultIgnoredAcrossRecovery(t *testing.T) {
-	h := newUpgradeHarness(t, true)
+	h := newUpgradeHarness(t)
 	h.tr.markH2Down(errors.New("tcp blocked"))
 	oldGen := h.tr.h2DownGen.Load()
 
@@ -696,7 +678,7 @@ func TestStaleRescueResultIgnoredAcrossRecovery(t *testing.T) {
 
 // h3 探针连续失败：试用在拿到新证据前就被终止；只暂停质量探针，不占用救援冷却。
 func TestUpgradeTrialRevertsOnFailingH3Probes(t *testing.T) {
-	h := newUpgradeHarness(t, true)
+	h := newUpgradeHarness(t)
 	base := time.Now()
 	start := h.startRepairTrial(t, base)
 	at := start.Add(time.Second)
@@ -719,7 +701,7 @@ func TestUpgradeTrialRevertsOnFailingH3Probes(t *testing.T) {
 
 // /v3/probe 不可用是升级的硬前提：没有可用探针时不做任何被动升级。
 func TestProbeUnsupportedDisablesUpgrade(t *testing.T) {
-	h := newUpgradeHarness(t, true)
+	h := newUpgradeHarness(t)
 	base := time.Now()
 	h.prime(base)
 	h.advertise()
@@ -744,7 +726,7 @@ func TestProbeUnsupportedDisablesUpgrade(t *testing.T) {
 
 // 试用过程中发现探针端点不可用：立即退回 h2 并关闭升级路径。
 func TestProbeUnsupportedAbortsTrial(t *testing.T) {
-	h := newUpgradeHarness(t, true)
+	h := newUpgradeHarness(t)
 	base := time.Now()
 	start := h.startRepairTrial(t, base)
 	h.injectProbe(start.Add(time.Second), probeOutcome{status: probeUnsupported}, probeOutcome{status: probeUnsupported})
@@ -758,7 +740,7 @@ func TestProbeUnsupportedAbortsTrial(t *testing.T) {
 
 // 429 限速不记路径失败，只拉长探针间隔；探针不会把限速误判成 h3 不可用。
 func TestProbeRateLimitBacksOff(t *testing.T) {
-	h := newUpgradeHarness(t, true)
+	h := newUpgradeHarness(t)
 	h.tr.probeInterval = config.H3UpgradeProbeInterval
 	base := time.Now()
 	h.prime(base)
@@ -800,7 +782,7 @@ func TestProbeRateLimitBacksOff(t *testing.T) {
 
 // trial 内的 429 按 trial 探针间隔退避并翻倍，不能被常态的 30 分钟间隔拖成 60 分钟。
 func TestProbeRateLimitBackoffUsesTrialInterval(t *testing.T) {
-	h := newUpgradeHarness(t, true)
+	h := newUpgradeHarness(t)
 	h.tr.trialProbeInterval = config.H3UpgradeTrialProbeInterval
 	base := time.Now()
 	start := h.startRepairTrial(t, base)
@@ -832,7 +814,7 @@ func TestProbeRateLimitBackoffUsesTrialInterval(t *testing.T) {
 
 // 首次收到 Alt-Svc 后升级循环会异步发起 h2/h3 成对探针，并在完成后写入质量样本。
 func TestUpgradeLoopLaunchesInitialProbe(t *testing.T) {
-	h := newUpgradeHarness(t, true)
+	h := newUpgradeHarness(t)
 	var calls atomic.Int32
 	h.tr.probeFn = func(context.Context, transport.Transport) probeOutcome {
 		calls.Add(1)
@@ -864,7 +846,7 @@ func TestUpgradeLoopLaunchesInitialProbe(t *testing.T) {
 
 // h2 判死会终止升级相位，沿用原有 h3 救援路径。
 func TestH2DownAbortsUpgrade(t *testing.T) {
-	h := newUpgradeHarness(t, true)
+	h := newUpgradeHarness(t)
 	h.startRepairTrial(t, time.Now())
 	h.tr.markH2Down(errors.New("tcp blocked"))
 	if phase := phaseOf(h.tr); phase != upgradeOff {
@@ -886,7 +868,7 @@ func TestH2DownAbortsUpgrade(t *testing.T) {
 
 // 只有 h2/h3 都相对空闲才发起探针：活跃流或隧道速度超阈值时等待下个判定周期重试。
 func TestProbeLaunchWaitsForIdle(t *testing.T) {
-	h := newUpgradeHarness(t, true)
+	h := newUpgradeHarness(t)
 	h.advertise()
 	h.tr.nextProbeAt = time.Time{}
 	var calls atomic.Int32
@@ -948,7 +930,7 @@ func TestProbeLaunchWaitsForIdle(t *testing.T) {
 
 // 探针期间开始有真实流量：整轮作废、不写入质量状态，并留待下个判定周期重试。
 func TestProbeRoundDiscardedWhenBusyStarts(t *testing.T) {
-	h := newUpgradeHarness(t, true)
+	h := newUpgradeHarness(t)
 	h.advertise()
 	h.tr.nextProbeAt = time.Time{}
 	var calls atomic.Int32
@@ -1000,7 +982,7 @@ func TestProbeRoundDiscardedWhenBusyStarts(t *testing.T) {
 // 两条路径都不足测速下限时不启动机会型/修复型升级。
 func TestQualitySwitchBelowProbeFloorIsIgnored(t *testing.T) {
 	base := time.Now()
-	h := newUpgradeHarness(t, true)
+	h := newUpgradeHarness(t)
 	h.prime(base)
 	h.advertise()
 	start := base.Add(time.Second)
@@ -1009,7 +991,7 @@ func TestQualitySwitchBelowProbeFloorIsIgnored(t *testing.T) {
 		t.Fatalf("phase = %v, want off below probe floor even when h3 is faster", phase)
 	}
 
-	repair := newUpgradeHarness(t, true)
+	repair := newUpgradeHarness(t)
 	repair.prime(base)
 	repair.advertise()
 	repair.injectProbe(start, outcomeFailed(), outcomeOK(200<<10, 80*time.Millisecond))
@@ -1020,7 +1002,7 @@ func TestQualitySwitchBelowProbeFloorIsIgnored(t *testing.T) {
 
 // 修复型 trial 中 h3 探针低于测速下限时不计入确认；达到下限后才可晋升。
 func TestRepairTrialBelowFloorDoesNotConfirm(t *testing.T) {
-	h := newUpgradeHarness(t, true)
+	h := newUpgradeHarness(t)
 	base := time.Now()
 	start := h.startRepairTrial(t, base)
 	for i := 1; i <= config.H3UpgradeConfirmSamples; i++ {
@@ -1041,7 +1023,7 @@ func TestRepairTrialBelowFloorDoesNotConfirm(t *testing.T) {
 
 // 已升级 h3 时，h2 探针不足下限不回退；h2 达到下限且 h3 不再更优才回退。
 func TestUpgradedRevertRequiresH2AtFloor(t *testing.T) {
-	h := newUpgradeHarness(t, true)
+	h := newUpgradeHarness(t)
 	base := time.Now()
 	start := h.startRepairTrial(t, base)
 	at := start.Add(time.Second)
@@ -1069,7 +1051,7 @@ func TestUpgradedRevertRequiresH2AtFloor(t *testing.T) {
 
 // h2 探针 inconclusive 不能抹掉此前的劣化证据，否则修复型 trial 会误判 h2 已恢复。
 func TestRepairTrialInconclusiveProbeDoesNotLookHealthy(t *testing.T) {
-	h := newUpgradeHarness(t, true)
+	h := newUpgradeHarness(t)
 	base := time.Now()
 	start := h.startRepairTrial(t, base)
 	h.injectProbe(start.Add(15*time.Second), probeOutcome{status: probeInconclusive},
@@ -1081,7 +1063,7 @@ func TestRepairTrialInconclusiveProbeDoesNotLookHealthy(t *testing.T) {
 
 // 旧 epoch/已 off 相位的 h3 开流失败不能撤销当前 trial，也不能重新设置冷却。
 func TestStaleEpochAbandonDoesNotAffectCurrentPhase(t *testing.T) {
-	h := newUpgradeHarness(t, true)
+	h := newUpgradeHarness(t)
 	h.startRepairTrial(t, time.Now())
 	current := h.tr.upgradeEpoch.Load()
 	h.tr.abandonUpgrade(current-1, "stale")
@@ -1112,7 +1094,7 @@ func TestStaleEpochAbandonDoesNotAffectCurrentPhase(t *testing.T) {
 // /stats 诊断快照暴露探针状态、配对、下限以及退出原因/冷却，而不是把旧样本当成当前证据。
 func TestUpgradeStatsObservability(t *testing.T) {
 	base := time.Now()
-	h := newUpgradeHarness(t, true)
+	h := newUpgradeHarness(t)
 	start := h.startRepairTrial(t, base)
 	up := h.tr.Stats().H3Upgrade
 	if up == nil {
@@ -1133,7 +1115,7 @@ func TestUpgradeStatsObservability(t *testing.T) {
 		t.Fatalf("stats after inconclusive probe = %+v", up)
 	}
 
-	exited := newUpgradeHarness(t, true)
+	exited := newUpgradeHarness(t)
 	exited.startRepairTrial(t, base)
 	at := base.Add(2 * time.Second)
 	exited.injectProbe(at, outcomeOK(20<<10, 60*time.Millisecond), outcomeFailed())
@@ -1147,7 +1129,7 @@ func TestUpgradeStatsObservability(t *testing.T) {
 
 // 探针端点不可用不再永久禁用升级：冷却结束后重新探测，服务端恢复即可重新进入 trial。
 func TestProbeUnsupportedRetriesAfterCooldown(t *testing.T) {
-	h := newUpgradeHarness(t, true)
+	h := newUpgradeHarness(t)
 	base := time.Now()
 	h.prime(base)
 	h.advertise()
@@ -1171,7 +1153,7 @@ func TestProbeUnsupportedRetriesAfterCooldown(t *testing.T) {
 
 // 探针连续失败不能连带暂停 h3 救援：探针冷却期内 h2 判死仍走 h3。
 func TestH3ProbeFailureDoesNotBlockRescue(t *testing.T) {
-	h := newUpgradeHarness(t, true)
+	h := newUpgradeHarness(t)
 	start := h.startRepairTrial(t, time.Now())
 	at := start.Add(time.Second)
 	h.injectProbe(at, outcomeOK(20<<10, 60*time.Millisecond), outcomeFailed())
@@ -1199,7 +1181,7 @@ func TestH3ProbeFailureDoesNotBlockRescue(t *testing.T) {
 
 // 空闲门控挡住探针时试用 deadline 顺延，不能把用户正常使用算成试用到时。
 func TestTrialDeadlinePausesWhileIdleGateBlocked(t *testing.T) {
-	h := newUpgradeHarness(t, true)
+	h := newUpgradeHarness(t)
 	base := time.Now()
 	start := h.startRepairTrial(t, base)
 	h.tr.probeSpeed = func() (int64, int64) {
@@ -1219,7 +1201,7 @@ func TestTrialDeadlinePausesWhileIdleGateBlocked(t *testing.T) {
 
 // trial/upgraded 已证明 h3 能力，Alt-Svc 过期不应停掉后台质量探针。
 func TestProbeDoesNotRequireAltSvcInUpgradePhase(t *testing.T) {
-	h := newUpgradeHarness(t, true)
+	h := newUpgradeHarness(t)
 	base := time.Now()
 	h.startRepairTrial(t, base)
 	h.altSvc.mu.Lock()

@@ -139,7 +139,7 @@ type TransportStats struct {
 	H3State         string `json:"h3_state,omitempty"`
 	// H3Congestion 是当前存活 QUIC 连接上拥塞控制器的时点快照，h3 没建连接时为 nil。
 	H3Congestion *CongestionStats `json:"h3_congestion,omitempty"`
-	// H3Upgrade 是 auto 模式 h3 升级判定的时点依据；升级开关未开启时为 nil。
+	// H3Upgrade 是 auto 模式 h3 升级判定的时点依据；显式 h2/h3 模式没有该快照。
 	H3Upgrade *H3UpgradeStats `json:"h3_upgrade,omitempty"`
 	// GrowEvents 是最近的槽位增长事件，最新在前，使连接数的突然跳升可以归因到触发它的流量。
 	GrowEvents []GrowEvent `json:"recent_grow_events,omitempty"`
