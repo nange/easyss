@@ -303,26 +303,94 @@ func (t *Transport) evaluatePhaseLocked(now time.Time) {
 
 // tryStartUpgradeLocked 在质量条件、Alt-Svc 与冷却都允许时进入 trial。调用方必须持有 stateMu。
 func (t *Transport) tryStartUpgradeLocked(now time.Time) {
-	if !t.cfg.Upgrade || t.h2Down.Load() || t.probeEndpointUnsupported(now) || t.h3ProbeCoolingDown(now) ||
-		now.Before(t.cooldownUntil) {
+	if !t.cfg.Upgrade {
 		return
 	}
-	if t.cfg.AltSvc == nil || !t.cfg.AltSvc.AdvertisedH3(now) || t.h3Skipped() {
+	blocked, startReason := t.upgradeDecisionLocked(now)
+	if blocked != "" {
+		if t.blockedReason != blocked {
+			t.blockedReason = blocked
+			log.Info("[TRANSPORT] h3 upgrade blocked", "reason", blocked)
+		}
 		return
+	}
+	t.startTrialLocked(now, startReason)
+}
+
+// upgradeDecisionLocked 返回未进入 trial 的原因；blocked 为空时 startReason 是要启动的试用类型。
+// 调用方必须持有 stateMu。原因描述尽量复用 probeState 的口径，避免与探针状态字段矛盾。
+func (t *Transport) upgradeDecisionLocked(now time.Time) (blocked string, startReason upgradeReason) {
+	switch {
+	case t.h2Down.Load():
+		if t.h3Skipped() {
+			return "h2 is down; h3 rescue unavailable", reasonNone
+		}
+		return "h2 is down; using h3 rescue", reasonNone
+	case t.probeEndpointUnsupported(now):
+		return "probe endpoint unavailable", reasonNone
+	case t.h3ProbeCoolingDown(now):
+		return "h3 quality probes cooling down", reasonNone
+	case now.Before(t.cooldownUntil):
+		return "waiting for upgrade cooldown", reasonNone
+	case t.cfg.AltSvc == nil || !t.cfg.AltSvc.AdvertisedH3(now):
+		return "server does not advertise h3", reasonNone
+	case t.h3Skipped():
+		return "h3 is unavailable", reasonNone
 	}
 	if h2ProbeDegraded(&t.quality.h2, now) {
 		// 升级判定以 /v3/probe 为前提：必须已有 h3 的健康探针结果，不能把新流交给未经验证的路径。
 		if !h3ProbeReady(&t.quality.h3, now) {
-			return
+			return h3ProbeBlockedReason(&t.quality.h3, now), reasonNone
 		}
-		t.startTrialLocked(now, reasonRepair)
-		return
+		return "", reasonRepair
 	}
 	p2, p3, ok := probePairFresh(t.quality.h2, t.quality.h3, now)
-	if !ok || !betterQuality(p2, p3) || !probeAboveFloor(p3) {
-		return
+	if !ok {
+		return pairProbeBlockedReason(&t.quality.h2, &t.quality.h3, now), reasonNone
 	}
-	t.startTrialLocked(now, reasonOpportunity)
+	if !probeAboveFloor(p3) {
+		return "h3 probe below the quality floor", reasonNone
+	}
+	if !betterQuality(p2, p3) {
+		return "h3 is not clearly better than h2", reasonNone
+	}
+	return "", reasonOpportunity
+}
+
+// h3ProbeBlockedReason 复述 h3ProbeReady 拒绝的那份探针证据；调用方已确认 h3ProbeReady 为 false。
+func h3ProbeBlockedReason(p *pathState, now time.Time) string {
+	switch p.probeState(now) {
+	case "inconclusive":
+		return "h3 probe was inconclusive"
+	case "failed":
+		return "h3 probe failed"
+	case "ok":
+		if !probeAboveFloor(p.probe) {
+			return "h3 probe below the quality floor"
+		}
+	}
+	return "waiting for a fresh h3 probe"
+}
+
+// pairProbeBlockedReason 复述 probePairFresh 拒绝的原因：单个路径的状态优先于缺少配对轮次。
+func pairProbeBlockedReason(h2, h3 *pathState, now time.Time) string {
+	s2, s3 := h2.probeState(now), h3.probeState(now)
+	switch {
+	case s2 == "inconclusive":
+		return "h2 probe was inconclusive"
+	case s3 == "inconclusive":
+		return "h3 probe was inconclusive"
+	case s2 == "failed":
+		return "h2 probe failed"
+	case s3 == "failed":
+		return "h3 probe failed"
+	case s2 != "ok":
+		return "waiting for a fresh h2 probe"
+	case s3 != "ok":
+		return "waiting for a fresh h3 probe"
+	default:
+		return "waiting for a paired h2/h3 probe"
+	}
 }
 
 // startTrialLocked 初始化 trial 状态并把当前探针轮次标记为已消费，避免触发本次 trial 的
@@ -340,6 +408,7 @@ func (t *Transport) startTrialLocked(now time.Time, reason upgradeReason) {
 	t.upgradeEpoch.Add(1)
 	t.upgradeReason.Store(int32(reason))
 	t.upgrade.Store(int32(upgradeTrial))
+	t.blockedReason = ""
 	t.nextProbeAt = now.Add(t.trialProbeInterval)
 	log.Info("[TRANSPORT] h3 upgrade trial started",
 		"reason", reason.String(),
@@ -527,31 +596,73 @@ func (t *Transport) noteH2Recovered() {
 	t.stateMu.Unlock()
 }
 
+// probeScheduleAtLocked 计算对外可见的下一次质量探针时间：与 maybeLaunchProbeLocked 使用同一组
+// 门禁，取内部节流点与各冷却截止时间的较晚者。探针执行中或已到期待空闲门控时没有未来排期，
+// 返回零值；调用方必须持有 stateMu。
+func (t *Transport) probeScheduleAtLocked(now time.Time) time.Time {
+	if !t.cfg.Upgrade || t.probeInFlight || t.h2Down.Load() || t.h3Unsupported.Load() ||
+		t.cfg.ProbeEndpoint == "" || t.cfg.ProbeToken == "" {
+		return time.Time{}
+	}
+	if upgradePhase(t.upgrade.Load()) == upgradeOff &&
+		(t.cfg.AltSvc == nil || !t.cfg.AltSvc.AdvertisedH3(now)) {
+		return time.Time{}
+	}
+	at := t.nextProbeAt
+	nowNano := now.UnixNano()
+	for _, until := range []int64{
+		t.probeUnsupportedUntil.Load(),
+		t.h3CooldownUntil.Load(),
+		t.h3ProbeCooldownUntil.Load(),
+	} {
+		if until == 0 || nowNano >= until {
+			continue
+		}
+		if deadline := time.Unix(0, until); at.IsZero() || deadline.After(at) {
+			at = deadline
+		}
+	}
+	if !at.After(now) {
+		return time.Time{}
+	}
+	return at
+}
+
 // upgradeStats 导出 /stats 的升级诊断快照；开关未开启时返回 nil。
 func (t *Transport) upgradeStats() *transport.H3UpgradeStats {
 	if !t.cfg.Upgrade {
 		return nil
 	}
 	now := time.Now()
+	t.stateMu.Lock()
 	phase := upgradePhase(t.upgrade.Load())
 	reason := upgradeReason(t.upgradeReason.Load())
-	st := &transport.H3UpgradeStats{
-		Phase:            phase.String(),
-		Reason:           reason.String(),
-		ProbeUnsupported: t.probeEndpointUnsupported(now),
-		ProbeFloorBPS:    int64(config.H3UpgradeMinGoodput),
-	}
-	t.stateMu.Lock()
 	h2, h3 := t.quality.h2, t.quality.h3
 	idleSkips := t.probeIdleSkips
 	lastExit := t.lastExitReason
+	blocked := ""
+	if phase == upgradeOff {
+		blocked, _ = t.upgradeDecisionLocked(now)
+	}
+	nextProbeAt := t.probeScheduleAtLocked(now)
 	cooldownUntil := t.cooldownUntil
+	probeUnsupported := t.probeEndpointUnsupported(now)
 	t.stateMu.Unlock()
 
+	st := &transport.H3UpgradeStats{
+		Phase:            phase.String(),
+		Reason:           reason.String(),
+		ProbeUnsupported: probeUnsupported,
+		ProbeFloorBPS:    int64(config.H3UpgradeMinGoodput),
+	}
 	st.H2ProbeStatus = h2.probeState(now)
 	st.H3ProbeStatus = h3.probeState(now)
 	st.ProbeIdleSkips = idleSkips
 	st.LastExitReason = lastExit
+	st.BlockedReason = blocked
+	if !nextProbeAt.IsZero() {
+		st.NextProbeAt = &nextProbeAt
+	}
 	if now.Before(cooldownUntil) {
 		st.CooldownMS = cooldownUntil.Sub(now).Milliseconds()
 	}
