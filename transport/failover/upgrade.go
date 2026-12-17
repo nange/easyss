@@ -67,7 +67,7 @@ type upgradedState struct {
 	notBetterStreak int
 }
 
-// runUpgrade 是质量评估与升级判定循环，仅在配置启用时启动；Close 关闭 done 即退出。
+// runUpgrade 是质量评估与升级判定循环，随 Transport 构造启动；Close 关闭 done 即退出。
 func (t *Transport) runUpgrade() {
 	ticker := time.NewTicker(t.upgradeCheck)
 	defer ticker.Stop()
@@ -127,7 +127,7 @@ func (t *Transport) probeEndpointUnsupported(now time.Time) bool {
 // maybeLaunchProbeLocked 在需要时异步发起 h2/h3 成对探针：首次出现 Alt-Svc 会立即触发，
 // 常态按 probeInterval，trial 内 15 秒以在超时前拿到两轮确认。
 func (t *Transport) maybeLaunchProbeLocked(now time.Time) {
-	if !t.cfg.Upgrade || t.probeInFlight || t.probeEndpointUnsupported(now) {
+	if t.probeInFlight || t.probeEndpointUnsupported(now) {
 		return
 	}
 	phase := upgradePhase(t.upgrade.Load())
@@ -303,9 +303,6 @@ func (t *Transport) evaluatePhaseLocked(now time.Time) {
 
 // tryStartUpgradeLocked 在质量条件、Alt-Svc 与冷却都允许时进入 trial。调用方必须持有 stateMu。
 func (t *Transport) tryStartUpgradeLocked(now time.Time) {
-	if !t.cfg.Upgrade {
-		return
-	}
 	blocked, startReason := t.upgradeDecisionLocked(now)
 	if blocked != "" {
 		if t.blockedReason != blocked {
@@ -600,7 +597,7 @@ func (t *Transport) noteH2Recovered() {
 // 门禁，取内部节流点与各冷却截止时间的较晚者。探针执行中或已到期待空闲门控时没有未来排期，
 // 返回零值；调用方必须持有 stateMu。
 func (t *Transport) probeScheduleAtLocked(now time.Time) time.Time {
-	if !t.cfg.Upgrade || t.probeInFlight || t.h2Down.Load() || t.h3Unsupported.Load() ||
+	if t.probeInFlight || t.h2Down.Load() || t.h3Unsupported.Load() ||
 		t.cfg.ProbeEndpoint == "" || t.cfg.ProbeToken == "" {
 		return time.Time{}
 	}
@@ -628,11 +625,8 @@ func (t *Transport) probeScheduleAtLocked(now time.Time) time.Time {
 	return at
 }
 
-// upgradeStats 导出 /stats 的升级诊断快照；开关未开启时返回 nil。
+// upgradeStats 导出 /stats 的升级诊断快照。
 func (t *Transport) upgradeStats() *transport.H3UpgradeStats {
-	if !t.cfg.Upgrade {
-		return nil
-	}
 	now := time.Now()
 	t.stateMu.Lock()
 	phase := upgradePhase(t.upgrade.Load())

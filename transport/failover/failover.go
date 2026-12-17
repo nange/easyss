@@ -15,8 +15,8 @@ import (
 	"github.com/nange/easyss/v3/transport"
 )
 
-// Config 组合 h2 与 h3 两条传输：h2 是默认路径，被判死时启用 h3 救援；Upgrade 打开时，
-// 按路径质量（h2 劣化或 h3 明确更优）试用 h3 并在确认后保留。
+// Config 组合 h2 与 h3 两条传输：h2 是默认路径，被判死时启用 h3 救援；
+// 同时按路径质量（h2 劣化或 h3 明确更优）试用 h3 并在确认后保留。
 type Config struct {
 	// Primary 是 h2 传输，始终存在。
 	Primary transport.Transport
@@ -30,15 +30,12 @@ type Config struct {
 	RescueTimeout time.Duration
 	// ProbeBackoff 覆盖恢复探测的退避序列；为空时用 config.H3ProbeBackoff。
 	ProbeBackoff []time.Duration
-	// Upgrade 打开质量驱动的 h3 升级（客户端 transport.h3_auto_upgrade），默认关闭；
-	// 只有 AltSvc 正宣告本端口 h3 时才可能启动。
-	Upgrade bool
 	// AltSvc 记录服务端响应里的 Alt-Svc 宣告，由 h2 传输的 OnResponse 回调写入。
 	AltSvc *AltSvc
 }
 
-// Transport 是 auto 模式的状态机：h2 判死后走 h3，h2 恢复后切回；Config.Upgrade 打开时
-// 按路径质量在 h2 劣化或 h3 明确更优时试用并保留 h3（见 upgrade.go）。
+// Transport 是 auto 模式的状态机：h2 判死后走 h3，h2 恢复后切回；按路径质量在 h2 劣化或
+// h3 明确更优时试用并保留 h3（见 upgrade.go）。
 //
 // Open 绝不等响应头。响应头依赖调用方写出 bootstrap 记录，而 bootstrap 只能在 Open 返回
 // 之后写——在 Open 里等会与协议本身死锁（服务端读完首记录才提交 200）。判死因此放在流的
@@ -130,9 +127,7 @@ func newTransport(cfg Config, upgradeCheck time.Duration) *Transport {
 		snap := stats.Collect()
 		return snap.UploadSpeed, snap.DownloadSpeed
 	}
-	if cfg.Upgrade {
-		go t.runUpgrade()
-	}
+	go t.runUpgrade()
 	return t
 }
 

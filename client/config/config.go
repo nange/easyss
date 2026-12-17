@@ -115,9 +115,6 @@ type TransportConfig struct {
 	H3MaxTxMbps uint64 `json:"h3_max_tx_mbps"`
 	// H3MaxRxMbps 是每条 h3 QUIC 连接的接收目标（Mbps）；未配置时客户端默认 50，并会声明给对端。
 	H3MaxRxMbps uint64 `json:"h3_max_rx_mbps"`
-	// H3AutoUpgrade 打开质量驱动的 h3 升级（仅 protocol=auto 生效）：服务端需开启 h3 并通过
-	// Alt-Svc 宣告同一端口；h2 默认，按路径质量在 h2 劣化或 h3 明确更优时试用并保留 h3，默认关闭。
-	H3AutoUpgrade bool `json:"h3_auto_upgrade"`
 }
 
 // ClientConfig 是完整模式客户端配置。
@@ -322,10 +319,6 @@ func applyDefaults(c *ClientConfig) {
 	}
 	if c.Transport.ConnMaxBytes <= 0 {
 		c.Transport.ConnMaxBytes = config.DefaultConnMaxBytes
-	}
-	if c.Transport.H3AutoUpgrade && c.Transport.Protocol != config.ProtocolAuto {
-		log.Warn("[CONFIG] transport.h3_auto_upgrade only takes effect with transport.protocol=auto",
-			"protocol", c.Transport.Protocol)
 	}
 	// shaper 设置在构建 shaper 时由 shaper.Config.Normalize 归一化并持有默认值与边界，
 	// 在这里再保留一份副本正是两者偏离的原因。

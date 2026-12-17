@@ -12,7 +12,7 @@ import (
 
 // 未进入 trial 时也必须能解释卡在哪一步，并随最新判定更新。
 func TestUpgradeBlockedReasonFollowsDecision(t *testing.T) {
-	h := newUpgradeHarness(t, true)
+	h := newUpgradeHarness(t)
 	base := time.Now()
 	h.prime(base)
 	if got := h.tr.Stats().H3Upgrade.BlockedReason; got != "server does not advertise h3" {
@@ -58,7 +58,7 @@ func TestUpgradeBlockedReasonForH3ProbeOutcomes(t *testing.T) {
 		{name: "below floor", h3: outcomeOK(200<<10, 80*time.Millisecond), want: "h3 probe below the quality floor"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			h := newUpgradeHarness(t, true)
+			h := newUpgradeHarness(t)
 			base := time.Now()
 			h.prime(base)
 			h.advertise()
@@ -71,7 +71,7 @@ func TestUpgradeBlockedReasonForH3ProbeOutcomes(t *testing.T) {
 }
 
 func TestUpgradeBlockedReasonClearedAfterTrialStarts(t *testing.T) {
-	h := newUpgradeHarness(t, true)
+	h := newUpgradeHarness(t)
 	base := time.Now()
 	h.prime(base)
 	h.advertise()
@@ -85,7 +85,7 @@ func TestUpgradeBlockedReasonClearedAfterTrialStarts(t *testing.T) {
 }
 
 func TestUpgradeBlockedReasonCoversCooldown(t *testing.T) {
-	h := newUpgradeHarness(t, true)
+	h := newUpgradeHarness(t)
 	base := time.Now()
 	h.prime(base)
 	h.advertise()
@@ -105,7 +105,7 @@ func TestUpgradeBlockedReasonCoversCooldown(t *testing.T) {
 // 退出 trial 后不等到下一个 tick，快照就应给出当前阻塞原因。
 func TestUpgradeStatsBlockedReasonAfterTrialExit(t *testing.T) {
 	base := time.Now()
-	h := newUpgradeHarness(t, true)
+	h := newUpgradeHarness(t)
 	start := h.startRepairTrial(t, base)
 	if up := h.tr.Stats().H3Upgrade; up == nil || up.BlockedReason != "" {
 		t.Fatalf("blocked reason in trial = %+v, want empty", up)
@@ -125,7 +125,7 @@ func TestUpgradeStatsBlockedReasonAfterTrialExit(t *testing.T) {
 // blocked_reason 不能等下一次 tick 才反映外部条件变化。
 func TestUpgradeStatsBlockedReasonFollowsCurrentGate(t *testing.T) {
 	base := time.Now()
-	h := newUpgradeHarness(t, true)
+	h := newUpgradeHarness(t)
 	h.prime(base)
 	if up := h.tr.Stats().H3Upgrade; up == nil || up.BlockedReason != "server does not advertise h3" {
 		t.Fatalf("blocked reason before Alt-Svc = %+v", up)
@@ -155,7 +155,7 @@ func TestUpgradeBlockedReasonWhenH2DownAndH3Unavailable(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			base := time.Now()
-			h := newUpgradeHarness(t, true)
+			h := newUpgradeHarness(t)
 			h.prime(base)
 			h.advertise()
 			h.tr.markH2Down(errors.New("h2 failed"))
@@ -172,7 +172,7 @@ func TestUpgradeBlockedReasonWhenH2DownAndH3Unavailable(t *testing.T) {
 }
 
 func TestUpgradeStatsNextProbeAt(t *testing.T) {
-	h := newUpgradeHarness(t, true)
+	h := newUpgradeHarness(t)
 	base := time.Now()
 	start := h.startRepairTrial(t, base)
 	up := h.tr.Stats().H3Upgrade
@@ -194,7 +194,7 @@ func TestUpgradeStatsNextProbeAt(t *testing.T) {
 // 排期已到但空闲门控不通过时，旧时间点不再是未来排期，必须省略。
 func TestUpgradeStatsNextProbeAtHiddenWhenProbeIdleGateBlocks(t *testing.T) {
 	base := time.Now()
-	h := newUpgradeHarness(t, true)
+	h := newUpgradeHarness(t)
 	start := h.startRepairTrial(t, base)
 	h.tr.probeSpeed = func() (int64, int64) {
 		return config.H3UpgradeIdleMaxUploadBPS + 1, 0
@@ -216,7 +216,7 @@ func TestUpgradeStatsNextProbeAtHiddenWhenProbeIdleGateBlocks(t *testing.T) {
 // 探针执行中下一轮排期尚未确定，不能把内部节流点当作未来排期输出。
 func TestUpgradeStatsNextProbeAtHiddenWhileProbeInFlight(t *testing.T) {
 	base := time.Now()
-	h := newUpgradeHarness(t, true)
+	h := newUpgradeHarness(t)
 	h.startRepairTrial(t, base)
 	release := make(chan struct{})
 	h.tr.probeFn = func(context.Context, transport.Transport) probeOutcome {
@@ -293,7 +293,7 @@ func TestUpgradeStatsNextProbeAtHiddenWhenProbeBlocked(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			base := time.Now()
-			h := newUpgradeHarness(t, true)
+			h := newUpgradeHarness(t)
 			h.prime(base)
 			h.advertise()
 			h.tr.stateMu.Lock()
@@ -321,7 +321,6 @@ func TestUpgradeStatsNextProbeAtRequiresProbeConfig(t *testing.T) {
 		Primary:        &fakeTransport{stream: &fakeStream{}},
 		BuildSecondary: func() (transport.Transport, error) { return &fakeTransport{stream: &fakeStream{}}, nil },
 		ProbeEndpoint:  "/v3/probe",
-		Upgrade:        true,
 		AltSvc:         NewAltSvc(443),
 	}, time.Hour)
 	tr.probeInterval = time.Hour
@@ -384,7 +383,7 @@ func TestUpgradeStatsNextProbeAtUsesProbeCooldownDeadline(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			base := time.Now()
-			h := newUpgradeHarness(t, true)
+			h := newUpgradeHarness(t)
 			h.prime(base)
 			h.advertise()
 			h.tr.stateMu.Lock()
@@ -431,7 +430,7 @@ func TestUpgradeStatsNextProbeAtStaysInUpgradePhasesWithoutAltSvc(t *testing.T) 
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			base := time.Now()
-			h := newUpgradeHarness(t, true)
+			h := newUpgradeHarness(t)
 			tt.start(h, base)
 			before := h.tr.Stats().H3Upgrade
 			if before == nil || before.NextProbeAt == nil {
@@ -454,7 +453,7 @@ func TestUpgradeStatsNextProbeAtStaysInUpgradePhasesWithoutAltSvc(t *testing.T) 
 // upgrade 冷却只阻止进入 trial，质量探针照常调度，next_probe_at 不应被隐藏。
 func TestUpgradeStatsNextProbeAtSurvivesUpgradeCooldown(t *testing.T) {
 	base := time.Now()
-	h := newUpgradeHarness(t, true)
+	h := newUpgradeHarness(t)
 	start := h.startRepairTrial(t, base)
 	at := start.Add(time.Second)
 	h.tr.stateMu.Lock()
