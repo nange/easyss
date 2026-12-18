@@ -5,6 +5,7 @@ import (
 	"maps"
 	"reflect"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -24,6 +25,10 @@ func TestResetStartTime(t *testing.T) {
 	}
 	if snap.StartTime.Before(before) || snap.StartTime.After(after) {
 		t.Fatalf("StartTime %v out of range [%v, %v]", snap.StartTime, before, after)
+	}
+	// 只有序列化时才转时区；内存中的起点必须保留单调时钟读数。
+	if !strings.Contains(snap.StartTime.String(), " m=") {
+		t.Fatalf("StartTime lost its monotonic clock reading: %v", snap.StartTime)
 	}
 	if snap.UptimeSeconds < 0 {
 		t.Fatalf("UptimeSeconds should be >= 0, got %v", snap.UptimeSeconds)
@@ -49,6 +54,37 @@ func TestClearStartTime(t *testing.T) {
 	}
 	if snap.Uptime() != 0 {
 		t.Fatalf("Uptime() should be 0 after ClearStartTime, got %v", snap.Uptime())
+	}
+}
+
+// 以 UTC 起始时间模拟 Android 等 time.Local 为 UTC 的平台：内存中的 StartTime 保持原时区
+// 与单调读数，只有 JSON 序列化边界才转为中国标准时间。
+func TestSnapshotStartTimeUsesChinaTimezone(t *testing.T) {
+	prev := g.startTime.Load()
+	start := time.Date(2026, 12, 18, 12, 0, 0, 123, time.UTC)
+	g.startTime.Store(&start)
+	t.Cleanup(func() { g.startTime.Store(prev) })
+
+	snap := Collect()
+	if !snap.StartTime.Equal(start) {
+		t.Fatalf("StartTime = %v, want same instant %v", snap.StartTime, start)
+	}
+	if snap.StartTime.Location() != time.UTC {
+		t.Fatalf("StartTime location = %v, want original UTC preserved for Uptime", snap.StartTime.Location())
+	}
+
+	raw, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatalf("marshal snapshot: %v", err)
+	}
+	var decoded struct {
+		StartTime string `json:"start_time"`
+	}
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal snapshot: %v", err)
+	}
+	if want := "2026-12-18T20:00:00.000000123+08:00"; decoded.StartTime != want {
+		t.Fatalf("start_time = %q, want %q", decoded.StartTime, want)
 	}
 }
 

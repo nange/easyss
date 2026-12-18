@@ -917,6 +917,7 @@ func (t *Transport) upgradeStats() *transport.H3UpgradeStats {
 	st.LastExitReason = lastExit
 	st.BlockedReason = blocked
 	if !nextProbeAt.IsZero() {
+		nextProbeAt = nextProbeAt.In(config.ChinaLocation())
 		st.NextProbeAt = &nextProbeAt
 	}
 	if now.Before(cooldownUntil) {

@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nange/easyss/v3/config"
 	sf "github.com/samber/slog-formatter"
 	"gopkg.in/natefinch/lumberjack.v2"
 )
@@ -120,10 +121,7 @@ func newReplaceAttrFunc(cn *time.Location) func([]string, slog.Attr) slog.Attr {
 }
 
 func DefaultHandler(level slog.Leveler) slog.Handler {
-	cn, _ := time.LoadLocation("Asia/Shanghai")
-	if cn == nil {
-		cn = time.UTC
-	}
+	cn := config.ChinaLocation()
 	return sf.NewFormatterHandler(sf.TimeFormatter(time.DateTime, cn))(
 		slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{
 			AddSource:   true,
@@ -134,10 +132,7 @@ func DefaultHandler(level slog.Leveler) slog.Handler {
 }
 
 func JSONHandler(w io.Writer, level slog.Leveler) slog.Handler {
-	cn, _ := time.LoadLocation("Asia/Shanghai")
-	if cn == nil {
-		cn = time.UTC
-	}
+	cn := config.ChinaLocation()
 	return sf.NewFormatterHandler(sf.TimeFormatter(time.DateTime, cn))(
 		slog.NewJSONHandler(w, &slog.HandlerOptions{
 			AddSource:   true,
@@ -148,10 +143,7 @@ func JSONHandler(w io.Writer, level slog.Leveler) slog.Handler {
 }
 
 func TextHandler(w io.Writer, level slog.Leveler) slog.Handler {
-	cn, _ := time.LoadLocation("Asia/Shanghai")
-	if cn == nil {
-		cn = time.UTC
-	}
+	cn := config.ChinaLocation()
 	return sf.NewFormatterHandler(sf.TimeFormatter(time.DateTime, cn))(
 		slog.NewTextHandler(w, &slog.HandlerOptions{
 			AddSource:   true,

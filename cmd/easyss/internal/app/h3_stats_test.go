@@ -21,6 +21,7 @@ func attrsMap(attrs []any) map[string]any {
 }
 
 func TestH3StatsAttrsUpgradeDiagnostics(t *testing.T) {
+	// 输入故意用 UTC（模拟 time.Local 为 UTC 的平台），日志字段必须显式转成中国标准时间。
 	nextProbeAt := time.Date(2026, 12, 17, 11, 0, 0, 0, time.UTC)
 	snap := stats.Snapshot{
 		H3State: "trial",
@@ -44,7 +45,7 @@ func TestH3StatsAttrsUpgradeDiagnostics(t *testing.T) {
 		"h3_upgrade_cooldown_ms":    int64(1500),
 		"h3_upgrade_last_exit":      "old exit",
 		"h3_upgrade_blocked_reason": "h3 probe below the quality floor",
-		"h3_upgrade_next_probe_at":  nextProbeAt.Format(time.RFC3339Nano),
+		"h3_upgrade_next_probe_at":  "2026-12-17T19:00:00+08:00",
 	} {
 		if got[key] != want {
 			t.Fatalf("%s = %v, want %v (attrs=%v)", key, got[key], want, got)

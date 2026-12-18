@@ -1,11 +1,13 @@
 package stats
 
 import (
+	"encoding/json"
 	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/transport"
 )
 
@@ -424,6 +426,20 @@ type Snapshot struct {
 
 	UptimeSeconds float64   `json:"uptime_seconds"`
 	StartTime     time.Time `json:"start_time"`
+}
+
+// MarshalJSON 只在序列化边界把 start_time 转成中国标准时间（UTC+8）；内存中的 StartTime
+// 保留原始单调时钟读数，供 Uptime() 使用。
+func (s Snapshot) MarshalJSON() ([]byte, error) {
+	type plain Snapshot
+	startTime := s.StartTime
+	if !startTime.IsZero() {
+		startTime = startTime.In(config.ChinaLocation())
+	}
+	return json.Marshal(struct {
+		plain
+		StartTime time.Time `json:"start_time"`
+	}{plain: plain(s), StartTime: startTime})
 }
 
 func (s Snapshot) AvgRTT() time.Duration {

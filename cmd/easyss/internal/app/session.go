@@ -569,7 +569,7 @@ func h3StatsAttrs(snap stats.Snapshot) []any {
 			attrs = append(attrs, "h3_upgrade_blocked_reason", up.BlockedReason)
 		}
 		if up.NextProbeAt != nil {
-			attrs = append(attrs, "h3_upgrade_next_probe_at", up.NextProbeAt.Format(time.RFC3339Nano))
+			attrs = append(attrs, "h3_upgrade_next_probe_at", up.NextProbeAt.In(config.ChinaLocation()).Format(time.RFC3339Nano))
 		}
 	}
 	cc := snap.H3Congestion

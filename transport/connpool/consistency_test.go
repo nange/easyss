@@ -1,6 +1,7 @@
 package connpool
 
 import (
+	"encoding/json"
 	"strconv"
 	"strings"
 	"sync"
@@ -149,6 +150,47 @@ func TestGrowEventRingOrderAndCap(t *testing.T) {
 	}
 	if evs[len(evs)-1].Live != 4 {
 		t.Fatalf("tail event live = %d, want 4 (oldest surviving)", evs[len(evs)-1].Live)
+	}
+}
+
+// 存储层保留原时区，Stats() 导出的 recent_grow_events[].time 必须统一为中国标准时间。
+func TestGrowEventTimesUseChinaTimezone(t *testing.T) {
+	slots := []*transportSlot{{idx: 0}}
+	tr := &poolTransport{sched: newH2Scheduler(1, slots, 1, 1)}
+	want := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	tr.growMu.Lock()
+	tr.growEvents = append(tr.growEvents, transport.GrowEvent{Pool: "bulk", Live: 1, Time: want})
+	tr.growMu.Unlock()
+
+	evs := tr.Stats().GrowEvents
+	if len(evs) != 1 {
+		t.Fatalf("GrowEvents = %d, want 1", len(evs))
+	}
+	if !evs[0].Time.Equal(want) {
+		t.Fatalf("GrowEvent.Time = %v, want same instant %v", evs[0].Time, want)
+	}
+	if _, offset := evs[0].Time.Zone(); offset != 8*60*60 {
+		t.Fatalf("GrowEvent.Time offset = %d, want +08:00", offset)
+	}
+	raw, err := json.Marshal(evs[0])
+	if err != nil {
+		t.Fatalf("marshal grow event: %v", err)
+	}
+	var decoded struct {
+		Time string `json:"time"`
+	}
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal grow event: %v", err)
+	}
+	if wantJSON := "2026-12-18T20:00:00+08:00"; decoded.Time != wantJSON {
+		t.Fatalf("grow event time = %q, want %q", decoded.Time, wantJSON)
+	}
+
+	tr.growMu.Lock()
+	stored := tr.growEvents[0].Time
+	tr.growMu.Unlock()
+	if stored.Location() != time.UTC {
+		t.Fatalf("stored grow event time was mutated to %v", stored.Location())
 	}
 }
 
