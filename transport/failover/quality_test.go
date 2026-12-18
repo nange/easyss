@@ -75,6 +75,8 @@ func TestBetterQualityRejectsHigherRTTOnHealthyH2(t *testing.T) {
 		{"clearly faster and RTT within margin", 26 << 20, 85 * time.Millisecond, true},
 		{"same throughput but lower RTT", 19 << 20, 45 * time.Millisecond, true},
 		{"lower throughput despite lower RTT", 15 << 20, 45 * time.Millisecond, false},
+		{"at the 1.15x speedup gate", 23 << 20, 85 * time.Millisecond, true},
+		{"just below the 1.15x speedup gate", (23 << 20) - 1, 85 * time.Millisecond, false},
 		{"1.2x throughput inside the 1.2x + 20ms RTT margin", 24 << 20, 91 * time.Millisecond, true},
 		{"1.2x throughput outside the 1.2x + 20ms RTT margin", 24 << 20, 95 * time.Millisecond, false},
 		{"0.85x RTT with enough goodput", 22 << 20, 50 * time.Millisecond, true},
@@ -102,6 +104,8 @@ func TestRepairBetterIgnoresHealthyRTTGate(t *testing.T) {
 		{"faster with higher but bounded RTT", 100 << 10, 200 * time.Millisecond, true},
 		{"same as degraded baseline", 20 << 10, 80 * time.Millisecond, false},
 		{"below the 1.15x speedup factor", 22 << 10, 80 * time.Millisecond, false},
+		{"at the 1.15x speedup gate", 23 << 10, 80 * time.Millisecond, true},
+		{"just below the 1.15x speedup gate", (23 << 10) - 1, 80 * time.Millisecond, false},
 		{"at the widened 600ms RTT floor", 400 << 10, 600 * time.Millisecond, true},
 		{"absurd RTT", 100 << 10, 650 * time.Millisecond, false},
 	}
