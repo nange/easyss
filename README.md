@@ -60,6 +60,8 @@ xattr -cr ./Easyss.app
 | `bind_all` | false | 监听所有本地接口；开启时请同时设置代理鉴权 |
 | `auth_username` / `auth_password` | 空 | 本地代理鉴权，需成对配置；只对非回环来源生效 |
 | `outbound_proto` | `auto` | `auto`（h2 优先，按路径质量试用和调整 h3，传输失败时用 h3 救援）、`h2`、`h3`（只用 QUIC，不回退）；`native` 等同 `auto`，`quic` 等同 `h3` |
+| `h3_congestion` | `auto` | h3 拥塞控制，可选 `auto`、`bbr`、`brutal` |
+| `h3_max_tx_mbps` / `h3_max_rx_mbps` | 30 / 50 | 每条 h3 QUIC 连接的发送/接收目标（Mbps）；未设置或为 0 时取默认值，有效范围 1–10000 |
 | `log_level` | `info` | `debug`、`info`、`warn`、`error` |
 | `log_file_path` | 空 | 日志文件路径；空则输出到标准输出 |
 

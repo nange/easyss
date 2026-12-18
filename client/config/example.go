@@ -78,5 +78,8 @@ func ExampleSimpleConfig() config.SimpleConfig {
 		ProxyFile:     "",
 		LogLevel:      config.DefaultLogLevel,
 		LogFilePath:   "easyss.log",
+		H3Congestion:  config.DefaultH3Congestion,
+		H3MaxTxMbps:   config.DefaultClientH3MaxTxMbps,
+		H3MaxRxMbps:   config.DefaultClientH3MaxRxMbps,
 	}
 }

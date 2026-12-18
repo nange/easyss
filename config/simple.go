@@ -31,4 +31,8 @@ type SimpleConfig struct {
 
 	TunConfig     string `json:"tun_config,omitempty"`
 	OutboundProto string `json:"outbound_proto"`
+	// gomobile 的 Java 绑定会跳过 uint64 字段，带宽字段保持 int64 才能在 AAR 中生成 long getter/setter。
+	H3Congestion string `json:"h3_congestion"`
+	H3MaxTxMbps  int64  `json:"h3_max_tx_mbps"`
+	H3MaxRxMbps  int64  `json:"h3_max_rx_mbps"`
 }

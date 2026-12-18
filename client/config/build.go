@@ -25,6 +25,12 @@ func BuildSimpleConfig(s *config.SimpleConfig) (*ClientConfig, error) {
 	if err != nil {
 		return nil, err
 	}
+	if s.H3MaxTxMbps < 0 {
+		return nil, fmt.Errorf("h3_max_tx_mbps must be >= 0")
+	}
+	if s.H3MaxRxMbps < 0 {
+		return nil, fmt.Errorf("h3_max_rx_mbps must be >= 0")
+	}
 
 	cfg := &ClientConfig{
 		ConfigVersion: 3,
@@ -59,6 +65,9 @@ func BuildSimpleConfig(s *config.SimpleConfig) (*ClientConfig, error) {
 		Transport: TransportConfig{
 			Protocol:     proto,
 			ConnCountMax: config.DefaultConnCountMax,
+			H3Congestion: s.H3Congestion,
+			H3MaxTxMbps:  uint64(s.H3MaxTxMbps),
+			H3MaxRxMbps:  uint64(s.H3MaxRxMbps),
 		},
 		Shaper: shaper.Config{
 			BatchWindowMS: config.DefaultBatchWindowMS,
@@ -89,6 +98,9 @@ func BuildSimpleConfig(s *config.SimpleConfig) (*ClientConfig, error) {
 	// 两种模式共用同一实现；这里显式传进来的 HTTPPort 优先，不会被推导覆盖。
 
 	applyDefaults(cfg)
+	if err := cfg.validateTransport(); err != nil {
+		return nil, err
+	}
 	if err := cfg.validateServers(); err != nil {
 		return nil, err
 	}
