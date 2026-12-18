@@ -35,6 +35,7 @@ func newUpgradeHarness(t *testing.T) *upgradeHarness {
 	}, time.Hour)
 	tr.probeInterval = time.Hour
 	tr.trialProbeInterval = time.Hour
+	tr.reviewInterval = time.Hour
 	tr.probeFn = func(context.Context, transport.Transport) probeOutcome {
 		return probeOutcome{status: probeInconclusive}
 	}
@@ -62,13 +63,18 @@ func phaseOf(tr *Transport) upgradePhase {
 
 // injectProbe 模拟一轮已完成的成对探针；h3 有结果时像生产路径一样先建出 h3 传输。
 func (h *upgradeHarness) injectProbe(at time.Time, h2, h3 probeOutcome) {
+	h.injectProbeFrom(at, h2, h3, probeRoundLaunch{phase: phaseOf(h.tr), epoch: h.tr.upgradeEpoch.Load()})
+}
+
+// injectProbeFrom 模拟一轮从指定发起相位开始、现在才返回的探针。
+func (h *upgradeHarness) injectProbeFrom(at time.Time, h2, h3 probeOutcome, launch probeRoundLaunch) {
 	if h3.status != probeInconclusive {
 		_, _ = h.tr.secondaryTransport()
 	}
 	h.tr.stateMu.Lock()
 	h.tr.probeRound++
 	round := h.tr.probeRound
-	h.tr.applyProbeRoundLocked(at, round, h2, h3, false)
+	h.tr.applyProbeRoundLocked(at, round, h2, h3, false, launch)
 	h.tr.evaluatePhaseLocked(at)
 	h.tr.stateMu.Unlock()
 }
@@ -269,8 +275,8 @@ func TestRepairTrialRejectsSlowH3AndCoolsDown(t *testing.T) {
 	revertAt := start
 	for i := 1; i <= config.H3UpgradeRevertSamples; i++ {
 		revertAt = start.Add(time.Duration(i*15) * time.Second)
-		// h3 400KB/s 达到下限，但 RTT 400ms 超过 300ms 上限 → 连续两次探针拒绝。
-		h.injectProbe(revertAt, outcomeOK(20<<10, 60*time.Millisecond), outcomeOK(400<<10, 400*time.Millisecond))
+		// h3 400KB/s 达到下限，但 RTT 650ms 超过 600ms 上限 → 连续两次探针拒绝。
+		h.injectProbe(revertAt, outcomeOK(20<<10, 60*time.Millisecond), outcomeOK(400<<10, 650*time.Millisecond))
 	}
 	if phase := phaseOf(h.tr); phase != upgradeOff {
 		t.Fatalf("phase = %v, want off when h3 probe RTT stays out of range", phase)
@@ -383,7 +389,7 @@ func TestRepairTrialStopsWhenH2ProbeRecovers(t *testing.T) {
 }
 
 // 修复型确认以当前 h2 探针的 RTT 为基线：h2 劣化时 RTT 很高，h3 的 RTT 上限随基线放大；
-// 若沿用冻结零基线（上限 300ms）会误拒绝。
+// 若沿用冻结零基线（上限 600ms）会误拒绝。
 func TestRepairTrialUsesCurrentH2ProbeAsBaseline(t *testing.T) {
 	h := newUpgradeHarness(t)
 	base := time.Now()
@@ -844,23 +850,34 @@ func TestUpgradeStreamFailureEvidenceRetainedWhileProbeInFlight(t *testing.T) {
 	}
 }
 
-// 真实流失败请求探针不能绕过探针端点 429 退避；退避由独立截止时间约束，清空 nextProbeAt 也不生效。
-func TestUpgradeStreamFailureHonorsProbeRateLimitBackoff(t *testing.T) {
+// 周期复核的 429 退避不能挡住真实流故障的 urgent 归因；urgent 只受独立的短退避约束。
+func TestPeriodicRateLimitBackoffDoesNotBlockUrgentAttribution(t *testing.T) {
 	h := newUpgradeHarness(t)
 	base := time.Now()
 	h.startUpgraded(t, base)
-	h.tr.probeInterval = config.H3UpgradeProbeInterval
 	at := base.Add(time.Second)
 	h.injectProbe(at, probeOutcome{status: probeRateLimited}, probeOutcome{status: probeRateLimited})
 	epoch := h.tr.upgradeEpoch.Load()
-	backoffUntil := at.Add(config.H3UpgradeProbeInterval)
+	backoffUntil := at.Add(h.tr.reviewInterval)
+	urgentBackoffUntil := at.Add(min(h.tr.reviewInterval, config.H3UpgradeProbeUrgentMaxBackoff))
 	h.tr.stateMu.Lock()
 	if !h.tr.probeBackoffUntil.Equal(backoffUntil) {
 		t.Fatalf("probeBackoffUntil = %v, want %v", h.tr.probeBackoffUntil, backoffUntil)
 	}
+	if !h.tr.probeUrgentBackoffUntil.Equal(urgentBackoffUntil) {
+		t.Fatalf("probeUrgentBackoffUntil = %v, want %v", h.tr.probeUrgentBackoffUntil, urgentBackoffUntil)
+	}
 	h.tr.lastProbeAt = at.Add(-config.H3UpgradeStreamProbeMinInterval - time.Second)
 	h.tr.stateMu.Unlock()
 
+	var calls atomic.Int32
+	h.tr.probeFn = func(_ context.Context, tr transport.Transport) probeOutcome {
+		calls.Add(1)
+		if tr == h.primary {
+			return outcomeOK(20<<10, 60*time.Millisecond)
+		}
+		return outcomeFailed()
+	}
 	for range config.H3UpgradeStreamFailThreshold {
 		h.tr.observeUpgradeResult(epoch, false)
 	}
@@ -868,25 +885,12 @@ func TestUpgradeStreamFailureHonorsProbeRateLimitBackoff(t *testing.T) {
 	streak, next, pending := h.tr.upgradeFailStreak, h.tr.nextProbeAt, h.tr.probeUrgentPending
 	h.tr.stateMu.Unlock()
 	if streak != config.H3UpgradeStreamFailThreshold || !next.Equal(backoffUntil) || pending {
-		t.Fatalf("streak=%d next=%v pending=%v, want request rejected during rate-limit backoff", streak, next, pending)
-	}
-
-	var calls atomic.Int32
-	h.tr.probeFn = func(context.Context, transport.Transport) probeOutcome {
-		calls.Add(1)
-		return outcomeOK(1<<20, 60*time.Millisecond)
-	}
-	h.tr.stateMu.Lock()
-	h.tr.nextProbeAt = time.Time{}
-	h.tr.stateMu.Unlock()
-	h.tr.upgradeTick(time.Now())
-	if got := calls.Load(); got != 0 {
-		t.Fatalf("probe calls = %d, want 0 while the probe endpoint is rate-limit backed off", got)
+		t.Fatalf("streak=%d next=%v pending=%v, want request rejected during urgent rate-limit backoff", streak, next, pending)
 	}
 
 	now := time.Now()
 	h.tr.stateMu.Lock()
-	h.tr.probeBackoffUntil = now.Add(-time.Second)
+	h.tr.probeUrgentBackoffUntil = now.Add(-time.Second)
 	h.tr.nextProbeAt = now.Add(-time.Second)
 	h.tr.stateMu.Unlock()
 	h.tr.observeUpgradeResult(epoch, false)
@@ -894,7 +898,27 @@ func TestUpgradeStreamFailureHonorsProbeRateLimitBackoff(t *testing.T) {
 	streak, next, pending = h.tr.upgradeFailStreak, h.tr.nextProbeAt, h.tr.probeUrgentPending
 	h.tr.stateMu.Unlock()
 	if streak != 0 || !next.IsZero() || !pending {
-		t.Fatalf("streak=%d next=%v pending=%v, want retained failures to trigger after backoff expires", streak, next, pending)
+		t.Fatalf("streak=%d next=%v pending=%v, want retained failures to trigger after urgent backoff expires", streak, next, pending)
+	}
+	h.tr.upgradeTick(now)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		h.tr.stateMu.Lock()
+		done := !h.tr.probeInFlight && calls.Load() == 2
+		h.tr.stateMu.Unlock()
+		if done {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("probe calls = %d, want urgent probe to run while periodic backoff is still active", got)
+	}
+	h.tr.stateMu.Lock()
+	phase, periodicBackoff := phaseOf(h.tr), h.tr.probeBackoffUntil
+	h.tr.stateMu.Unlock()
+	if phase != upgradeUpgraded || !periodicBackoff.Equal(backoffUntil) {
+		t.Fatalf("phase=%v periodic backoff=%v, want upgraded with periodic backoff %v preserved", phase, periodicBackoff, backoffUntil)
 	}
 }
 
@@ -934,10 +958,13 @@ func TestUrgentProbeRateLimitedRetriesAfterBackoff(t *testing.T) {
 	h.tr.upgradeTick(time.Now())
 	waitProbe(2, true)
 	h.tr.stateMu.Lock()
-	phase, backoffUntil := phaseOf(h.tr), h.tr.probeBackoffUntil
+	phase, backoffUntil, urgentBackoffUntil := phaseOf(h.tr), h.tr.probeBackoffUntil, h.tr.probeUrgentBackoffUntil
 	h.tr.stateMu.Unlock()
 	if phase != upgradeUpgraded || !backoffUntil.After(time.Now()) {
 		t.Fatalf("phase=%v backoffUntil=%v, want upgraded with future rate-limit backoff", phase, backoffUntil)
+	}
+	if !urgentBackoffUntil.After(time.Now()) || urgentBackoffUntil.After(time.Now().Add(config.H3UpgradeProbeUrgentMaxBackoff)) {
+		t.Fatalf("probeUrgentBackoffUntil=%v, want a future short urgent backoff", urgentBackoffUntil)
 	}
 
 	h.tr.upgradeTick(time.Now())
@@ -948,6 +975,7 @@ func TestUrgentProbeRateLimitedRetriesAfterBackoff(t *testing.T) {
 	now := time.Now()
 	h.tr.stateMu.Lock()
 	h.tr.probeBackoffUntil = now.Add(-time.Second)
+	h.tr.probeUrgentBackoffUntil = now.Add(-time.Second)
 	h.tr.nextProbeAt = now.Add(-time.Second)
 	h.tr.stateMu.Unlock()
 	h.tr.probeFn = func(_ context.Context, tr transport.Transport) probeOutcome {
@@ -1203,6 +1231,103 @@ func TestProbeRateLimitBackoffUsesTrialInterval(t *testing.T) {
 	}
 }
 
+// upgraded 使用独立复核间隔：升级确认后与后续复核轮都按 reviewInterval 排期；
+// 回退到 off 后恢复 probeInterval 的发现节奏。
+func TestUpgradedReviewIntervalIsIndependentOfOffCadence(t *testing.T) {
+	h := newUpgradeHarness(t)
+	h.tr.probeInterval = 30 * time.Minute
+	h.tr.trialProbeInterval = 15 * time.Second
+	h.tr.reviewInterval = 2 * time.Hour
+	base := time.Now()
+	start := h.startRepairTrial(t, base)
+	at := start
+	for range config.H3UpgradeConfirmSamples {
+		at = at.Add(15 * time.Second)
+		h.injectProbe(at, outcomeOK(20<<10, 60*time.Millisecond), outcomeOK(400<<10, 80*time.Millisecond))
+	}
+	if phase := phaseOf(h.tr); phase != upgradeUpgraded {
+		t.Fatalf("phase = %v, want upgraded", phase)
+	}
+	h.tr.stateMu.Lock()
+	next := h.tr.nextProbeAt
+	h.tr.stateMu.Unlock()
+	if want := at.Add(2 * time.Hour); !next.Equal(want) {
+		t.Fatalf("next review after promotion = %v, want %v", next, want)
+	}
+
+	var calls atomic.Int32
+	h.tr.probeFn = func(_ context.Context, tr transport.Transport) probeOutcome {
+		calls.Add(1)
+		if tr == h.primary {
+			return outcomeOK(1<<20, 60*time.Millisecond)
+		}
+		return outcomeOK(2<<20, 60*time.Millisecond)
+	}
+	reviewAt := time.Now()
+	h.tr.stateMu.Lock()
+	h.tr.nextProbeAt = reviewAt.Add(-time.Second)
+	h.tr.stateMu.Unlock()
+	h.tr.upgradeTick(reviewAt)
+	h.waitProbeCalls(t, &calls, 2)
+	h.tr.stateMu.Lock()
+	next = h.tr.nextProbeAt
+	h.tr.stateMu.Unlock()
+	if want := reviewAt.Add(2 * time.Hour); !next.Equal(want) {
+		t.Fatalf("next review after a periodic round = %v, want %v", next, want)
+	}
+
+	// 连续两轮 h2 达到下限且 h3 不再更优：回退 off，恢复 probeInterval 的发现节奏。
+	at = reviewAt
+	for range 2 {
+		at = at.Add(time.Second)
+		h.injectProbe(at, outcomeOK(1<<20, 60*time.Millisecond), outcomeOK(1<<20, 100*time.Millisecond))
+	}
+	if phase := phaseOf(h.tr); phase != upgradeOff {
+		t.Fatalf("phase = %v, want off after two non-better reviews", phase)
+	}
+	h.tr.stateMu.Lock()
+	next = h.tr.nextProbeAt
+	h.tr.stateMu.Unlock()
+	if want := at.Add(30 * time.Minute); !next.Equal(want) {
+		t.Fatalf("next probe after reverting to off = %v, want %v", next, want)
+	}
+}
+
+// upgraded 复核遇 429 从复核间隔起退避并翻倍，不能被常态退避上限把复核提前。
+func TestProbeRateLimitBackoffUsesReviewInterval(t *testing.T) {
+	h := newUpgradeHarness(t)
+	h.tr.probeInterval = 30 * time.Minute
+	h.tr.reviewInterval = 2 * time.Hour
+	h.startUpgraded(t, time.Now())
+
+	at := time.Now()
+	h.injectProbe(at, probeOutcome{status: probeRateLimited}, probeOutcome{status: probeRateLimited})
+	h.tr.stateMu.Lock()
+	first, next := h.tr.probeBackoff, h.tr.nextProbeAt
+	h.tr.stateMu.Unlock()
+	if first != 2*time.Hour || !next.Equal(at.Add(first)) {
+		t.Fatalf("upgraded rate limit backoff = %v next=%v, want first backoff at the review interval", first, next)
+	}
+
+	secondAt := at.Add(2 * time.Hour)
+	h.injectProbe(secondAt, probeOutcome{status: probeRateLimited}, probeOutcome{status: probeRateLimited})
+	h.tr.stateMu.Lock()
+	second, next := h.tr.probeBackoff, h.tr.nextProbeAt
+	h.tr.stateMu.Unlock()
+	if second != 4*time.Hour || !next.Equal(secondAt.Add(second)) {
+		t.Fatalf("second upgraded rate limit backoff = %v next=%v, want 4h from the review interval", second, next)
+	}
+
+	thirdAt := secondAt.Add(4 * time.Hour)
+	h.injectProbe(thirdAt, probeOutcome{status: probeRateLimited}, probeOutcome{status: probeRateLimited})
+	h.tr.stateMu.Lock()
+	third := h.tr.probeBackoff
+	h.tr.stateMu.Unlock()
+	if third != 4*time.Hour {
+		t.Fatalf("capped upgraded rate limit backoff = %v, want 4h", third)
+	}
+}
+
 // 首次收到 Alt-Svc 后升级循环会异步发起 h2/h3 成对探针，并在完成后写入质量样本。
 func TestUpgradeLoopLaunchesInitialProbe(t *testing.T) {
 	h := newUpgradeHarness(t)
@@ -1352,8 +1477,8 @@ func TestStartupProbeWaitsForAltSvcAdvertisement(t *testing.T) {
 	}
 }
 
-// 启动强制探针失败同样只执行一次：下一轮按常规节拍排期，不能在繁忙时立即重试。
-func TestStartupProbeFailureIsNotRetriedImmediately(t *testing.T) {
+// 启动强制探针失败后只安排短退避：不立即重试，也不获得跳过空闲门控的资格。
+func TestStartupProbeFailureSchedulesRetryWithoutBypassingIdleGate(t *testing.T) {
 	h := newUpgradeHarness(t)
 	base := time.Now()
 	h.prime(base)
@@ -1390,17 +1515,559 @@ func TestStartupProbeFailureIsNotRetriedImmediately(t *testing.T) {
 	}
 	h.tr.stateMu.Lock()
 	pending := h.tr.startupProbePending
+	retryPending := h.tr.retryProbePending
+	retryCount := h.tr.probeRetryCount
 	next := h.tr.nextProbeAt
 	h.tr.stateMu.Unlock()
 	if pending {
 		t.Fatal("failed startup probe must still consume its one-time opportunity")
 	}
-	if !next.After(time.Now()) {
-		t.Fatalf("next probe = %v, want the regular future schedule", next)
+	if retryPending {
+		t.Fatal("failed startup probe must not gain the idle-bypassing retry")
+	}
+	if retryCount != 1 {
+		t.Fatalf("retry count = %d, want 1 after the failed h3 probe", retryCount)
+	}
+	if remaining := time.Until(next); remaining <= 0 || remaining > config.H3UpgradeProbeRetryBase {
+		t.Fatalf("next probe in %v, want a future retry within %v", remaining, config.H3UpgradeProbeRetryBase)
 	}
 	h.tr.upgradeTick(time.Now())
 	if got := calls.Load(); got != 2 {
 		t.Fatalf("probe calls after the failed startup probe = %d, want no immediate retry", got)
+	}
+}
+
+// off 相位 h2 成功而 h3 失败的周期轮次按 30s/60s/2m/4m 退避；预算耗尽后保持耗尽，回到常态间隔。
+func TestOffPhaseH3ProbeFailureRetryBackoff(t *testing.T) {
+	h := newUpgradeHarness(t)
+	h.tr.probeInterval = 30 * time.Minute
+	base := time.Now()
+	h.prime(base)
+	h.advertise()
+	at := base.Add(time.Second)
+	wantBackoff := config.H3UpgradeProbeRetryBase
+	for attempt := 1; attempt <= config.H3UpgradeProbeRetryLimit; attempt++ {
+		h.tr.stateMu.Lock()
+		h.tr.nextProbeAt = at.Add(h.tr.probeInterval) // 模拟发起时设置的常态排期
+		h.tr.stateMu.Unlock()
+		h.injectProbe(at, outcomeOK(1<<20, 60*time.Millisecond), outcomeFailed())
+		h.tr.stateMu.Lock()
+		count, backoff, next := h.tr.probeRetryCount, h.tr.probeRetryBackoff, h.tr.nextProbeAt
+		h.tr.stateMu.Unlock()
+		if phase := phaseOf(h.tr); phase != upgradeOff {
+			t.Fatalf("phase = %v, want off after an h3-only failed probe", phase)
+		}
+		if count != attempt || backoff != wantBackoff {
+			t.Fatalf("attempt %d: retry count=%d backoff=%v, want count=%d backoff=%v",
+				attempt, count, backoff, attempt, wantBackoff)
+		}
+		wantNext := at.Add(wantBackoff)
+		if !next.Equal(wantNext) {
+			t.Fatalf("attempt %d: next probe = %v, want %v", attempt, next, wantNext)
+		}
+		at = wantNext
+		wantBackoff = min(wantBackoff*2, config.H3UpgradeProbeRetryMax)
+	}
+
+	h.tr.stateMu.Lock()
+	h.tr.nextProbeAt = at.Add(h.tr.probeInterval)
+	h.tr.stateMu.Unlock()
+	h.injectProbe(at, outcomeOK(1<<20, 60*time.Millisecond), outcomeFailed())
+	h.tr.stateMu.Lock()
+	count, backoff, next := h.tr.probeRetryCount, h.tr.probeRetryBackoff, h.tr.nextProbeAt
+	h.tr.stateMu.Unlock()
+	wantLastBackoff := min(config.H3UpgradeProbeRetryBase<<(config.H3UpgradeProbeRetryLimit-1), config.H3UpgradeProbeRetryMax)
+	if count != config.H3UpgradeProbeRetryLimit || backoff != wantLastBackoff {
+		t.Fatalf("retry budget exhausted: count=%d backoff=%v, want %d/%v",
+			count, backoff, config.H3UpgradeProbeRetryLimit, wantLastBackoff)
+	}
+	if want := at.Add(h.tr.probeInterval); !next.Equal(want) {
+		t.Fatalf("next probe after exhausting retries = %v, want regular cadence %v", next, want)
+	}
+
+	// 后续常态探针仍失败时不能每个周期重新获得 4 次短重试。
+	nextAt := at.Add(h.tr.probeInterval)
+	h.tr.stateMu.Lock()
+	h.tr.nextProbeAt = nextAt.Add(h.tr.probeInterval)
+	h.tr.stateMu.Unlock()
+	h.injectProbe(nextAt, outcomeOK(1<<20, 60*time.Millisecond), outcomeFailed())
+	h.tr.stateMu.Lock()
+	count, backoff, next = h.tr.probeRetryCount, h.tr.probeRetryBackoff, h.tr.nextProbeAt
+	h.tr.stateMu.Unlock()
+	if count != config.H3UpgradeProbeRetryLimit || backoff != wantLastBackoff {
+		t.Fatalf("after regular cadence failure: count=%d backoff=%v, want exhausted %d/%v",
+			count, backoff, config.H3UpgradeProbeRetryLimit, wantLastBackoff)
+	}
+	if want := nextAt.Add(h.tr.probeInterval); !next.Equal(want) {
+		t.Fatalf("next probe after regular cadence failure = %v, want %v", next, want)
+	}
+
+	// h3 恢复后清零；之后再次失败重新从 30s 开始短退避。
+	successAt := nextAt.Add(h.tr.probeInterval)
+	h.tr.stateMu.Lock()
+	h.tr.nextProbeAt = successAt.Add(h.tr.probeInterval)
+	h.tr.stateMu.Unlock()
+	h.injectProbe(successAt, outcomeOK(20<<20, 60*time.Millisecond), outcomeOK(1<<20, 100*time.Millisecond))
+	h.tr.stateMu.Lock()
+	count, backoff = h.tr.probeRetryCount, h.tr.probeRetryBackoff
+	h.tr.stateMu.Unlock()
+	if count != 0 || backoff != 0 {
+		t.Fatalf("retry state after h3 recovery = %d/%v, want 0/0", count, backoff)
+	}
+	failAt := successAt.Add(h.tr.probeInterval)
+	h.tr.stateMu.Lock()
+	h.tr.nextProbeAt = failAt.Add(h.tr.probeInterval)
+	h.tr.stateMu.Unlock()
+	h.injectProbe(failAt, outcomeOK(20<<20, 60*time.Millisecond), outcomeFailed())
+	h.tr.stateMu.Lock()
+	count, backoff, next = h.tr.probeRetryCount, h.tr.probeRetryBackoff, h.tr.nextProbeAt
+	h.tr.stateMu.Unlock()
+	if count != 1 || backoff != config.H3UpgradeProbeRetryBase || !next.Equal(failAt.Add(config.H3UpgradeProbeRetryBase)) {
+		t.Fatalf("retry after h3 recovery: count=%d backoff=%v next=%v, want 1/%v/%v",
+			count, backoff, next, config.H3UpgradeProbeRetryBase, failAt.Add(config.H3UpgradeProbeRetryBase))
+	}
+}
+
+// 启动首轮 H3 探针成功但质量不达标时，只在这一轮植入短退避序列；后续同序列的配对探针
+// 仍不达标继续按 30s/60s/2m/4m 消耗预算，预算耗尽后回到常态节奏。
+func TestStartupQualityMissSeedsRetrySequenceOnce(t *testing.T) {
+	h := newUpgradeHarness(t)
+	h.tr.probeInterval = 30 * time.Minute
+	base := time.Now()
+	h.prime(base)
+	h.advertise()
+	at := base.Add(time.Second)
+	h2OK := outcomeOK(300<<10, 236*time.Millisecond)
+	h3Low := outcomeOK(200<<10, 367*time.Millisecond)
+	startup := probeRoundLaunch{phase: upgradeOff, epoch: h.tr.upgradeEpoch.Load(), startup: true}
+	h.injectProbeFrom(at, h2OK, h3Low, startup)
+	h.tr.stateMu.Lock()
+	count, backoff, quality, next := h.tr.probeRetryCount, h.tr.probeRetryBackoff, h.tr.probeRetryQuality, h.tr.nextProbeAt
+	h.tr.stateMu.Unlock()
+	if count != 1 || backoff != config.H3UpgradeProbeRetryBase || !quality {
+		t.Fatalf("startup quality miss: count=%d backoff=%v quality=%v, want 1/%v/true",
+			count, backoff, quality, config.H3UpgradeProbeRetryBase)
+	}
+	if want := at.Add(config.H3UpgradeProbeRetryBase); !next.Equal(want) {
+		t.Fatalf("startup quality retry next = %v, want %v", next, want)
+	}
+
+	nextAt := next
+	for step, wantBackoff := range []time.Duration{2 * config.H3UpgradeProbeRetryBase, 4 * config.H3UpgradeProbeRetryBase, 8 * config.H3UpgradeProbeRetryBase} {
+		h.tr.stateMu.Lock()
+		h.tr.nextProbeAt = nextAt.Add(h.tr.probeInterval)
+		h.tr.stateMu.Unlock()
+		h.injectProbe(nextAt, h2OK, h3Low)
+		h.tr.stateMu.Lock()
+		count, backoff, quality, next = h.tr.probeRetryCount, h.tr.probeRetryBackoff, h.tr.probeRetryQuality, h.tr.nextProbeAt
+		h.tr.stateMu.Unlock()
+		if count != step+2 || backoff != wantBackoff || !quality {
+			t.Fatalf("step %d: count=%d backoff=%v quality=%v, want %d/%v/true",
+				step, count, backoff, quality, step+2, wantBackoff)
+		}
+		if want := nextAt.Add(wantBackoff); !next.Equal(want) {
+			t.Fatalf("step %d: next = %v, want %v", step, next, want)
+		}
+		nextAt = next
+	}
+
+	// 第 5 次连续质量不达标：预算用尽，回到 30 分钟常态节奏，且计数不再清零。
+	h.tr.stateMu.Lock()
+	h.tr.nextProbeAt = nextAt.Add(h.tr.probeInterval)
+	h.tr.stateMu.Unlock()
+	h.injectProbe(nextAt, h2OK, h3Low)
+	h.tr.stateMu.Lock()
+	count, backoff, quality, next = h.tr.probeRetryCount, h.tr.probeRetryBackoff, h.tr.probeRetryQuality, h.tr.nextProbeAt
+	h.tr.stateMu.Unlock()
+	wantLastBackoff := min(config.H3UpgradeProbeRetryBase<<(config.H3UpgradeProbeRetryLimit-1), config.H3UpgradeProbeRetryMax)
+	if count != config.H3UpgradeProbeRetryLimit || backoff != wantLastBackoff || !quality {
+		t.Fatalf("exhausted quality retry: count=%d backoff=%v quality=%v, want %d/%v/true",
+			count, backoff, quality, config.H3UpgradeProbeRetryLimit, wantLastBackoff)
+	}
+	if want := nextAt.Add(h.tr.probeInterval); !next.Equal(want) {
+		t.Fatalf("next after quality retry exhausted = %v, want %v", next, want)
+	}
+}
+
+// 真实启动强制探针链路也要把 startup 标记带到质量判定：繁忙时首轮 H3 质量不达标同样植入重试。
+func TestStartupQualityMissAfterRealProbeSeedsRetry(t *testing.T) {
+	h := newUpgradeHarness(t)
+	base := time.Now()
+	h.prime(base)
+	h.advertise()
+	h.tr.stateMu.Lock()
+	h.tr.startupProbePending = true
+	h.tr.nextProbeAt = time.Time{}
+	h.tr.stateMu.Unlock()
+	h.primary.stats.ActiveStreams = config.H3UpgradeIdleMaxStreams + 1
+	var calls atomic.Int32
+	h.tr.probeFn = func(_ context.Context, tr transport.Transport) probeOutcome {
+		calls.Add(1)
+		if tr == h.primary {
+			return outcomeOK(300<<10, 236*time.Millisecond)
+		}
+		return outcomeOK(200<<10, 367*time.Millisecond)
+	}
+	h.tr.upgradeTick(base.Add(time.Second))
+	h.waitProbeCalls(t, &calls, 2)
+	h.tr.stateMu.Lock()
+	count, backoff, quality, next, startupPending := h.tr.probeRetryCount, h.tr.probeRetryBackoff, h.tr.probeRetryQuality, h.tr.nextProbeAt, h.tr.startupProbePending
+	h.tr.stateMu.Unlock()
+	if count != 1 || backoff != config.H3UpgradeProbeRetryBase || !quality || startupPending {
+		t.Fatalf("startup probe retry state: count=%d backoff=%v quality=%v startupPending=%v, want 1/%v/true/false",
+			count, backoff, quality, startupPending, config.H3UpgradeProbeRetryBase)
+	}
+	if remaining := time.Until(next); remaining <= 0 || remaining > config.H3UpgradeProbeRetryBase {
+		t.Fatalf("next probe in %v, want a short retry within %v", remaining, config.H3UpgradeProbeRetryBase)
+	}
+}
+
+// 启动首轮质量不达标才允许植入序列；非启动首轮的质量不达标仍按常态 30 分钟排期。
+func TestNonStartupQualityMissDoesNotSeedRetry(t *testing.T) {
+	cases := []struct {
+		name   string
+		h2, h3 probeOutcome
+	}{
+		{"h3 below floor", outcomeOK(300<<10, 236*time.Millisecond), outcomeOK(200<<10, 367*time.Millisecond)},
+		{"h3 not clearly better", outcomeOK(2<<20, 60*time.Millisecond), outcomeOK(2<<20, 70*time.Millisecond)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newUpgradeHarness(t)
+			base := time.Now()
+			h.prime(base)
+			h.advertise()
+			at := base.Add(time.Second)
+			h.tr.stateMu.Lock()
+			h.tr.nextProbeAt = at.Add(h.tr.probeInterval)
+			h.tr.stateMu.Unlock()
+			h.injectProbe(at, tc.h2, tc.h3)
+			h.tr.stateMu.Lock()
+			count, backoff, quality, next := h.tr.probeRetryCount, h.tr.probeRetryBackoff, h.tr.probeRetryQuality, h.tr.nextProbeAt
+			h.tr.stateMu.Unlock()
+			if phase := phaseOf(h.tr); phase != upgradeOff {
+				t.Fatalf("phase = %v, want off", phase)
+			}
+			if count != 0 || backoff != 0 || quality {
+				t.Fatalf("non-startup quality miss seeded retry: count=%d backoff=%v quality=%v", count, backoff, quality)
+			}
+			if want := at.Add(h.tr.probeInterval); !next.Equal(want) {
+				t.Fatalf("next probe = %v, want regular schedule %v", next, want)
+			}
+		})
+	}
+}
+
+// 短退避只提前排期：到期时仍受空闲门控阻挡；空闲后新一轮成功探针会清零重试状态。
+func TestOffPhaseH3ProbeRetryRespectsIdleGateAndResetsOnSuccess(t *testing.T) {
+	h := newUpgradeHarness(t)
+	base := time.Now()
+	h.prime(base)
+	h.advertise()
+	h.tr.stateMu.Lock()
+	h.tr.startupProbePending = false
+	h.tr.stateMu.Unlock()
+	at := base.Add(time.Second)
+	h.injectProbe(at, outcomeOK(1<<20, 60*time.Millisecond), outcomeFailed())
+	h.tr.stateMu.Lock()
+	next := h.tr.nextProbeAt
+	retryPending := h.tr.retryProbePending
+	h.tr.stateMu.Unlock()
+	if retryPending {
+		t.Fatal("off-phase probe retry must not bypass the idle gate")
+	}
+	if want := at.Add(config.H3UpgradeProbeRetryBase); !next.Equal(want) {
+		t.Fatalf("retry schedule = %v, want %v", next, want)
+	}
+
+	h.primary.stats.ActiveStreams = config.H3UpgradeIdleMaxStreams + 1
+	var calls atomic.Int32
+	h.tr.probeFn = func(_ context.Context, _ transport.Transport) probeOutcome {
+		calls.Add(1)
+		return outcomeOK(1<<20, 60*time.Millisecond)
+	}
+	h.tr.upgradeTick(next)
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("probe calls while busy = %d, want 0", got)
+	}
+	h.tr.stateMu.Lock()
+	nextUnchanged := h.tr.nextProbeAt.Equal(next)
+	skips := h.tr.probeIdleSkips
+	h.tr.stateMu.Unlock()
+	if !nextUnchanged || skips == 0 {
+		t.Fatalf("busy retry: next unchanged=%v idle skips=%d, want true/>0", nextUnchanged, skips)
+	}
+
+	h.primary.stats.ActiveStreams = 0
+	h.tr.upgradeTick(next.Add(time.Second))
+	h.waitProbeCalls(t, &calls, 2)
+	h.tr.stateMu.Lock()
+	count, backoff := h.tr.probeRetryCount, h.tr.probeRetryBackoff
+	h.tr.stateMu.Unlock()
+	if count != 0 || backoff != 0 {
+		t.Fatalf("retry state after successful pair: count=%d backoff=%v, want 0/0", count, backoff)
+	}
+}
+
+// h3 探针无结论也不能让 off 相位空等常态间隔。
+func TestOffPhaseH3InconclusiveProbeSchedulesRetry(t *testing.T) {
+	h := newUpgradeHarness(t)
+	base := time.Now()
+	h.prime(base)
+	h.advertise()
+	at := base.Add(time.Second)
+	h.tr.stateMu.Lock()
+	h.tr.nextProbeAt = at.Add(h.tr.probeInterval)
+	h.tr.stateMu.Unlock()
+	h.injectProbe(at, outcomeOK(1<<20, 60*time.Millisecond), probeOutcome{status: probeInconclusive})
+	h.tr.stateMu.Lock()
+	count, backoff, next := h.tr.probeRetryCount, h.tr.probeRetryBackoff, h.tr.nextProbeAt
+	h.tr.stateMu.Unlock()
+	if count != 1 || backoff != config.H3UpgradeProbeRetryBase || !next.Equal(at.Add(config.H3UpgradeProbeRetryBase)) {
+		t.Fatalf("inconclusive h3 probe retry: count=%d backoff=%v next=%v", count, backoff, next)
+	}
+}
+
+// 短退避只提前 nextProbeAt，不能越过更晚的 h3 探针冷却截止时间。
+func TestOffPhaseH3ProbeRetryHonorsProbeCooldown(t *testing.T) {
+	h := newUpgradeHarness(t)
+	base := time.Now()
+	h.prime(base)
+	h.advertise()
+	at := base.Add(time.Second)
+	cooldownUntil := at.Add(5 * time.Minute)
+	h.tr.stateMu.Lock()
+	h.tr.nextProbeAt = at.Add(h.tr.probeInterval)
+	h.tr.h3ProbeCooldownUntil.Store(cooldownUntil.UnixNano())
+	h.tr.stateMu.Unlock()
+	h.injectProbe(at, outcomeOK(1<<20, 60*time.Millisecond), outcomeFailed())
+	h.tr.stateMu.Lock()
+	retryAt := h.tr.nextProbeAt
+	scheduled := h.tr.probeScheduleAtLocked(at)
+	h.tr.stateMu.Unlock()
+	if want := at.Add(config.H3UpgradeProbeRetryBase); !retryAt.Equal(want) {
+		t.Fatalf("retry nextProbeAt = %v, want %v", retryAt, want)
+	}
+	if !scheduled.Equal(cooldownUntil) {
+		t.Fatalf("scheduled probe = %v, want cooldown deadline %v", scheduled, cooldownUntil)
+	}
+}
+
+// 共享失败或 h2 自己失败时没有 h3 单侧归因，不加速下一轮。
+func TestOffPhaseH3ProbeRetryRequiresH2Success(t *testing.T) {
+	base := time.Now()
+	cases := []struct {
+		name   string
+		h2, h3 probeOutcome
+	}{
+		{"both failed", outcomeFailed(), outcomeFailed()},
+		{"h2 failed h3 ok", outcomeFailed(), outcomeOK(2<<20, 70*time.Millisecond)},
+		{"h2 inconclusive h3 failed", probeOutcome{status: probeInconclusive}, outcomeFailed()},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newUpgradeHarness(t)
+			h.prime(base)
+			h.advertise()
+			at := base.Add(time.Second)
+			h.tr.stateMu.Lock()
+			h.tr.nextProbeAt = at.Add(h.tr.probeInterval)
+			h.tr.stateMu.Unlock()
+			h.injectProbe(at, tc.h2, tc.h3)
+			h.tr.stateMu.Lock()
+			count, backoff, next := h.tr.probeRetryCount, h.tr.probeRetryBackoff, h.tr.nextProbeAt
+			h.tr.stateMu.Unlock()
+			if count != 0 || backoff != 0 {
+				t.Fatalf("retry state = %d/%v, want 0/0", count, backoff)
+			}
+			wantNext := at.Add(h.tr.probeInterval)
+			if phaseOf(h.tr) == upgradeTrial {
+				wantNext = at.Add(h.tr.trialProbeInterval)
+			}
+			if !next.Equal(wantNext) {
+				t.Fatalf("next probe = %v, want regular schedule %v", next, wantNext)
+			}
+		})
+	}
+}
+
+// 限流与端点不支持沿用各自的退避/冷却，不触发短退避，也不重置已消耗的重试预算。
+func TestOffPhaseH3ProbeRetryNotUsedForRateLimitOrUnsupported(t *testing.T) {
+	base := time.Now()
+	t.Run("rate limited", func(t *testing.T) {
+		h := newUpgradeHarness(t)
+		h.prime(base)
+		h.advertise()
+		at := base.Add(time.Second)
+		h.injectProbe(at, outcomeOK(1<<20, 60*time.Millisecond), outcomeFailed())
+		h.tr.stateMu.Lock()
+		retryAt := h.tr.nextProbeAt
+		h.tr.nextProbeAt = retryAt.Add(h.tr.probeInterval)
+		h.tr.stateMu.Unlock()
+		h.injectProbe(retryAt, outcomeOK(1<<20, 60*time.Millisecond), probeOutcome{status: probeRateLimited})
+		h.tr.stateMu.Lock()
+		count, retryBackoff := h.tr.probeRetryCount, h.tr.probeRetryBackoff
+		backoff, next := h.tr.probeBackoff, h.tr.nextProbeAt
+		h.tr.stateMu.Unlock()
+		if count != 1 || retryBackoff != config.H3UpgradeProbeRetryBase {
+			t.Fatalf("retry state after rate limit = %d/%v, want 1/%v", count, retryBackoff, config.H3UpgradeProbeRetryBase)
+		}
+		if backoff != h.tr.probeInterval || !next.Equal(retryAt.Add(backoff)) {
+			t.Fatalf("rate limit backoff=%v next=%v, want first backoff at probe interval", backoff, next)
+		}
+	})
+	t.Run("probe unsupported", func(t *testing.T) {
+		h := newUpgradeHarness(t)
+		h.prime(base)
+		h.advertise()
+		at := base.Add(time.Second)
+		h.injectProbe(at, outcomeOK(1<<20, 60*time.Millisecond), outcomeFailed())
+		h.tr.stateMu.Lock()
+		retryAt := h.tr.nextProbeAt
+		h.tr.nextProbeAt = retryAt.Add(h.tr.probeInterval)
+		h.tr.stateMu.Unlock()
+		h.injectProbe(retryAt, outcomeOK(1<<20, 60*time.Millisecond), probeOutcome{status: probeUnsupported})
+		h.tr.stateMu.Lock()
+		count, retryBackoff, next := h.tr.probeRetryCount, h.tr.probeRetryBackoff, h.tr.nextProbeAt
+		h.tr.stateMu.Unlock()
+		if count != 1 || retryBackoff != config.H3UpgradeProbeRetryBase {
+			t.Fatalf("retry state after unsupported = %d/%v, want 1/%v", count, retryBackoff, config.H3UpgradeProbeRetryBase)
+		}
+		if want := retryAt.Add(h.tr.probeInterval); !next.Equal(want) {
+			t.Fatalf("next probe after unsupported = %v, want regular schedule %v", next, want)
+		}
+		if !h.tr.probeEndpointUnsupported(retryAt.Add(time.Second)) {
+			t.Fatal("probe endpoint must stay in its own cooldown")
+		}
+	})
+}
+
+// 重试只属于 off 相位：trial/upgraded 的节奏及升级回退后的冷却排期不能被它提前。
+func TestOffPhaseProbeRetryNotUsedOutsideOffPhase(t *testing.T) {
+	base := time.Now()
+	h := newUpgradeHarness(t)
+	start := h.startRepairTrial(t, base)
+	h.tr.stateMu.Lock()
+	trialNext := h.tr.nextProbeAt
+	h.tr.stateMu.Unlock()
+	h.injectProbe(start.Add(time.Second), outcomeOK(20<<10, 60*time.Millisecond), outcomeFailed())
+	h.tr.stateMu.Lock()
+	count, backoff, next := h.tr.probeRetryCount, h.tr.probeRetryBackoff, h.tr.nextProbeAt
+	h.tr.stateMu.Unlock()
+	if count != 0 || backoff != 0 {
+		t.Fatalf("trial retry state = %d/%v, want 0/0", count, backoff)
+	}
+	if !next.Equal(trialNext) {
+		t.Fatalf("trial next probe = %v, want unchanged %v", next, trialNext)
+	}
+
+	up := newUpgradeHarness(t)
+	base = time.Now()
+	up.startUpgraded(t, base)
+	at := base.Add(time.Minute)
+	for i := range config.HTTP3RescueFailThreshold {
+		up.injectProbe(at.Add(time.Duration(i)*15*time.Second), outcomeOK(20<<10, 60*time.Millisecond), outcomeFailed())
+	}
+	if phase := phaseOf(up.tr); phase != upgradeOff {
+		t.Fatalf("phase = %v, want off after repeated h3-only failures during upgrade", phase)
+	}
+	up.tr.stateMu.Lock()
+	count, backoff, next = up.tr.probeRetryCount, up.tr.probeRetryBackoff, up.tr.nextProbeAt
+	retryPending := up.tr.retryProbePending
+	up.tr.stateMu.Unlock()
+	if count != 0 || backoff != 0 {
+		t.Fatalf("reverted retry state = %d/%v, want 0/0", count, backoff)
+	}
+	if !retryPending {
+		t.Fatal("reverting from upgraded must keep the existing cooldown retry")
+	}
+	wantNext := at.Add(15 * time.Second).Add(config.H3UpgradeCooldown)
+	if !next.Equal(wantNext) {
+		t.Fatalf("next probe after revert = %v, want cooldown schedule %v", next, wantNext)
+	}
+}
+
+// trial 探针在飞时 trial 超时回退，迟到结果不能当成 off 单侧失败提前排期或消费冷却重试。
+func TestLateTrialProbeResultDoesNotOverrideRevertCooldown(t *testing.T) {
+	h := newUpgradeHarness(t)
+	base := time.Now()
+	start := h.startRepairTrial(t, base)
+	launchEpoch := h.tr.upgradeEpoch.Load()
+	h.tr.stateMu.Lock()
+	h.tr.probeInFlight = true
+	h.tr.stateMu.Unlock()
+	timeoutAt := start.Add(config.H3UpgradeTrialTimeout)
+	h.tr.upgradeTick(timeoutAt)
+	h.tr.stateMu.Lock()
+	phase := phaseOf(h.tr)
+	cooldownNext := h.tr.nextProbeAt
+	pending := h.tr.retryProbePending
+	h.tr.stateMu.Unlock()
+	if phase != upgradeOff || !pending {
+		t.Fatalf("phase=%v retryProbePending=%v, want off with cooldown retry", phase, pending)
+	}
+	wantNext := timeoutAt.Add(config.H3UpgradeCooldown)
+	if !cooldownNext.Equal(wantNext) {
+		t.Fatalf("next probe after trial timeout = %v, want %v", cooldownNext, wantNext)
+	}
+
+	lateAt := timeoutAt.Add(time.Second)
+	h.injectProbeFrom(lateAt, outcomeOK(20<<20, 60*time.Millisecond), outcomeFailed(),
+		probeRoundLaunch{phase: upgradeTrial, epoch: launchEpoch})
+	h.tr.stateMu.Lock()
+	h.tr.probeInFlight = false
+	next := h.tr.nextProbeAt
+	pending = h.tr.retryProbePending
+	count := h.tr.probeRetryCount
+	h.tr.stateMu.Unlock()
+	if !next.Equal(wantNext) || !pending || count != 0 {
+		t.Fatalf("late trial result: next=%v pending=%v count=%d, want next=%v pending=true count=0",
+			next, pending, count, wantNext)
+	}
+
+	h.primary.stats.ActiveStreams = config.H3UpgradeIdleMaxStreams + 1
+	var calls atomic.Int32
+	h.tr.probeFn = func(_ context.Context, _ transport.Transport) probeOutcome {
+		calls.Add(1)
+		return outcomeOK(20<<20, 60*time.Millisecond)
+	}
+	h.tr.upgradeTick(lateAt.Add(config.H3UpgradeProbeRetryBase))
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("probe calls at the old short-retry time = %d, want 0 before cooldown ends", got)
+	}
+}
+
+// 探针在 off 发起后经历 trial 进入与回退，即使完成时又是 off，旧调度代也不能获得短重试。
+func TestLateOffProbeAcrossTrialReentryDoesNotScheduleRetry(t *testing.T) {
+	h := newUpgradeHarness(t)
+	base := time.Now()
+	h.prime(base)
+	h.advertise()
+	launch := probeRoundLaunch{phase: upgradeOff, epoch: h.tr.upgradeEpoch.Load()}
+	start := h.startRepairTrial(t, base)
+	h.tr.stateMu.Lock()
+	h.tr.probeInFlight = true
+	h.tr.stateMu.Unlock()
+	timeoutAt := start.Add(config.H3UpgradeTrialTimeout)
+	h.tr.upgradeTick(timeoutAt)
+	h.tr.stateMu.Lock()
+	cooldownNext := h.tr.nextProbeAt
+	pending := h.tr.retryProbePending
+	h.tr.stateMu.Unlock()
+	if !pending {
+		t.Fatal("trial timeout revert must leave the cooldown retry pending")
+	}
+
+	h.injectProbeFrom(timeoutAt.Add(time.Second), outcomeOK(20<<20, 60*time.Millisecond), outcomeFailed(), launch)
+	h.tr.stateMu.Lock()
+	next := h.tr.nextProbeAt
+	count := h.tr.probeRetryCount
+	pending = h.tr.retryProbePending
+	h.tr.probeInFlight = false
+	h.tr.stateMu.Unlock()
+	if !next.Equal(cooldownNext) || !pending || count != 0 {
+		t.Fatalf("late off probe across trial: next=%v pending=%v count=%d, want next=%v pending=true count=0",
+			next, pending, count, cooldownNext)
 	}
 }
 
@@ -1659,7 +2326,7 @@ func TestRepairTrialBelowFloorDoesNotConfirm(t *testing.T) {
 	}
 }
 
-// 已升级 h3 时，h2 探针不足下限不回退；h2 达到下限且 h3 不再更优才回退。
+// 已升级 h3 时，h2 探针不足 256 KiB/s 下限不回退；h2 达到 256 KiB/s 下限且 h3 不再更优才回退。
 func TestUpgradedRevertRequiresH2AtFloor(t *testing.T) {
 	h := newUpgradeHarness(t)
 	base := time.Now()
@@ -1673,14 +2340,14 @@ func TestUpgradedRevertRequiresH2AtFloor(t *testing.T) {
 	}
 	for range 2 {
 		at = at.Add(10 * time.Second)
-		h.injectProbe(at, outcomeOK(200<<10, 60*time.Millisecond), outcomeOK(150<<10, 80*time.Millisecond))
+		h.injectProbe(at, outcomeOK(config.H3UpgradeMinGoodput-1, 60*time.Millisecond), outcomeOK(150<<10, 80*time.Millisecond))
 	}
 	if phase := phaseOf(h.tr); phase != upgradeUpgraded {
 		t.Fatalf("phase = %v, want upgraded while h2 probe is below the floor", phase)
 	}
 	for range 2 {
 		at = at.Add(10 * time.Second)
-		h.injectProbe(at, outcomeOK(400<<10, 60*time.Millisecond), outcomeOK(150<<10, 80*time.Millisecond))
+		h.injectProbe(at, outcomeOK(config.H3UpgradeMinGoodput, 60*time.Millisecond), outcomeOK(150<<10, 80*time.Millisecond))
 	}
 	if phase := phaseOf(h.tr); phase != upgradeOff {
 		t.Fatalf("phase = %v, want off after h2 reaches the floor and h3 is not better", phase)

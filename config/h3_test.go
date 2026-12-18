@@ -1,6 +1,9 @@
 package config
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 // h3 的流预算决定单连接能装多少代理会话，客户端 crowd 阈值决定第二条连接何时拨：两者
 // 一起钉住，避免只改一个就让"第二条连接永不出现"或"单连接过早打满"。
@@ -32,5 +35,15 @@ func TestH3StreamBudget(t *testing.T) {
 	if HTTP3ClientMaxConnRecvWindow <= 15<<20 {
 		t.Errorf("client max connection window %d must exceed the ChromeParrot initial value (15MB)",
 			HTTP3ClientMaxConnRecvWindow)
+	}
+}
+
+// upgraded 复核间隔与修复型 RTT 下限是流量与升级倾向的取舍旋钮，显式钉住避免误改。
+func TestH3UpgradeReviewAndRepairThresholds(t *testing.T) {
+	if H3UpgradeReviewInterval != 2*time.Hour {
+		t.Fatalf("upgraded review interval = %v, want 2h", H3UpgradeReviewInterval)
+	}
+	if H3UpgradeRepairRTTFloor != 600*time.Millisecond {
+		t.Fatalf("repair RTT floor = %v, want 600ms", H3UpgradeRepairRTTFloor)
 	}
 }

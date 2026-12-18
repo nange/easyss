@@ -79,34 +79,40 @@ type Transport struct {
 
 	// 升级到 h3 的状态：upgrade/upgradeReason/probeUnsupportedUntil 是原子镜像（Open/Stats 只读），
 	// 其余字段由 stateMu 保护。
-	upgrade               atomic.Int32
-	upgradeReason         atomic.Int32
-	upgradeEpoch          atomic.Uint64
-	probeUnsupportedUntil atomic.Int64
-	canaryCounter         atomic.Uint64
-	stateMu               sync.Mutex
-	cooldownUntil         time.Time
-	trial                 trialState
-	upgraded              upgradedState
-	quality               qualityTracker
-	upgradeFailStreak     int // 升级流首响应传输失败连续次数；达到阈值只请求即时探针
-	probeInFlight         bool
-	startupProbePending   bool // 启动后首轮质量探针绕过空闲门控；发起即消费
-	retryProbePending     bool // 试用失败进入冷却后的下一次质量探针绕过空闲门控；发起或进入新 trial 即消费
-	probeRound            uint64
-	nextProbeAt           time.Time
-	lastProbeAt           time.Time // 上次探针发起时间，用于节流真实流失败触发的探测
-	probeUrgentPending    bool      // 真实流失败请求的故障归因探针，等待下一判定周期发起
-	probeBackoffUntil     time.Time // 探针端点限流退避截止，独立于可被提前的 nextProbeAt
-	probeBackoff          time.Duration
-	h3ProbeFailStreak     int
-	probeIdleSkips        uint64
-	lastExitReason        string
-	blockedReason         string
+	upgrade                 atomic.Int32
+	upgradeReason           atomic.Int32
+	upgradeEpoch            atomic.Uint64
+	probeUnsupportedUntil   atomic.Int64
+	canaryCounter           atomic.Uint64
+	stateMu                 sync.Mutex
+	cooldownUntil           time.Time
+	trial                   trialState
+	upgraded                upgradedState
+	quality                 qualityTracker
+	upgradeFailStreak       int // 升级流首响应传输失败连续次数；达到阈值只请求即时探针
+	probeInFlight           bool
+	startupProbePending     bool // 启动后首轮质量探针绕过空闲门控；发起即消费
+	retryProbePending       bool // 试用失败进入冷却后的下一次质量探针绕过空闲门控；发起或进入新 trial 即消费
+	probeRound              uint64
+	nextProbeAt             time.Time
+	lastProbeAt             time.Time // 上次探针发起时间，用于节流真实流失败触发的探测
+	probeUrgentPending      bool      // 真实流失败请求的故障归因探针，等待下一判定周期发起
+	probeBackoffUntil       time.Time // 周期探针的端点限流退避截止，独立于可被提前的 nextProbeAt
+	probeUrgentBackoffUntil time.Time // 故障归因探针的短限流退避截止，不随复核周期放大
+	probeBackoff            time.Duration
+	// off 相位单侧 h3 质量探针失败的短退避状态，由 stateMu 保护。
+	probeRetryCount   int
+	probeRetryBackoff time.Duration
+	probeRetryQuality bool // 本次短退避序列由启动首轮质量不达标触发
+	h3ProbeFailStreak int
+	probeIdleSkips    uint64
+	lastExitReason    string
+	blockedReason     string
 	// upgradeCheck 是升级判定循环的周期（测试可传大值让循环只由手动 tick 驱动）。
 	upgradeCheck       time.Duration
 	probeInterval      time.Duration
 	trialProbeInterval time.Duration
+	reviewInterval     time.Duration
 	// probeFn 执行单条传输的质量测量或故障归因探针；测试可替换为确定性桩，生产默认走 probeTransport。
 	probeFn func(context.Context, transport.Transport) probeOutcome
 	// probeSpeed 返回当前隧道上传/下载速度（字节/秒），只含真实代理流；测试可注入。
@@ -131,6 +137,7 @@ func newTransport(cfg Config, upgradeCheck time.Duration) *Transport {
 		upgradeCheck:        upgradeCheck,
 		probeInterval:       config.H3UpgradeProbeInterval,
 		trialProbeInterval:  config.H3UpgradeTrialProbeInterval,
+		reviewInterval:      config.H3UpgradeReviewInterval,
 		startupProbePending: true,
 	}
 	t.probeFn = func(ctx context.Context, tr transport.Transport) probeOutcome {

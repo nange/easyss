@@ -121,7 +121,7 @@ func h3ProbeReady(p *pathState, now time.Time) bool {
 }
 
 // betterQuality 是机会型/已升级复核的判据：h3 必须在吞吐和 RTT 两端都不劣于 h2。
-// 吞吐优势达到 1.2× 时允许 h3 RTT 略高（1.15× + 20ms）；或 RTT 降到 0.8× 且吞吐不损失。
+// 吞吐优势达到 1.15× 时允许 h3 RTT 略高（1.2× + 20ms）；或 RTT 降到 0.85× 且吞吐不损失。
 func betterQuality(h2, h3 qualitySample) bool {
 	if !h2.valid || !h3.valid || h2.goodputBPS <= 0 || h3.goodputBPS <= 0 || h2.rtt <= 0 || h3.rtt <= 0 {
 		return false

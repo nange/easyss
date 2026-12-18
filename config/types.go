@@ -144,6 +144,7 @@ const (
 	// 空闲门控；其余周期探针只在路径相对空闲时发起。真实流失败只触发及时探针，不直接改变相位。
 	H3UpgradeCheckInterval          = HealthCheckInterval
 	H3UpgradeProbeInterval          = 30 * time.Minute // 常态发现节奏；首次出现 Alt-Svc 会立即触发一轮
+	H3UpgradeReviewInterval         = 2 * time.Hour    // upgraded 保持期的复核节奏
 	H3UpgradeTrialProbeInterval     = 15 * time.Second
 	H3UpgradeProbeMultiplier        = 4                                       // 质量测量统一用 4×128KB，降低首块占比
 	H3UpgradeProbeWarmupMultiplier  = 1                                       // 周期探针先以基础载荷预热建连，不计入结果
@@ -152,13 +153,13 @@ const (
 	H3UpgradeProbeMaxBody           = ProbePayloadSize * ProbeMaxMultiplier
 	H3UpgradeProbeTTL               = 5 * time.Minute
 	H3UpgradeProbeMaxBackoff        = 2 * H3UpgradeProbeInterval
-	H3UpgradeSpeedupFactor          = 1.2
-	H3UpgradeRTTFactor              = 1.15
+	H3UpgradeSpeedupFactor          = 1.15
+	H3UpgradeRTTFactor              = 1.2
 	H3UpgradeRTTMargin              = 20 * time.Millisecond
-	H3UpgradeLatencyFactor          = 0.8
+	H3UpgradeLatencyFactor          = 0.85
 	H3UpgradeLatencyGoodputFactor   = 0.95
 	H3UpgradeRepairRTTFactor        = 2.0
-	H3UpgradeRepairRTTFloor         = 300 * time.Millisecond
+	H3UpgradeRepairRTTFloor         = 600 * time.Millisecond
 	H3UpgradeConfirmSamples         = 2
 	H3UpgradeRevertSamples          = 2
 	H3UpgradeTrialTimeout           = 2 * time.Minute
@@ -173,6 +174,12 @@ const (
 	H3UpgradeIdleMaxDownloadBPS       = 256 << 10
 	H3UpgradeMinGoodput               = 256 << 10
 	H3UpgradeProbeUnsupportedCooldown = 30 * time.Minute
+	// off 相位 h2 成功而 h3 探针无有效结果时的短退避重试；预算用尽后回常态探针间隔。
+	H3UpgradeProbeRetryBase  = 30 * time.Second
+	H3UpgradeProbeRetryMax   = 5 * time.Minute
+	H3UpgradeProbeRetryLimit = 4
+	// urgent 故障归因探针遇到 429 时的短退避上限，不能跟随 upgraded 的复核退避放大。
+	H3UpgradeProbeUrgentMaxBackoff = 60 * time.Second
 
 	// 挂起复核：墙上时钟推进与单调钟推进之差即挂起时长。超阈值对在飞连接只标记待复核；
 	// 空闲且已越过 net/http 空闲阈值的连接直接退役（h2 的墙钟 tooIdle 不会再复用）。
