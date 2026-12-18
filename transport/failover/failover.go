@@ -107,6 +107,7 @@ type Transport struct {
 	upgradeCheck       time.Duration
 	probeInterval      time.Duration
 	trialProbeInterval time.Duration
+	reviewInterval     time.Duration
 	// probeFn 执行单条传输的质量测量或故障归因探针；测试可替换为确定性桩，生产默认走 probeTransport。
 	probeFn func(context.Context, transport.Transport) probeOutcome
 	// probeSpeed 返回当前隧道上传/下载速度（字节/秒），只含真实代理流；测试可注入。
@@ -131,6 +132,7 @@ func newTransport(cfg Config, upgradeCheck time.Duration) *Transport {
 		upgradeCheck:        upgradeCheck,
 		probeInterval:       config.H3UpgradeProbeInterval,
 		trialProbeInterval:  config.H3UpgradeTrialProbeInterval,
+		reviewInterval:      config.H3UpgradeReviewInterval,
 		startupProbePending: true,
 	}
 	t.probeFn = func(ctx context.Context, tr transport.Transport) probeOutcome {

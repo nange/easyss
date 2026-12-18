@@ -190,7 +190,7 @@ func (t *Transport) probeLaunchGateLocked(now time.Time, urgent bool) probeLaunc
 }
 
 // maybeLaunchProbeLocked 在需要时异步发起 h2/h3 成对探针：首次出现 Alt-Svc 会立即触发，
-// 常态按 probeInterval，trial 内 15 秒以在超时前拿到两轮确认；故障归因探针跳过空闲门控。
+// 常态按 probeInterval，upgraded 按 reviewInterval，trial 内 15 秒以在超时前拿到两轮确认；故障归因探针跳过空闲门控。
 // 启动首轮、trial 确认与试用冷却后的重试也跳过空闲门控，避免繁忙流量挡住能力验证、确认和重试。
 func (t *Transport) maybeLaunchProbeLocked(now time.Time) {
 	urgent := t.probeUrgentPending
@@ -202,10 +202,7 @@ func (t *Transport) maybeLaunchProbeLocked(now time.Time) {
 		t.probeIdleSkips++
 		return
 	}
-	interval := t.probeInterval
-	if upgradePhase(t.upgrade.Load()) == upgradeTrial {
-		interval = t.trialProbeInterval
-	}
+	interval, _ := t.probeIntervalForPhase(upgradePhase(t.upgrade.Load()))
 	if urgent {
 		t.probeUrgentPending = false
 		t.upgradeFailStreak = 0
@@ -222,6 +219,19 @@ func (t *Transport) maybeLaunchProbeLocked(now time.Time) {
 	t.lastProbeAt = now
 	t.nextProbeAt = now.Add(interval)
 	go t.runProbeRound(round, urgent, gate.bypassIdle)
+}
+
+// probeIntervalForPhase 返回相位对应的探针间隔与限流退避上限；upgraded 的复核间隔更长，
+// 退避上限不能沿用常态的 60 分钟，否则连续限流反而把复核提前。
+func (t *Transport) probeIntervalForPhase(phase upgradePhase) (interval, maxBackoff time.Duration) {
+	switch phase {
+	case upgradeTrial:
+		return t.trialProbeInterval, config.H3UpgradeProbeMaxBackoff
+	case upgradeUpgraded:
+		return t.reviewInterval, max(2*t.reviewInterval, config.H3UpgradeProbeMaxBackoff)
+	default:
+		return t.probeInterval, config.H3UpgradeProbeMaxBackoff
+	}
 }
 
 // runProbeRound 成对探测 h2/h3 并在完成后更新质量状态。交替先后顺序减少时间偏差；探针结果
@@ -317,14 +327,11 @@ func (t *Transport) applyProbeRoundLocked(now time.Time, round uint64, h2, h3 pr
 	}
 	t.probeUnsupportedUntil.Store(0)
 	if h2.status == probeRateLimited || h3.status == probeRateLimited {
-		interval := t.probeInterval
-		if upgradePhase(t.upgrade.Load()) == upgradeTrial {
-			interval = t.trialProbeInterval
-		}
+		interval, maxBackoff := t.probeIntervalForPhase(upgradePhase(t.upgrade.Load()))
 		if t.probeBackoff == 0 {
 			t.probeBackoff = interval
 		} else {
-			t.probeBackoff = min(t.probeBackoff*2, config.H3UpgradeProbeMaxBackoff)
+			t.probeBackoff = min(t.probeBackoff*2, maxBackoff)
 		}
 		t.nextProbeAt = now.Add(t.probeBackoff)
 		t.probeBackoffUntil = t.nextProbeAt
@@ -633,7 +640,7 @@ func (t *Transport) promoteUpgradeLocked(now time.Time, h3 qualitySample) {
 	t.h3Failures.Store(0)
 	t.trial = trialState{}
 	t.retryProbePending = false
-	t.nextProbeAt = now.Add(t.probeInterval)
+	t.nextProbeAt = now.Add(t.reviewInterval)
 	log.Info("[TRANSPORT] h3 upgrade confirmed by quality",
 		"reason", reason.String(),
 		"h3_kb_s", int64(h3.goodputBPS/1024),

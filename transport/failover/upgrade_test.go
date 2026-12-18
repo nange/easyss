@@ -35,6 +35,7 @@ func newUpgradeHarness(t *testing.T) *upgradeHarness {
 	}, time.Hour)
 	tr.probeInterval = time.Hour
 	tr.trialProbeInterval = time.Hour
+	tr.reviewInterval = time.Hour
 	tr.probeFn = func(context.Context, transport.Transport) probeOutcome {
 		return probeOutcome{status: probeInconclusive}
 	}
@@ -269,8 +270,8 @@ func TestRepairTrialRejectsSlowH3AndCoolsDown(t *testing.T) {
 	revertAt := start
 	for i := 1; i <= config.H3UpgradeRevertSamples; i++ {
 		revertAt = start.Add(time.Duration(i*15) * time.Second)
-		// h3 400KB/s 达到下限，但 RTT 400ms 超过 300ms 上限 → 连续两次探针拒绝。
-		h.injectProbe(revertAt, outcomeOK(20<<10, 60*time.Millisecond), outcomeOK(400<<10, 400*time.Millisecond))
+		// h3 400KB/s 达到下限，但 RTT 650ms 超过 600ms 上限 → 连续两次探针拒绝。
+		h.injectProbe(revertAt, outcomeOK(20<<10, 60*time.Millisecond), outcomeOK(400<<10, 650*time.Millisecond))
 	}
 	if phase := phaseOf(h.tr); phase != upgradeOff {
 		t.Fatalf("phase = %v, want off when h3 probe RTT stays out of range", phase)
@@ -383,7 +384,7 @@ func TestRepairTrialStopsWhenH2ProbeRecovers(t *testing.T) {
 }
 
 // 修复型确认以当前 h2 探针的 RTT 为基线：h2 劣化时 RTT 很高，h3 的 RTT 上限随基线放大；
-// 若沿用冻结零基线（上限 300ms）会误拒绝。
+// 若沿用冻结零基线（上限 600ms）会误拒绝。
 func TestRepairTrialUsesCurrentH2ProbeAsBaseline(t *testing.T) {
 	h := newUpgradeHarness(t)
 	base := time.Now()
@@ -849,11 +850,10 @@ func TestUpgradeStreamFailureHonorsProbeRateLimitBackoff(t *testing.T) {
 	h := newUpgradeHarness(t)
 	base := time.Now()
 	h.startUpgraded(t, base)
-	h.tr.probeInterval = config.H3UpgradeProbeInterval
 	at := base.Add(time.Second)
 	h.injectProbe(at, probeOutcome{status: probeRateLimited}, probeOutcome{status: probeRateLimited})
 	epoch := h.tr.upgradeEpoch.Load()
-	backoffUntil := at.Add(config.H3UpgradeProbeInterval)
+	backoffUntil := at.Add(h.tr.reviewInterval)
 	h.tr.stateMu.Lock()
 	if !h.tr.probeBackoffUntil.Equal(backoffUntil) {
 		t.Fatalf("probeBackoffUntil = %v, want %v", h.tr.probeBackoffUntil, backoffUntil)
@@ -1200,6 +1200,103 @@ func TestProbeRateLimitBackoffUsesTrialInterval(t *testing.T) {
 	}
 	if phase := phaseOf(h.tr); phase != upgradeTrial {
 		t.Fatalf("phase = %v, want trial after rate-limited probes", phase)
+	}
+}
+
+// upgraded 使用独立复核间隔：升级确认后与后续复核轮都按 reviewInterval 排期；
+// 回退到 off 后恢复 probeInterval 的发现节奏。
+func TestUpgradedReviewIntervalIsIndependentOfOffCadence(t *testing.T) {
+	h := newUpgradeHarness(t)
+	h.tr.probeInterval = 30 * time.Minute
+	h.tr.trialProbeInterval = 15 * time.Second
+	h.tr.reviewInterval = 2 * time.Hour
+	base := time.Now()
+	start := h.startRepairTrial(t, base)
+	at := start
+	for range config.H3UpgradeConfirmSamples {
+		at = at.Add(15 * time.Second)
+		h.injectProbe(at, outcomeOK(20<<10, 60*time.Millisecond), outcomeOK(400<<10, 80*time.Millisecond))
+	}
+	if phase := phaseOf(h.tr); phase != upgradeUpgraded {
+		t.Fatalf("phase = %v, want upgraded", phase)
+	}
+	h.tr.stateMu.Lock()
+	next := h.tr.nextProbeAt
+	h.tr.stateMu.Unlock()
+	if want := at.Add(2 * time.Hour); !next.Equal(want) {
+		t.Fatalf("next review after promotion = %v, want %v", next, want)
+	}
+
+	var calls atomic.Int32
+	h.tr.probeFn = func(_ context.Context, tr transport.Transport) probeOutcome {
+		calls.Add(1)
+		if tr == h.primary {
+			return outcomeOK(1<<20, 60*time.Millisecond)
+		}
+		return outcomeOK(2<<20, 60*time.Millisecond)
+	}
+	reviewAt := time.Now()
+	h.tr.stateMu.Lock()
+	h.tr.nextProbeAt = reviewAt.Add(-time.Second)
+	h.tr.stateMu.Unlock()
+	h.tr.upgradeTick(reviewAt)
+	h.waitProbeCalls(t, &calls, 2)
+	h.tr.stateMu.Lock()
+	next = h.tr.nextProbeAt
+	h.tr.stateMu.Unlock()
+	if want := reviewAt.Add(2 * time.Hour); !next.Equal(want) {
+		t.Fatalf("next review after a periodic round = %v, want %v", next, want)
+	}
+
+	// 连续两轮 h2 达到下限且 h3 不再更优：回退 off，恢复 probeInterval 的发现节奏。
+	at = reviewAt
+	for range 2 {
+		at = at.Add(time.Second)
+		h.injectProbe(at, outcomeOK(1<<20, 60*time.Millisecond), outcomeOK(1<<20, 100*time.Millisecond))
+	}
+	if phase := phaseOf(h.tr); phase != upgradeOff {
+		t.Fatalf("phase = %v, want off after two non-better reviews", phase)
+	}
+	h.tr.stateMu.Lock()
+	next = h.tr.nextProbeAt
+	h.tr.stateMu.Unlock()
+	if want := at.Add(30 * time.Minute); !next.Equal(want) {
+		t.Fatalf("next probe after reverting to off = %v, want %v", next, want)
+	}
+}
+
+// upgraded 复核遇 429 从复核间隔起退避并翻倍，不能被常态退避上限把复核提前。
+func TestProbeRateLimitBackoffUsesReviewInterval(t *testing.T) {
+	h := newUpgradeHarness(t)
+	h.tr.probeInterval = 30 * time.Minute
+	h.tr.reviewInterval = 2 * time.Hour
+	h.startUpgraded(t, time.Now())
+
+	at := time.Now()
+	h.injectProbe(at, probeOutcome{status: probeRateLimited}, probeOutcome{status: probeRateLimited})
+	h.tr.stateMu.Lock()
+	first, next := h.tr.probeBackoff, h.tr.nextProbeAt
+	h.tr.stateMu.Unlock()
+	if first != 2*time.Hour || !next.Equal(at.Add(first)) {
+		t.Fatalf("upgraded rate limit backoff = %v next=%v, want first backoff at the review interval", first, next)
+	}
+
+	secondAt := at.Add(2 * time.Hour)
+	h.injectProbe(secondAt, probeOutcome{status: probeRateLimited}, probeOutcome{status: probeRateLimited})
+	h.tr.stateMu.Lock()
+	second, next := h.tr.probeBackoff, h.tr.nextProbeAt
+	h.tr.stateMu.Unlock()
+	if second != 4*time.Hour || !next.Equal(secondAt.Add(second)) {
+		t.Fatalf("second upgraded rate limit backoff = %v next=%v, want 4h from the review interval", second, next)
+	}
+
+	thirdAt := secondAt.Add(4 * time.Hour)
+	h.injectProbe(thirdAt, probeOutcome{status: probeRateLimited}, probeOutcome{status: probeRateLimited})
+	h.tr.stateMu.Lock()
+	third := h.tr.probeBackoff
+	h.tr.stateMu.Unlock()
+	if third != 4*time.Hour {
+		t.Fatalf("capped upgraded rate limit backoff = %v, want 4h", third)
 	}
 }
 
@@ -1659,7 +1756,7 @@ func TestRepairTrialBelowFloorDoesNotConfirm(t *testing.T) {
 	}
 }
 
-// 已升级 h3 时，h2 探针不足下限不回退；h2 达到下限且 h3 不再更优才回退。
+// 已升级 h3 时，h2 探针不足 256 KiB/s 下限不回退；h2 达到 256 KiB/s 下限且 h3 不再更优才回退。
 func TestUpgradedRevertRequiresH2AtFloor(t *testing.T) {
 	h := newUpgradeHarness(t)
 	base := time.Now()
@@ -1673,14 +1770,14 @@ func TestUpgradedRevertRequiresH2AtFloor(t *testing.T) {
 	}
 	for range 2 {
 		at = at.Add(10 * time.Second)
-		h.injectProbe(at, outcomeOK(200<<10, 60*time.Millisecond), outcomeOK(150<<10, 80*time.Millisecond))
+		h.injectProbe(at, outcomeOK(config.H3UpgradeMinGoodput-1, 60*time.Millisecond), outcomeOK(150<<10, 80*time.Millisecond))
 	}
 	if phase := phaseOf(h.tr); phase != upgradeUpgraded {
 		t.Fatalf("phase = %v, want upgraded while h2 probe is below the floor", phase)
 	}
 	for range 2 {
 		at = at.Add(10 * time.Second)
-		h.injectProbe(at, outcomeOK(400<<10, 60*time.Millisecond), outcomeOK(150<<10, 80*time.Millisecond))
+		h.injectProbe(at, outcomeOK(config.H3UpgradeMinGoodput, 60*time.Millisecond), outcomeOK(150<<10, 80*time.Millisecond))
 	}
 	if phase := phaseOf(h.tr); phase != upgradeOff {
 		t.Fatalf("phase = %v, want off after h2 reaches the floor and h3 is not better", phase)
