@@ -5,6 +5,7 @@ import (
 	"maps"
 	"reflect"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -25,11 +26,16 @@ func TestResetStartTime(t *testing.T) {
 	if snap.StartTime.Before(before) || snap.StartTime.After(after) {
 		t.Fatalf("StartTime %v out of range [%v, %v]", snap.StartTime, before, after)
 	}
+	// 只有序列化时才转时区；内存中的起点必须保留单调时钟读数。
+	if !strings.Contains(snap.StartTime.String(), " m=") {
+		t.Fatalf("StartTime lost its monotonic clock reading: %v", snap.StartTime)
+	}
 	if snap.UptimeSeconds < 0 {
 		t.Fatalf("UptimeSeconds should be >= 0, got %v", snap.UptimeSeconds)
 	}
-	// Collect 把 StartTime 转为中国时区时会去掉单调读数，Uptime() 只能基于墙钟重新计算；
-	// 墙钟正常时它不会小于快照中的运行时间，粗粒度时钟可能得到 0，因此不要求严格为正。
+	// Uptime() 使用单调时钟重新计算 time.Since(StartTime)：它不可能为负，
+	// 也不可能小于快照中的运行时间（断言在 Collect 之后执行）。
+	// 粗粒度时钟可能得到 0，因此不要求严格为正。
 	if u := snap.Uptime(); u < 0 || u.Seconds() < snap.UptimeSeconds {
 		t.Fatalf("Uptime() %v inconsistent with UptimeSeconds %v", u, snap.UptimeSeconds)
 	}
@@ -51,7 +57,8 @@ func TestClearStartTime(t *testing.T) {
 	}
 }
 
-// 以 UTC 起始时间模拟 Android 等 time.Local 为 UTC 的平台：对外快照必须显式转为中国标准时间。
+// 以 UTC 起始时间模拟 Android 等 time.Local 为 UTC 的平台：内存中的 StartTime 保持原时区
+// 与单调读数，只有 JSON 序列化边界才转为中国标准时间。
 func TestSnapshotStartTimeUsesChinaTimezone(t *testing.T) {
 	prev := g.startTime.Load()
 	start := time.Date(2026, 12, 18, 12, 0, 0, 123, time.UTC)
@@ -62,8 +69,8 @@ func TestSnapshotStartTimeUsesChinaTimezone(t *testing.T) {
 	if !snap.StartTime.Equal(start) {
 		t.Fatalf("StartTime = %v, want same instant %v", snap.StartTime, start)
 	}
-	if _, offset := snap.StartTime.Zone(); offset != 8*60*60 {
-		t.Fatalf("StartTime offset = %d, want +08:00", offset)
+	if snap.StartTime.Location() != time.UTC {
+		t.Fatalf("StartTime location = %v, want original UTC preserved for Uptime", snap.StartTime.Location())
 	}
 
 	raw, err := json.Marshal(snap)

@@ -1,6 +1,7 @@
 package stats
 
 import (
+	"encoding/json"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -427,6 +428,20 @@ type Snapshot struct {
 	StartTime     time.Time `json:"start_time"`
 }
 
+// MarshalJSON 只在序列化边界把 start_time 转成中国标准时间（UTC+8）；内存中的 StartTime
+// 保留原始单调时钟读数，供 Uptime() 使用。
+func (s Snapshot) MarshalJSON() ([]byte, error) {
+	type plain Snapshot
+	startTime := s.StartTime
+	if !startTime.IsZero() {
+		startTime = startTime.In(config.ChinaLocation())
+	}
+	return json.Marshal(struct {
+		plain
+		StartTime time.Time `json:"start_time"`
+	}{plain: plain(s), StartTime: startTime})
+}
+
 func (s Snapshot) AvgRTT() time.Duration {
 	if s.RTTCount == 0 {
 		return 0
@@ -460,7 +475,7 @@ func Collect() Snapshot {
 	s.AvgRTTMs = float64(time.Duration(s.RTTEWMA).Microseconds()) / 1000.0
 
 	if start := g.startTime.Load(); start != nil {
-		s.StartTime = start.In(config.ChinaLocation())
+		s.StartTime = *start
 		s.UptimeSeconds = time.Since(*start).Seconds()
 	}
 	return s
