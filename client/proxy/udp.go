@@ -67,10 +67,11 @@ func isNonRelayableUDPTarget(host string) bool {
 // tun2socks 以它建 UDP 流键。
 func (s *Socks5Server) handleDNS(relay *udpRelay, d *socks5Frame, msg *dns.Msg, data []byte, clientAddr *net.UDPAddr, src string) error {
 	return s.dns.handleUDPQuery(clientAddr, udpDNSQuery{
-		raw: data,
-		msg: msg,
-		src: src,
-		dst: d.target,
+		relayID: relay.id,
+		raw:     data,
+		msg:     msg,
+		src:     src,
+		dst:     d.target,
 		reply: udpReply{
 			msg: func(m *dns.Msg) error {
 				return s.responseDNSMsg(relay, m, d.target)
@@ -127,7 +128,7 @@ func (s *Socks5Server) handleRegularUDP(relay *udpRelay, d *socks5Frame, dst str
 }
 
 func (s *Socks5Server) directUDPRelay(relay *udpRelay, dst string, data []byte, src string) error {
-	key := "direct_" + src + "_" + dst
+	key := relay.directKey(src, dst)
 
 	dc, ok := s.udp.directFor(key)
 	if !ok {
@@ -181,7 +182,7 @@ func (s *Socks5Server) directUDPReadLoop(relay *udpRelay, dst, key string, dc *d
 }
 
 func (s *Socks5Server) proxyUDPRelay(relay *udpRelay, dst string, data []byte, src string) error {
-	key := src + "_" + dst
+	key := relay.proxyKey(src, dst)
 
 	ue, created, err := s.udp.acquireExchange(context.Background(), key, dst, data)
 	if err != nil {

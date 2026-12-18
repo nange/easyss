@@ -191,7 +191,7 @@ func TestUDPProxyRelayCountsRawBytes(t *testing.T) {
 	if err := srv.proxyUDPRelay(relay, target, first, relay.datagramSource().String()); err != nil {
 		t.Fatalf("proxyUDPRelay(first): %v", err)
 	}
-	if _, ok := srv.udp.exchangeFor(relay.datagramSource().String() + "_" + target); !ok {
+	if _, ok := srv.udp.exchangeFor(relay.proxyKey(relay.datagramSource().String(), target)); !ok {
 		t.Fatal("exchange was not registered")
 	}
 	if err := srv.proxyUDPRelay(relay, target, follow, relay.datagramSource().String()); err != nil {
@@ -229,7 +229,7 @@ func TestUDPProxyRelayTunnelsEachPayloadOnce(t *testing.T) {
 			t.Fatalf("proxyUDPRelay(%q): %v", p, err)
 		}
 	}
-	key := relay.datagramSource().String() + "_" + target
+	key := relay.proxyKey(relay.datagramSource().String(), target)
 	ue, ok := srv.udp.exchangeFor(key)
 	if !ok {
 		t.Fatal("exchange was not registered")

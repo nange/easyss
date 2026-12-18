@@ -22,11 +22,12 @@ type udpReply struct {
 // raw 是原始数据报载荷，用于经隧道发出（首载荷会合并进引导记录）；src/dst 只用于日志，
 // dst 能直接指出这条查询被送到哪里，排障不必再从 QNAME 反推。
 type udpDNSQuery struct {
-	raw   []byte
-	msg   *dns.Msg
-	src   string
-	dst   string
-	reply udpReply
+	relayID uint64
+	raw     []byte
+	msg     *dns.Msg
+	src     string
+	dst     string
+	reply   udpReply
 }
 
 func (d *dnsInterceptor) handleUDPQuery(clientAddr *net.UDPAddr, req udpDNSQuery) error {
@@ -45,9 +46,9 @@ func (d *dnsInterceptor) handleUDPQuery(clientAddr *net.UDPAddr, req udpDNSQuery
 
 // 下行帧的目标取自查询自己的 dst，交换键因此必须含它：同一源端口向两个解析器查询时，
 // 共用交换会把第二条的应答封成第一条的目标，tun2socks 按五元组丢弃。上游只用于与普通
-// UDP 交换区分命名空间。
-func dnsExchangeKey(src net.Addr, dst string) string {
-	return src.String() + "_" + clientconfig.ProxyDNSServer + "_" + dst
+// UDP 交换区分命名空间；relayID 则隔离复用了同一源端口的新旧 ASSOCIATE。
+func dnsExchangeKey(relayID uint64, src net.Addr, dst string) string {
+	return relayKeyPrefix(relayID) + "dns_" + src.String() + "_" + clientconfig.ProxyDNSServer + "_" + dst
 }
 
 // 首载荷合并进引导记录，不需要额外发送；后续查询复用现有交换，应答由 receiveLoop 异步送回。
@@ -63,7 +64,7 @@ func (d *dnsInterceptor) proxyUDPQuery(clientAddr *net.UDPAddr, req udpDNSQuery,
 	// 应答必须伪装成来自 req.dst（客户端配置的解析器）而不是 upstream：流按客户端目标
 	// 标识，透明 NAT（tun2socks）会丢弃源地址不匹配的数据报，查询就看起来没有应答。
 	upstream := clientconfig.ProxyDNSServer
-	key := dnsExchangeKey(clientAddr, req.dst)
+	key := dnsExchangeKey(req.relayID, clientAddr, req.dst)
 
 	log.At(dnsLogLevel(ex.plan.first), "[DNS_PROXY]", "domain", ex.plan.domain, "qtype", ex.plan.qtype,
 		"src", ex.src, "dst", ex.dst)

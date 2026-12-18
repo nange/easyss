@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -304,6 +305,39 @@ func (p *udpPool) removeDirect(key string, dc *directUDPConn) {
 		delete(p.direct, key)
 	}
 	p.mu.Unlock()
+}
+
+// removeRelay 立即删除该 relay 的交换与直连会话；relay ID 不复用，端口被新 ASSOCIATE
+// 复用也不会命中旧条目。传入 0 不会匹配任何正常登记过的 relay。
+func (p *udpPool) removeRelay(relayID uint64) {
+	prefix := relayKeyPrefix(relayID)
+	p.mu.Lock()
+	var (
+		exchanges []*UDPExchange
+		direct    []net.Conn
+	)
+	for key, ue := range p.exchanges {
+		if strings.HasPrefix(key, prefix) {
+			delete(p.exchanges, key)
+			exchanges = append(exchanges, ue)
+		}
+	}
+	for key, dc := range p.direct {
+		if strings.HasPrefix(key, prefix) {
+			direct = append(direct, dc.conn)
+			delete(p.direct, key)
+		}
+	}
+	p.mu.Unlock()
+
+	for _, conn := range direct {
+		_ = conn.Close()
+	}
+	var wg sync.WaitGroup
+	for _, ue := range exchanges {
+		wg.Go(func() { _ = ue.Close() })
+	}
+	wg.Wait()
 }
 
 // evictOldestDirectUDPLocked 移除并返回空闲最久的直连会话。调用方必须在释放 p.mu 后关闭

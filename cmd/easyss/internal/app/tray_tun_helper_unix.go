@@ -177,16 +177,21 @@ func (s *session) installHelperTun(core *runner.Core, cfg *clientconfig.ClientCo
 	// 偏好进不可变快照，运行期状态由 adoptTunManager 在同一临界区里发布。
 	s.app.updateConfig(func(c *clientconfig.ClientConfig) { c.Local.EnableTun2socks = true })
 
-	mgr := tun.New(tun.Config{
-		Socks5Addr: util.Socks5URI(cfg.Local.BindAll, cfg.Local.SocksPort),
-		// DeviceFD>0 即 fd 路径，owner 由它推导为 OwnerHelper：路由与系统 DNS 归 helper 回收，主进程只停引擎并关 fd。
-		DeviceFD: fd,
-		// netstack 这一侧要与 helper 创建设备时的值一致；不一致时 Manager.engineMTU 按设备真实值兜底并告警。
-		MTU: cfg.TunMTU(),
-	})
+	mgr := tun.New(helperTunConfig(cfg, fd))
 	// 记下 helper 建立会话时用的设备/网关配置：关闭时要按它核对路由与回滚，而 manager 只知道请求的设备名
 	// （fd 路径下内核分配的 utunN 只有 helper 见过）。
 	s.adoptTunManager(mgr, &dev, tun.OwnerHelper)
 	s.buildICMPHandler(core)
 	s.startTunEngine(mgr, "fd")
+}
+
+func helperTunConfig(cfg *clientconfig.ClientConfig, fd int) tun.Config {
+	return tun.Config{
+		Socks5Addr: util.Socks5URI(cfg.Local.BindAll, cfg.Local.SocksPort),
+		// DeviceFD>0 即 fd 路径，owner 由它推导为 OwnerHelper：路由与系统 DNS 归 helper 回收，主进程只停引擎并关 fd。
+		DeviceFD: fd,
+		// netstack 这一侧要与 helper 创建设备时的值一致；不一致时 Manager.engineMTU 按设备真实值兜底并告警。
+		MTU:        cfg.TunMTU(),
+		UDPTimeout: tunUDPTimeout(cfg),
+	}
 }

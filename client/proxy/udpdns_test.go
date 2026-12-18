@@ -216,11 +216,12 @@ func TestProxyDNSQueriesShareOneTunnelExchange(t *testing.T) {
 	for _, domain := range []string{"mtalk.google.com", "www.example.com"} {
 		msg := mustUnpackDNS(t, mustPackDNSQuery(t, domain))
 		if err := srv.dns.handleUDPQuery(clientAddr, udpDNSQuery{
-			raw:   mustPackDNSQuery(t, domain),
-			msg:   msg,
-			src:   clientAddr.String(),
-			dst:   clientconfig.ProxyDNSServer,
-			reply: udpReply{msg: func(*dns.Msg) error { return nil }, raw: func([]byte) {}},
+			relayID: 1,
+			raw:     mustPackDNSQuery(t, domain),
+			msg:     msg,
+			src:     clientAddr.String(),
+			dst:     clientconfig.ProxyDNSServer,
+			reply:   udpReply{msg: func(*dns.Msg) error { return nil }, raw: func([]byte) {}},
 		}); err != nil {
 			t.Fatalf("handleUDPQuery(%s): %v", domain, err)
 		}
@@ -232,7 +233,7 @@ func TestProxyDNSQueriesShareOneTunnelExchange(t *testing.T) {
 	if opens != 1 {
 		t.Fatalf("transport opens = %d, want 1 (both domains must share one tunnel stream)", opens)
 	}
-	key := dnsExchangeKey(clientAddr, clientconfig.ProxyDNSServer)
+	key := dnsExchangeKey(1, clientAddr, clientconfig.ProxyDNSServer)
 	if _, ok := srv.udp.exchangeFor(key); !ok {
 		t.Fatalf("the shared exchange must be registered under %q", key)
 	}
@@ -250,11 +251,12 @@ func TestProxyDNSDifferentResolversUseSeparateExchanges(t *testing.T) {
 	for _, q := range queries {
 		msg := mustUnpackDNS(t, mustPackDNSQuery(t, q.domain))
 		if err := srv.dns.handleUDPQuery(clientAddr, udpDNSQuery{
-			raw:   mustPackDNSQuery(t, q.domain),
-			msg:   msg,
-			src:   clientAddr.String(),
-			dst:   q.dst,
-			reply: udpReply{msg: func(*dns.Msg) error { return nil }, raw: func([]byte) {}},
+			relayID: 1,
+			raw:     mustPackDNSQuery(t, q.domain),
+			msg:     msg,
+			src:     clientAddr.String(),
+			dst:     q.dst,
+			reply:   udpReply{msg: func(*dns.Msg) error { return nil }, raw: func([]byte) {}},
 		}); err != nil {
 			t.Fatalf("handleUDPQuery(%s): %v", q.domain, err)
 		}
@@ -267,7 +269,7 @@ func TestProxyDNSDifferentResolversUseSeparateExchanges(t *testing.T) {
 		t.Fatalf("transport opens = %d, want %d (one exchange per resolver)", opens, len(queries))
 	}
 	for _, q := range queries {
-		key := dnsExchangeKey(clientAddr, q.dst)
+		key := dnsExchangeKey(1, clientAddr, q.dst)
 		if _, ok := srv.udp.exchangeFor(key); !ok {
 			t.Errorf("missing exchange for resolver %s", q.dst)
 		}

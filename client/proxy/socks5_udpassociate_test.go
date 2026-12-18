@@ -79,11 +79,18 @@ func TestSocks5UDPAssociateRelaysDatagram(t *testing.T) {
 		t.Fatalf("close control conn: %v", err)
 	}
 	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) && srv.udpRelayCount() > 0 {
+	for time.Now().Before(deadline) {
+		exchanges, direct := udpPoolCounts(srv)
+		if srv.udpRelayCount() == 0 && exchanges == 0 && direct == 0 {
+			break
+		}
 		time.Sleep(20 * time.Millisecond)
 	}
 	if n := srv.udpRelayCount(); n != 0 {
 		t.Errorf("UDP relay sockets were not released after the control connection closed (%d left)", n)
+	}
+	if exchanges, direct := udpPoolCounts(srv); exchanges != 0 || direct != 0 {
+		t.Errorf("UDP pool entries were not released after the control connection closed (exchanges=%d direct=%d)", exchanges, direct)
 	}
 }
 
