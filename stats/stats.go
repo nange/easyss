@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/transport"
 )
 
@@ -459,7 +460,7 @@ func Collect() Snapshot {
 	s.AvgRTTMs = float64(time.Duration(s.RTTEWMA).Microseconds()) / 1000.0
 
 	if start := g.startTime.Load(); start != nil {
-		s.StartTime = *start
+		s.StartTime = start.In(config.ChinaLocation())
 		s.UptimeSeconds = time.Since(*start).Seconds()
 	}
 	return s

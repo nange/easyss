@@ -2,7 +2,9 @@ package failover
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -188,6 +190,44 @@ func TestUpgradeStatsNextProbeAt(t *testing.T) {
 	h.tr.stateMu.Unlock()
 	if up := h.tr.Stats().H3Upgrade; up == nil || up.NextProbeAt != nil {
 		t.Fatalf("unset next probe must be omitted, got %+v", up)
+	}
+}
+
+// 内部排期取 UTC 时间（模拟 Android 上 time.Local 为 UTC）时，导出的 /stats 字段也必须带 +08:00。
+func TestUpgradeStatsNextProbeAtUsesChinaTimezone(t *testing.T) {
+	h := newUpgradeHarness(t)
+	h.startRepairTrial(t, time.Now())
+	want := time.Now().Add(time.Hour).UTC()
+	h.tr.stateMu.Lock()
+	h.tr.nextProbeAt = want
+	h.tr.stateMu.Unlock()
+
+	up := h.tr.Stats().H3Upgrade
+	if up == nil || up.NextProbeAt == nil {
+		t.Fatalf("upgrade stats next probe = %+v, want scheduled time", up)
+	}
+	if !up.NextProbeAt.Equal(want) {
+		t.Fatalf("next probe = %v, want same instant %v", up.NextProbeAt, want)
+	}
+	if _, offset := up.NextProbeAt.Zone(); offset != 8*60*60 {
+		t.Fatalf("next probe offset = %d, want +08:00", offset)
+	}
+
+	raw, err := json.Marshal(up)
+	if err != nil {
+		t.Fatalf("marshal upgrade stats: %v", err)
+	}
+	var decoded struct {
+		NextProbeAt string `json:"next_probe_at"`
+	}
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal upgrade stats: %v", err)
+	}
+	if !strings.HasSuffix(decoded.NextProbeAt, "+08:00") {
+		t.Fatalf("next_probe_at = %q, want +08:00 offset", decoded.NextProbeAt)
+	}
+	if got, err := time.Parse(time.RFC3339Nano, decoded.NextProbeAt); err != nil || !got.Equal(want) {
+		t.Fatalf("parse next_probe_at = %v, err = %v, want %v", got, err, want)
 	}
 }
 

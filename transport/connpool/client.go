@@ -510,6 +510,7 @@ func (t *poolTransport) Stats() transport.TransportStats {
 
 	t.growMu.Lock()
 	for _, v := range slices.Backward(t.growEvents) {
+		v.Time = v.Time.In(config.ChinaLocation())
 		ts.GrowEvents = append(ts.GrowEvents, v)
 	}
 	t.growMu.Unlock()

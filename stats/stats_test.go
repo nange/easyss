@@ -28,9 +28,8 @@ func TestResetStartTime(t *testing.T) {
 	if snap.UptimeSeconds < 0 {
 		t.Fatalf("UptimeSeconds should be >= 0, got %v", snap.UptimeSeconds)
 	}
-	// Uptime() 使用单调时钟重新计算 time.Since(StartTime)：它不可能为负，
-	// 也不可能小于快照中的运行时间（断言在 Collect 之后执行）。
-	// 粗粒度时钟可能得到 0，因此不要求严格为正。
+	// Collect 把 StartTime 转为中国时区时会去掉单调读数，Uptime() 只能基于墙钟重新计算；
+	// 墙钟正常时它不会小于快照中的运行时间，粗粒度时钟可能得到 0，因此不要求严格为正。
 	if u := snap.Uptime(); u < 0 || u.Seconds() < snap.UptimeSeconds {
 		t.Fatalf("Uptime() %v inconsistent with UptimeSeconds %v", u, snap.UptimeSeconds)
 	}
@@ -49,6 +48,36 @@ func TestClearStartTime(t *testing.T) {
 	}
 	if snap.Uptime() != 0 {
 		t.Fatalf("Uptime() should be 0 after ClearStartTime, got %v", snap.Uptime())
+	}
+}
+
+// 以 UTC 起始时间模拟 Android 等 time.Local 为 UTC 的平台：对外快照必须显式转为中国标准时间。
+func TestSnapshotStartTimeUsesChinaTimezone(t *testing.T) {
+	prev := g.startTime.Load()
+	start := time.Date(2026, 12, 18, 12, 0, 0, 123, time.UTC)
+	g.startTime.Store(&start)
+	t.Cleanup(func() { g.startTime.Store(prev) })
+
+	snap := Collect()
+	if !snap.StartTime.Equal(start) {
+		t.Fatalf("StartTime = %v, want same instant %v", snap.StartTime, start)
+	}
+	if _, offset := snap.StartTime.Zone(); offset != 8*60*60 {
+		t.Fatalf("StartTime offset = %d, want +08:00", offset)
+	}
+
+	raw, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatalf("marshal snapshot: %v", err)
+	}
+	var decoded struct {
+		StartTime string `json:"start_time"`
+	}
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal snapshot: %v", err)
+	}
+	if want := "2026-12-18T20:00:00.000000123+08:00"; decoded.StartTime != want {
+		t.Fatalf("start_time = %q, want %q", decoded.StartTime, want)
 	}
 }
 
