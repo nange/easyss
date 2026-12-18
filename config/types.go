@@ -174,6 +174,10 @@ const (
 	H3UpgradeIdleMaxDownloadBPS       = 256 << 10
 	H3UpgradeMinGoodput               = 256 << 10
 	H3UpgradeProbeUnsupportedCooldown = 30 * time.Minute
+	// off 相位 h2 成功而 h3 探针无有效结果时的短退避重试；预算用尽后回常态探针间隔。
+	H3UpgradeProbeRetryBase  = 30 * time.Second
+	H3UpgradeProbeRetryMax   = 5 * time.Minute
+	H3UpgradeProbeRetryLimit = 4
 
 	// 挂起复核：墙上时钟推进与单调钟推进之差即挂起时长。超阈值对在飞连接只标记待复核；
 	// 空闲且已越过 net/http 空闲阈值的连接直接退役（h2 的墙钟 tooIdle 不会再复用）。

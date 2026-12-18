@@ -315,6 +315,7 @@ func (t *Transport) runProbeRound(round uint64, urgent, bypassIdle bool) {
 // applyProbeRoundLocked 记录一轮探针结果并维护 h3 探针失败冷却。调用方必须持有 stateMu。
 func (t *Transport) applyProbeRoundLocked(now time.Time, round uint64, h2, h3 probeOutcome, urgent bool) {
 	if h2.status == probeUnsupported || h3.status == probeUnsupported {
+		t.resetProbeRetryLocked()
 		t.probeUnsupportedUntil.Store(now.Add(config.H3UpgradeProbeUnsupportedCooldown).UnixNano())
 		log.Info("[TRANSPORT] probe endpoint unavailable, pausing h3 upgrade probes",
 			"cooldown", config.H3UpgradeProbeUnsupportedCooldown)
@@ -327,6 +328,7 @@ func (t *Transport) applyProbeRoundLocked(now time.Time, round uint64, h2, h3 pr
 	}
 	t.probeUnsupportedUntil.Store(0)
 	if h2.status == probeRateLimited || h3.status == probeRateLimited {
+		t.resetProbeRetryLocked()
 		interval, maxBackoff := t.probeIntervalForPhase(upgradePhase(t.upgrade.Load()))
 		if t.probeBackoff == 0 {
 			t.probeBackoff = interval
@@ -347,6 +349,7 @@ func (t *Transport) applyProbeRoundLocked(now time.Time, round uint64, h2, h3 pr
 		return
 	}
 
+	phase := upgradePhase(t.upgrade.Load())
 	switch h2.status {
 	case probeOK:
 		t.quality.h2.recordProbeSuccess(now, round, h2.rtt, h2.bps)
@@ -381,6 +384,39 @@ func (t *Transport) applyProbeRoundLocked(now time.Time, round uint64, h2, h3 pr
 	default:
 		t.quality.h3.recordProbeInconclusive()
 	}
+	t.updateProbeRetryLocked(now, phase == upgradeOff, h2.status, h3.status)
+}
+
+func (t *Transport) resetProbeRetryLocked() {
+	t.probeRetryCount = 0
+	t.probeRetryBackoff = 0
+}
+
+// updateProbeRetryLocked 为 off 相位 h2 成功但 h3 无有效样本的轮次安排短退避；重试只提前
+// nextProbeAt，不豁免空闲门控，实际发起仍受 h3 冷却与限流退避约束。调用方必须持有 stateMu。
+func (t *Transport) updateProbeRetryLocked(now time.Time, offPhase bool, h2, h3 probeStatus) {
+	if !offPhase || h2 != probeOK || h3 == probeOK {
+		t.resetProbeRetryLocked()
+		return
+	}
+	if h3 != probeFailed && h3 != probeInconclusive {
+		return
+	}
+	if t.probeRetryCount >= config.H3UpgradeProbeRetryLimit {
+		t.resetProbeRetryLocked()
+		t.nextProbeAt = now.Add(t.probeInterval)
+		return
+	}
+	backoff := min(config.H3UpgradeProbeRetryBase<<t.probeRetryCount, config.H3UpgradeProbeRetryMax)
+	t.probeRetryCount++
+	t.probeRetryBackoff = backoff
+	retryAt := now.Add(backoff)
+	if t.nextProbeAt.IsZero() || retryAt.Before(t.nextProbeAt) {
+		t.nextProbeAt = retryAt
+	}
+	log.Debug("[TRANSPORT] h3 probe retry scheduled",
+		"attempt", t.probeRetryCount,
+		"backoff", backoff)
 }
 
 // applyUrgentProbeResultLocked 只把故障归因探针结果用于 h3 单侧失败计数，不写入质量样本，
@@ -548,6 +584,7 @@ func (t *Transport) startTrialLocked(now time.Time, reason upgradeReason) {
 	t.trial = trial
 	t.upgradeFailStreak = 0
 	t.retryProbePending = false
+	t.resetProbeRetryLocked()
 	t.h3Failures.Store(0)
 	t.upgradeEpoch.Add(1)
 	t.upgradeReason.Store(int32(reason))
@@ -640,6 +677,7 @@ func (t *Transport) promoteUpgradeLocked(now time.Time, h3 qualitySample) {
 	t.h3Failures.Store(0)
 	t.trial = trialState{}
 	t.retryProbePending = false
+	t.resetProbeRetryLocked()
 	t.nextProbeAt = now.Add(t.reviewInterval)
 	log.Info("[TRANSPORT] h3 upgrade confirmed by quality",
 		"reason", reason.String(),
@@ -680,6 +718,7 @@ func (t *Transport) revertUpgradeLocked(now time.Time, reason string, cooldown t
 	t.h3Failures.Store(0)
 	t.upgradeEpoch.Add(1)
 	t.retryProbePending = false
+	t.resetProbeRetryLocked()
 	nextProbeAt := now.Add(t.probeInterval)
 	if cooldown > 0 {
 		deadline := now.Add(cooldown)
@@ -760,6 +799,7 @@ func (t *Transport) noteH2Recovered() {
 	t.quality.h2.probeFailed = false
 	t.quality.h2.probeFailedAt = time.Time{}
 	t.quality.h2.probeInconclusive = false
+	t.resetProbeRetryLocked()
 	t.nextProbeAt = time.Time{}
 	t.stateMu.Unlock()
 }

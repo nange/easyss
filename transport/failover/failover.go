@@ -99,10 +99,13 @@ type Transport struct {
 	probeUrgentPending    bool      // 真实流失败请求的故障归因探针，等待下一判定周期发起
 	probeBackoffUntil     time.Time // 探针端点限流退避截止，独立于可被提前的 nextProbeAt
 	probeBackoff          time.Duration
-	h3ProbeFailStreak     int
-	probeIdleSkips        uint64
-	lastExitReason        string
-	blockedReason         string
+	// off 相位单侧 h3 质量探针失败的短退避状态，由 stateMu 保护。
+	probeRetryCount   int
+	probeRetryBackoff time.Duration
+	h3ProbeFailStreak int
+	probeIdleSkips    uint64
+	lastExitReason    string
+	blockedReason     string
 	// upgradeCheck 是升级判定循环的周期（测试可传大值让循环只由手动 tick 驱动）。
 	upgradeCheck       time.Duration
 	probeInterval      time.Duration
