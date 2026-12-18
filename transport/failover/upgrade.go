@@ -67,6 +67,13 @@ type upgradedState struct {
 	notBetterStreak int
 }
 
+// probeRoundLaunch 记录探针发起时的相位和升级代号；只有发起与完成属于同一 off 调度代时，
+// H3 单侧失败才允许折算成 off 短退避。
+type probeRoundLaunch struct {
+	phase upgradePhase
+	epoch uint64
+}
+
 // runUpgrade 是质量评估与升级判定循环，随 Transport 构造启动；Close 关闭 done 即退出。
 func (t *Transport) runUpgrade() {
 	ticker := time.NewTicker(t.upgradeCheck)
@@ -160,7 +167,7 @@ func (t *Transport) probeLaunchGateLocked(now time.Time, urgent bool) probeLaunc
 		return probeLaunchGate{}
 	}
 	if urgent {
-		if now.Before(t.probeBackoffUntil) {
+		if now.Before(t.probeUrgentBackoffUntil) {
 			return probeLaunchGate{}
 		}
 		return probeLaunchGate{ready: true, bypassIdle: true}
@@ -202,7 +209,8 @@ func (t *Transport) maybeLaunchProbeLocked(now time.Time) {
 		t.probeIdleSkips++
 		return
 	}
-	interval, _ := t.probeIntervalForPhase(upgradePhase(t.upgrade.Load()))
+	phase := upgradePhase(t.upgrade.Load())
+	interval, _ := t.probeIntervalForPhase(phase)
 	if urgent {
 		t.probeUrgentPending = false
 		t.upgradeFailStreak = 0
@@ -218,7 +226,8 @@ func (t *Transport) maybeLaunchProbeLocked(now time.Time) {
 	round := t.probeRound
 	t.lastProbeAt = now
 	t.nextProbeAt = now.Add(interval)
-	go t.runProbeRound(round, urgent, gate.bypassIdle)
+	launch := probeRoundLaunch{phase: phase, epoch: t.upgradeEpoch.Load()}
+	go t.runProbeRound(round, urgent, gate.bypassIdle, launch)
 }
 
 // probeIntervalForPhase 返回相位对应的探针间隔与限流退避上限；upgraded 的复核间隔更长，
@@ -237,7 +246,7 @@ func (t *Transport) probeIntervalForPhase(phase upgradePhase) (interval, maxBack
 // runProbeRound 成对探测 h2/h3 并在完成后更新质量状态。交替先后顺序减少时间偏差；探针结果
 // 到达后立即推进一次状态判定，不必等下一个 5s 周期。urgent 只做故障归因，绕过空闲门控且不写质量样本；
 // bypassIdle 只豁免空闲检查，启动首轮仍写入质量样本；整轮测量模式按开始时的相位确定，飞行中进入 trial 即豁免。
-func (t *Transport) runProbeRound(round uint64, urgent, bypassIdle bool) {
+func (t *Transport) runProbeRound(round uint64, urgent, bypassIdle bool, launch probeRoundLaunch) {
 	t.stateMu.Lock()
 	mode := probeRoundPeriodic
 	if upgradePhase(t.upgrade.Load()) == upgradeTrial {
@@ -307,15 +316,14 @@ func (t *Transport) runProbeRound(round uint64, urgent, bypassIdle bool) {
 		t.nextProbeAt = time.Time{}
 		return
 	}
-	t.applyProbeRoundLocked(now, round, h2, h3, urgent)
+	t.applyProbeRoundLocked(now, round, h2, h3, urgent, launch)
 	t.probeInFlight = false
 	t.evaluatePhaseLocked(now)
 }
 
 // applyProbeRoundLocked 记录一轮探针结果并维护 h3 探针失败冷却。调用方必须持有 stateMu。
-func (t *Transport) applyProbeRoundLocked(now time.Time, round uint64, h2, h3 probeOutcome, urgent bool) {
+func (t *Transport) applyProbeRoundLocked(now time.Time, round uint64, h2, h3 probeOutcome, urgent bool, launch probeRoundLaunch) {
 	if h2.status == probeUnsupported || h3.status == probeUnsupported {
-		t.resetProbeRetryLocked()
 		t.probeUnsupportedUntil.Store(now.Add(config.H3UpgradeProbeUnsupportedCooldown).UnixNano())
 		log.Info("[TRANSPORT] probe endpoint unavailable, pausing h3 upgrade probes",
 			"cooldown", config.H3UpgradeProbeUnsupportedCooldown)
@@ -328,8 +336,8 @@ func (t *Transport) applyProbeRoundLocked(now time.Time, round uint64, h2, h3 pr
 	}
 	t.probeUnsupportedUntil.Store(0)
 	if h2.status == probeRateLimited || h3.status == probeRateLimited {
-		t.resetProbeRetryLocked()
-		interval, maxBackoff := t.probeIntervalForPhase(upgradePhase(t.upgrade.Load()))
+		phase := upgradePhase(t.upgrade.Load())
+		interval, maxBackoff := t.probeIntervalForPhase(phase)
 		if t.probeBackoff == 0 {
 			t.probeBackoff = interval
 		} else {
@@ -337,11 +345,15 @@ func (t *Transport) applyProbeRoundLocked(now time.Time, round uint64, h2, h3 pr
 		}
 		t.nextProbeAt = now.Add(t.probeBackoff)
 		t.probeBackoffUntil = t.nextProbeAt
-		if urgent && upgradePhase(t.upgrade.Load()) != upgradeOff {
+		urgentBackoff := min(t.probeBackoff, config.H3UpgradeProbeUrgentMaxBackoff)
+		t.probeUrgentBackoffUntil = now.Add(urgentBackoff)
+		if urgent && phase != upgradeOff {
 			// 限流不是故障归因结果：保留已请求的 urgent 探针，退避到期后自动重试。
 			t.probeUrgentPending = true
 		}
-		log.Debug("[TRANSPORT] h3 upgrade probe rate limited", "backoff", t.probeBackoff)
+		log.Debug("[TRANSPORT] h3 upgrade probe rate limited",
+			"backoff", t.probeBackoff,
+			"urgent_backoff", urgentBackoff)
 		return
 	}
 	if urgent {
@@ -365,6 +377,7 @@ func (t *Transport) applyProbeRoundLocked(now time.Time, round uint64, h2, h3 pr
 		t.h3ProbeFailStreak = 0
 		t.probeBackoff = 0
 		t.probeBackoffUntil = time.Time{}
+		t.probeUrgentBackoffUntil = time.Time{}
 	case probeFailed:
 		t.quality.h3.recordProbeFailure(now, round)
 		if h2.status != probeOK {
@@ -384,7 +397,8 @@ func (t *Transport) applyProbeRoundLocked(now time.Time, round uint64, h2, h3 pr
 	default:
 		t.quality.h3.recordProbeInconclusive()
 	}
-	t.updateProbeRetryLocked(now, phase == upgradeOff, h2.status, h3.status)
+	offPhase := launch.phase == upgradeOff && phase == upgradeOff && launch.epoch == t.upgradeEpoch.Load()
+	t.updateProbeRetryLocked(now, offPhase, h2.status, h3.status)
 }
 
 func (t *Transport) resetProbeRetryLocked() {
@@ -395,15 +409,14 @@ func (t *Transport) resetProbeRetryLocked() {
 // updateProbeRetryLocked 为 off 相位 h2 成功但 h3 无有效样本的轮次安排短退避；重试只提前
 // nextProbeAt，不豁免空闲门控，实际发起仍受 h3 冷却与限流退避约束。调用方必须持有 stateMu。
 func (t *Transport) updateProbeRetryLocked(now time.Time, offPhase bool, h2, h3 probeStatus) {
-	if !offPhase || h2 != probeOK || h3 == probeOK {
+	if !offPhase || h3 == probeOK {
 		t.resetProbeRetryLocked()
 		return
 	}
-	if h3 != probeFailed && h3 != probeInconclusive {
+	if t.retryProbePending || h2 != probeOK || (h3 != probeFailed && h3 != probeInconclusive) {
 		return
 	}
 	if t.probeRetryCount >= config.H3UpgradeProbeRetryLimit {
-		t.resetProbeRetryLocked()
 		t.nextProbeAt = now.Add(t.probeInterval)
 		return
 	}
@@ -427,6 +440,7 @@ func (t *Transport) applyUrgentProbeResultLocked(now time.Time, h2, h3 probeOutc
 		t.h3ProbeFailStreak = 0
 		t.probeBackoff = 0
 		t.probeBackoffUntil = time.Time{}
+		t.probeUrgentBackoffUntil = time.Time{}
 	case probeFailed:
 		if h2.status != probeOK {
 			// 同轮 h2 也未成功时无法归因到 h3 单侧；两个路径同时失败不能撤销升级。
@@ -781,7 +795,7 @@ func (t *Transport) requestUpgradeProbeLocked(now time.Time) bool {
 	if t.probeInFlight {
 		return false
 	}
-	if now.Before(t.probeBackoffUntil) {
+	if now.Before(t.probeUrgentBackoffUntil) {
 		return false
 	}
 	if !t.lastProbeAt.IsZero() && now.Sub(t.lastProbeAt) < config.H3UpgradeStreamProbeMinInterval {

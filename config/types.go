@@ -178,6 +178,8 @@ const (
 	H3UpgradeProbeRetryBase  = 30 * time.Second
 	H3UpgradeProbeRetryMax   = 5 * time.Minute
 	H3UpgradeProbeRetryLimit = 4
+	// urgent 故障归因探针遇到 429 时的短退避上限，不能跟随 upgraded 的复核退避放大。
+	H3UpgradeProbeUrgentMaxBackoff = 60 * time.Second
 
 	// 挂起复核：墙上时钟推进与单调钟推进之差即挂起时长。超阈值对在飞连接只标记待复核；
 	// 空闲且已越过 net/http 空闲阈值的连接直接退役（h2 的墙钟 tooIdle 不会再复用）。
