@@ -399,11 +399,17 @@ func (s *session) tunConfig() tun.Config {
 		DNSServer:  tunDNS(),
 		// 设备的真实 MTU 与 netstack 的 MTU 必须同源，否则超限包会被静默丢弃。
 		MTU: snap.TunMTU(),
+		// TUN 侧 UDP flow 与本地 udpPool 的空闲回收必须同源，否则先超时的一侧会让另一侧按旧 key 继续保留会话。
+		UDPTimeout: tunUDPTimeout(snap),
 	}
 	if core != nil && core.Client != nil {
 		cfg.ServerIPV6 = tunServerIPV6(core.Client.Router())
 	}
 	return cfg
+}
+
+func tunUDPTimeout(cfg *clientconfig.ClientConfig) time.Duration {
+	return config.NewTimeouts(cfg.TimeoutDuration()).UDPIdle
 }
 
 // tunServerIPV6 与 ShouldIPV6Disable 用同一判据：TUN 接管 IPv6 必须意味着代理层会接受

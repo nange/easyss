@@ -2,6 +2,7 @@ package app
 
 import (
 	"testing"
+	"time"
 
 	clientconfig "github.com/nange/easyss/v3/client/config"
 	"github.com/nange/easyss/v3/client/router"
@@ -39,6 +40,37 @@ func TestTunConfigSocksAddrFollowsBindAll(t *testing.T) {
 
 			if got := a.sess.tunConfig().Socks5Addr; got != tt.want {
 				t.Fatalf("tunConfig().Socks5Addr = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestTunConfigUDPTimeoutFollowsTimeout 固定 TUN 侧 UDP flow 的空闲回收与本地 udpPool
+// 使用同一个 UDPIdle：tun2socks 的 UDPTimeout 必须随现有 timeout 派生，而不是独立常量。
+func TestTunConfigUDPTimeoutFollowsTimeout(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		timeout int
+		want    time.Duration
+	}{
+		{name: "未配置", timeout: 0, want: 60 * time.Second},
+		{name: "下限 15 秒", timeout: 15, want: 30 * time.Second},
+		{name: "默认 30 秒", timeout: 30, want: 60 * time.Second},
+		{name: "上限 60 秒", timeout: 60, want: 120 * time.Second},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			a := New(&clientconfig.ClientConfig{
+				Timeout: tt.timeout,
+				Local:   clientconfig.LocalConfig{SocksPort: 4080},
+			}, "")
+
+			if got := a.sess.tunConfig().UDPTimeout; got != tt.want {
+				t.Fatalf("tunConfig().UDPTimeout = %v, want %v", got, tt.want)
 			}
 		})
 	}
