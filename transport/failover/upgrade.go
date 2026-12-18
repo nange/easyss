@@ -67,11 +67,12 @@ type upgradedState struct {
 	notBetterStreak int
 }
 
-// probeRoundLaunch 记录探针发起时的相位和升级代号；只有发起与完成属于同一 off 调度代时，
-// H3 单侧失败才允许折算成 off 短退避。
+// probeRoundLaunch 记录探针发起时的相位、升级代号和启动首轮标记；只有发起与完成属于
+// 同一 off 调度代时，H3 单侧失败才允许折算成 off 短退避。
 type probeRoundLaunch struct {
-	phase upgradePhase
-	epoch uint64
+	phase   upgradePhase
+	epoch   uint64
+	startup bool
 }
 
 // runUpgrade 是质量评估与升级判定循环，随 Transport 构造启动；Close 关闭 done 即退出。
@@ -226,7 +227,7 @@ func (t *Transport) maybeLaunchProbeLocked(now time.Time) {
 	round := t.probeRound
 	t.lastProbeAt = now
 	t.nextProbeAt = now.Add(interval)
-	launch := probeRoundLaunch{phase: phase, epoch: t.upgradeEpoch.Load()}
+	launch := probeRoundLaunch{phase: phase, epoch: t.upgradeEpoch.Load(), startup: gate.startupForce}
 	go t.runProbeRound(round, urgent, gate.bypassIdle, launch)
 }
 
@@ -398,22 +399,55 @@ func (t *Transport) applyProbeRoundLocked(now time.Time, round uint64, h2, h3 pr
 		t.quality.h3.recordProbeInconclusive()
 	}
 	offPhase := launch.phase == upgradeOff && phase == upgradeOff && launch.epoch == t.upgradeEpoch.Load()
-	t.updateProbeRetryLocked(now, offPhase, h2.status, h3.status)
+	qualityMiss := t.h3UpgradeQualityMissLocked(now)
+	t.updateProbeRetryLocked(now, offPhase, launch.startup, h2.status, h3.status, qualityMiss)
 }
 
 func (t *Transport) resetProbeRetryLocked() {
 	t.probeRetryCount = 0
 	t.probeRetryBackoff = 0
+	t.probeRetryQuality = false
 }
 
-// updateProbeRetryLocked 为 off 相位 h2 成功但 h3 无有效样本的轮次安排短退避；重试只提前
-// nextProbeAt，不豁免空闲门控，实际发起仍受 h3 冷却与限流退避约束。调用方必须持有 stateMu。
-func (t *Transport) updateProbeRetryLocked(now time.Time, offPhase bool, h2, h3 probeStatus) {
-	if !offPhase || h3 == probeOK {
+// h3UpgradeQualityMissLocked 报告刚记录的成功配对探针是否仍不足以触发升级；H2 已劣化且
+// H3 达到下限时会进入修复型 trial，不属于质量不达标。调用方必须持有 stateMu。
+func (t *Transport) h3UpgradeQualityMissLocked(now time.Time) bool {
+	p2, p3, ok := probePairFresh(t.quality.h2, t.quality.h3, now)
+	if !ok {
+		return false
+	}
+	if !probeAboveFloor(p3) {
+		return true
+	}
+	return !h2ProbeDegraded(&t.quality.h2, now) && !betterQuality(p2, p3)
+}
+
+// updateProbeRetryLocked 为 off 相位 h2 成功但 h3 无有效样本的轮次安排短退避；启动首轮
+// 质量不达标只植入一次质量重试序列，后续同序列的配对探针仍不达标时继续消耗该预算。
+// 重试只提前 nextProbeAt，不豁免空闲门控，实际发起仍受 h3 冷却与限流退避约束。调用方必须持有 stateMu。
+func (t *Transport) updateProbeRetryLocked(now time.Time, offPhase, startup bool, h2, h3 probeStatus, qualityMiss bool) {
+	if !offPhase {
 		t.resetProbeRetryLocked()
 		return
 	}
-	if t.retryProbePending || h2 != probeOK || (h3 != probeFailed && h3 != probeInconclusive) {
+	if h3 == probeOK {
+		if !qualityMiss {
+			t.resetProbeRetryLocked()
+			return
+		}
+		if t.retryProbePending || h2 != probeOK {
+			return
+		}
+		if startup {
+			t.probeRetryQuality = true
+		}
+		if !t.probeRetryQuality {
+			t.resetProbeRetryLocked()
+			return
+		}
+	} else if t.retryProbePending || h2 != probeOK {
+		return
+	} else if h3 != probeFailed && h3 != probeInconclusive {
 		return
 	}
 	if t.probeRetryCount >= config.H3UpgradeProbeRetryLimit {

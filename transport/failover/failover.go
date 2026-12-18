@@ -103,6 +103,7 @@ type Transport struct {
 	// off 相位单侧 h3 质量探针失败的短退避状态，由 stateMu 保护。
 	probeRetryCount   int
 	probeRetryBackoff time.Duration
+	probeRetryQuality bool // 本次短退避序列由启动首轮质量不达标触发
 	h3ProbeFailStreak int
 	probeIdleSkips    uint64
 	lastExitReason    string
