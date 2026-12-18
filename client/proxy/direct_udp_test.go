@@ -87,12 +87,13 @@ func TestDirectUDPRelayConcurrentDial(t *testing.T) {
 	srv := newDirectUDPTestServer(t, d.dial)
 
 	clientAddr := &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 43210}
-	key := "direct_" + clientAddr.String() + "_" + dst
+	relay := newDisposableUDPRelay(t, srv, clientAddr)
+	key := relay.directKey(clientAddr.String(), dst)
 
 	var wg sync.WaitGroup
 	for range 2 {
 		wg.Go(func() {
-			if err := srv.directUDPRelay(newDisposableUDPRelay(t, srv, clientAddr), dst, []byte{1}, clientAddr.String()); err != nil {
+			if err := srv.directUDPRelay(relay, dst, []byte{1}, clientAddr.String()); err != nil {
 				t.Errorf("directUDPRelay: %v", err)
 			}
 		})
@@ -119,9 +120,10 @@ func TestDirectUDPRelayStaleReadLoopKeepsLiveEntry(t *testing.T) {
 	srv := newDirectUDPTestServer(t, d.dial)
 
 	clientAddr := &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 43211}
-	key := "direct_" + clientAddr.String() + "_" + dst
+	relay := newDisposableUDPRelay(t, srv, clientAddr)
+	key := relay.directKey(clientAddr.String(), dst)
 
-	if err := srv.directUDPRelay(newDisposableUDPRelay(t, srv, clientAddr), dst, []byte{1}, clientAddr.String()); err != nil {
+	if err := srv.directUDPRelay(relay, dst, []byte{1}, clientAddr.String()); err != nil {
 		t.Fatalf("directUDPRelay: %v", err)
 	}
 	live, ok := srv.udp.directFor(key)
@@ -136,7 +138,7 @@ func TestDirectUDPRelayStaleReadLoopKeepsLiveEntry(t *testing.T) {
 		t.Fatalf("dial stale conn: %v", err)
 	}
 	stale := &directUDPConn{conn: staleConn}
-	go srv.directUDPReadLoop(newDisposableUDPRelay(t, srv, clientAddr), dst, key, stale)
+	go srv.directUDPReadLoop(relay, dst, key, stale)
 	_ = staleConn.Close()
 
 	deadline := time.Now().Add(2 * time.Second)

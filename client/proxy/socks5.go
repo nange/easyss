@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strconv"
 	"sync"
 	"time"
 
@@ -132,6 +133,7 @@ type Socks5Server struct {
 	udpMu           sync.RWMutex
 	udpRelays       map[*udpRelay]struct{}
 	udpRelaysClosed bool // Close 之后拒绝登记新中继，见 addUDPRelay
+	udpRelayNext    uint64
 
 	// 库不提供 Shutdown，监听器由 Start 创建、Close 关闭。
 	listenerMu sync.Mutex
@@ -405,6 +407,7 @@ func (s *Socks5Server) udpAssociate(c net.Conn) error {
 		s.removeUDPRelay(relay)
 		// 中继循环先退出时控制连接可能仍打开，这里主动关闭它唤醒那个监视 goroutine。
 		c.Close() //nolint:errcheck
+		s.udp.removeRelay(relay.id)
 		log.Debug("[SOCKS5] udp associate tcp closed", "udp", uc.LocalAddr().String())
 	}()
 	s.udpRelayLoop(relay)
@@ -413,12 +416,27 @@ func (s *Socks5Server) udpAssociate(c net.Conn) error {
 
 // socket 必须随调用链传递：多个关联并行存在，全局状态会把应答写到别的关联的 socket 上。
 type udpRelay struct {
+	// id 在登记时分配且不复用：源端口被新 ASSOCIATE 复用后，旧 relay 的 udpPool 条目仍不会被命中。
+	id     uint64
 	socket *net.UDPConn
 	// clientIP 只用于来源过滤，端口不参与过滤。
 	clientIP net.IP
 	// 应答必须写回这里：clientIP 来自 TCP 控制连接、端口无意义，异步应答靠它回到正确端点。
 	peerMu sync.RWMutex
 	peer   *net.UDPAddr
+}
+
+// relayKeyPrefix 给 udpPool 的键加 ASSOCIATE 作用域：即使源端口被新 relay 复用，键也不会碰撞。
+func relayKeyPrefix(relayID uint64) string {
+	return "r" + strconv.FormatUint(relayID, 10) + "_"
+}
+
+func (r *udpRelay) directKey(src, dst string) string {
+	return relayKeyPrefix(r.id) + "direct_" + src + "_" + dst
+}
+
+func (r *udpRelay) proxyKey(src, dst string) string {
+	return relayKeyPrefix(r.id) + "proxy_" + src + "_" + dst
 }
 
 func (r *udpRelay) datagramSource() *net.UDPAddr {
@@ -440,6 +458,10 @@ func (s *Socks5Server) addUDPRelay(r *udpRelay) bool {
 	defer s.udpMu.Unlock()
 	if s.udpRelaysClosed {
 		return false
+	}
+	if r.id == 0 {
+		s.udpRelayNext++
+		r.id = s.udpRelayNext
 	}
 	if s.udpRelays == nil {
 		s.udpRelays = make(map[*udpRelay]struct{})
