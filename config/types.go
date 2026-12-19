@@ -8,12 +8,22 @@ var NextProtos = []string{"h2", "http/1.1"}
 
 // H3ProbeBackoff 是 auto 模式下 h2 判死后探测它恢复的退避序列：序列用完后停在最后一项。
 var H3ProbeBackoff = []time.Duration{
+	5 * time.Second,
+	10 * time.Second,
+	20 * time.Second,
+	30 * time.Second,
+	60 * time.Second,
+}
+
+// H3PathHealBackoff 是质量探针确认 h2/h3 同时失败后，轻量存活探测的退避序列：
+// 序列用完后停在最后一项。
+var H3PathHealBackoff = []time.Duration{
+	5 * time.Second,
 	10 * time.Second,
 	20 * time.Second,
 	40 * time.Second,
 	80 * time.Second,
-	160 * time.Second,
-	300 * time.Second,
+	120 * time.Second,
 }
 
 const (
@@ -79,7 +89,9 @@ const (
 
 	// auto 救援失败的负反馈：连续失败达到阈值后暂停 h3。服务端没开 h3 或 UDP 被封锁时，
 	// h2 判死期间的每个请求都要白付一次握手超时；暂停到期后允许再试，成功一次即清零。
+	// 冷却从 Base 开始逐次翻倍，上限 Cooldown。
 	HTTP3RescueFailThreshold = 2
+	HTTP3RescueCooldownBase  = 5 * time.Second
 	HTTP3RescueCooldown      = 60 * time.Second
 
 	DefaultServerPort = 443

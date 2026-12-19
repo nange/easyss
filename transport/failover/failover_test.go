@@ -53,11 +53,12 @@ func (s *fakeStream) MarkBootstrapSent()                     { s.bootstrapped.Ad
 func (s *fakeStream) SlotDraining() bool                     { return false }
 
 type fakeTransport struct {
-	openErr error
-	stream  *fakeStream
-	opened  atomic.Int32
-	closed  atomic.Int32
-	stats   transport.TransportStats
+	openErr    error
+	stream     *fakeStream
+	opened     atomic.Int32
+	closed     atomic.Int32
+	idleClosed atomic.Int32
+	stats      transport.TransportStats
 }
 
 func (f *fakeTransport) Open(context.Context, transport.OpenRequest) (transport.Stream, error) {
@@ -70,7 +71,7 @@ func (f *fakeTransport) Open(context.Context, transport.OpenRequest) (transport.
 	}
 	return f.stream, nil
 }
-func (f *fakeTransport) CloseIdle()                      {}
+func (f *fakeTransport) CloseIdle()                      { f.idleClosed.Add(1) }
 func (f *fakeTransport) Close() error                    { f.closed.Add(1); return nil }
 func (f *fakeTransport) Stats() transport.TransportStats { return f.stats }
 
