@@ -47,3 +47,18 @@ func TestH3UpgradeReviewAndRepairThresholds(t *testing.T) {
 		t.Fatalf("repair RTT floor = %v, want 600ms", H3UpgradeRepairRTTFloor)
 	}
 }
+
+// 手机换网后的恢复探测必须有上限：h2 恢复、h3 救援冷却和双路径存活探测都不能停在
+// 数分钟级别的间隔上等待一个已经恢复的网络。
+func TestH3RecoveryBackoffBounds(t *testing.T) {
+	if got := H3ProbeBackoff[len(H3ProbeBackoff)-1]; got > time.Minute {
+		t.Fatalf("h2 recovery backoff cap = %v, want <= 1m", got)
+	}
+	if got := H3PathHealBackoff[len(H3PathHealBackoff)-1]; got > 2*time.Minute {
+		t.Fatalf("path heal backoff cap = %v, want <= 2m", got)
+	}
+	if HTTP3RescueCooldownBase >= HTTP3RescueCooldown {
+		t.Fatalf("rescue cooldown base = %v, want below cap %v",
+			HTTP3RescueCooldownBase, HTTP3RescueCooldown)
+	}
+}
