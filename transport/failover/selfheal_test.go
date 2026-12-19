@@ -13,7 +13,12 @@ import (
 
 func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
+	waitForWithin(t, 3*time.Second, what, cond)
+}
+
+func waitForWithin(t *testing.T, timeout time.Duration, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		if cond() {
 			return
@@ -142,7 +147,7 @@ func TestH3RescueLivenessClearsCooldown(t *testing.T) {
 	waitFor(t, "h3 liveness recovery", func() bool {
 		tr.stateMu.Lock()
 		defer tr.stateMu.Unlock()
-		return !tr.h3CoolingDown() && tr.h3RescueBackoff == 0
+		return !tr.h3CoolingDown() && tr.h3RescueBackoff == 0 && secondary.idleClosed.Load() > 0
 	})
 	if secondary.opened.Load() == 0 {
 		t.Fatal("the h3 cooldown must be retried by a liveness probe")
@@ -251,4 +256,106 @@ func TestH3ProbeFailureRecyclesIdleConnection(t *testing.T) {
 		h.tr.stateMu.Unlock()
 		return !inFlight && calls.Load() == 2 && h.secondary.idleClosed.Load() > before
 	})
+}
+
+// 旧冷却 timer 睡眠期间清掉冷却并重新 arm 短冷却时，新的恢复循环必须被唤醒并立刻按新截止时间探测；
+// 否则旧的 recoveringH3 会占着循环，直到旧 timer 到期才处理新的冷却。
+func TestH3RecoveryWakesOnRearmedCooldown(t *testing.T) {
+	primary := &fakeTransport{}
+	secondary := &fakeTransport{}
+	tr := newTransport(Config{
+		Primary:        primary,
+		BuildSecondary: func() (transport.Transport, error) { return secondary, nil },
+		ProbeEndpoint:  "/v3/probe",
+		ProbeToken:     "token",
+		ProbeBackoff:   []time.Duration{time.Hour},
+		RescueTimeout:  50 * time.Millisecond,
+	}, time.Hour)
+	t.Cleanup(func() { _ = tr.Close() })
+
+	tr.markH2Down(errors.New("network switch"))
+	tr.stateMu.Lock()
+	tr.h3RescueBackoff = 2500 * time.Millisecond
+	_ = tr.armH3RescueCooldownLocked(time.Now())
+	tr.stateMu.Unlock()
+	tr.startH3Recovery()
+	waitFor(t, "h3 recovery loop", func() bool { return tr.recoveringH3.Load() })
+	time.Sleep(50 * time.Millisecond)
+
+	tr.stateMu.Lock()
+	tr.clearH3RescueStateLocked()
+	tr.h3RescueBackoff = 5 * time.Millisecond
+	_ = tr.armH3RescueCooldownLocked(time.Now())
+	tr.stateMu.Unlock()
+	tr.startH3Recovery()
+	waitForWithin(t, 500*time.Millisecond, "rearmed h3 cooldown to be probed", func() bool {
+		tr.stateMu.Lock()
+		defer tr.stateMu.Unlock()
+		return secondary.opened.Load() > 0 && !tr.h3CoolingDown() && tr.h3RescueBackoff == 0
+	})
+}
+
+// 路径存活循环睡在旧的长退避上时，新一轮双失败必须唤醒它并按新尝试次数重新计算退避，
+// 不能等旧 timer 到期才探测。
+func TestPathHealWakesOnNewAttempt(t *testing.T) {
+	h := newUpgradeHarness(t)
+	h.tr.pathHealBackoff = []time.Duration{10 * time.Millisecond, 5 * time.Second}
+	h.tr.stateMu.Lock()
+	h.tr.pathHealAttempt = 2
+	h.tr.pathDown.Store(true)
+	h.tr.stateMu.Unlock()
+	h.tr.startPathHeal()
+	waitFor(t, "path heal loop", func() bool { return h.tr.pathHealRunning.Load() })
+	time.Sleep(50 * time.Millisecond)
+
+	h.tr.stateMu.Lock()
+	h.tr.pathHealAttempt = 1
+	h.tr.pathEpoch++
+	h.tr.stateMu.Unlock()
+	h.tr.startPathHeal()
+	waitForWithin(t, 500*time.Millisecond, "new path heal attempt to probe", func() bool {
+		return h.primary.idleClosed.Load() > 0 || h.secondary.idleClosed.Load() > 0
+	})
+}
+
+// 路径存活探测在途时 h2 判死并重新 arm h3 救援冷却，迟到的探测成功不能清除这份新冷却。
+func TestStalePathHealDoesNotClearNewCooldown(t *testing.T) {
+	block := make(chan struct{})
+	primary := &fakeTransport{stream: &fakeStream{blockAwait: block}}
+	secondary := &fakeTransport{stream: &fakeStream{blockAwait: block}}
+	tr := newTransport(Config{
+		Primary:        primary,
+		BuildSecondary: func() (transport.Transport, error) { return secondary, nil },
+		ProbeEndpoint:  "/v3/probe",
+		ProbeToken:     "token",
+		ProbeBackoff:   []time.Duration{time.Hour},
+		RescueTimeout:  2 * time.Second,
+	}, time.Hour)
+	t.Cleanup(func() { _ = tr.Close() })
+	tr.pathHealBackoff = []time.Duration{5 * time.Millisecond}
+	tr.stateMu.Lock()
+	tr.pathDown.Store(true)
+	tr.pathHealAttempt = 1
+	tr.stateMu.Unlock()
+	tr.startPathHeal()
+	waitFor(t, "path heal liveness probe", func() bool { return primary.opened.Load() > 0 })
+
+	tr.markH2Down(errors.New("network switch"))
+	tr.stateMu.Lock()
+	tr.h3RescueBackoff = 2 * time.Second
+	_ = tr.armH3RescueCooldownLocked(time.Now())
+	wantUntil := tr.h3CooldownUntil.Load()
+	wantBackoff := tr.h3RescueBackoff
+	tr.stateMu.Unlock()
+	close(block)
+
+	waitFor(t, "stale path heal to finish", func() bool { return !tr.pathHealRunning.Load() })
+	tr.stateMu.Lock()
+	gotUntil := tr.h3CooldownUntil.Load()
+	gotBackoff := tr.h3RescueBackoff
+	tr.stateMu.Unlock()
+	if gotUntil != wantUntil || gotBackoff != wantBackoff || !tr.h3CoolingDown() {
+		t.Fatalf("stale path heal cleared the new h3 cooldown: until=%d (want %d), backoff=%v (want %v), cooling=%v",
+			gotUntil, wantUntil, gotBackoff, wantBackoff, tr.h3CoolingDown())
+	}
 }

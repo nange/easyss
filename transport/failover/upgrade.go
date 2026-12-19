@@ -352,10 +352,15 @@ func (t *Transport) performProbeRoundActions(actions probeRoundActions) {
 func (t *Transport) noteProbePathOutcomeLocked(h2, h3 probeOutcome) probeRoundActions {
 	var actions probeRoundActions
 	if h2.status == probeOK || h3.status == probeOK {
+		if t.pathDown.Load() {
+			t.pathEpoch++
+			t.wakePathHeal()
+		}
 		t.pathDown.Store(false)
 		t.pathHealAttempt = 0
 	}
 	if h2.status == probeFailed && h3.status == probeFailed {
+		t.pathEpoch++
 		t.pathDown.Store(true)
 		if len(t.pathHealBackoff) > 0 {
 			t.pathHealAttempt = min(t.pathHealAttempt+1, len(t.pathHealBackoff))
@@ -890,10 +895,8 @@ func (t *Transport) requestUpgradeProbeLocked(now time.Time) bool {
 }
 
 func (t *Transport) clearNetworkSoftStateLocked() {
-	t.h3CooldownUntil.Store(0)
+	t.clearH3RescueStateLocked()
 	t.h3ProbeCooldownUntil.Store(0)
-	t.h3Failures.Store(0)
-	t.h3RescueBackoff = 0
 	t.h3ProbeFailStreak = 0
 	t.cooldownUntil = time.Time{}
 	t.upgradeFailStreak = 0
@@ -904,10 +907,15 @@ func (t *Transport) clearNetworkSoftStateLocked() {
 // startPathHeal 在成对探针确认 h2/h3 同时失败后，用轻量存活探测寻找恢复时机。
 // 它不改变常态探针排期，直到任一路径有响应才要求一轮完整质量探针复核。
 func (t *Transport) startPathHeal() {
-	if t.closing() || t.h2Down.Load() || !t.pathDown.Load() || !t.hasProbeEndpoint() {
+	if t.closing() {
+		return
+	}
+	if t.h2Down.Load() || !t.pathDown.Load() || !t.hasProbeEndpoint() {
+		t.wakePathHeal()
 		return
 	}
 	if !t.pathHealRunning.CompareAndSwap(false, true) {
+		t.wakePathHeal()
 		return
 	}
 	go t.pathHealLoop()
@@ -918,18 +926,21 @@ func (t *Transport) pathHealLoop() {
 	if len(seq) == 0 {
 		seq = config.H3PathHealBackoff
 	}
-	t.stateMu.Lock()
-	idx := t.pathHealAttempt - 1
-	t.stateMu.Unlock()
-	if idx < 0 {
-		idx = 0
-	}
 	for len(seq) > 0 && !t.closing() && t.pathDown.Load() && !t.h2Down.Load() {
+		t.stateMu.Lock()
+		idx := t.pathHealAttempt - 1
+		t.stateMu.Unlock()
+		if idx < 0 {
+			idx = 0
+		}
 		delay := seq[min(idx, len(seq)-1)]
 		if delay > 0 {
 			timer := time.NewTimer(delay)
 			select {
 			case <-timer.C:
+			case <-t.pathHealWake:
+				timer.Stop()
+				continue
 			case <-t.done:
 				timer.Stop()
 				t.pathHealRunning.Store(false)
@@ -939,6 +950,9 @@ func (t *Transport) pathHealLoop() {
 		if t.closing() || !t.pathDown.Load() || t.h2Down.Load() {
 			break
 		}
+		t.stateMu.Lock()
+		epoch := t.pathEpoch
+		t.stateMu.Unlock()
 		h2OK := t.probeLiveness(t.cfg.Primary)
 		h3OK := false
 		if !t.h3Unsupported.Load() {
@@ -950,14 +964,22 @@ func (t *Transport) pathHealLoop() {
 			}
 		}
 		if h2OK || h3OK {
-			t.finishPathHeal()
-			break
+			if t.finishPathHeal(epoch) {
+				break
+			}
+			continue
+		}
+		t.stateMu.Lock()
+		current := t.pathEpoch == epoch && t.pathDown.Load() && !t.h2Down.Load() && !t.closing()
+		if current && len(seq) > 0 {
+			t.pathHealAttempt = min(t.pathHealAttempt+1, len(seq))
+		}
+		t.stateMu.Unlock()
+		if !current {
+			continue
 		}
 		t.recyclePrimaryIdle()
 		t.recycleSecondaryIdle()
-		if idx < len(seq)-1 {
-			idx++
-		}
 	}
 	t.pathHealRunning.Store(false)
 	if !t.closing() && t.pathDown.Load() && !t.h2Down.Load() {
@@ -965,17 +987,23 @@ func (t *Transport) pathHealLoop() {
 	}
 }
 
-func (t *Transport) finishPathHeal() {
+func (t *Transport) finishPathHeal(epoch uint64) bool {
 	t.stateMu.Lock()
+	if t.closing() || t.h2Down.Load() || !t.pathDown.Load() || t.pathEpoch != epoch {
+		t.stateMu.Unlock()
+		return false
+	}
 	t.clearNetworkSoftStateLocked()
 	t.healProbePending = true
 	t.nextProbeAt = time.Time{}
 	t.pathDown.Store(false)
+	t.pathEpoch++
 	t.stateMu.Unlock()
 	if !t.closing() {
 		t.CloseIdle()
 	}
 	log.Debug("[TRANSPORT] path liveness recovered, revalidating h3 upgrade")
+	return true
 }
 
 // noteH2Recovered 在 h2 救援探测成功后清掉旧的 h2 探针证据，让升级判定尽快重新采样。
@@ -987,11 +1015,14 @@ func (t *Transport) noteH2Recovered() {
 	t.quality.h2.probeInconclusive = false
 	t.resetProbeRetryLocked()
 	t.clearNetworkSoftStateLocked()
+	t.pathEpoch++
 	t.pathDown.Store(false)
 	t.pathHealAttempt = 0
 	t.healProbePending = true
 	t.nextProbeAt = time.Time{}
 	t.stateMu.Unlock()
+	t.wakePathHeal()
+	t.wakeH3Recovery()
 }
 
 // probeScheduleAtLocked 计算对外可见的下一次质量探针时间：与 maybeLaunchProbeLocked 使用同一组
