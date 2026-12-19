@@ -206,7 +206,7 @@ func (t *Transport) probeLaunchGateLocked(now time.Time, urgent bool) probeLaunc
 
 // maybeLaunchProbeLocked 在需要时异步发起 h2/h3 成对探针：首次出现 Alt-Svc 会立即触发，
 // 常态按 probeInterval，upgraded 按 reviewInterval，trial 内 15 秒以在超时前拿到两轮确认；故障归因探针跳过空闲门控。
-// 启动首轮、trial 确认与试用冷却后的重试也跳过空闲门控，避免繁忙流量挡住能力验证、确认和重试。
+// 启动首轮、trial 确认、试用冷却后的重试与故障恢复复核也跳过空闲门控，避免繁忙流量挡住能力验证、确认和重试。
 func (t *Transport) maybeLaunchProbeLocked(now time.Time) {
 	urgent := t.probeUrgentPending
 	gate := t.probeLaunchGateLocked(now, urgent)
@@ -926,13 +926,16 @@ func (t *Transport) pathHealLoop() {
 	if len(seq) == 0 {
 		seq = config.H3PathHealBackoff
 	}
-	for len(seq) > 0 && !t.closing() && t.pathDown.Load() && !t.h2Down.Load() {
+	for len(seq) > 0 && !t.closing() {
 		t.stateMu.Lock()
-		idx := t.pathHealAttempt - 1
-		t.stateMu.Unlock()
-		if idx < 0 {
-			idx = 0
+		if !t.pathDown.Load() || t.h2Down.Load() {
+			t.stateMu.Unlock()
+			break
 		}
+		epoch := t.pathEpoch
+		attempt := t.pathHealAttempt
+		t.stateMu.Unlock()
+		idx := max(attempt-1, 0)
 		delay := seq[min(idx, len(seq)-1)]
 		if delay > 0 {
 			timer := time.NewTimer(delay)
@@ -947,15 +950,22 @@ func (t *Transport) pathHealLoop() {
 				return
 			}
 		}
-		if t.closing() || !t.pathDown.Load() || t.h2Down.Load() {
+		if t.closing() {
 			break
 		}
 		t.stateMu.Lock()
-		epoch := t.pathEpoch
+		if !t.pathDown.Load() || t.h2Down.Load() {
+			t.stateMu.Unlock()
+			break
+		}
+		if t.pathEpoch != epoch || t.pathHealAttempt != attempt {
+			t.stateMu.Unlock()
+			continue
+		}
 		t.stateMu.Unlock()
 		h2OK := t.probeLiveness(t.cfg.Primary)
 		h3OK := false
-		if !t.h3Unsupported.Load() {
+		if !h2OK && !t.h3Unsupported.Load() {
 			secondary, err := t.secondaryTransport()
 			if err != nil {
 				t.markH3Unsupported(err)
@@ -993,15 +1003,21 @@ func (t *Transport) finishPathHeal(epoch uint64) bool {
 		t.stateMu.Unlock()
 		return false
 	}
+	t.stateMu.Unlock()
+	// 旧空闲连接先于恢复状态发布回收，避免新请求在窗口里继续复用旧网络上的连接。
+	t.CloseIdle()
+	t.stateMu.Lock()
+	if t.closing() || t.h2Down.Load() || !t.pathDown.Load() || t.pathEpoch != epoch {
+		t.stateMu.Unlock()
+		return false
+	}
 	t.clearNetworkSoftStateLocked()
 	t.healProbePending = true
 	t.nextProbeAt = time.Time{}
 	t.pathDown.Store(false)
 	t.pathEpoch++
+	t.pathHealAttempt = 0
 	t.stateMu.Unlock()
-	if !t.closing() {
-		t.CloseIdle()
-	}
 	log.Debug("[TRANSPORT] path liveness recovered, revalidating h3 upgrade")
 	return true
 }

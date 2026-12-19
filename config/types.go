@@ -152,7 +152,7 @@ const (
 	ProbeMaxBackoff = 10 * time.Minute
 
 	// 质量驱动的 h3 升级（auto 模式）：h2 默认，按路径质量在 h2 劣化或
-	// h3 明确更优时升级；吞吐/RTT 质量判据只信成对探针。启动首轮、trial 确认与冷却重试豁免
+	// h3 明确更优时升级；吞吐/RTT 质量判据只信成对探针。启动首轮、trial 确认、冷却重试与故障恢复复核豁免
 	// 空闲门控；其余周期探针只在路径相对空闲时发起。真实流失败只触发及时探针，不直接改变相位。
 	H3UpgradeCheckInterval          = HealthCheckInterval
 	H3UpgradeProbeInterval          = 30 * time.Minute // 常态发现节奏；首次出现 Alt-Svc 会立即触发一轮
@@ -180,7 +180,7 @@ const (
 	H3UpgradeStreamProbeMinInterval = 30 * time.Second // 真实流失败触发即时探针的最小间隔
 	H3UpgradeCanaryDivisor          = 4
 	// 质量判定的空闲与绝对下限：h2/h3 活跃流、隧道上下行速度都在阈值内才发起常态探针
-	//（启动首轮、trial 确认与冷却重试除外）；目标路径 goodput 低于下限时不做质量驱动的切换，故障路径不受此限。
+	//（启动首轮、trial 确认、冷却重试与故障恢复复核除外）；目标路径 goodput 低于下限时不做质量驱动的切换，故障路径不受此限。
 	H3UpgradeIdleMaxStreams           = 64
 	H3UpgradeIdleMaxUploadBPS         = 64 << 10
 	H3UpgradeIdleMaxDownloadBPS       = 256 << 10

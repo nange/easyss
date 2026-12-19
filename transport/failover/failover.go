@@ -112,7 +112,7 @@ type Transport struct {
 	h3ProbeFailStreak int
 	h3RescueBackoff   time.Duration
 	h3RescueEpoch     uint64
-	healProbePending  bool
+	healProbePending  bool // 故障恢复后的下一次质量探针绕过空闲门控；发起即消费
 	pathHealAttempt   int
 	pathHealBackoff   []time.Duration
 	pathEpoch         uint64
@@ -443,7 +443,9 @@ func (t *Transport) startH3Recovery() {
 
 func (t *Transport) h3RecoveryLoop() {
 	for !t.closing() && t.h2Down.Load() {
+		t.stateMu.Lock()
 		until := t.h3CooldownUntil.Load()
+		t.stateMu.Unlock()
 		if until == 0 {
 			break
 		}
@@ -463,15 +465,16 @@ func (t *Transport) h3RecoveryLoop() {
 		if t.closing() || !t.h2Down.Load() || t.h3Unsupported.Load() {
 			break
 		}
-		if t.h3CoolingDown() {
-			continue
-		}
-		if t.h3CooldownUntil.Load() == 0 {
-			break
-		}
 		t.stateMu.Lock()
+		until = t.h3CooldownUntil.Load()
 		epoch := t.h3RescueEpoch
 		t.stateMu.Unlock()
+		if until == 0 {
+			break
+		}
+		if time.Now().Before(time.Unix(0, until)) {
+			continue
+		}
 		ok := t.probeH3Liveness()
 		t.stateMu.Lock()
 		if t.closing() || !t.h2Down.Load() || t.h3Unsupported.Load() {
@@ -483,9 +486,19 @@ func (t *Transport) h3RecoveryLoop() {
 			continue
 		}
 		if ok {
-			t.clearH3RescueStateLocked()
 			t.stateMu.Unlock()
 			t.recycleSecondaryIdle()
+			t.stateMu.Lock()
+			if t.closing() || !t.h2Down.Load() || t.h3Unsupported.Load() {
+				t.stateMu.Unlock()
+				break
+			}
+			if t.h3RescueEpoch != epoch {
+				t.stateMu.Unlock()
+				continue
+			}
+			t.clearH3RescueStateLocked()
+			t.stateMu.Unlock()
 			log.Info("[TRANSPORT] h3 rescue liveness recovered, clearing cooldown")
 			break
 		}
@@ -544,15 +557,17 @@ func (t *Transport) recoveryLoop() {
 		if !t.h2Down.Load() {
 			break
 		}
+		gen := t.h2DownGen.Load()
 		if t.probePrimary() {
-			t.h2DownMu.Lock()
-			t.h2Down.Store(false)
-			t.h2DownMu.Unlock()
-			t.noteH2Recovered()
-			stats.RecordH2Recovered()
-			log.Info("[TRANSPORT] h2 transport recovered, switching back")
-			t.CloseIdle()
-			break
+			if t.finishH2Recovery(gen) {
+				stats.RecordH2Recovered()
+				log.Info("[TRANSPORT] h2 transport recovered, switching back")
+				break
+			}
+			if t.closing() || !t.h2Down.Load() {
+				break
+			}
+			continue
 		}
 		t.recyclePrimaryIdle()
 	}
@@ -562,6 +577,19 @@ func (t *Transport) recoveryLoop() {
 	if t.h2Down.Load() && !t.closing() {
 		t.startRecovery()
 	}
+}
+
+func (t *Transport) finishH2Recovery(gen uint64) bool {
+	t.h2DownMu.Lock()
+	defer t.h2DownMu.Unlock()
+	if t.closing() || !t.h2Down.Load() || t.h2DownGen.Load() != gen {
+		return false
+	}
+	// 旧空闲连接必须先于恢复状态发布回收，否则窗口内的新请求可能拿到刚判定故障的连接。
+	t.CloseIdle()
+	t.h2Down.Store(false)
+	t.noteH2Recovered()
+	return true
 }
 
 func (t *Transport) probePrimary() bool {

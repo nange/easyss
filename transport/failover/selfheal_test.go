@@ -36,6 +36,12 @@ func TestH2RecoveryClearsNetworkSoftStateAndRevalidates(t *testing.T) {
 	secondary := &fakeTransport{}
 	tr := newTestTransport(primary, secondary, []time.Duration{10 * time.Millisecond})
 	t.Cleanup(func() { _ = tr.Close() })
+	var wrongOrder atomic.Bool
+	primary.onCloseIdle = func() {
+		if !tr.h2Down.Load() {
+			wrongOrder.Store(true)
+		}
+	}
 	tr.cfg.ProbeEndpoint = "/v3/probe"
 	tr.cfg.ProbeToken = "token"
 
@@ -75,6 +81,66 @@ func TestH2RecoveryClearsNetworkSoftStateAndRevalidates(t *testing.T) {
 	if tr.pathDown.Load() {
 		t.Fatal("h2 recovery must clear the shared path-down state")
 	}
+	if wrongOrder.Load() {
+		t.Fatal("h2 recovery published the recovered state before recycling idle connections")
+	}
+}
+
+// 旧一代的 h2 恢复结果不能清掉新判死代次里刚 arm 的 h3 冷却。
+func TestH2RecoveryRejectsStaleGeneration(t *testing.T) {
+	block := make(chan struct{})
+	primary := &switchingTransport{
+		first: &fakeStream{blockAwait: block},
+		rest:  &fakeStream{awaitErr: context.DeadlineExceeded},
+	}
+	tr := newTransport(Config{
+		Primary:        primary,
+		BuildSecondary: func() (transport.Transport, error) { return &fakeTransport{}, nil },
+		ProbeEndpoint:  "/v3/probe",
+		ProbeToken:     "token",
+		ProbeBackoff:   []time.Duration{10 * time.Millisecond},
+		RescueTimeout:  200 * time.Millisecond,
+	}, time.Hour)
+	t.Cleanup(func() { _ = tr.Close() })
+
+	tr.markH2Down(errors.New("first outage"))
+	waitFor(t, "stale h2 recovery probe", func() bool { return primary.opens.Load() >= 1 })
+	tr.h2DownMu.Lock()
+	tr.h2Down.Store(false)
+	tr.h2DownMu.Unlock()
+	tr.markH2Down(errors.New("second outage"))
+	tr.stateMu.Lock()
+	tr.h3RescueBackoff = 2 * time.Second
+	_ = tr.armH3RescueCooldownLocked(time.Now())
+	wantUntil := tr.h3CooldownUntil.Load()
+	wantBackoff := tr.h3RescueBackoff
+	tr.stateMu.Unlock()
+	close(block)
+
+	waitFor(t, "stale h2 recovery rejection and new probe", func() bool {
+		return primary.opens.Load() >= 2
+	})
+	tr.stateMu.Lock()
+	gotUntil := tr.h3CooldownUntil.Load()
+	gotBackoff := tr.h3RescueBackoff
+	tr.stateMu.Unlock()
+	if gotUntil != wantUntil || gotBackoff != wantBackoff || !tr.h3CoolingDown() {
+		t.Fatalf("stale h2 recovery cleared the new h3 cooldown: until=%d (want %d), backoff=%v (want %v), cooling=%v",
+			gotUntil, wantUntil, gotBackoff, wantBackoff, tr.h3CoolingDown())
+	}
+}
+
+type switchingTransport struct {
+	fakeTransport
+	first, rest *fakeStream
+	opens       atomic.Int32
+}
+
+func (s *switchingTransport) Open(context.Context, transport.OpenRequest) (transport.Stream, error) {
+	if s.opens.Add(1) == 1 {
+		return s.first, nil
+	}
+	return s.rest, nil
 }
 
 // h3 救援冷却按连续失败逐次翻倍，成功一次立即清空；否则一次网络抖动会把 h3
@@ -135,6 +201,12 @@ func TestH3RescueLivenessClearsCooldown(t *testing.T) {
 		RescueTimeout:  200 * time.Millisecond,
 	}, time.Hour)
 	t.Cleanup(func() { _ = tr.Close() })
+	var wrongOrder atomic.Bool
+	secondary.onCloseIdle = func() {
+		if tr.h3CooldownUntil.Load() == 0 {
+			wrongOrder.Store(true)
+		}
+	}
 	tr.stateMu.Lock()
 	tr.h3RescueBackoff = 5 * time.Millisecond
 	tr.stateMu.Unlock()
@@ -154,6 +226,9 @@ func TestH3RescueLivenessClearsCooldown(t *testing.T) {
 	}
 	if tr.h3Failures.Load() != 0 {
 		t.Fatalf("h3 rescue failures = %d, want cleared by liveness success", tr.h3Failures.Load())
+	}
+	if wrongOrder.Load() {
+		t.Fatal("h3 liveness success cleared the cooldown before recycling idle connections")
 	}
 }
 
@@ -205,6 +280,14 @@ func TestBothProbeFailureRunsPathHealAndRevalidates(t *testing.T) {
 	h.tr.stateMu.Lock()
 	h.tr.nextProbeAt = time.Now().Add(-time.Second)
 	h.tr.stateMu.Unlock()
+	var wrongOrder atomic.Bool
+	h.primary.onCloseIdle = func() {
+		h.tr.stateMu.Lock()
+		defer h.tr.stateMu.Unlock()
+		if !h.tr.pathDown.Load() || h.tr.healProbePending {
+			wrongOrder.Store(true)
+		}
+	}
 
 	h.tr.upgradeTick(time.Now())
 	waitFor(t, "path heal and revalidation request", func() bool {
@@ -219,6 +302,15 @@ func TestBothProbeFailureRunsPathHealAndRevalidates(t *testing.T) {
 	}
 	if h.primary.idleClosed.Load() == 0 || h.secondary.idleClosed.Load() == 0 {
 		t.Fatal("path recovery must recycle idle connections on both transports")
+	}
+	h.tr.stateMu.Lock()
+	attempt := h.tr.pathHealAttempt
+	h.tr.stateMu.Unlock()
+	if attempt != 0 {
+		t.Fatalf("path heal attempt = %d, want reset after recovery", attempt)
+	}
+	if wrongOrder.Load() {
+		t.Fatal("path heal published recovery before recycling idle connections")
 	}
 
 	// h3 修复前可能被海量流占用；恢复后的复核必须由 heal 标记豁免空闲门控。
