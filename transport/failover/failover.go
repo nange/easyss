@@ -92,6 +92,7 @@ type Transport struct {
 	stateMu                 sync.Mutex
 	cooldownUntil           time.Time
 	trial                   trialState
+	lastTrial               trialState // 最近一次结束的 trial；保留开始时间与确认/拒绝计数供退出后诊断
 	upgraded                upgradedState
 	quality                 qualityTracker
 	upgradeFailStreak       int // 升级流首响应传输失败连续次数；达到阈值只请求即时探针

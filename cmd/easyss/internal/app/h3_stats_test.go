@@ -23,6 +23,8 @@ func attrsMap(attrs []any) map[string]any {
 func TestH3StatsAttrsUpgradeDiagnostics(t *testing.T) {
 	// 输入故意用 UTC（模拟 time.Local 为 UTC 的平台），日志字段必须显式转成中国标准时间。
 	nextProbeAt := time.Date(2026, 12, 17, 11, 0, 0, 0, time.UTC)
+	trialStartedAt := time.Date(2026, 12, 17, 10, 30, 0, 0, time.UTC)
+	lastProbeAt := time.Date(2026, 12, 17, 10, 50, 0, 0, time.UTC)
 	snap := stats.Snapshot{
 		H3State: "trial",
 		H3Upgrade: &transport.H3UpgradeStats{
@@ -30,22 +32,28 @@ func TestH3StatsAttrsUpgradeDiagnostics(t *testing.T) {
 			H2GoodputBPS: 2 << 20, H3GoodputBPS: 4 << 20,
 			H2RTTMs: 10, H3RTTMs: 20,
 			ProbeIdleSkips: 3, CooldownMS: 1500, LastExitReason: "old exit",
-			BlockedReason: "h3 probe below the quality floor",
-			NextProbeAt:   &nextProbeAt,
+			BlockedReason:  "h3 probe below the quality floor",
+			NextProbeAt:    &nextProbeAt,
+			TrialStartedAt: &trialStartedAt, TrialConfirm: 1, TrialReject: 0,
+			LastProbeAt: &lastProbeAt, ProbeRound: 4,
 		},
 	}
 	got := attrsMap(h3StatsAttrs(snap))
 	for key, want := range map[string]any{
-		"h3_state":                  "trial",
-		"h3_upgrade_phase":          "trial",
-		"h3_upgrade_reason":         "repair",
-		"h2_goodput_kb_s":           int64(2048),
-		"h3_goodput_kb_s":           int64(4096),
-		"h3_upgrade_idle_skips":     uint64(3),
-		"h3_upgrade_cooldown_ms":    int64(1500),
-		"h3_upgrade_last_exit":      "old exit",
-		"h3_upgrade_blocked_reason": "h3 probe below the quality floor",
-		"h3_upgrade_next_probe_at":  "2026-12-17T19:00:00+08:00",
+		"h3_state":                    "trial",
+		"h3_upgrade_phase":            "trial",
+		"h3_upgrade_reason":           "repair",
+		"h2_goodput_kb_s":             int64(2048),
+		"h3_goodput_kb_s":             int64(4096),
+		"h3_upgrade_idle_skips":       uint64(3),
+		"h3_upgrade_cooldown_ms":      int64(1500),
+		"h3_upgrade_last_exit":        "old exit",
+		"h3_upgrade_blocked_reason":   "h3 probe below the quality floor",
+		"h3_upgrade_next_probe_at":    "2026-12-17T19:00:00+08:00",
+		"h3_upgrade_trial_started_at": "2026-12-17T18:30:00+08:00",
+		"h3_upgrade_trial_confirm":    1,
+		"h3_upgrade_last_probe_at":    "2026-12-17T18:50:00+08:00",
+		"h3_upgrade_probe_round":      uint64(4),
 	} {
 		if got[key] != want {
 			t.Fatalf("%s = %v, want %v (attrs=%v)", key, got[key], want, got)

@@ -231,6 +231,58 @@ func TestUpgradeStatsNextProbeAtUsesChinaTimezone(t *testing.T) {
 	}
 }
 
+// trial 诊断时间戳同样按中国标准时间导出，且最近探针时间与轮次对应同一轮调度。
+func TestUpgradeStatsTrialDiagnosticsTimezoneAndProbeRound(t *testing.T) {
+	h := newUpgradeHarness(t)
+	start := time.Now().UTC()
+	h.startRepairTrial(t, start.Add(-time.Second))
+	probeAt := start.Add(time.Minute).UTC()
+	h.tr.stateMu.Lock()
+	h.tr.lastProbeAt = probeAt
+	h.tr.probeRound = 7
+	h.tr.stateMu.Unlock()
+
+	up := h.tr.Stats().H3Upgrade
+	if up == nil || up.TrialStartedAt == nil || up.LastProbeAt == nil {
+		t.Fatalf("upgrade stats trial diagnostics = %+v, want trial_started_at and last_probe_at", up)
+	}
+	if !up.TrialStartedAt.Equal(start) || !up.LastProbeAt.Equal(probeAt) {
+		t.Fatalf("trial diagnostics = %v / %v, want %v / %v", up.TrialStartedAt, up.LastProbeAt, start, probeAt)
+	}
+	for name, at := range map[string]time.Time{"trial_started_at": *up.TrialStartedAt, "last_probe_at": *up.LastProbeAt} {
+		if _, offset := at.Zone(); offset != 8*60*60 {
+			t.Fatalf("%s offset = %d, want +08:00", name, offset)
+		}
+	}
+	if up.ProbeRound != 7 {
+		t.Fatalf("probe_round = %d, want 7", up.ProbeRound)
+	}
+
+	raw, err := json.Marshal(up)
+	if err != nil {
+		t.Fatalf("marshal upgrade stats: %v", err)
+	}
+	var decoded struct {
+		TrialStartedAt string `json:"trial_started_at"`
+		LastProbeAt    string `json:"last_probe_at"`
+		ProbeRound     uint64 `json:"probe_round"`
+	}
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal upgrade stats: %v", err)
+	}
+	for name, got := range map[string]string{"trial_started_at": decoded.TrialStartedAt, "last_probe_at": decoded.LastProbeAt} {
+		if !strings.HasSuffix(got, "+08:00") {
+			t.Fatalf("%s = %q, want +08:00 offset", name, got)
+		}
+	}
+	if got, err := time.Parse(time.RFC3339Nano, decoded.TrialStartedAt); err != nil || !got.Equal(start) {
+		t.Fatalf("parse trial_started_at = %v, err = %v, want %v", got, err, start)
+	}
+	if decoded.ProbeRound != 7 {
+		t.Fatalf("json probe_round = %d, want 7", decoded.ProbeRound)
+	}
+}
+
 // 常态探针排期已到但空闲门控不通过时，旧时间点不再是未来排期，必须省略。
 func TestUpgradeStatsNextProbeAtHiddenWhenProbeIdleGateBlocks(t *testing.T) {
 	base := time.Now()
