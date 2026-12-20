@@ -172,8 +172,8 @@ const (
 	H3UpgradeLatencyGoodputFactor   = 0.95
 	H3UpgradeRepairRTTFactor        = 2.0
 	H3UpgradeRepairRTTFloor         = 600 * time.Millisecond
-	H3UpgradeConfirmSamples         = 2
-	H3UpgradeRevertSamples          = 2
+	H3UpgradeConfirmSamples         = 2 // upgraded 期连续两轮 h3 不再更优才回退
+	H3UpgradeRevertSamples          = 2 // trial 最多两轮未达标确认，任一轮达标立即升级
 	H3UpgradeTrialTimeout           = 2 * time.Minute
 	H3UpgradeCooldown               = 5 * time.Minute
 	H3UpgradeStreamFailThreshold    = 2                // 升级流首响应传输失败连续阈值，达到后请求即时探针

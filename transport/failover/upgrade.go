@@ -54,10 +54,11 @@ func (r upgradeReason) String() string {
 }
 
 type trialState struct {
-	reason  upgradeReason
-	until   time.Time
-	confirm int
-	reject  int
+	reason    upgradeReason
+	startedAt time.Time
+	until     time.Time
+	confirm   int
+	reject    int
 	// lastProbeRound 记录已消费的探针轮次，避免触发本次试用的轮次被重复计为确认。
 	lastProbeRound uint64
 }
@@ -205,7 +206,7 @@ func (t *Transport) probeLaunchGateLocked(now time.Time, urgent bool) probeLaunc
 }
 
 // maybeLaunchProbeLocked 在需要时异步发起 h2/h3 成对探针：首次出现 Alt-Svc 会立即触发，
-// 常态按 probeInterval，upgraded 按 reviewInterval，trial 内 15 秒以在超时前拿到两轮确认；故障归因探针跳过空闲门控。
+// 常态按 probeInterval，upgraded 按 reviewInterval，trial 内 15 秒以便在超时前拿到确认；故障归因探针跳过空闲门控。
 // 启动首轮、trial 确认、试用冷却后的重试与故障恢复复核也跳过空闲门控，避免繁忙流量挡住能力验证、确认和重试。
 func (t *Transport) maybeLaunchProbeLocked(now time.Time) {
 	urgent := t.probeUrgentPending
@@ -679,8 +680,9 @@ func pairProbeBlockedReason(h2, h3 *pathState, now time.Time) string {
 // 探针被立即重复计为第一次确认。
 func (t *Transport) startTrialLocked(now time.Time, reason upgradeReason) {
 	trial := trialState{
-		reason: reason,
-		until:  now.Add(config.H3UpgradeTrialTimeout),
+		reason:    reason,
+		startedAt: now,
+		until:     now.Add(config.H3UpgradeTrialTimeout),
 	}
 	trial.lastProbeRound = max(t.quality.h2.probe.round, t.quality.h3.probe.round)
 	t.trial = trial
@@ -732,7 +734,7 @@ func (t *Transport) evaluateTrialLocked(now time.Time) {
 	}
 
 	// 修复型：只由 /v3/probe 确认。配对探针以当前 h2 探针为参照；h2 探针持续失败时
-	// 允许健康的 h3 探针单独连续两轮确认，避免低流量下反复超时。
+	// 允许健康的 h3 探针单独确认，避免低流量下反复超时。
 	if p2, p3, ok := pair(); ok {
 		t.trial.lastProbeRound = p2.round
 		if !probeAboveFloor(p3) {
@@ -756,16 +758,13 @@ func (t *Transport) evaluateTrialLocked(now time.Time) {
 	}
 }
 
+// recordTrialVerdictLocked 任一轮有利立即晋升；未达标累计 H3UpgradeRevertSamples 轮后回退。
 func (t *Transport) recordTrialVerdictLocked(now time.Time, favorable bool, h3Sample qualitySample) {
 	if favorable {
 		t.trial.confirm++
-		t.trial.reject = 0
-		if t.trial.confirm >= config.H3UpgradeConfirmSamples {
-			t.promoteUpgradeLocked(now, h3Sample)
-		}
+		t.promoteUpgradeLocked(now, h3Sample)
 		return
 	}
-	t.trial.confirm = 0
 	t.trial.reject++
 	if t.trial.reject >= config.H3UpgradeRevertSamples {
 		t.revertUpgradeLocked(now, "h3 did not meet the quality threshold", config.H3UpgradeCooldown)
@@ -777,6 +776,7 @@ func (t *Transport) promoteUpgradeLocked(now time.Time, h3 qualitySample) {
 	t.upgrade.Store(int32(upgradeUpgraded))
 	t.upgraded = upgradedState{lastProbeRound: t.trial.lastProbeRound}
 	t.h3Failures.Store(0)
+	t.lastTrial = t.trial
 	t.trial = trialState{}
 	t.retryProbePending = false
 	t.resetProbeRetryLocked()
@@ -812,6 +812,9 @@ func (t *Transport) evaluateUpgradedLocked(now time.Time) {
 // 调用方必须持有 stateMu。
 func (t *Transport) revertUpgradeLocked(now time.Time, reason string, cooldown time.Duration) {
 	phase := upgradePhase(t.upgrade.Swap(int32(upgradeOff)))
+	if phase == upgradeTrial {
+		t.lastTrial = t.trial
+	}
 	t.upgradeReason.Store(int32(reasonNone))
 	t.trial = trialState{}
 	t.upgraded = upgradedState{}
@@ -1085,6 +1088,12 @@ func (t *Transport) upgradeStats() *transport.H3UpgradeStats {
 	h2, h3 := t.quality.h2, t.quality.h3
 	idleSkips := t.probeIdleSkips
 	lastExit := t.lastExitReason
+	trial := t.trial
+	if phase != upgradeTrial {
+		trial = t.lastTrial
+	}
+	lastProbeAt := t.lastProbeAt
+	probeRound := t.probeRound
 	blocked := ""
 	if phase == upgradeOff {
 		blocked, _ = t.upgradeDecisionLocked(now)
@@ -1105,6 +1114,17 @@ func (t *Transport) upgradeStats() *transport.H3UpgradeStats {
 	st.ProbeIdleSkips = idleSkips
 	st.LastExitReason = lastExit
 	st.BlockedReason = blocked
+	if !trial.startedAt.IsZero() {
+		startedAt := trial.startedAt.In(config.ChinaLocation())
+		st.TrialStartedAt = &startedAt
+	}
+	st.TrialConfirm = trial.confirm
+	st.TrialReject = trial.reject
+	if !lastProbeAt.IsZero() {
+		lastProbeAt = lastProbeAt.In(config.ChinaLocation())
+		st.LastProbeAt = &lastProbeAt
+	}
+	st.ProbeRound = probeRound
 	if !nextProbeAt.IsZero() {
 		nextProbeAt = nextProbeAt.In(config.ChinaLocation())
 		st.NextProbeAt = &nextProbeAt

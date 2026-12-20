@@ -568,6 +568,21 @@ func h3StatsAttrs(snap stats.Snapshot) []any {
 		if up.BlockedReason != "" {
 			attrs = append(attrs, "h3_upgrade_blocked_reason", up.BlockedReason)
 		}
+		if up.TrialStartedAt != nil {
+			attrs = append(attrs, "h3_upgrade_trial_started_at", up.TrialStartedAt.In(config.ChinaLocation()).Format(time.RFC3339Nano))
+		}
+		if up.TrialConfirm > 0 {
+			attrs = append(attrs, "h3_upgrade_trial_confirm", up.TrialConfirm)
+		}
+		if up.TrialReject > 0 {
+			attrs = append(attrs, "h3_upgrade_trial_reject", up.TrialReject)
+		}
+		if up.LastProbeAt != nil {
+			attrs = append(attrs, "h3_upgrade_last_probe_at", up.LastProbeAt.In(config.ChinaLocation()).Format(time.RFC3339Nano))
+		}
+		if up.ProbeRound > 0 {
+			attrs = append(attrs, "h3_upgrade_probe_round", up.ProbeRound)
+		}
 		if up.NextProbeAt != nil {
 			attrs = append(attrs, "h3_upgrade_next_probe_at", up.NextProbeAt.In(config.ChinaLocation()).Format(time.RFC3339Nano))
 		}

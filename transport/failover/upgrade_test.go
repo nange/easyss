@@ -127,15 +127,12 @@ func (h *upgradeHarness) startOpportunityTrial(t *testing.T, base time.Time) tim
 	return start
 }
 
-// startUpgraded 启动修复型 trial 并用两轮成对探针确认升级到 upgraded 相位。
+// startUpgraded 启动修复型 trial 并用一轮成对探针确认升级到 upgraded 相位。
 func (h *upgradeHarness) startUpgraded(t *testing.T, base time.Time) time.Time {
 	t.Helper()
 	start := h.startRepairTrial(t, base)
-	at := start
-	for range config.H3UpgradeConfirmSamples {
-		at = at.Add(15 * time.Second)
-		h.injectProbe(at, outcomeOK(20<<10, 60*time.Millisecond), outcomeOK(400<<10, 80*time.Millisecond))
-	}
+	at := start.Add(15 * time.Second)
+	h.injectProbe(at, outcomeOK(20<<10, 60*time.Millisecond), outcomeOK(400<<10, 80*time.Millisecond))
 	if phase := phaseOf(h.tr); phase != upgradeUpgraded {
 		t.Fatalf("phase = %v, want upgraded", phase)
 	}
@@ -224,8 +221,8 @@ func TestRepairTrialRoutesAllNewStreamsToH3(t *testing.T) {
 	}
 }
 
-// 修复型只由 /v3/probe 确认：未消费到新探针轮次前不会晋升，成对探针确认
-// 两轮后才保留 h3。
+// 修复型只由 /v3/probe 确认：未消费到新探针轮次前不会晋升，首次达标的
+// 成对探针立即保留 h3，不再等待第二轮确认。
 func TestRepairTrialConfirmsByProbes(t *testing.T) {
 	h := newUpgradeHarness(t)
 	base := time.Now()
@@ -237,13 +234,8 @@ func TestRepairTrialConfirmsByProbes(t *testing.T) {
 
 	at := start.Add(15 * time.Second)
 	h.injectProbe(at, outcomeOK(20<<10, 60*time.Millisecond), outcomeOK(400<<10, 80*time.Millisecond))
-	if phase := phaseOf(h.tr); phase != upgradeTrial {
-		t.Fatalf("phase = %v, want trial after one probe confirmation", phase)
-	}
-	at = at.Add(15 * time.Second)
-	h.injectProbe(at, outcomeOK(20<<10, 60*time.Millisecond), outcomeOK(400<<10, 80*time.Millisecond))
 	if phase := phaseOf(h.tr); phase != upgradeUpgraded {
-		t.Fatalf("phase = %v, want upgraded after two probe confirmations", phase)
+		t.Fatalf("phase = %v, want upgraded after the first probe confirmation", phase)
 	}
 	if state := h.tr.Stats().H3State; state != "upgraded" {
 		t.Fatalf("H3State = %q, want upgraded", state)
@@ -307,7 +299,7 @@ func TestTrialTimesOutWithoutEvidence(t *testing.T) {
 	}
 }
 
-// 机会型升级只由成对探针确认：两轮健康探针才保留 h3，canary 分流比例不参与判定。
+// 机会型升级只由成对探针确认：一轮健康探针就保留 h3，canary 分流比例不参与判定。
 func TestOpportunityConfirmsByPairedProbes(t *testing.T) {
 	h := newUpgradeHarness(t)
 	base := time.Now()
@@ -315,18 +307,37 @@ func TestOpportunityConfirmsByPairedProbes(t *testing.T) {
 
 	at := start.Add(15 * time.Second)
 	h.injectProbe(at, outcomeOK(1<<20, 60*time.Millisecond), outcomeOK(2<<20, 60*time.Millisecond))
-	if phase := phaseOf(h.tr); phase != upgradeTrial {
-		t.Fatalf("phase = %v, want trial after the first probe confirmation", phase)
-	}
-	at = at.Add(15 * time.Second)
-	h.injectProbe(at, outcomeOK(1<<20, 60*time.Millisecond), outcomeOK(2<<20, 60*time.Millisecond))
 	if phase := phaseOf(h.tr); phase != upgradeUpgraded {
-		t.Fatalf("phase = %v, want upgraded after two better probe rounds", phase)
+		t.Fatalf("phase = %v, want upgraded after one better probe round", phase)
+	}
+}
+
+// trial 最多尝试两轮确认：首轮未达标只记一次拒绝，第二轮达标仍立即升级。
+func TestTrialConfirmsOnSecondAttemptAfterReject(t *testing.T) {
+	h := newUpgradeHarness(t)
+	base := time.Now()
+	start := h.startOpportunityTrial(t, base)
+
+	at := start.Add(15 * time.Second)
+	h.injectProbe(at, outcomeOK(1<<20, 60*time.Millisecond), outcomeOK(1<<20, 100*time.Millisecond))
+	if phase := phaseOf(h.tr); phase != upgradeTrial {
+		t.Fatalf("phase = %v, want trial after the first reject", phase)
+	}
+	if up := h.tr.Stats().H3Upgrade; up == nil || up.TrialConfirm != 0 || up.TrialReject != 1 {
+		t.Fatalf("upgrade stats after one reject = %+v, want confirm=0 reject=1", up)
+	}
+
+	h.injectProbe(at.Add(15*time.Second), outcomeOK(1<<20, 60*time.Millisecond), outcomeOK(2<<20, 60*time.Millisecond))
+	if phase := phaseOf(h.tr); phase != upgradeUpgraded {
+		t.Fatalf("phase = %v, want upgraded after the second-round confirmation", phase)
+	}
+	if up := h.tr.Stats().H3Upgrade; up == nil || up.TrialConfirm != 1 || up.TrialReject != 1 {
+		t.Fatalf("upgrade stats after second-round confirmation = %+v, want confirm=1 reject=1", up)
 	}
 }
 
 // h2 探针持续失败时，修复型试用的配对探针永远不成立；低流量/空闲用户应能用健康的 h3
-// 探针（h2 劣化仍成立）连续两轮确认升级，而不是反复超时。
+// 探针（h2 劣化仍成立）确认升级，而不是反复超时。
 func TestRepairTrialConfirmsWithFailedH2Probe(t *testing.T) {
 	h := newUpgradeHarness(t)
 	base := time.Now()
@@ -346,13 +357,8 @@ func TestRepairTrialConfirmsWithFailedH2Probe(t *testing.T) {
 
 	at := start.Add(15 * time.Second)
 	h.injectProbe(at, outcomeFailed(), outcomeOK(400<<10, 80*time.Millisecond))
-	if phase := phaseOf(h.tr); phase != upgradeTrial {
-		t.Fatalf("phase = %v, want trial after one h3-only probe confirmation", phase)
-	}
-	at = at.Add(15 * time.Second)
-	h.injectProbe(at, outcomeFailed(), outcomeOK(400<<10, 80*time.Millisecond))
 	if phase := phaseOf(h.tr); phase != upgradeUpgraded {
-		t.Fatalf("phase = %v, want upgraded after two healthy h3-only probe rounds", phase)
+		t.Fatalf("phase = %v, want upgraded after one healthy h3-only probe round", phase)
 	}
 }
 
@@ -401,11 +407,9 @@ func TestRepairTrialUsesCurrentH2ProbeAsBaseline(t *testing.T) {
 		t.Fatalf("phase = %v, want repair trial after a failed h2 probe", phase)
 	}
 
-	for i := 1; i <= config.H3UpgradeConfirmSamples; i++ {
-		at := start.Add(time.Duration(i*15) * time.Second)
-		// h2 探针慢且 RTT 400ms，h3 RTT 700ms 在 2× 基线上限（800ms）内 → 确认。
-		h.injectProbe(at, outcomeOK(20<<10, 400*time.Millisecond), outcomeOK(400<<10, 700*time.Millisecond))
-	}
+	at := start.Add(15 * time.Second)
+	// h2 探针慢且 RTT 400ms，h3 RTT 700ms 在 2× 基线上限（800ms）内 → 确认。
+	h.injectProbe(at, outcomeOK(20<<10, 400*time.Millisecond), outcomeOK(400<<10, 700*time.Millisecond))
 	if phase := phaseOf(h.tr); phase != upgradeUpgraded {
 		t.Fatalf("phase = %v, want upgraded using the current h2 probe RTT as baseline", phase)
 	}
@@ -450,8 +454,6 @@ func TestUpgradedRevertsWhenH2Recovers(t *testing.T) {
 	start := h.startRepairTrial(t, base)
 	at := start.Add(time.Second)
 	h.injectProbe(at, outcomeOK(20<<10, 60*time.Millisecond), outcomeOK(400<<10, 80*time.Millisecond))
-	at = at.Add(time.Second)
-	h.injectProbe(at, outcomeOK(20<<10, 60*time.Millisecond), outcomeOK(400<<10, 80*time.Millisecond))
 	if phase := phaseOf(h.tr); phase != upgradeUpgraded {
 		t.Fatalf("phase = %v, want upgraded", phase)
 	}
@@ -486,8 +488,6 @@ func TestUpgradedStaysWhenH3StillBetter(t *testing.T) {
 	base := time.Now()
 	start := h.startRepairTrial(t, base)
 	at := start.Add(time.Second)
-	h.injectProbe(at, outcomeOK(20<<10, 60*time.Millisecond), outcomeOK(400<<10, 80*time.Millisecond))
-	at = at.Add(time.Second)
 	h.injectProbe(at, outcomeOK(20<<10, 60*time.Millisecond), outcomeOK(400<<10, 80*time.Millisecond))
 	for range 3 {
 		at = at.Add(10 * time.Second)
@@ -1240,11 +1240,8 @@ func TestUpgradedReviewIntervalIsIndependentOfOffCadence(t *testing.T) {
 	h.tr.reviewInterval = 2 * time.Hour
 	base := time.Now()
 	start := h.startRepairTrial(t, base)
-	at := start
-	for range config.H3UpgradeConfirmSamples {
-		at = at.Add(15 * time.Second)
-		h.injectProbe(at, outcomeOK(20<<10, 60*time.Millisecond), outcomeOK(400<<10, 80*time.Millisecond))
-	}
+	at := start.Add(15 * time.Second)
+	h.injectProbe(at, outcomeOK(20<<10, 60*time.Millisecond), outcomeOK(400<<10, 80*time.Millisecond))
 	if phase := phaseOf(h.tr); phase != upgradeUpgraded {
 		t.Fatalf("phase = %v, want upgraded", phase)
 	}
@@ -2305,24 +2302,25 @@ func TestQualitySwitchBelowProbeFloorIsIgnored(t *testing.T) {
 	}
 }
 
-// 修复型 trial 中 h3 探针低于测速下限时不计入确认；达到下限后才可晋升。
+// 修复型 trial 中 h3 探针低于测速下限时不计入确认轮次；达到下限后首次确认即晋升。
 func TestRepairTrialBelowFloorDoesNotConfirm(t *testing.T) {
 	h := newUpgradeHarness(t)
 	base := time.Now()
 	start := h.startRepairTrial(t, base)
-	for i := 1; i <= config.H3UpgradeConfirmSamples; i++ {
+	for i := 1; i <= config.H3UpgradeRevertSamples; i++ {
 		at := start.Add(time.Duration(i*15) * time.Second)
 		h.injectProbe(at, outcomeOK(20<<10, 60*time.Millisecond), outcomeOK(200<<10, 80*time.Millisecond))
 	}
 	if phase := phaseOf(h.tr); phase != upgradeTrial {
 		t.Fatalf("phase = %v, want trial; below-floor h3 must not confirm", phase)
 	}
-	for i := 3; i <= 2+config.H3UpgradeConfirmSamples; i++ {
-		at := start.Add(time.Duration(i*15) * time.Second)
-		h.injectProbe(at, outcomeOK(20<<10, 60*time.Millisecond), outcomeOK(400<<10, 80*time.Millisecond))
+	if up := h.tr.Stats().H3Upgrade; up == nil || up.TrialConfirm != 0 || up.TrialReject != 0 {
+		t.Fatalf("upgrade stats after below-floor probes = %+v, want no verdicts", up)
 	}
+	at := start.Add(time.Duration(3*15) * time.Second)
+	h.injectProbe(at, outcomeOK(20<<10, 60*time.Millisecond), outcomeOK(400<<10, 80*time.Millisecond))
 	if phase := phaseOf(h.tr); phase != upgradeUpgraded {
-		t.Fatalf("phase = %v, want upgraded after above-floor confirmations", phase)
+		t.Fatalf("phase = %v, want upgraded after the first above-floor confirmation", phase)
 	}
 }
 
@@ -2332,8 +2330,6 @@ func TestUpgradedRevertRequiresH2AtFloor(t *testing.T) {
 	base := time.Now()
 	start := h.startRepairTrial(t, base)
 	at := start.Add(time.Second)
-	h.injectProbe(at, outcomeOK(20<<10, 60*time.Millisecond), outcomeOK(400<<10, 80*time.Millisecond))
-	at = at.Add(time.Second)
 	h.injectProbe(at, outcomeOK(20<<10, 60*time.Millisecond), outcomeOK(400<<10, 80*time.Millisecond))
 	if phase := phaseOf(h.tr); phase != upgradeUpgraded {
 		t.Fatalf("phase = %v, want upgraded", phase)
@@ -2354,15 +2350,16 @@ func TestUpgradedRevertRequiresH2AtFloor(t *testing.T) {
 	}
 }
 
-// h2 探针 inconclusive 不能抹掉此前的劣化证据，否则修复型 trial 会误判 h2 已恢复。
+// h2 探针 inconclusive 不能抹掉此前的劣化证据；否则修复型 trial 会误判 h2 已恢复并退出，
+// 而不是用健康的 h3 样本完成升级确认。
 func TestRepairTrialInconclusiveProbeDoesNotLookHealthy(t *testing.T) {
 	h := newUpgradeHarness(t)
 	base := time.Now()
 	start := h.startRepairTrial(t, base)
 	h.injectProbe(start.Add(15*time.Second), probeOutcome{status: probeInconclusive},
 		outcomeOK(400<<10, 80*time.Millisecond))
-	if phase := phaseOf(h.tr); phase != upgradeTrial {
-		t.Fatalf("phase = %v, want trial; inconclusive h2 probe must not clear degradation evidence", phase)
+	if phase := phaseOf(h.tr); phase != upgradeUpgraded {
+		t.Fatalf("phase = %v, want upgraded; inconclusive h2 probe must not clear degradation evidence", phase)
 	}
 }
 
@@ -2432,6 +2429,42 @@ func TestUpgradeStatsObservability(t *testing.T) {
 	}
 }
 
+// trial 的开始时间与确认/拒绝计数在退出后仍保留到下一次 trial；探针轮次随每轮推进。
+func TestUpgradeStatsTrialDiagnosticsPersistAfterExit(t *testing.T) {
+	h := newUpgradeHarness(t)
+	base := time.Now()
+	start := h.startRepairTrial(t, base)
+	up := h.tr.Stats().H3Upgrade
+	if up == nil || up.TrialStartedAt == nil || !up.TrialStartedAt.Equal(start) ||
+		up.TrialConfirm != 0 || up.TrialReject != 0 || up.ProbeRound != 1 {
+		t.Fatalf("initial trial diagnostics = %+v", up)
+	}
+
+	at := start.Add(15 * time.Second)
+	h.injectProbe(at, outcomeOK(20<<10, 60*time.Millisecond), outcomeOK(400<<10, 650*time.Millisecond))
+	up = h.tr.Stats().H3Upgrade
+	if up.TrialConfirm != 0 || up.TrialReject != 1 || up.ProbeRound != 2 {
+		t.Fatalf("trial diagnostics after one reject = %+v", up)
+	}
+
+	h.injectProbe(at.Add(15*time.Second), outcomeOK(20<<10, 60*time.Millisecond), outcomeOK(400<<10, 80*time.Millisecond))
+	up = h.tr.Stats().H3Upgrade
+	if up.Phase != "upgraded" || up.TrialConfirm != 1 || up.TrialReject != 1 ||
+		up.TrialStartedAt == nil || !up.TrialStartedAt.Equal(start) || up.ProbeRound != 3 {
+		t.Fatalf("trial diagnostics after promotion = %+v", up)
+	}
+
+	timeout := newUpgradeHarness(t)
+	timeoutStart := timeout.startRepairTrial(t, base)
+	timeout.tr.upgradeTick(timeoutStart.Add(config.H3UpgradeTrialTimeout + time.Second))
+	up = timeout.tr.Stats().H3Upgrade
+	if up.Phase != "off" || up.LastExitReason != "trial ended without enough evidence" ||
+		up.TrialStartedAt == nil || !up.TrialStartedAt.Equal(timeoutStart) ||
+		up.TrialConfirm != 0 || up.TrialReject != 0 || up.ProbeRound != 1 {
+		t.Fatalf("trial diagnostics after timeout = %+v", up)
+	}
+}
+
 // 探针端点不可用不再永久禁用升级：冷却结束后重新探测，服务端恢复即可重新进入 trial。
 func TestProbeUnsupportedRetriesAfterCooldown(t *testing.T) {
 	h := newUpgradeHarness(t)
@@ -2484,7 +2517,7 @@ func TestH3ProbeFailureDoesNotBlockRescue(t *testing.T) {
 	}
 }
 
-// trial 确认探针豁免空闲门控：持续繁忙时也能完成成对测量并在两轮确认后升级；
+// trial 确认探针豁免空闲门控：持续繁忙时也能完成成对测量并在首轮确认后升级；
 // 升级后的常态复核仍受空闲门控约束。
 func TestTrialProbesBypassIdleGate(t *testing.T) {
 	h := newUpgradeHarness(t)
@@ -2505,25 +2538,23 @@ func TestTrialProbesBypassIdleGate(t *testing.T) {
 		return outcomeOK(2<<20, 60*time.Millisecond)
 	}
 
-	for round := int32(1); round <= int32(config.H3UpgradeConfirmSamples); round++ {
-		h.tr.stateMu.Lock()
-		h.tr.nextProbeAt = time.Now().Add(-time.Second)
-		h.tr.stateMu.Unlock()
-		h.tr.upgradeTick(time.Now())
-		h.waitProbeCalls(t, &calls, round*2)
-	}
+	h.tr.stateMu.Lock()
+	h.tr.nextProbeAt = time.Now().Add(-time.Second)
+	h.tr.stateMu.Unlock()
+	h.tr.upgradeTick(time.Now())
+	h.waitProbeCalls(t, &calls, 2)
 	if phase := phaseOf(h.tr); phase != upgradeUpgraded {
 		t.Fatalf("phase = %v, want upgraded after busy trial probes confirm", phase)
 	}
-	if up := h.tr.Stats().H3Upgrade; up == nil || up.ProbeIdleSkips != 0 {
-		t.Fatalf("upgrade stats after busy trial = %+v, want no idle skips", up)
+	if up := h.tr.Stats().H3Upgrade; up == nil || up.ProbeIdleSkips != 0 || up.TrialConfirm != 1 {
+		t.Fatalf("upgrade stats after busy trial = %+v, want one confirmation and no idle skips", up)
 	}
 
 	h.tr.stateMu.Lock()
 	h.tr.nextProbeAt = time.Now().Add(-time.Second)
 	h.tr.stateMu.Unlock()
 	h.tr.upgradeTick(time.Now())
-	if got := calls.Load(); got != int32(2*config.H3UpgradeConfirmSamples) {
+	if got := calls.Load(); got != 2 {
 		t.Fatalf("probe calls after upgrade while busy = %d, want no new round", got)
 	}
 	if up := h.tr.Stats().H3Upgrade; up == nil || up.ProbeIdleSkips != 1 {
@@ -2672,14 +2703,11 @@ func TestInFlightOffProbeUsesTrialBypassAndMode(t *testing.T) {
 	if modes[0] != probeRoundTrial || modes[1] != probeRoundTrial {
 		t.Fatalf("probe modes = %v, want both trial", modes)
 	}
-	if up := h.tr.Stats().H3Upgrade; up == nil || up.ProbeIdleSkips != 0 {
-		t.Fatalf("upgrade stats after in-flight trial probe = %+v, want no idle skips", up)
+	if phase := phaseOf(h.tr); phase != upgradeUpgraded {
+		t.Fatalf("phase after in-flight trial probe = %v, want upgraded", phase)
 	}
-	h.tr.stateMu.Lock()
-	confirm := h.tr.trial.confirm
-	h.tr.stateMu.Unlock()
-	if confirm != 1 {
-		t.Fatalf("trial confirm = %d, want 1 for in-flight trial pair", confirm)
+	if up := h.tr.Stats().H3Upgrade; up == nil || up.ProbeIdleSkips != 0 || up.TrialConfirm != 1 {
+		t.Fatalf("upgrade stats after in-flight trial probe = %+v, want one confirmation and no idle skips", up)
 	}
 }
 

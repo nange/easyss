@@ -162,6 +162,11 @@ type H3UpgradeStats struct {
 	ProbeFloorBPS    int64      `json:"probe_floor_bps,omitempty"`
 	ProbeIdleSkips   uint64     `json:"probe_idle_skips,omitempty"`
 	ProbeUnsupported bool       `json:"probe_unsupported,omitempty"`
+	TrialStartedAt   *time.Time `json:"trial_started_at,omitempty"` // 最近一次 trial 的开始时间；退出后保留到下次 trial
+	TrialConfirm     int        `json:"trial_confirm,omitempty"`    // 最近一次 trial 满足质量判据的确认轮数
+	TrialReject      int        `json:"trial_reject,omitempty"`     // 最近一次 trial 未达到质量判据的轮数
+	LastProbeAt      *time.Time `json:"last_probe_at,omitempty"`    // 最近一轮质量探针的发起时间
+	ProbeRound       uint64     `json:"probe_round,omitempty"`      // 最近一轮质量探针发出的轮次
 	LastExitReason   string     `json:"last_exit_reason,omitempty"`
 	BlockedReason    string     `json:"blocked_reason,omitempty"` // 当前未进入 trial 的阻塞原因；进入 trial 后清空
 	NextProbeAt      *time.Time `json:"next_probe_at,omitempty"`  // 下一次质量探针的排期；无未来排期时省略，到点仍受空闲门控约束（启动首轮、trial 确认、冷却重试与故障恢复复核除外）
