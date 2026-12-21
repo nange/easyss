@@ -46,9 +46,8 @@ func TestSaltCache_DistinctSalts(t *testing.T) {
 	}
 }
 
-// TestSaltCache_ConcurrentMarkSeen 验证 check-and-set 的原子性：
-// 携带同一 salt 的并发请求必须恰好观察到一次 not-seen 结果
-// （针对 Get/Set TOCTOU 的回归测试）。
+// TestSaltCache_ConcurrentMarkSeen 验证检查并标记的原子性：
+// 携带同一 salt 的并发请求必须恰好观察到一次 not-seen 结果。
 func TestSaltCache_ConcurrentMarkSeen(t *testing.T) {
 	c := newSaltCache()
 	salt := make([]byte, 16)

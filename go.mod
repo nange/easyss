@@ -10,7 +10,7 @@ require (
 	github.com/Masterminds/semver/v3 v3.5.0
 	github.com/apernet/quic-go v0.65.1-0.20261109005002-2895f039137a
 	github.com/caddyserver/certmagic v0.25.6
-	github.com/coocood/freecache v1.2.7
+	github.com/coocood/freecache v1.2.8
 	github.com/gogpu/systray v0.4.3
 	github.com/libp2p/go-netroute v0.4.0
 	github.com/mholt/acmez/v3 v3.1.7
@@ -20,9 +20,9 @@ require (
 	github.com/samber/slog-formatter v1.3.0
 	github.com/stretchr/testify v1.12.1
 	github.com/things-go/go-socks5 v0.1.4
-	github.com/wzshiming/sysproxy v0.2.2
+	github.com/wzshiming/sysproxy v0.3.0
 	github.com/xjasonlyu/tun2socks/v2 v2.7.1-0.20261011195222-b986c2434d62
-	golang.org/x/crypto v0.61.0
+	golang.org/x/crypto v0.62.0
 	golang.org/x/net v0.65.0
 	golang.org/x/sync v0.25.0
 	golang.org/x/sys v0.51.0
