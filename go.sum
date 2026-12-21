@@ -207,8 +207,8 @@ github.com/godoc-lint/godoc-lint v0.11.4 h1:N9zUYVJ/OkznBbrBsU/zODvua64EUplMBLQW
 github.com/godoc-lint/godoc-lint v0.11.4/go.mod h1:7usTXoxS0QYIi5usTSCPwR0w/6xLjcz450shXjLn3t4=
 github.com/gofrs/flock v0.13.2 h1:9o62TArG4T0f8L46kSf8sLtNUGvJEfiCK9md7/ilko0=
 github.com/gofrs/flock v0.13.2/go.mod h1:OEjpF6MC2Plt1fLXTTgXwnZohWbs/Alxf2i1qTne/Vg=
-github.com/gogpu/systray v0.4.2 h1:oHEW6FryoBXrddntaIJdMuxR0vRBGQfXJeL2RQMuseI=
-github.com/gogpu/systray v0.4.2/go.mod h1:lvgnX/QLS0ZrEekmfCYu8eLPrrAWzkFLj+rPr6A33H4=
+github.com/gogpu/systray v0.4.3 h1:r/NBprjp4PtKlLwHS/eoAhcJjbe8z/M8U10GPH93N10=
+github.com/gogpu/systray v0.4.3/go.mod h1:lvgnX/QLS0ZrEekmfCYu8eLPrrAWzkFLj+rPr6A33H4=
 github.com/golangci/asciicheck v0.5.0 h1:jczN/BorERZwK8oiFBOGvlGPknhvq0bjnysTj4nUfo0=
 github.com/golangci/asciicheck v0.5.0/go.mod h1:5RMNAInbNFw2krqN6ibBxN/zfRFa9S6tA1nPdM0l8qQ=
 github.com/golangci/dupl v0.0.0-20260401084720-c99c5cf5c202 h1:CbTB8KpqnViI6lIXxp03Oclc4VFHi3K4BWC1TacsZ+A=
