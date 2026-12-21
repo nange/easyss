@@ -747,3 +747,46 @@ func TestBootstrapWritePoolRetiredDoesNotMarkH2Down(t *testing.T) {
 		})
 	}
 }
+
+// 池换代拒绝的错误在 AwaitResponse 里同样不是路径结论：首写失败后代理层会按
+// settleDeadStream 再次调用 AwaitResponse，此时不能把同一错误重新记入 h3 负反馈。
+func TestAwaitResponsePoolRetiredDoesNotReportFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"dial retired", fmt.Errorf("%w: %w", io.ErrClosedPipe, transport.ErrDialRetired)},
+		{"entry retired", fmt.Errorf("%w: %w", io.ErrClosedPipe, transport.ErrPoolRetired)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			primary := &fakeTransport{openErr: errors.New("tcp blocked")}
+			secondary := &fakeTransport{stream: &fakeStream{writeErr: tc.err, awaitErr: tc.err}}
+			tr := newTestTransport(primary, secondary, []time.Duration{time.Hour})
+			t.Cleanup(func() { _ = tr.Close() })
+			if _, err := tr.Open(context.Background(), transport.OpenRequest{}); err == nil {
+				t.Fatal("expected the h2 open error")
+			}
+			stream, err := tr.Open(context.Background(), transport.OpenRequest{})
+			if err != nil {
+				t.Fatalf("rescue Open: %v", err)
+			}
+			if _, err := stream.Write([]byte("bootstrap")); !errors.Is(err, io.ErrClosedPipe) {
+				t.Fatalf("write error = %v, want io.ErrClosedPipe preserved", err)
+			}
+			if got := tr.h3Failures.Load(); got != 0 {
+				t.Fatalf("write must not report h3 failure, got %d", got)
+			}
+			settleCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			if err := stream.AwaitResponse(settleCtx); !errors.Is(err, tc.err) {
+				t.Fatalf("AwaitResponse = %v, want the pool-retired error preserved", err)
+			}
+			if got := tr.h3Failures.Load(); got != 0 {
+				t.Fatalf("settle AwaitResponse must not count as h3 failure, got %d", got)
+			}
+			if tr.h3CoolingDown() {
+				t.Fatal("pool-retired teardown must not arm the h3 rescue cooldown")
+			}
+		})
+	}
+}

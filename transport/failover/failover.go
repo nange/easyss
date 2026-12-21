@@ -846,6 +846,9 @@ func (s *watchStream) AwaitResponse(ctx context.Context) error {
 	case err == nil || transport.IsServerAnsweredWithPage(err):
 		// 拿到任何响应都证明救援通路可用：网页应答是配置问题，不是传输问题。
 		s.reportRescue(true)
+	case errors.Is(err, transport.ErrPoolRetired) || errors.Is(err, transport.ErrDialRetired):
+		// 连接池换代把未发出的请求拒之门外，不是路径结论；代理层会换新流重试，
+		// settleDeadStream 再次调用本方法时也不得据此上报负反馈。
 	case errors.Is(err, context.Canceled) || isContextDone(ctx):
 		// 调用方取消/超时（含 bootstrap 响应窗口到期）不是路径失败，与 Write 路径的
 		// isTeardown 口径一致。awaiter 自己返回的 DeadlineExceeded 仍按失败计；
