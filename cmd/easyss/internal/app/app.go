@@ -102,7 +102,7 @@ var (
 type appDeps struct {
 	runCore        func(*clientconfig.ClientConfig) (*runner.Core, error)
 	sysProxyApply  func(string) error
-	sysProxyRevert func() error
+	sysProxyRevert func(string) error
 	log            logview.Opener
 	// isElevated 是"本进程能不能建 TUN 设备"的唯一判据：Windows 只看管理员令牌，
 	// darwin/linux 看 root；只有 tunUpAuto 的原地提权路径依赖它。
@@ -316,11 +316,13 @@ func (a *App) notifySysProxyError(addr string, on bool, err error) {
 
 func sysProxyErrorMessage(addr string, on bool, err error) string {
 	if !on {
-		return "关闭系统代理失败：系统代理可能仍指向 " + addr + "，请在系统设置中手动关闭。详情：" + err.Error()
+		return "关闭系统代理失败：未能恢复原代理设置，系统代理可能仍指向 " + addr +
+			" 或停留在部分恢复的状态，请在系统设置中检查并手动关闭或恢复。详情：" + err.Error()
 	}
 	msg := "设置系统代理失败：系统代理未更新，浏览器可能无法上网；可手动把 HTTP/HTTPS 代理设为 " + addr + "。详情：" + err.Error()
 	if errors.Is(err, sysproxy.ErrResidual) {
-		msg += "；自动撤销也未成功，请在系统设置中确认代理已关闭"
+		msg = "设置系统代理失败：未能恢复原代理设置，系统代理可能仍指向本地入口 " + addr +
+			"，请在系统设置中检查并手动关闭或恢复。详情：" + err.Error()
 	}
 	return msg
 }
@@ -345,7 +347,7 @@ func (a *App) teardownSysProxy() {
 	if !a.sysProxyApplied.Swap(false) {
 		return
 	}
-	if err := a.deps.sysProxyRevert(); err != nil {
+	if err := a.deps.sysProxyRevert(sysproxy.Addr(a.currentConfig())); err != nil {
 		log.Warn("[EASYSS-V3] unset system proxy failed, you may need to restore it manually", "err", err)
 	}
 }
@@ -356,15 +358,16 @@ func (a *App) setSysProxyOn(addr string) error {
 		a.sysProxyApplied.Store(true)
 		return nil
 	}
-	// 部分写入且补偿失败时代理可能仍指向本地端口，退出路径要再撤销一次。
+	// 写入报错且未能确认或回滚到原设置时代理可能仍指向本地端口，退出路径要再恢复一次。
 	if errors.Is(err, sysproxy.ErrResidual) {
 		a.sysProxyApplied.Store(true)
 	}
 	return err
 }
 
+// setSysProxyOff 只在恢复成功时清除 applied，失败留给 Stop/Close 再试一次。
 func (a *App) setSysProxyOff() error {
-	err := a.deps.sysProxyRevert()
+	err := a.deps.sysProxyRevert(sysproxy.Addr(a.currentConfig()))
 	if err == nil {
 		a.sysProxyApplied.Store(false)
 	}

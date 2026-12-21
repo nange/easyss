@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"slices"
 	"testing"
+
+	wsysproxy "github.com/wzshiming/sysproxy"
 )
 
 const sysProxyEnvDump = `LANG=en_US.UTF-8
@@ -55,8 +57,9 @@ func stubProxyEnvExec(t *testing.T, dump string, fail bool) (*State, *[]recorded
 func newTestState(t *testing.T) *State {
 	t.Helper()
 
-	state, _ := stubProxyEnvExec(t, sysProxyEnvDump, true)
-	return state
+	return &State{exec: func(name string, args ...string) (string, error) {
+		return "", fmt.Errorf("%s: unavailable", name)
+	}}
 }
 
 // stubFailingCommand 只让 failName 失败，以便测试回退到另一个环境存储的逻辑。
@@ -336,4 +339,63 @@ func TestProxyEnvStateUnsetKeepsStateWhenRestoreFails(t *testing.T) {
 	if !applied {
 		t.Fatal("retry of unset restored nothing")
 	}
+}
+
+// 桌面设置读取失败时不得写入桌面，但 Linux 会话环境仍可独立生效并让 Enable 成功。
+func TestEnableFallsBackToSessionEnvWhenDesktopGetFails(t *testing.T) {
+	t.Parallel()
+
+	state, cmds := stubProxyEnvExec(t, sysProxyEnvDump, false)
+	fake := newFakeDesktop(fullDesktopSettings())
+	fake.getErr = errors.New("session bus unavailable")
+	state.desktop = desktopProxy{get: fake.get, set: fake.set}
+
+	if err := state.Enable("127.0.0.1:5080"); err != nil {
+		t.Fatalf("Enable = %v, want the session environment fallback to succeed", err)
+	}
+	if got := fake.setCallCount(); got != 0 {
+		t.Fatalf("desktop Set calls = %d, want none after Get failed", got)
+	}
+
+	wanted := append([]string{"--user", "set-environment"}, sysProxyAssignments("127.0.0.1:5080")...)
+	if args := findProxyEnvCmd(*cmds, "systemctl", wanted...); args == nil {
+		t.Fatalf("session environment not updated, commands: %v", *cmds)
+	}
+}
+
+// 已接管桌面设置时，即使会话环境撤销成功，桌面恢复失败也不能视为已关闭。
+func TestDisableReportsDesktopRestoreFailureWhenSessionEnvSucceeds(t *testing.T) {
+	t.Parallel()
+
+	const addr = "127.0.0.1:5080"
+	original := fullDesktopSettings()
+	state, _ := stubProxyEnvExec(t, sysProxyEnvDump, false)
+	fake := newFakeDesktop(original)
+	state.desktop = desktopProxy{get: fake.get, set: fake.set}
+
+	if err := state.Enable(addr); err != nil {
+		t.Fatalf("Enable: %v", err)
+	}
+	restoreErr := errors.New("restore locked")
+	fake.mu.Lock()
+	fake.onSet = func(call int, store *wsysproxy.Settings, desired wsysproxy.Settings) error {
+		if call == 2 {
+			return restoreErr
+		}
+		*store = cloneSettings(desired)
+		return nil
+	}
+	fake.mu.Unlock()
+
+	if err := state.Disable(addr); !errors.Is(err, restoreErr) {
+		t.Fatalf("Disable = %v, want desktop restore failure", err)
+	}
+
+	fake.mu.Lock()
+	fake.onSet = nil
+	fake.mu.Unlock()
+	if err := state.Disable(addr); err != nil {
+		t.Fatalf("retry Disable: %v", err)
+	}
+	requireSettingsEqual(t, fake.current(), original, "desktop settings after retry")
 }

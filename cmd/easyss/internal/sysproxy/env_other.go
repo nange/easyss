@@ -2,10 +2,10 @@
 
 package sysproxy
 
-// State 在 Linux 之外不管理会话环境（set/unset 是空操作）；系统级代理由 desktop
-// 字段读写，Windows/macOS 的浏览器确实遵守 wzshiming/sysproxy 写入的设置。
+// State 在 Linux 之外不管理会话环境（set/unset 是空操作）；系统级代理由内嵌的
+// desktopState 读写，Windows/macOS 的浏览器确实遵守 wzshiming/sysproxy 写入的设置。
 type State struct {
-	desktop desktopProxy
+	desktopState
 }
 
 func (*State) set(string) (bool, error) { return false, nil }
