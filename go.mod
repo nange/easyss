@@ -11,7 +11,7 @@ require (
 	github.com/apernet/quic-go v0.65.1-0.20261109005002-2895f039137a
 	github.com/caddyserver/certmagic v0.25.6
 	github.com/coocood/freecache v1.2.7
-	github.com/gogpu/systray v0.4.2
+	github.com/gogpu/systray v0.4.3
 	github.com/libp2p/go-netroute v0.4.0
 	github.com/mholt/acmez/v3 v3.1.7
 	github.com/miekg/dns v1.1.74

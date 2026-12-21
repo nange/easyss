@@ -56,16 +56,7 @@ func (s *Shell) Show() error {
 		return err
 	}
 	s.tray = st
-	if runtime.GOOS == "darwin" {
-		// 模板图标只在 macOS 生效（单色，随菜单栏主题自适应）；Windows/Linux 用 SetIcon。
-		s.tray.SetTemplateIcon(icon.TrayData)
-	} else {
-		s.tray.SetIcon(icon.TrayData)
-	}
-	s.uiMu.Lock()
-	s.baseTip = AppName
-	s.uiMu.Unlock()
-	s.tray.SetTooltip(AppName)
+	s.SetIconAndTooltip(icon.TrayData, AppName)
 	s.tray.SetMenu(s.root)
 	s.tray.Show()
 	return nil
@@ -172,13 +163,12 @@ func (s *Shell) tooltipLocked() string {
 	return AppName
 }
 
-// 必须同时设置暗色模式图标槽位，否则 Windows 主题切换会用无徽标的图标覆盖徽标
-// （其他平台上空操作）。
+// 托盘只使用一张图标：macOS 的模板图标随菜单栏外观自适应，Windows/Linux 明暗主题
+// 共用 SetIcon 设置的图标；systray 在主题切换时会重新应用最近一次 SetIcon 的结果。
 func (s *Shell) setIconLocked(png []byte) {
 	if runtime.GOOS == "darwin" {
 		s.tray.SetTemplateIcon(png)
-	} else {
-		s.tray.SetIcon(png)
+		return
 	}
-	s.tray.SetDarkModeIcon(png)
+	s.tray.SetIcon(png)
 }
