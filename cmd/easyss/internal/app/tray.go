@@ -597,11 +597,6 @@ func (a *trayApp) startLocalService() {
 			log.Error("[SYSTRAY] start local: set sysproxy on", "err", err)
 			a.notifySysProxyError(addr, true, err)
 		}
-	} else {
-		// 只记日志：本地入口已监听，残留代理仍指向可用端口；退出时 Close 还会再撤一次。
-		if err := a.setSysProxyOff(); err != nil {
-			log.Error("[SYSTRAY] start local: set sysproxy off", "err", err)
-		}
 	}
 
 	// 菜单在 App.Start 之前构建，勾选状态可能被启动过程改写；这里按 cfg 双向同步，避免

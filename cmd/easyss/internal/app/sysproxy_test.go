@@ -11,7 +11,7 @@ import (
 	"github.com/nange/easyss/v3/cmd/easyss/internal/sysproxy"
 )
 
-// stubSysProxy 替换系统代理的设置/撤销钩子，记录被设置的地址与撤销次数，
+// stubSysProxy 替换系统代理的设置/关闭钩子，记录被设置的地址与关闭次数，
 // 使测试不必触碰运行测试的机器的真实系统代理配置。
 func stubSysProxy(a *App, applyErr error) (applied *[]string, reverts *int) {
 	applied = &[]string{}
@@ -78,8 +78,7 @@ func TestSetupSysProxySkipsInvalidHTTPPort(t *testing.T) {
 	}
 }
 
-// setupSysProxy 失败只记警告并返回 false：调用方据此不撤销，
-// 启动流程本身不会失败。
+// setupSysProxy 失败只记警告并返回 false：调用方据此不关闭，启动流程本身不会失败。
 func TestSetupSysProxyFailureIsNotFatal(t *testing.T) {
 	app := testApp(clientconfig.LocalConfig{HTTPPort: 5080})
 	applied, _ := stubSysProxy(app, errors.New("gsettings: command not found"))
@@ -108,7 +107,7 @@ func TestTeardownSysProxyOnlyRevertsWhenApplied(t *testing.T) {
 		t.Fatalf("reverts = %d, want 1", *reverts)
 	}
 
-	// 状态已在第一次撤销时清掉，重复调用不得再次撤别人的系统代理。
+	// 状态已在第一次关闭时清掉，重复调用不得再次关闭别人的系统代理。
 	app.teardownSysProxy()
 	if *reverts != 1 {
 		t.Fatalf("reverts = %d, want 1 after a repeated teardown", *reverts)
@@ -116,7 +115,7 @@ func TestTeardownSysProxyOnlyRevertsWhenApplied(t *testing.T) {
 }
 
 // TestAppStopRevertsSysProxyAndStopsOnce 固定 App.Stop 成为唯一的退出序列：
-// 撤销系统代理与停止会话都只发生一次，headless/托盘/无托盘路径共享它。
+// 关闭系统代理与停止会话都只发生一次，headless/托盘/无托盘路径共享它。
 func TestAppStopRevertsSysProxyAndStopsOnce(t *testing.T) {
 	app := testApp(clientconfig.LocalConfig{HTTPPort: 5080})
 	_, reverts := stubSysProxy(app, nil)
@@ -133,7 +132,7 @@ func TestAppStopRevertsSysProxyAndStopsOnce(t *testing.T) {
 
 // TestAppCloseRevertsEvenWhenNotApplied 固定 Close 与 Stop 的唯一语义差异：
 // 托盘退出必须清理上一次运行/异步开关留下的系统代理，因此即使本进程没有
-// 成功 apply 过（flag 为假），Close 仍会执行一次 revert。
+// 成功 apply 过（flag 为假），Close 仍会执行一次关闭。
 func TestAppCloseRevertsEvenWhenNotApplied(t *testing.T) {
 	app := testApp(clientconfig.LocalConfig{HTTPPort: 5080})
 	_, reverts := stubSysProxy(app, nil)
@@ -150,8 +149,7 @@ func TestAppCloseRevertsEvenWhenNotApplied(t *testing.T) {
 	}
 }
 
-// 部分写入且补偿失败时系统代理可能仍指向本地端口：必须记为"已改动"，
-// 退出时才会再撤销一次。
+// 部分写入且结果不确定时，退出路径必须再关闭一次系统代理。
 func TestSetSysProxyOnKeepsResidualApplied(t *testing.T) {
 	app := testApp(clientconfig.LocalConfig{HTTPPort: 5080})
 	_, _ = stubSysProxy(app, fmt.Errorf("%w: registry locked", sysproxy.ErrResidual))
@@ -176,7 +174,62 @@ func TestSetSysProxyOnFailureWithoutResidualIsNotApplied(t *testing.T) {
 	}
 }
 
-// 开启失败与关闭失败要给用户不同的动作；残留时还要提醒用户自己确认。
+// setSysProxyOff 只有关闭成功才能清除 applied；失败时留给 Stop/Close 的后续收尾重试。
+func TestSetSysProxyOffClearsAppliedOnlyOnSuccess(t *testing.T) {
+	app := testApp(clientconfig.LocalConfig{HTTPPort: 5080})
+	calls := 0
+	fail := true
+	app.deps.sysProxyRevert = func() error {
+		calls++
+		if fail {
+			return errors.New("registry locked")
+		}
+		return nil
+	}
+	app.sysProxyApplied.Store(true)
+
+	if err := app.setSysProxyOff(); err == nil {
+		t.Fatal("setSysProxyOff = nil, want the close failure")
+	}
+	if !app.sysProxyApplied.Load() {
+		t.Fatal("a failed close must keep applied so exit retries it")
+	}
+
+	fail = false
+	if err := app.setSysProxyOff(); err != nil {
+		t.Fatalf("setSysProxyOff: %v", err)
+	}
+	if app.sysProxyApplied.Load() {
+		t.Fatal("a successful close must clear applied")
+	}
+	if calls != 2 {
+		t.Fatalf("revert calls = %d, want 2", calls)
+	}
+}
+
+// Close 先 setSysProxyOff 再 Stop：第一次关闭失败时 applied 必须保留，Stop 的收尾再试一次。
+func TestCloseRetriesFailedRevertThroughStop(t *testing.T) {
+	app := testApp(clientconfig.LocalConfig{HTTPPort: 5080})
+	calls := 0
+	app.deps.sysProxyRevert = func() error {
+		calls++
+		if calls == 1 {
+			return errors.New("registry locked")
+		}
+		return nil
+	}
+	app.sysProxyApplied.Store(true)
+
+	app.Close()
+	if calls != 2 {
+		t.Fatalf("revert calls = %d, want 2", calls)
+	}
+	if app.sysProxyApplied.Load() {
+		t.Fatal("Close must clear applied once the retry succeeds")
+	}
+}
+
+// 开启失败与关闭失败要给用户不同的动作；残留时还要提醒确认系统代理已关闭。
 func TestSysProxyErrorMessages(t *testing.T) {
 	const addr = "127.0.0.1:5080"
 
@@ -186,12 +239,19 @@ func TestSysProxyErrorMessages(t *testing.T) {
 	}
 
 	off := sysProxyErrorMessage(addr, false, errors.New("boom"))
-	if !strings.Contains(off, "手动关闭") {
-		t.Fatalf("disable failure message %q must tell the user to turn the proxy off", off)
+	for _, want := range []string{"关闭系统代理失败", "系统代理可能仍指向 " + addr, "手动关闭"} {
+		if !strings.Contains(off, want) {
+			t.Fatalf("disable failure message %q must contain %q", off, want)
+		}
 	}
 
 	residual := sysProxyErrorMessage(addr, true, fmt.Errorf("%w: boom", sysproxy.ErrResidual))
-	if !strings.Contains(residual, "确认代理已关闭") {
-		t.Fatalf("residual message %q must warn that the revert failed", residual)
+	for _, want := range []string{"可能仍指向本地入口", addr, "部分写入状态", "手动关闭"} {
+		if !strings.Contains(residual, want) {
+			t.Fatalf("residual message %q must contain %q", residual, want)
+		}
+	}
+	if strings.Contains(residual, "系统代理未更新") {
+		t.Fatalf("residual message %q must not claim the system proxy stayed unchanged", residual)
 	}
 }

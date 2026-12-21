@@ -194,8 +194,8 @@ func (a *App) Stop() {
 	a.sess.stop()
 }
 
-// Close 是托盘的退出/切换入口：与 Stop 的区别是无条件撤销系统代理，用于清理上一次
-// 运行或异步开关留下的、可能指向本地端口的代理。
+// Close 是托盘的退出/切换入口：与 Stop 的区别是无条件执行收尾，但只有本进程
+// 接管过的桌面设置才会被关闭。
 func (a *App) Close() {
 	if err := a.setSysProxyOff(); err != nil {
 		log.Error("[EASYSS-V3] close: set sysproxy off", "err", err)
@@ -316,11 +316,13 @@ func (a *App) notifySysProxyError(addr string, on bool, err error) {
 
 func sysProxyErrorMessage(addr string, on bool, err error) string {
 	if !on {
-		return "关闭系统代理失败：系统代理可能仍指向 " + addr + "，请在系统设置中手动关闭。详情：" + err.Error()
+		return "关闭系统代理失败：系统代理可能仍指向 " + addr +
+			" 或未被完全关闭，请在系统设置中手动关闭。详情：" + err.Error()
 	}
 	msg := "设置系统代理失败：系统代理未更新，浏览器可能无法上网；可手动把 HTTP/HTTPS 代理设为 " + addr + "。详情：" + err.Error()
 	if errors.Is(err, sysproxy.ErrResidual) {
-		msg += "；自动撤销也未成功，请在系统设置中确认代理已关闭"
+		msg = "设置系统代理失败：系统代理可能仍指向本地入口 " + addr +
+			" 或处于部分写入状态，请在系统设置中检查并手动关闭。详情：" + err.Error()
 	}
 	return msg
 }
@@ -346,7 +348,7 @@ func (a *App) teardownSysProxy() {
 		return
 	}
 	if err := a.deps.sysProxyRevert(); err != nil {
-		log.Warn("[EASYSS-V3] unset system proxy failed, you may need to restore it manually", "err", err)
+		log.Warn("[EASYSS-V3] unset system proxy failed, you may need to turn it off manually", "err", err)
 	}
 }
 
@@ -356,13 +358,14 @@ func (a *App) setSysProxyOn(addr string) error {
 		a.sysProxyApplied.Store(true)
 		return nil
 	}
-	// 部分写入且补偿失败时代理可能仍指向本地端口，退出路径要再撤销一次。
+	// 写入报错时桌面设置可能已部分生效，退出路径还要再关闭一次。
 	if errors.Is(err, sysproxy.ErrResidual) {
 		a.sysProxyApplied.Store(true)
 	}
 	return err
 }
 
+// setSysProxyOff 只在关闭成功时清除 applied，失败留给 Stop/Close 再试一次。
 func (a *App) setSysProxyOff() error {
 	err := a.deps.sysProxyRevert()
 	if err == nil {

@@ -3,12 +3,18 @@ package sysproxy
 import (
 	"errors"
 	"fmt"
+	"strings"
+	"sync"
 
 	clientconfig "github.com/nange/easyss/v3/client/config"
 	"github.com/nange/easyss/v3/log"
 	"github.com/nange/easyss/v3/util"
 	wsysproxy "github.com/wzshiming/sysproxy"
 )
+
+// sysProxyNoProxy 让发往本机入口的流量绕过系统代理，否则对本地 HTTP 入口 /stats 的请求
+// 会被送进监听在同一地址的代理。Linux 会话环境的 no_proxy 与桌面设置共用这一列表。
+const sysProxyNoProxy = "localhost,127.0.0.1,::1"
 
 // Addr 返回系统代理与会话环境应指向的本地 HTTP 入口地址，与入口的监听地址
 // 同源（见 util.LocalProxyDialAddr）：bind_all 时入口监听 [::]，这里必须给同族回环
@@ -17,47 +23,55 @@ func Addr(cfg *clientconfig.ClientConfig) string {
 	return util.LocalProxyDialAddr(cfg.Local.BindAll, cfg.Local.HTTPPort)
 }
 
-// ErrResidual 表示设置系统代理时只有部分协议写入成功、补偿撤销也失败：系统代理可能
-// 仍指向本地入口。调用方必须把它当作"已改动系统代理"，在退出时再撤销一次。
-var ErrResidual = errors.New("system proxy may still point to the local entry")
+// ErrResidual 表示开启系统代理时桌面设置写入失败且没有会话环境可回退：Set 可能已部分写入，
+// 调用方必须把它当作"已改动系统代理"，在退出时再关闭一次。
+var ErrResidual = errors.New("system proxy settings may be partially applied; cleanup required on exit")
 
-// desktopProxy 是系统级代理设置的读写入口；测试替换它，避免改动运行测试的机器的真实
-// 系统代理设置。
-type desktopProxy struct {
-	onHTTP   func(addr string) error
-	onHTTPS  func(addr string) error
-	offHTTP  func() error
-	offHTTPS func() error
+// desktopState 是桌面代理的全量写入入口。desktopMu 串行化完整的 Enable/Disable 与写入，
+// 并在 Linux 上先于会话环境的 State.mu 获取。
+type desktopState struct {
+	desktopMu  sync.Mutex
+	setDesktop func(wsysproxy.Settings) error
+	// desktopDirty 表示本实例调用过桌面 Set，关闭时需要尝试清空。
+	desktopDirty bool
+	// desktopApplied 表示桌面 Set 曾成功，关闭失败必须上报，不能靠会话环境成功掩盖。
+	desktopApplied bool
+	// desktopResidual 表示开启返回了 ErrResidual：桌面 Set 可能已部分写入且没有会话环境回退。
+	desktopResidual bool
 }
 
-// New 返回平台实现的会话环境状态。
+// New 返回平台实现的系统代理状态。
 func New() *State {
-	return &State{desktop: desktopProxy{
-		onHTTP:   wsysproxy.OnHTTP,
-		onHTTPS:  wsysproxy.OnHTTPS,
-		offHTTP:  wsysproxy.OffHTTP,
-		offHTTPS: wsysproxy.OffHTTPS,
-	}}
+	state := &State{}
+	state.setDesktop = wsysproxy.Set
+	return state
 }
 
-// Enable 通过桌面代理设置（gsettings/kioslaverc/注册表/networksetup）与 Linux 的
-// 会话环境两种机制指向本地 HTTP 代理——Chromium 在无法识别的桌面（含 Hyprland）上忽略
-// gsettings。任一机制生效即返回 nil，调用方可以依赖 Disable 再次撤销它。
+// Enable 写入完整的桌面代理状态并发布 Linux 会话环境：HTTP/HTTPS 指向本地入口，
+// 暂时关闭 SOCKS/FTP/PAC/自动检测并只保留本机旁路。任一机制生效即返回 nil。
 func (s *State) Enable(addr string) error {
-	httpErr := wrapProxyErr("set http proxy", s.desktop.onHTTP(addr))
-	httpsErr := wrapProxyErr("set https proxy", s.desktop.onHTTPS(addr))
-	settingsErr := errors.Join(httpErr, httpsErr)
+	s.desktopMu.Lock()
+	defer s.desktopMu.Unlock()
+
+	desired := wsysproxy.Settings{
+		HTTP:    addr,
+		HTTPS:   addr,
+		NoProxy: strings.Split(sysProxyNoProxy, ","),
+	}
+	s.desktopDirty = true
+	settingsErr := wrapProxyErr("set desktop proxy settings", s.setDesktop(desired))
+	if settingsErr == nil {
+		s.desktopApplied = true
+		s.desktopResidual = false
+	}
 	envApplied, envErr := s.set(addr)
 
-	if settingsErr != nil && !envApplied {
-		// 只撤销写入成功的那一侧：失败侧可能发生在写入之前，撤销会清掉用户原有的代理配置。
-		if revertErr := s.revertApplied(httpErr, httpsErr); revertErr != nil {
-			return fmt.Errorf("%w: %w", ErrResidual, errors.Join(settingsErr, envErr, revertErr))
-		}
-		return errors.Join(settingsErr, envErr)
-	}
 	if settingsErr != nil {
-		log.Warn("[SYSPROXY] desktop proxy settings not updated, relying on the session environment", "err", settingsErr)
+		if !envApplied {
+			s.desktopResidual = true
+			return fmt.Errorf("%w: %w", ErrResidual, errors.Join(settingsErr, envErr))
+		}
+		log.Warn("[SYSPROXY] desktop proxy settings not applied cleanly, relying on the session environment", "err", settingsErr)
 	}
 	if envErr != nil {
 		log.Warn("[SYSPROXY] session environment not updated", "err", envErr)
@@ -67,42 +81,35 @@ func (s *State) Enable(addr string) error {
 	return nil
 }
 
+// Disable 在本实例接管过桌面设置时写入空 Settings 将其关闭，并撤销 Linux 会话环境。
+// 已确认接管或开启返回过 ErrResidual 时桌面关闭失败必须上报并保留重试；仅会话环境生效时只记警告。
 func (s *State) Disable() error {
-	settingsErr := s.revertSettings()
-	envApplied, envErr := s.unset()
+	s.desktopMu.Lock()
+	defer s.desktopMu.Unlock()
 
-	if settingsErr != nil && !envApplied {
-		return errors.Join(settingsErr, envErr)
+	var settingsErr error
+	if s.desktopDirty {
+		settingsErr = wrapProxyErr("disable desktop proxy settings", s.setDesktop(wsysproxy.Settings{}))
+		if settingsErr == nil {
+			s.desktopDirty = false
+			s.desktopApplied = false
+			s.desktopResidual = false
+		}
 	}
+	_, envErr := s.unset()
+
 	if settingsErr != nil {
-		log.Warn("[SYSPROXY] desktop proxy settings not restored", "err", settingsErr)
+		if s.desktopApplied || s.desktopResidual {
+			return errors.Join(settingsErr, envErr)
+		}
+		log.Warn("[SYSPROXY] desktop proxy settings not cleared after an unconfirmed takeover", "err", settingsErr)
 	}
 	if envErr != nil {
-		log.Warn("[SYSPROXY] session environment not restored", "err", envErr)
+		return envErr
 	}
 
 	log.Info("[SYSPROXY] proxy disabled")
 	return nil
-}
-
-// revertSettings 无条件撤销桌面代理设置，只给确认应用过的 Disable 使用。
-func (s *State) revertSettings() error {
-	return errors.Join(
-		wrapProxyErr("unset http proxy", s.desktop.offHTTP()),
-		wrapProxyErr("unset https proxy", s.desktop.offHTTPS()),
-	)
-}
-
-// revertApplied 只撤销确实写入成功的协议；两边都失败时什么也没写，返回 nil。
-func (s *State) revertApplied(httpErr, httpsErr error) error {
-	var errs []error
-	if httpErr == nil {
-		errs = append(errs, wrapProxyErr("unset http proxy", s.desktop.offHTTP()))
-	}
-	if httpsErr == nil {
-		errs = append(errs, wrapProxyErr("unset https proxy", s.desktop.offHTTPS()))
-	}
-	return errors.Join(errs...)
 }
 
 // wrapProxyErr 给错误加上标签，但不会把 nil 错误变成非 nil，这样每一步都成功时

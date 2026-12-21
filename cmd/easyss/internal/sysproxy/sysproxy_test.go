@@ -2,142 +2,260 @@ package sysproxy
 
 import (
 	"errors"
+	"slices"
+	"sync"
 	"testing"
+	"time"
+
+	wsysproxy "github.com/wzshiming/sysproxy"
 )
 
-// desktopStub 替代桌面代理设置的读写，测试不碰运行机器的真实系统代理。
-type desktopStub struct {
-	onHTTPErr, onHTTPSErr   error
-	offHTTPErr, offHTTPSErr error
-
-	offHTTPCalls, offHTTPSCalls int
+// fakeDesktop 记录全量写入的系统代理设置，替代真正的 wsysproxy.Set，测试不触碰本机配置。
+type fakeDesktop struct {
+	mu       sync.Mutex
+	settings wsysproxy.Settings
+	setCalls []wsysproxy.Settings
+	setErr   error
+	onSet    func(call int, store *wsysproxy.Settings, desired wsysproxy.Settings) error
 }
 
-func newDesktopState(t *testing.T, stub *desktopStub) *State {
+func (f *fakeDesktop) set(desired wsysproxy.Settings) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.setCalls = append(f.setCalls, cloneDesktopSettings(desired))
+	if f.onSet != nil {
+		return f.onSet(len(f.setCalls), &f.settings, cloneDesktopSettings(desired))
+	}
+	if f.setErr != nil {
+		return f.setErr
+	}
+	f.settings = cloneDesktopSettings(desired)
+	return nil
+}
+
+func (f *fakeDesktop) current() wsysproxy.Settings {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return cloneDesktopSettings(f.settings)
+}
+
+func (f *fakeDesktop) callCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return len(f.setCalls)
+}
+
+func cloneDesktopSettings(settings wsysproxy.Settings) wsysproxy.Settings {
+	settings.NoProxy = slices.Clone(settings.NoProxy)
+	return settings
+}
+
+func newFakeDesktopState(t *testing.T, fake *fakeDesktop) *State {
 	t.Helper()
 
 	state := newTestState(t)
-	state.desktop = desktopProxy{
-		onHTTP:   func(string) error { return stub.onHTTPErr },
-		onHTTPS:  func(string) error { return stub.onHTTPSErr },
-		offHTTP:  func() error { stub.offHTTPCalls++; return stub.offHTTPErr },
-		offHTTPS: func() error { stub.offHTTPSCalls++; return stub.offHTTPSErr },
-	}
+	state.setDesktop = fake.set
 	return state
 }
 
-// TestEnableCompensatesPartialDesktopSettings：调用方只在成功时记"已应用"，
-// 只写了一半的代理必须在 Enable 内撤销，否则退出后它一直指向已停止的本地端口。
-func TestEnableCompensatesPartialDesktopSettings(t *testing.T) {
-	t.Parallel()
-
-	stub := &desktopStub{onHTTPSErr: errors.New("registry locked")}
-	state := newDesktopState(t, stub)
-
-	err := state.Enable("127.0.0.1:5080")
-	if err == nil {
-		t.Fatal("Enable = nil, want the https failure")
-	}
-	if errors.Is(err, ErrResidual) {
-		t.Fatalf("Enable = %v, want no residual after a successful revert", err)
-	}
-	if stub.offHTTPCalls != 1 {
-		t.Fatalf("http reverts = %d, want the side that was written", stub.offHTTPCalls)
-	}
-	if stub.offHTTPSCalls != 0 {
-		t.Fatalf("https reverts = %d, want none for the protocol that never got written", stub.offHTTPSCalls)
+func enabledDesktopSettings(addr string) wsysproxy.Settings {
+	return wsysproxy.Settings{
+		HTTP:    addr,
+		HTTPS:   addr,
+		NoProxy: []string{"localhost", "127.0.0.1", "::1"},
 	}
 }
 
-// 失败侧可能连写入都没发生，撤销它会把用户原有的 https（或 http）代理配置删掉。
-func TestEnableLeavesTheFailedProtocolAlone(t *testing.T) {
-	t.Parallel()
+func requireDesktopSettings(t *testing.T, got, want wsysproxy.Settings) {
+	t.Helper()
 
-	stub := &desktopStub{
-		onHTTPErr:  errors.New("no registry"),
-		offHTTPErr: errors.New("must not be called"),
-	}
-	state := newDesktopState(t, stub)
-
-	err := state.Enable("127.0.0.1:5080")
-	if err == nil {
-		t.Fatal("Enable = nil, want the http failure")
-	}
-	if errors.Is(err, ErrResidual) {
-		t.Fatalf("Enable = %v, a failed revert of an untouched side is not residual", err)
-	}
-	if stub.offHTTPCalls != 0 {
-		t.Fatalf("http reverts = %d, want none for the protocol that never got written", stub.offHTTPCalls)
-	}
-	if stub.offHTTPSCalls != 1 {
-		t.Fatalf("https reverts = %d, want the side that was written", stub.offHTTPSCalls)
+	if got.HTTP != want.HTTP || got.HTTPS != want.HTTPS || got.SOCKS != want.SOCKS ||
+		got.FTP != want.FTP || got.PAC != want.PAC || got.AutoDetect != want.AutoDetect ||
+		!slices.Equal(got.NoProxy, want.NoProxy) {
+		t.Fatalf("desktop settings = %+v, want %+v", got, want)
 	}
 }
 
-func TestEnableReportsResidualWhenCompensationFails(t *testing.T) {
+func TestEnableWritesFullDesktopSettingsAndDisableClears(t *testing.T) {
 	t.Parallel()
 
-	stub := &desktopStub{
-		onHTTPSErr: errors.New("registry locked"),
-		offHTTPErr: errors.New("registry still locked"),
-	}
-	state := newDesktopState(t, stub)
+	const addr = "127.0.0.1:5080"
+	fake := &fakeDesktop{settings: wsysproxy.Settings{
+		HTTP: "old-http.example:8080", HTTPS: "old-https.example:8443",
+		SOCKS: "old-socks.example:1080", FTP: "old-ftp.example:2121",
+		PAC: "http://old-pac.example/proxy.pac", NoProxy: []string{"old-bypass.example"},
+		AutoDetect: true,
+	}}
+	state := newFakeDesktopState(t, fake)
 
-	err := state.Enable("127.0.0.1:5080")
-	if !errors.Is(err, ErrResidual) {
-		t.Fatalf("Enable = %v, want ErrResidual so the caller keeps the proxy applied", err)
-	}
-	if stub.offHTTPCalls != 1 {
-		t.Fatalf("http reverts = %d, want one attempt for the written side", stub.offHTTPCalls)
-	}
-}
-
-// 两边都失败说明没改到系统代理，撤销只会破坏用户原有的代理设置。
-func TestEnableDoesNotRevertWhenNothingWasWritten(t *testing.T) {
-	t.Parallel()
-
-	stub := &desktopStub{
-		onHTTPErr:  errors.New("no registry"),
-		onHTTPSErr: errors.New("no registry"),
-	}
-	state := newDesktopState(t, stub)
-
-	err := state.Enable("127.0.0.1:5080")
-	if err == nil {
-		t.Fatal("Enable = nil, want an error")
-	}
-	if stub.offHTTPCalls != 0 || stub.offHTTPSCalls != 0 {
-		t.Fatalf("desktop reverts = (%d, %d), want none when nothing was written",
-			stub.offHTTPCalls, stub.offHTTPSCalls)
-	}
-}
-
-func TestEnableKeepsDesktopSettingsOnSuccess(t *testing.T) {
-	t.Parallel()
-
-	stub := &desktopStub{}
-	state := newDesktopState(t, stub)
-
-	if err := state.Enable("127.0.0.1:5080"); err != nil {
+	if err := state.Enable(addr); err != nil {
 		t.Fatalf("Enable: %v", err)
 	}
-	if stub.offHTTPCalls != 0 || stub.offHTTPSCalls != 0 {
-		t.Fatalf("desktop reverts = (%d, %d), want none after a successful apply",
-			stub.offHTTPCalls, stub.offHTTPSCalls)
-	}
-}
-
-func TestDisableRevertsBothDesktopProtocols(t *testing.T) {
-	t.Parallel()
-
-	stub := &desktopStub{}
-	state := newDesktopState(t, stub)
+	requireDesktopSettings(t, fake.current(), enabledDesktopSettings(addr))
 
 	if err := state.Disable(); err != nil {
 		t.Fatalf("Disable: %v", err)
 	}
-	if stub.offHTTPCalls != 1 || stub.offHTTPSCalls != 1 {
-		t.Fatalf("desktop reverts = (%d, %d), want both protocols",
-			stub.offHTTPCalls, stub.offHTTPSCalls)
+	requireDesktopSettings(t, fake.current(), wsysproxy.Settings{})
+	if got := fake.callCount(); got != 2 {
+		t.Fatalf("desktop Set calls = %d, want 2", got)
 	}
+}
+
+func TestEnableDesktopFailureWithoutSessionEnvIsResidual(t *testing.T) {
+	t.Parallel()
+
+	writeErr := errors.New("registry locked")
+	fake := &fakeDesktop{setErr: writeErr}
+	state := newFakeDesktopState(t, fake)
+
+	err := state.Enable("127.0.0.1:5080")
+	if !errors.Is(err, ErrResidual) {
+		t.Fatalf("Enable = %v, want ErrResidual", err)
+	}
+	if !errors.Is(err, writeErr) {
+		t.Fatalf("Enable = %v, want the desktop Set error wrapped", err)
+	}
+	if got := fake.callCount(); got != 1 {
+		t.Fatalf("desktop Set calls = %d, want 1", got)
+	}
+}
+
+// 从未启用系统代理的实例只做收尾调用，不得清空用户已有的代理设置。
+func TestDisableWithoutTakeoverDoesNotWriteDesktop(t *testing.T) {
+	t.Parallel()
+
+	original := wsysproxy.Settings{
+		HTTP: "user-http.example:8080", HTTPS: "user-https.example:8443",
+		SOCKS: "user-socks.example:1080", PAC: "http://pac.example/proxy.pac",
+		NoProxy: []string{"user-bypass.example"}, AutoDetect: true,
+	}
+	fake := &fakeDesktop{settings: original}
+	state := newFakeDesktopState(t, fake)
+
+	if err := state.Disable(); err != nil {
+		t.Fatalf("Disable: %v", err)
+	}
+	if got := fake.callCount(); got != 0 {
+		t.Fatalf("desktop Set calls = %d, want none without a preceding Enable", got)
+	}
+	requireDesktopSettings(t, fake.current(), original)
+}
+
+func TestDisableReportsDesktopFailureAfterTakeover(t *testing.T) {
+	t.Parallel()
+
+	const addr = "127.0.0.1:5080"
+	closeErr := errors.New("registry locked")
+	fake := &fakeDesktop{}
+	state := newFakeDesktopState(t, fake)
+	if err := state.Enable(addr); err != nil {
+		t.Fatalf("Enable: %v", err)
+	}
+	fake.setErr = closeErr
+
+	if err := state.Disable(); !errors.Is(err, closeErr) {
+		t.Fatalf("Disable = %v, want desktop Set error", err)
+	}
+	if got := fake.callCount(); got != 2 {
+		t.Fatalf("desktop Set calls = %d, want enable and clear attempts", got)
+	}
+
+	fake.setErr = nil
+	if err := state.Disable(); err != nil {
+		t.Fatalf("retry Disable: %v", err)
+	}
+	requireDesktopSettings(t, fake.current(), wsysproxy.Settings{})
+}
+
+// 开启部分写入返回 ErrResidual 后，退出清理失败仍必须上报并保留重试。
+func TestDisableReportsFailureAndRetriesAfterResidualEnable(t *testing.T) {
+	t.Parallel()
+
+	writeErr := errors.New("registry locked")
+	closeErr := errors.New("registry still locked")
+	fake := &fakeDesktop{}
+	fake.onSet = func(call int, store *wsysproxy.Settings, desired wsysproxy.Settings) error {
+		switch call {
+		case 1:
+			store.HTTP = desired.HTTP
+			return writeErr
+		case 2:
+			return closeErr
+		default:
+			*store = cloneDesktopSettings(desired)
+			return nil
+		}
+	}
+	state := newFakeDesktopState(t, fake)
+
+	err := state.Enable("127.0.0.1:5080")
+	if !errors.Is(err, ErrResidual) || !errors.Is(err, writeErr) {
+		t.Fatalf("Enable = %v, want ErrResidual wrapping the desktop Set error", err)
+	}
+	if got := fake.callCount(); got != 1 {
+		t.Fatalf("desktop Set calls = %d, want 1", got)
+	}
+
+	if err := state.Disable(); !errors.Is(err, closeErr) {
+		t.Fatalf("Disable = %v, want the failed cleanup reported", err)
+	}
+	if got := fake.callCount(); got != 2 {
+		t.Fatalf("desktop Set calls after failed cleanup = %d, want 2", got)
+	}
+
+	if err := state.Disable(); err != nil {
+		t.Fatalf("retry Disable: %v", err)
+	}
+	if got := fake.callCount(); got != 3 {
+		t.Fatalf("desktop Set calls after retry = %d, want 3", got)
+	}
+	requireDesktopSettings(t, fake.current(), wsysproxy.Settings{})
+}
+
+// 完整的 Enable/Disable 必须串行：第一次写入阻塞时，后续关闭不得绕过锁先完成。
+func TestEnableDisableSerializesDesktopWrites(t *testing.T) {
+	t.Parallel()
+
+	const addr = "127.0.0.1:5080"
+	fake := &fakeDesktop{}
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	fake.onSet = func(call int, store *wsysproxy.Settings, desired wsysproxy.Settings) error {
+		if call == 1 {
+			close(entered)
+			<-release
+		}
+		*store = cloneDesktopSettings(desired)
+		return nil
+	}
+	state := newFakeDesktopState(t, fake)
+
+	enableDone := make(chan error, 1)
+	go func() { enableDone <- state.Enable(addr) }()
+	<-entered
+
+	disableDone := make(chan error, 1)
+	go func() { disableDone <- state.Disable() }()
+	select {
+	case err := <-disableDone:
+		t.Fatalf("Disable completed while Enable still held the operation: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+
+	for name, done := range map[string]chan error{"Enable": enableDone, "Disable": disableDone} {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s did not finish", name)
+		}
+	}
+	requireDesktopSettings(t, fake.current(), wsysproxy.Settings{})
 }
