@@ -372,7 +372,14 @@ func (s *poolStream) InvalidateConn() bool {
 		return false
 	}
 	if conn := s.conn.Load(); conn != nil {
-		return s.slot.invalidateConnIf(gen, conn, "stream dead")
+		if conn.invalidationClaimed() {
+			return true
+		}
+		if s.slot.invalidateConnIf(gen, conn, "stream dead") {
+			return true
+		}
+		// 并发流已经认领并关闭了同一条连接：对本流而言同样是已失效，不能退回全局回收。
+		return conn.invalidationClaimed()
 	}
 	return s.slot.invalidatePool(gen, "stream dead")
 }

@@ -25,10 +25,11 @@ type h3SpyPool struct {
 func (p *h3SpyPool) RoundTrip(*http.Request) (*http.Response, error) {
 	return nil, errors.New("h3SpyPool: unused")
 }
-func (p *h3SpyPool) CloseIdleConnections() { p.idleCloses.Add(1) }
-func (p *h3SpyPool) RetireNewDials()       {}
-func (p *h3SpyPool) Close() error          { p.closes.Add(1); return nil }
-func (p *h3SpyPool) ConnAlive() bool       { return p.alive.Load() }
+func (p *h3SpyPool) CloseIdleConnections()      { p.idleCloses.Add(1) }
+func (p *h3SpyPool) RetireNewDials()            {}
+func (p *h3SpyPool) Close() error               { p.closes.Add(1); return nil }
+func (p *h3SpyPool) ConnAlive() bool            { return p.alive.Load() }
+func (p *h3SpyPool) SameGenerationRedial() bool { return true }
 func (p *h3SpyPool) CongestionStats() (diag.CongestionStats, bool) {
 	return p.cc, p.hasCC
 }

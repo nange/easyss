@@ -4,24 +4,30 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"sync"
+	"sync/atomic"
 
 	"github.com/nange/easyss/v3/transport/diag"
 )
 
-// Pool 是一代连接池，由具体协议实现（net/http 或 http3.Transport）。
-// 约束：一个 Pool 最多持有一条到服务端的连接；连接失效后由池在其内部自行重拨。
+// Pool 是一代连接池，由协议适配器实现（net/http 或 http3.Transport）。适配器经
+// RegisterConn 登记每条连接的身份；连接失效后由池在其内部自行重拨。h2 通常只保留
+// 一条活动连接，h3 同代重拨时可并存仍承载旧流的旧连接与替代连接。
 type Pool interface {
 	http.RoundTripper
 	// RetireNewDials 在槽位换到新一代后调用：这一代不得再接收尚未完成的新拨号，
 	// 已经滑入的连接也必须在空闲后回收。不能与 slot 的换代锁一起持有（实现可能等待安装）。
 	RetireNewDials()
+	// SameGenerationRedial 报告同代拨出替代连接是否属于正常生命周期（h3 的 GOAWAY/重试），
+	// 用于决定是否计入 second_conn_in_generation 异常指标。
+	SameGenerationRedial() bool
 	// CloseIdleConnections 关掉池中的空闲连接，不打断承载活跃流的连接。
 	CloseIdleConnections()
 	// Close 关掉池持有的底层连接：net/http 无法按连接关闭承载活跃流的连接，
 	// 判死需要它立刻生效，所以单独要求这一能力。
 	Close() error
-	// ConnAlive 报告这一代当前是否还有可用连接；无连接身份可观测的适配器（h3）
-	// 只有它可用，判活因此退化为池粒度。
+	// ConnAlive 报告这一代当前是否还有可用连接；它是没有精确流连接身份时的池粒度兜底。
+	// 连接身份由适配器经 IdentityConn 或 ConnResolver 回报给流。
 	ConnAlive() bool
 }
 
@@ -34,7 +40,11 @@ type CongestionReporter interface {
 
 // Conn 是一条连接的身份令牌：引擎只做指针相等比较，关闭动作由适配器交给它。
 type Conn struct {
-	closer io.Closer
+	closer    io.Closer
+	closeOnce sync.Once
+	closeErr  error
+	// invalidated 认领按连接身份的失效，保证同一令牌只触发一次关闭/换代。
+	invalidated atomic.Bool
 }
 
 // ByteUsage 由能按连接累计承载字节数的底层载体实现。引擎优先把流的字节记到
@@ -52,7 +62,16 @@ func (c *Conn) Close() error {
 	if c == nil || c.closer == nil {
 		return nil
 	}
-	return c.closer.Close()
+	c.closeOnce.Do(func() { c.closeErr = c.closer.Close() })
+	return c.closeErr
+}
+
+func (c *Conn) claimInvalidation() bool {
+	return c != nil && c.invalidated.CompareAndSwap(false, true)
+}
+
+func (c *Conn) invalidationClaimed() bool {
+	return c != nil && c.invalidated.Load()
 }
 
 // AddBytes 把 n 字节记到令牌对应的连接；载体不支持连接级字节统计时返回 false。

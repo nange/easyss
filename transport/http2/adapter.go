@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"sync"
 	"time"
 
 	utls "github.com/refraction-networking/utls"
@@ -74,21 +75,75 @@ type factory struct {
 }
 
 func (f *factory) NewPool(g connpool.Gen) connpool.Pool {
-	return &netHTTPPool{t: buildTransport(g, f.tlsCfg, f.timeouts, f.dial)}
+	gate := &dialGate{}
+	return &netHTTPPool{
+		t:    buildTransportWithGate(g, gate, f.tlsCfg, f.timeouts, f.dial),
+		gate: gate,
+	}
 }
+
+// dialGate 串行化旧池退役与收尾登记的临界区：退役之后不得再启动拨号，也不能把
+// 已经完成握手的连接登记回旧代。
+type dialGate struct {
+	mu      sync.Mutex
+	retired bool
+}
+
+func (g *dialGate) retire() {
+	g.mu.Lock()
+	g.retired = true
+	g.mu.Unlock()
+}
+
+func (g *dialGate) allowsDial() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return !g.retired
+}
+
+func (g *dialGate) registerIfActive(gen connpool.Gen, conn *utls.UConn) (*connpool.Conn, bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.retired || gen == nil {
+		return nil, false
+	}
+	return gen.RegisterConn(conn), true
+}
+
+var errHTTP2PoolRetired = fmt.Errorf("%w: %w", transport.ErrConnRetired, net.ErrClosed)
 
 // netHTTPPool 把 *http.Transport 适配成 connpool.Pool。
 type netHTTPPool struct {
-	t *http.Transport
+	t    *http.Transport
+	gate *dialGate
 }
 
-func (p *netHTTPPool) RoundTrip(req *http.Request) (*http.Response, error) { return p.t.RoundTrip(req) }
+func (p *netHTTPPool) RoundTrip(req *http.Request) (*http.Response, error) {
+	if p.gate != nil && !p.gate.allowsDial() {
+		return nil, errHTTP2PoolRetired
+	}
+	return p.t.RoundTrip(req)
+}
 
-// RetireNewDials 对 net/http 是空操作：它没有可拦截的异步拨号；换代由 trackedConn.Retire
-// 与 CloseIdleConnections 完成，只有 h3 需要显式拒绝握手收尾晚于换代的拨号。
-func (p *netHTTPPool) RetireNewDials()       {}
+// RetireNewDials 关闭旧池的拨号入口：已在 t.RoundTrip 内排队或重试的请求会在下一次
+// DialTLSContext/收尾登记处被拒绝。不在这里调用 CloseIdleConnections，因为本方法可能
+// 从 net/http 的关闭路径重入；空闲连接由正常关闭与 IdleConnTimeout 回收。
+func (p *netHTTPPool) RetireNewDials() {
+	if p.gate != nil {
+		p.gate.retire()
+	}
+}
+
 func (p *netHTTPPool) CloseIdleConnections() { p.t.CloseIdleConnections() }
-func (p *netHTTPPool) Close() error          { p.t.CloseIdleConnections(); return nil }
+func (p *netHTTPPool) Close() error {
+	p.RetireNewDials()
+	p.t.CloseIdleConnections()
+	return nil
+}
+
+// SameGenerationRedial 报告同代第二连接是否仍应计入异常指标：net/http 的
+// MaxConnsPerHost=1 下，新连接顶替旧连接属于异常路径。
+func (p *netHTTPPool) SameGenerationRedial() bool { return false }
 
 // ConnAlive 恒为 false：h2 的连接身份由 adapters 经 GotConn 精确回报，池本身不持有
 // "当前连接"的视图，因此引擎把"没有身份"当成无法判定，而不是当成池已死。
@@ -97,6 +152,13 @@ func (p *netHTTPPool) ConnAlive() bool { return false }
 // buildTransport 构建一代连接池（MaxConnsPerHost=1）及其拨号路径，并把连接身份登记到
 // 这一代上，使身份与池同源。判死会重建一代，因此这里必须是纯配置。
 func buildTransport(g connpool.Gen, utlsCfg *utls.Config, timeouts config.Timeouts, dialContext func(context.Context, string, string) (net.Conn, error)) *http.Transport {
+	return buildTransportWithGate(g, &dialGate{}, utlsCfg, timeouts, dialContext)
+}
+
+func buildTransportWithGate(g connpool.Gen, gate *dialGate, utlsCfg *utls.Config, timeouts config.Timeouts, dialContext func(context.Context, string, string) (net.Conn, error)) *http.Transport {
+	if gate == nil {
+		gate = &dialGate{}
+	}
 	protos := &http.Protocols{}
 	protos.SetHTTP2(true)
 	protos.SetUnencryptedHTTP2(true)
@@ -122,18 +184,23 @@ func buildTransport(g connpool.Gen, utlsCfg *utls.Config, timeouts config.Timeou
 		IdleConnTimeout:        timeouts.IdleConn,
 		MaxResponseHeaderBytes: config.HTTP2ClientMaxResponseHeaderBytes,
 		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			// 拨号预算只包住 TCP 建连，TLS 握手由 ctx 约束。
-			dialCtx, cancel := context.WithTimeout(ctx, timeouts.Dial)
+			if !gate.allowsDial() {
+				return nil, errHTTP2PoolRetired
+			}
+			// 拨号预算覆盖 TCP 建连与 TLS 握手：net/http 给自定义 DialTLSContext 的 ctx
+			// 从请求 ctx 脱离且没有 deadline，不能依赖它兜住握手。
+			dialCtx, cancel := context.WithTimeoutCause(ctx, timeouts.Dial, transport.ErrInternalDialTimeout)
 			defer cancel()
+			internalTimeout := func(err error) error {
+				if errors.Is(context.Cause(dialCtx), transport.ErrInternalDialTimeout) {
+					return fmt.Errorf("%w: %w: %w", transport.ErrInternalDialTimeout, dialCtx.Err(), err)
+				}
+				return err
+			}
 
 			tcpConn, err := dialContext(dialCtx, network, addr)
 			if err != nil {
-				// 内部拨号预算先于调用方 ctx 到期时带上来源标记：上层不能在处理错误时
-				// 只看已结束的调用方 ctx，否则会把已经发生的拨号超时误归为调用方收尾。
-				if dialCtx.Err() != nil && ctx.Err() == nil {
-					return nil, fmt.Errorf("%w: %w: %w", transport.ErrInternalDialTimeout, dialCtx.Err(), err)
-				}
-				return nil, err
+				return nil, internalTimeout(err)
 			}
 
 			ucfg := utlsCfg.Clone()
@@ -145,15 +212,19 @@ func buildTransport(g connpool.Gen, utlsCfg *utls.Config, timeouts config.Timeou
 			}
 
 			uconn := utls.UClient(tcpConn, ucfg, utls.HelloChrome_Auto)
-			if err := uconn.HandshakeContext(ctx); err != nil {
+			if err := uconn.HandshakeContext(dialCtx); err != nil {
 				_ = tcpConn.Close()
-				return nil, err
+				return nil, internalTimeout(err)
 			}
 			if proto := uconn.ConnectionState().NegotiatedProtocol; proto != "h2" {
 				_ = uconn.Close()
 				return nil, fmt.Errorf("server negotiated %q, want h2", proto)
 			}
-			tok := g.RegisterConn(uconn)
+			tok, ok := gate.registerIfActive(g, uconn)
+			if !ok {
+				_ = uconn.Close()
+				return nil, errHTTP2PoolRetired
+			}
 			return &trackedConn{Conn: uconn, g: g, tok: tok}, nil
 		},
 	}

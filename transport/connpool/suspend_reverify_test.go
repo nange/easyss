@@ -399,7 +399,7 @@ func TestSlotInvalidateConnIdentity(t *testing.T) {
 		}
 	})
 
-	t.Run("a stale expected identity never kills the replacement", func(t *testing.T) {
+	t.Run("a stale expected identity closes only itself and keeps the replacement", func(t *testing.T) {
 		slot := slotWithGenFactory()
 		gen := slot.generation()
 		oldConn := &countingConn{}
@@ -408,17 +408,17 @@ func TestSlotInvalidateConnIdentity(t *testing.T) {
 		replacementConn := &countingConn{}
 		replacementID := attachConn(slot, replacementConn)
 
-		if slot.invalidateConnIf(gen, oldID, "test") {
-			t.Fatal("a stale expected identity must not win the CAS")
+		if !slot.invalidateConnIf(gen, oldID, "test") {
+			t.Fatal("a stale expected identity must still close its own connection")
 		}
-		if got := oldConn.closes.Load(); got != 0 {
-			t.Fatalf("old connection closed %d times, want 0: it was already dropped by net/http", got)
+		if got := oldConn.closes.Load(); got != 1 {
+			t.Fatalf("old connection closed %d times, want 1", got)
 		}
 		if got := replacementConn.closes.Load(); got != 0 {
 			t.Fatalf("replacement connection closed %d times, want 0", got)
 		}
 		if slot.generation() != gen {
-			t.Fatal("a failed identity CAS must keep the generation")
+			t.Fatal("closing a replaced identity must keep the generation")
 		}
 		if gen.conn.Load() != replacementID {
 			t.Fatal("the replacement must stay the generation's connection identity")
@@ -511,8 +511,8 @@ func TestReverifySlotDecisions(t *testing.T) {
 }
 
 // TestReverifySlotKeepsConnectionReplacedDuringProbe 固定"复核期间 net/http 自己换了连接"的
-// 结局：池里没有可复用的连接它才会重拨，而新连接刚应答了这次 HEAD，槽位已经自愈。此时再按
-// 复核失败换代，关掉的恰好是刚拨出来的好连接。
+// 结局：池里没有可复用的连接它才会重拨，而新连接刚应答了这次 HEAD，槽位已经自愈。此时
+// 复核失败只关闭它实际探测过的那条旧连接，不能换代，也不能关掉刚拨出来的好连接。
 func TestReverifySlotKeepsConnectionReplacedDuringProbe(t *testing.T) {
 	oldConn := &countingConn{}
 	slot, _ := newCountingSlot(oldConn)
@@ -532,8 +532,8 @@ func TestReverifySlotKeepsConnectionReplacedDuringProbe(t *testing.T) {
 
 	tr.reverifySlot(context.Background(), slot)
 
-	if got := oldConn.closes.Load(); got != 0 {
-		t.Fatalf("old connection closed %d times, want 0: net/http already dropped it", got)
+	if got := oldConn.closes.Load(); got != 1 {
+		t.Fatalf("old connection closed %d times, want 1", got)
 	}
 	if got := replacement.closes.Load(); got != 0 {
 		t.Fatalf("replacement connection closed %d times, want 0", got)

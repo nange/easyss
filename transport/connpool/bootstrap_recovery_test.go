@@ -248,7 +248,9 @@ func TestHTTP2Stream_InvalidateConnDoesNotKillNewConnection(t *testing.T) {
 	s := &poolStream{slot: slot}
 	s.gen.Store(oldGen)
 	s.conn.Store(staleSC)
-	s.InvalidateConn()
+	if !s.InvalidateConn() {
+		t.Fatal("a stream on an already invalidated connection must report handled instead of falling back to global CloseIdle")
+	}
 
 	if got := stale.closes.Load(); got != 1 {
 		t.Fatalf("stale connection closed %d times, want 1 (the first invalidation only)", got)
@@ -264,9 +266,9 @@ func TestHTTP2Stream_InvalidateConnDoesNotKillNewConnection(t *testing.T) {
 	}
 }
 
-// net/http 在连接满流或 GOAWAY 后会于同一代里再拨一条并顶替身份。流记的是 GotConn 报给
-// 它的那条，失效必须落空：否则关掉的正是同代刚拨出来的新连接。
-func TestHTTP2Stream_InvalidateConnDoesNotKillSameGenerationReplacement(t *testing.T) {
+// net/http 在连接满流或 GOAWAY 后会于同一代里再拨一条并顶替身份。旧流失效只关闭
+// GotConn 报给它的旧连接，不换代、也不误杀同代刚拨出来的替代连接。
+func TestHTTP2Stream_InvalidateConnClosesOnlySameGenerationOldIdentity(t *testing.T) {
 	slot := slotWithGenFactory()
 	gen := slot.generation()
 	dead := &countingConn{}
@@ -279,13 +281,15 @@ func TestHTTP2Stream_InvalidateConnDoesNotKillSameGenerationReplacement(t *testi
 	replacement := &countingConn{}
 	replacementID := attachConn(slot, replacement)
 
-	s.InvalidateConn()
+	if !s.InvalidateConn() {
+		t.Fatal("the old stream must be able to invalidate the connection it actually used")
+	}
 
 	if got := replacement.closes.Load(); got != 0 {
 		t.Fatalf("the replacement connection was closed %d times, want 0", got)
 	}
-	if got := dead.closes.Load(); got != 0 {
-		t.Fatalf("the dropped connection was closed %d times, want 0: net/http already let it go", got)
+	if got := dead.closes.Load(); got != 1 {
+		t.Fatalf("the old connection was closed %d times, want 1", got)
 	}
 	if slot.generation() != gen {
 		t.Fatal("a failed identity CAS must keep the generation")

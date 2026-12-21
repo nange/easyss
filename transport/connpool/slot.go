@@ -89,7 +89,7 @@ func (g *slotTransport) RegisterConn(c io.Closer) *Conn {
 	tok := NewConn(c)
 	// 用 Swap 而非 Store：归还非 nil 说明这一代已登记过连接——连接满流时 net/http 会
 	// 丢掉 persistConn 再拨一条，MaxConnsPerHost=1 挡不住。
-	if g.conn.Swap(tok) != nil {
+	if g.conn.Swap(tok) != nil && (g.pool == nil || !g.pool.SameGenerationRedial()) {
 		stats.RecordSecondConnInGeneration()
 		log.Warn("[TRANSPORT] second connection dialed in one generation",
 			"slot", g.slot.idx,
@@ -310,21 +310,41 @@ func (s *transportSlot) takeConn(gen *slotTransport, expect *Conn) *Conn {
 // 调用者会执行，因此同一条连接不会作废两代。
 func (s *transportSlot) retireGeneration(gen *slotTransport, conn *Conn) {
 	if s.takeConn(gen, conn) != nil {
-		s.advanceGenerationReset(gen)
+		s.retireClaimedGeneration(gen, false)
 	}
 }
 
-// invalidateConnIf 只在这一代仍持有 expect 时失效：身份已被替换（同池重拨）时什么都不关。
-// 判死方必须传自己实际用过的那条连接——按"这一代的当前身份"关，会把对方刚拨出来、还没
-// 参与判定的好连接一起关掉。换代先于关闭，否则并发的开流会拿到刚关掉的连接。
+// retireClaimedGeneration 在连接身份已被认领后推进槽位代并永久关闭旧池的拨号入口。
+// closeIdle 只给不来自适配器关闭回调的路径使用：net/http 的连接关闭可能正位于
+// CloseIdleConnections 的锁内，在那里重入会死锁。
+func (s *transportSlot) retireClaimedGeneration(gen *slotTransport, closeIdle bool) {
+	if gen == nil {
+		return
+	}
+	if s.gen.Load() == gen && s.advanceGenerationReset(gen) {
+		if gen.pool != nil {
+			gen.pool.RetireNewDials()
+			if closeIdle {
+				gen.pool.CloseIdleConnections()
+			}
+		}
+		return
+	}
+	// 槽位已经提前换代或封存，但这条连接所在的旧池仍须停止接受新拨号。
+	if gen.pool != nil {
+		gen.pool.RetireNewDials()
+	}
+}
+
+// invalidateConnIf 按连接身份失效：expect 仍是当前身份时先换代再关闭；已被同代重拨顶替或
+// 属于旧代时只关闭 expect 自身，绝不碰当前代的新连接。同一令牌只由一个调用者认领。
 func (s *transportSlot) invalidateConnIf(gen *slotTransport, expect *Conn, reason string) bool {
-	// 认领当前身份只留给 retireIdleConn（它直接走 retireConn）：判死必须有确切身份。
-	if expect == nil {
+	if gen == nil || expect == nil || !expect.claimInvalidation() {
 		return false
 	}
 	sc, ok := s.retireConn(gen, expect)
 	if !ok {
-		return false
+		sc = expect
 	}
 	_ = sc.Close()
 	log.Info("[TRANSPORT] connection invalidated",
@@ -375,16 +395,7 @@ func (s *transportSlot) retireConn(gen *slotTransport, expect *Conn) (*Conn, boo
 	if sc == nil {
 		return nil, false
 	}
-	// 只有这一代仍是当前一代时才清状态并换代：否则当前池属于更新的一代，不能连带抛弃它。
-	if s.gen.Load() == gen {
-		if s.advanceGenerationReset(gen) {
-			// 换代先于关闭旧身份：安装路径会在持有 identityMu→p.mu 时回调 RegisterConn
-			// 并获取 genMu，所以这里必须已释放 genMu 再退役这一代的拨号入口。
-			gen.pool.RetireNewDials()
-			// 不能放进 advanceGeneration：适配器的连接关闭路径可能正跑在池的空闲回收里，
-			// 对同一张池重入 CloseIdleConnections 会重复加同一把锁。
-			gen.pool.CloseIdleConnections()
-		}
-	}
+	// 只有这一代仍是当前一代时才清状态并换代；旧池无论换代是否成功都不能再接受新拨号。
+	s.retireClaimedGeneration(gen, true)
 	return sc, true
 }

@@ -18,6 +18,7 @@ func (p stubPool) CloseIdleConnections()                           {}
 func (p stubPool) RetireNewDials()                                 {}
 func (p stubPool) Close() error                                    { return nil }
 func (p stubPool) ConnAlive() bool                                 { return p.alive }
+func (p stubPool) SameGenerationRedial() bool                      { return false }
 
 // realPool 让探测测试在环跑真实的 net/http 往返；连接身份由测试自己 attachConn。
 type realPool struct {
@@ -34,8 +35,9 @@ func (p *realPool) Close() error {
 }
 
 // ConnAlive 报告池是否拨出过连接：引擎只在观测不到连接身份时用它，语义与 h3 适配器一致。
-func (p *realPool) ConnAlive() bool { return p.alive.Load() }
-func (p *realPool) RetireNewDials() {}
+func (p *realPool) ConnAlive() bool            { return p.alive.Load() }
+func (p *realPool) SameGenerationRedial() bool { return false }
+func (p *realPool) RetireNewDials()            {}
 
 // realFactory 造真实的 net/http 池（无 TLS 指纹伪装），使引擎测试能在环拨号。
 type realFactory struct {

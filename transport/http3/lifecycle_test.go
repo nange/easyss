@@ -251,7 +251,7 @@ func dialLifecycleQUIC(t *testing.T, addr *net.UDPAddr) (*quic.Transport, *lifec
 	return qt, pc, conn
 }
 
-// 同代先换上新连接、旧连接随后才关闭时，旧身份不得把新连接所在代退役。
+// 同代先换上新连接、仍有旧流的旧连接随后才关闭时，旧身份不得把新连接所在代退役。
 func TestLateOldConnCloseDoesNotRetireNewConn(t *testing.T) {
 	addr := startLifecycleQUICServer(t)
 	g := &lifecycleRecordingGen{}
@@ -260,6 +260,9 @@ func TestLateOldConnCloseDoesNotRetireNewConn(t *testing.T) {
 
 	qt1, pc1, conn1 := dialLifecycleQUIC(t, addr)
 	require.True(t, p.install(qt1, pc1, conn1, nil))
+	p.mu.Lock()
+	p.connMgr.inflight.Store(1) // 旧连接仍承载一条流，安装替代者时不能立即回收
+	p.mu.Unlock()
 	qt2, pc2, conn2 := dialLifecycleQUIC(t, addr)
 	require.True(t, p.install(qt2, pc2, conn2, nil))
 	require.Equal(t, int32(0), pc1.closed.Load(), "installing a replacement closed the old socket")
@@ -297,6 +300,9 @@ func TestCloseReclaimsAllConnectionsAndSockets(t *testing.T) {
 
 	qt1, pc1, conn1 := dialLifecycleQUIC(t, addr)
 	require.True(t, p.install(qt1, pc1, conn1, nil))
+	p.mu.Lock()
+	p.connMgr.inflight.Store(1) // 旧连接仍有在飞流，才能与替代连接并存到 p.Close
+	p.mu.Unlock()
 	qt2, pc2, conn2 := dialLifecycleQUIC(t, addr)
 	require.True(t, p.install(qt2, pc2, conn2, nil))
 	require.Zero(t, pc1.closed.Load())
@@ -313,6 +319,29 @@ func TestCloseReclaimsAllConnectionsAndSockets(t *testing.T) {
 	require.Len(t, registered, 2)
 	require.Len(t, retired, 2, "every closed connection must retire its own token")
 	require.Equal(t, 1, advances)
+}
+
+// 同代换上新连接时，已经没有旧流可承载的旧连接应立即回收，不再等 pool 的全局 inflight 归零。
+func TestInstallReplacementReclaimsIdleOldConnection(t *testing.T) {
+	addr := startLifecycleQUICServer(t)
+	g := &lifecycleRecordingGen{}
+	p := &quicPool{g: g, tr: &qhttp3.Transport{}}
+	t.Cleanup(func() { _ = p.Close() })
+
+	qt1, pc1, conn1 := dialLifecycleQUIC(t, addr)
+	require.True(t, p.install(qt1, pc1, conn1, nil))
+	qt2, pc2, conn2 := dialLifecycleQUIC(t, addr)
+	require.True(t, p.install(qt2, pc2, conn2, nil))
+
+	require.Eventually(t, func() bool {
+		return pc1.closed.Load() > 0 && conn1.Context().Err() != nil
+	}, 2*time.Second, 10*time.Millisecond, "idle old connection was not reclaimed when replaced")
+	require.Zero(t, pc2.closed.Load())
+	require.NoError(t, conn2.Context().Err())
+	p.mu.Lock()
+	retired := p.retired
+	p.mu.Unlock()
+	require.False(t, retired, "reclaiming an old replacement must not retire the live generation")
 }
 
 // 退役池不再接受迟到拨号；被拒绝的新连接和 socket 必须就地回收，不能挂到池上。
@@ -347,38 +376,50 @@ func TestRetiredPoolRejectsLateInstall(t *testing.T) {
 	require.Len(t, registered, 1, "retired pool must not register a late dial")
 }
 
-// 换代先标记旧池不再接收新拨号：在标记前已经滑入的迟到连接由 closeDrained 收走，
-// 标记后完成的拨号也不得再登记，从而不依赖随后关闭某条旧连接来触发退役。
+// 换代先标记旧池不再接收新拨号：在标记前已经滑入、且自身没有在飞流的迟到连接由
+// closeDrained 当场收走，标记后完成的拨号也不得再登记；仍有在飞流的旧连接只等待
+// 自己的流归零，不被其他连接拖延。
 func TestRetireNewDialsReclaimsRacedInstallAndRejectsNextDial(t *testing.T) {
 	addr := startLifecycleQUICServer(t)
 	g := &lifecycleRecordingGen{}
 	p := &quicPool{g: g, tr: &qhttp3.Transport{}}
 	t.Cleanup(func() { _ = p.Close() })
-	p.inflight.Store(1) // 旧代仍有在飞流时退役：回收必须等它归零，不能拒收后漏掉连接
 
 	qt1, pc1, conn1 := dialLifecycleQUIC(t, addr)
 	require.True(t, p.install(qt1, pc1, conn1, nil))
+	p.mu.Lock()
+	m1 := p.connMgr
+	p.mu.Unlock()
+	require.NotNil(t, m1)
+	m1.inflight.Store(1) // 旧连接上还有一条在飞流，退役后它应保持存活直到该流结束
+	p.inflight.Store(1)
 
 	// 槽位已换代但 RetireNewDials 尚未执行：m2 在这个窗口里完成安装。
 	qt2, pc2, conn2 := dialLifecycleQUIC(t, addr)
 	require.True(t, p.install(qt2, pc2, conn2, nil))
 	p.RetireNewDials()
 
-	// 退役已生效：即使旧代还有流，新的完成拨号也必须当场回收，不能挂进 p.conns。
+	// 退役已生效：新的完成拨号必须当场回收，不能挂进 p.conns。
 	qt3, pc3, conn3 := dialLifecycleQUIC(t, addr)
 	require.False(t, p.installOrClose(qt3, pc3, conn3, nil))
 	require.Greater(t, pc3.closed.Load(), int32(0), "dial after retire leaked its socket")
 	require.Eventually(t, func() bool { return conn3.Context().Err() != nil },
 		2*time.Second, 10*time.Millisecond)
 
-	p.mu.Lock()
-	require.True(t, p.retired)
-	require.Len(t, p.conns, 2, "only m1 and the already-installed m2 may remain while draining")
-	p.mu.Unlock()
-	_, _, retired, _ := g.snapshot()
-	require.Len(t, retired, 0, "RetireNewDials must not register rejected dials")
+	// m2 没有自己的在飞流：即使 m1 上还有流，它也必须在退役时立即回收。
+	require.Eventually(t, func() bool {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		return p.retired && len(p.conns) == 1
+	}, 2*time.Second, 10*time.Millisecond, "the idle late dial must not wait for another connection's stream")
+	require.Greater(t, pc2.closed.Load(), int32(0), "idle m2 installed in the retire window leaked its socket")
+	require.Eventually(t, func() bool { return conn2.Context().Err() != nil },
+		2*time.Second, 10*time.Millisecond)
+	_, registered, _, _ := g.snapshot()
+	require.Len(t, registered, 2, "rejected dial must not register")
 
-	// 旧代在飞流归零后，退役前安装的 m2 也必须一起回收。
+	// m1 自己的在飞流归零后才关闭，且不依赖 pool 上是否还有其他连接。
+	m1.inflight.Store(0)
 	p.inflight.Store(0)
 	p.closeDrained()
 	require.Eventually(t, func() bool {
@@ -387,10 +428,8 @@ func TestRetireNewDialsReclaimsRacedInstallAndRejectsNextDial(t *testing.T) {
 		return len(p.conns) == 0
 	}, 2*time.Second, 10*time.Millisecond)
 	require.Greater(t, pc1.closed.Load(), int32(0))
-	require.Greater(t, pc2.closed.Load(), int32(0), "m2 installed in the retire window leaked its socket")
-	require.Eventually(t, func() bool {
-		return conn1.Context().Err() != nil && conn2.Context().Err() != nil
-	}, 2*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool { return conn1.Context().Err() != nil },
+		2*time.Second, 10*time.Millisecond)
 }
 
 // GOAWAY 后旧流仍在 m1 上；失效 m2 上的新流只能关 m2，不能按池失效把旧流一起断掉。
