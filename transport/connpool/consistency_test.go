@@ -11,6 +11,7 @@ import (
 
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/transport"
+	"github.com/nange/easyss/v3/transport/diag"
 )
 
 // TestStatsConnsStatusConsistencyUnderShrink 用 shrinker 与 stats 读取两个 goroutine
@@ -159,7 +160,7 @@ func TestGrowEventTimesUseChinaTimezone(t *testing.T) {
 	tr := &poolTransport{sched: newH2Scheduler(1, slots, 1, 1)}
 	want := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
 	tr.growMu.Lock()
-	tr.growEvents = append(tr.growEvents, transport.GrowEvent{Pool: "bulk", Live: 1, Time: want})
+	tr.growEvents = append(tr.growEvents, diag.GrowEvent{Pool: "bulk", Live: 1, Time: want})
 	tr.growMu.Unlock()
 
 	evs := tr.Stats().GrowEvents

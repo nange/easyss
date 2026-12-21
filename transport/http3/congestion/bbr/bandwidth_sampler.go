@@ -566,13 +566,10 @@ func (b *bandwidthSampler) OnPacketSent(
 
 	b.totalBytesSent += bytes
 
-	// If there are no packets in flight, the time at which the new transmission
-	// opens can be treated as the A_0 point for the purpose of bandwidth
-	// sampling. This underestimates bandwidth to some extent, and produces some
-	// artificially low samples for most packets in flight, but it provides with
-	// samples at important points where we would not have them otherwise, most
-	// importantly at the beginning of the connection.
-	if bytesInFlight == 0 {
+	// 没有其它包在飞：新传输的打开时刻可当作带宽采样的 A_0 点。quic-go 的 SentPacket
+	// 先累加本包再回调 OnPacketSent，入参 bytesInFlight 已含本包，所以“只有本包在飞”
+	// 是 bytesInFlight <= bytes，而不是 == 0。
+	if bytesInFlight <= bytes {
 		b.lastAckedPacketAckTime = sentTime
 		if b.overestimateAvoidance {
 			b.recentAckPoints.Clear()
@@ -590,7 +587,7 @@ func (b *bandwidthSampler) OnPacketSent(
 	b.connectionStateMap.Emplace(packetNumber, newConnectionStateOnSentPacket(
 		sentTime,
 		bytes,
-		bytesInFlight+bytes,
+		bytesInFlight,
 		b,
 	))
 }
@@ -864,6 +861,5 @@ func sentPacketToSendTimeState(sentPacket *connectionStateOnSentPacket, sendTime
 // BytesFromBandwidthAndTimeDelta calculates the bytes
 // from a bandwidth(bits per second) and a time delta
 func bytesFromBandwidthAndTimeDelta(bandwidth Bandwidth, delta time.Duration) congestion.ByteCount {
-	return (congestion.ByteCount(bandwidth) * congestion.ByteCount(delta)) /
-		(congestion.ByteCount(time.Second) * 8)
+	return bytesFromBandwidthAndDelta(bandwidth, delta)
 }

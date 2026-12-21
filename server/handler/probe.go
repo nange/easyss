@@ -62,7 +62,7 @@ func (h *ProbeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	token, err := decodeXES(r.Header.Get("x-es"))
+	token, err := decodeXES(r.Header.Get(config.HeaderXES))
 	if err != nil || len(token) != len(h.token) ||
 		subtle.ConstantTimeCompare(token, h.token) != 1 {
 		h.serveFallback(w, r)

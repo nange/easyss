@@ -9,16 +9,24 @@ import (
 	"time"
 
 	"github.com/nange/easyss/v3/transport"
+	"github.com/nange/easyss/v3/transport/diag"
 )
 
 // fakeStream 只有代理层真正用到的能力：失效信号与等待响应，便于验证降级判定。
 type fakeStream struct {
-	writeErr     error
-	readErr      error
-	awaitErr     error
-	blockAwait   chan struct{}
-	invalidated  atomic.Int32
-	bootstrapped atomic.Int32
+	transport.StreamBase
+
+	writeErr      error
+	readErr       error
+	awaitErr      error
+	blockAwait    chan struct{}
+	invalidated   atomic.Int32
+	bootstrapped  atomic.Int32
+	alive         bool
+	aliveKnown    bool
+	aliveSet      bool
+	invalidateOK  bool
+	invalidateSet bool
 }
 
 func (s *fakeStream) Read([]byte) (int, error) {
@@ -47,10 +55,21 @@ func (s *fakeStream) AwaitResponse(ctx context.Context) error {
 	return s.awaitErr
 }
 
-func (s *fakeStream) InvalidateConn()                        { s.invalidated.Add(1) }
-func (s *fakeStream) ConnAlive(context.Context) (bool, bool) { return true, true }
-func (s *fakeStream) MarkBootstrapSent()                     { s.bootstrapped.Add(1) }
-func (s *fakeStream) SlotDraining() bool                     { return false }
+func (s *fakeStream) InvalidateConn() bool {
+	s.invalidated.Add(1)
+	if s.invalidateSet {
+		return s.invalidateOK
+	}
+	return true
+}
+func (s *fakeStream) ConnAlive(context.Context) (bool, bool) {
+	if s.aliveSet {
+		return s.alive, s.aliveKnown
+	}
+	return true, true
+}
+func (s *fakeStream) MarkBootstrapSent() { s.bootstrapped.Add(1) }
+func (s *fakeStream) SlotDraining() bool { return false }
 
 type fakeTransport struct {
 	openErr     error
@@ -163,11 +182,7 @@ func TestInvalidateSwitchesToH3(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	inv, ok := stream.(transport.ConnInvalidator)
-	if !ok {
-		t.Fatal("the wrapped stream must expose ConnInvalidator")
-	}
-	inv.InvalidateConn()
+	stream.InvalidateConn()
 
 	before := primary.opened.Load()
 	if _, err := tr.Open(context.Background(), transport.OpenRequest{}); err != nil {
@@ -186,7 +201,7 @@ func TestInvalidateSwitchesToH3(t *testing.T) {
 func TestStatsCarriesH3Congestion(t *testing.T) {
 	primary := &fakeTransport{}
 	secondary := &fakeTransport{stats: transport.TransportStats{
-		H3Congestion: &transport.CongestionStats{Mode: "auto", Active: "brutal", TargetBPS: 1000},
+		H3Congestion: &diag.CongestionStats{Mode: "auto", Active: "brutal", TargetBPS: 1000},
 	}}
 	tr := newTestTransport(primary, secondary, nil)
 
@@ -198,7 +213,7 @@ func TestStatsCarriesH3Congestion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	stream.(transport.ConnInvalidator).InvalidateConn()
+	stream.InvalidateConn()
 	if _, err := tr.Open(context.Background(), transport.OpenRequest{}); err != nil {
 		t.Fatalf("second Open: %v", err)
 	}
@@ -267,8 +282,7 @@ func TestRejectionDoesNotSwitch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	awaiter := stream.(transport.ResponseAwaiter)
-	if err := awaiter.AwaitResponse(context.Background()); err == nil {
+	if err := stream.AwaitResponse(context.Background()); err == nil {
 		t.Fatal("the rejection must be returned unchanged")
 	}
 	if _, err := tr.Open(context.Background(), transport.OpenRequest{}); err != nil {
@@ -304,11 +318,7 @@ func TestBootstrapSentIsForwarded(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	marker, ok := stream.(transport.BootstrapSentMarker)
-	if !ok {
-		t.Fatal("the wrapped stream must expose BootstrapSentMarker")
-	}
-	marker.MarkBootstrapSent()
+	stream.MarkBootstrapSent()
 	if inner.bootstrapped.Load() != 1 {
 		t.Fatalf("inner MarkBootstrapSent called %d times, want 1", inner.bootstrapped.Load())
 	}
@@ -325,7 +335,7 @@ func TestRecoverySwitchesBack(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	stream.(transport.ConnInvalidator).InvalidateConn()
+	stream.InvalidateConn()
 	if !tr.h2Down.Load() {
 		t.Fatal("h2 must be marked down after InvalidateConn")
 	}
@@ -386,7 +396,7 @@ func TestLateWriteDoesNotJudgeH2(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	stream.(transport.BootstrapSentMarker).MarkBootstrapSent()
+	stream.MarkBootstrapSent()
 
 	_, writeErr := stream.Write([]byte("late"))
 	if errors.Is(writeErr, io.ErrClosedPipe) {
@@ -417,7 +427,7 @@ func TestH3StreamDeathDoesNotDisableH3(t *testing.T) {
 	if err != nil {
 		t.Fatalf("rescue Open: %v", err)
 	}
-	stream.(transport.ConnInvalidator).InvalidateConn()
+	stream.InvalidateConn()
 
 	if tr.h3Unsupported.Load() {
 		t.Fatal("a dead QUIC connection must not disable h3 for the process")
@@ -465,7 +475,7 @@ func TestRecoveryStopsOnClose(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	stream.(transport.ConnInvalidator).InvalidateConn()
+	stream.InvalidateConn()
 
 	// 先确认探测确实在跑，否则"Close 后不再增加"没有意义。
 	deadline := time.Now().Add(2 * time.Second)

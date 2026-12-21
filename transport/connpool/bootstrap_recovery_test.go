@@ -192,6 +192,9 @@ func livenessStream(slot *transportSlot, liveness func(context.Context, *slotTra
 	s := &poolStream{slot: slot, liveness: liveness}
 	if gen := slot.generation(); gen != nil {
 		s.gen.Store(gen)
+		// 生产流由 GotConn 绑定实际连接身份；裸构造的测试流也要满足同一不变量，
+		// 否则 ConnAlive 会按设计拒绝把池当前连接的结果归到未绑定身份的流上。
+		s.conn.Store(gen.conn.Load())
 	}
 	return s
 }
@@ -212,7 +215,7 @@ func TestHTTP2Stream_InvalidateConnClosesExactlyOnce(t *testing.T) {
 
 	var wg sync.WaitGroup
 	for _, s := range streamsOnConn {
-		wg.Go(s.InvalidateConn)
+		wg.Go(func() { s.InvalidateConn() })
 	}
 	wg.Wait()
 
@@ -245,7 +248,9 @@ func TestHTTP2Stream_InvalidateConnDoesNotKillNewConnection(t *testing.T) {
 	s := &poolStream{slot: slot}
 	s.gen.Store(oldGen)
 	s.conn.Store(staleSC)
-	s.InvalidateConn()
+	if !s.InvalidateConn() {
+		t.Fatal("a stream on an already invalidated connection must report handled instead of falling back to global CloseIdle")
+	}
 
 	if got := stale.closes.Load(); got != 1 {
 		t.Fatalf("stale connection closed %d times, want 1 (the first invalidation only)", got)
@@ -261,9 +266,9 @@ func TestHTTP2Stream_InvalidateConnDoesNotKillNewConnection(t *testing.T) {
 	}
 }
 
-// net/http 在连接满流或 GOAWAY 后会于同一代里再拨一条并顶替身份。流记的是 GotConn 报给
-// 它的那条，失效必须落空：否则关掉的正是同代刚拨出来的新连接。
-func TestHTTP2Stream_InvalidateConnDoesNotKillSameGenerationReplacement(t *testing.T) {
+// net/http 在连接满流或 GOAWAY 后会于同一代里再拨一条并顶替身份。旧流失效只关闭
+// GotConn 报给它的旧连接，不换代、也不误杀同代刚拨出来的替代连接。
+func TestHTTP2Stream_InvalidateConnClosesOnlySameGenerationOldIdentity(t *testing.T) {
 	slot := slotWithGenFactory()
 	gen := slot.generation()
 	dead := &countingConn{}
@@ -276,13 +281,15 @@ func TestHTTP2Stream_InvalidateConnDoesNotKillSameGenerationReplacement(t *testi
 	replacement := &countingConn{}
 	replacementID := attachConn(slot, replacement)
 
-	s.InvalidateConn()
+	if !s.InvalidateConn() {
+		t.Fatal("the old stream must be able to invalidate the connection it actually used")
+	}
 
 	if got := replacement.closes.Load(); got != 0 {
 		t.Fatalf("the replacement connection was closed %d times, want 0", got)
 	}
-	if got := dead.closes.Load(); got != 0 {
-		t.Fatalf("the dropped connection was closed %d times, want 0: net/http already let it go", got)
+	if got := dead.closes.Load(); got != 1 {
+		t.Fatalf("the old connection was closed %d times, want 1", got)
 	}
 	if slot.generation() != gen {
 		t.Fatal("a failed identity CAS must keep the generation")
@@ -566,11 +573,7 @@ func TestHTTP2Transport_InvalidateConnForcesNewConnection(t *testing.T) {
 	if _, err := first.Write([]byte("abcd")); err != nil {
 		t.Fatalf("write bootstrap record: %v", err)
 	}
-	inv, ok := first.(transport.ConnInvalidator)
-	if !ok {
-		t.Fatal("poolStream must implement transport.ConnInvalidator")
-	}
-	inv.InvalidateConn()
+	first.InvalidateConn()
 	_ = first.Close()
 
 	// 判死换连接已由 InvalidateConn 换池保证，这一步只是照生产顺序收敛本流。
@@ -591,13 +594,9 @@ func TestHTTP2Transport_InvalidateConnForcesNewConnection(t *testing.T) {
 
 func awaitResponse(t *testing.T, stream transport.Stream, timeout time.Duration) {
 	t.Helper()
-	ra, ok := stream.(transport.ResponseAwaiter)
-	if !ok {
-		return
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	_ = ra.AwaitResponse(ctx)
+	_ = stream.AwaitResponse(ctx)
 }
 
 func TestHTTP2Transport_AwaitAndLivenessWiring(t *testing.T) {
@@ -614,14 +613,7 @@ func TestHTTP2Transport_AwaitAndLivenessWiring(t *testing.T) {
 	}
 	defer stream.Close() //nolint:errcheck
 
-	if _, ok := stream.(transport.ResponseAwaiter); !ok {
-		t.Fatal("poolStream must implement transport.ResponseAwaiter")
-	}
-	cl, ok := stream.(transport.ConnLiveness)
-	if !ok {
-		t.Fatal("poolStream must implement transport.ConnLiveness")
-	}
-	if alive, known := cl.ConnAlive(context.Background()); known || alive {
+	if alive, known := stream.ConnAlive(context.Background()); known || alive {
 		t.Fatalf("ConnAlive = (%v, %v), want (false, false) without a probe token", alive, known)
 	}
 }
@@ -723,15 +715,24 @@ func TestHTTP2Transport_LivenessSharesInflightConnection(t *testing.T) {
 		t.Fatal("the server never received the in-flight request")
 	}
 
-	cl, ok := stream.(transport.ConnLiveness)
+	// 测试用 realFactory 走 tls.Client 包装后的 http.Transport，GotConn 看不到适配器身份；
+	// 生产 http2 适配器的 trackedConn 会回报该身份。这里直接绑定到本流实际提交的那一代连接，
+	// 复刻 GotConn 之后的不变量，使后续探测必须验证"同连接"门禁。
+	ps, ok := stream.(*poolStream)
 	if !ok {
-		t.Fatal("poolStream must implement transport.ConnLiveness")
+		t.Fatalf("stream type = %T, want *poolStream", stream)
 	}
+	gen := ps.gen.Load()
+	if gen == nil || gen.conn.Load() == nil {
+		t.Fatal("test stream has no submitted connection identity")
+	}
+	ps.conn.Store(gen.conn.Load())
+
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 
 	start := time.Now()
-	alive, known := cl.ConnAlive(ctx)
+	alive, known := stream.ConnAlive(ctx)
 	if !known || !alive {
 		t.Fatalf("ConnAlive = (%v, %v), want (true, true) while a stream is in flight", alive, known)
 	}
@@ -843,11 +844,7 @@ func TestHTTP2Transport_InvalidateConnReplacesPool(t *testing.T) {
 	}
 	awaitResponse(t, dead, time.Second)
 
-	inv, ok := dead.(transport.ConnInvalidator)
-	if !ok {
-		t.Fatal("poolStream must implement transport.ConnInvalidator")
-	}
-	inv.InvalidateConn()
+	dead.InvalidateConn()
 	// 照生产判死路径调用 CloseIdle()，但它对这条已死的连接无能为力（上面还有流）。
 	tr.CloseIdle()
 

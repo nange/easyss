@@ -394,11 +394,7 @@ func TestHTTP2Transport_SlowBootstrapLogsRequestIdentity(t *testing.T) {
 	defer stream.Close() //nolint:errcheck
 
 	// 代理层在冲刷引导记录后打戳，此刻服务端还在延迟响应头。
-	marker, ok := stream.(transport.BootstrapSentMarker)
-	if !ok {
-		t.Fatal("stream does not implement transport.BootstrapSentMarker")
-	}
-	marker.MarkBootstrapSent()
+	stream.MarkBootstrapSent()
 
 	warns := rec.waitForWarn(3 * time.Second)
 	if len(warns) != 1 {
@@ -461,9 +457,7 @@ func TestHTTP2Transport_SlowBootstrapLogsRequestIdentity(t *testing.T) {
 		}
 		defer fastStream.Close() //nolint:errcheck
 
-		if m, ok := fastStream.(transport.BootstrapSentMarker); ok {
-			m.MarkBootstrapSent()
-		}
+		fastStream.MarkBootstrapSent()
 		// Read 在结果落定后才返回，因此它返回时样本已经记录完毕。
 		if _, err := io.ReadAll(fastStream); err != nil {
 			t.Fatal(err)

@@ -9,12 +9,15 @@ import (
 	"net/http/httptrace"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/log"
 	"github.com/nange/easyss/v3/stats"
 	"github.com/nange/easyss/v3/transport"
+	"github.com/nange/easyss/v3/transport/diag"
+	"github.com/nange/easyss/v3/transport/internal/probeutil"
 )
 
 const maxGrowEvents = 16
@@ -25,6 +28,11 @@ type poolTransport struct {
 	sched Scheduler
 	// suspend 由健康循环与开流路径共享：一次挂起只记账一次由采样器的 CAS 保证。
 	suspend suspendSampler
+	// closing 在 Close 一开始就置位：已通过入口检查的 Open 在提交请求前必须再看它，
+	// 不得在 Close 封存槽位后再拨号。
+	closing   atomic.Bool
+	closeOnce sync.Once
+	closeErr  error
 
 	serverURL string
 	userAgent string
@@ -40,7 +48,7 @@ type poolTransport struct {
 	slowRTT *slowRTTLogLimiter
 
 	// 增长事件的有界环形缓冲，最旧在前，由 growMu 保护。
-	growEvents []transport.GrowEvent
+	growEvents []diag.GrowEvent
 	growMu     sync.Mutex
 
 	ctx    context.Context
@@ -60,13 +68,6 @@ func isWebPageResponse(ct string) bool {
 		return true
 	}
 	return false
-}
-
-// isProbePayloadResponse 判定 200 响应是否为 /v3/probe 的二进制载荷；媒体类型匹配即可，
-// 允许中间设备附加 charset 等参数。
-func isProbePayloadResponse(resp *http.Response) bool {
-	mediaType, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
-	return err == nil && mediaType == "application/octet-stream"
 }
 
 // Config 是引擎的共享输入：超时、轮换预算与协议适配工厂；形状参数在 H2Config 里。
@@ -244,42 +245,68 @@ func newSlot(factory Factory, timeouts config.Timeouts) *transportSlot {
 }
 
 func (t *poolTransport) Open(ctx context.Context, req transport.OpenRequest) (transport.Stream, error) {
-	if t.ctx.Err() != nil {
-		return nil, t.ctx.Err()
+	if err := t.stopErr(); err != nil {
+		return nil, err
 	}
 
 	// 待机回来的第一个请求常在醒来后立刻到达，早于第一个健康周期，因此发现挂起不能
 	// 只靠定时器。采样器与健康循环共享，谁先看到都只算一次。
 	t.observeSuspend(time.Now())
-
-	stats.RecordStreamOpened()
-
-	if poolName, live := t.sched.Grow(req.HighPriority); poolName != "" {
-		if poolName == "priority" {
-			stats.RecordSlotGrownPriority()
-		} else {
-			stats.RecordSlotGrownBulk()
-		}
-		log.Info("[TRANSPORT] slot grown",
-			"pool", poolName,
-			"live", live,
-			"endpoint", req.Endpoint,
-			"proto", protoOfEndpoint(req.Endpoint),
-			"target", req.Target,
-			"priority", req.HighPriority)
-		t.recordGrowEvent(poolName, live, req)
+	if err := t.stopErr(); err != nil {
+		return nil, err
 	}
 
-	slot := t.sched.Acquire(req.HighPriority)
-	if req.HighPriority {
-		stats.RecordStreamOpenedPriority()
+	if !req.Probe {
+		stats.RecordStreamOpened()
+		if poolName, live := t.sched.Grow(req.HighPriority); poolName != "" {
+			if poolName == "priority" {
+				stats.RecordSlotGrownPriority()
+			} else {
+				stats.RecordSlotGrownBulk()
+			}
+			log.Info("[TRANSPORT] slot grown",
+				"pool", poolName,
+				"live", live,
+				"endpoint", req.Endpoint,
+				"proto", protoOfEndpoint(req.Endpoint),
+				"target", req.Target,
+				"priority", req.HighPriority)
+			t.recordGrowEvent(poolName, live, req)
+		}
+	}
+
+	var slot *transportSlot
+	if req.Probe {
+		slot = t.sched.AcquireProbe(req.HighPriority)
 	} else {
-		stats.RecordStreamOpenedBulk()
+		slot = t.sched.Acquire(req.HighPriority)
+		if req.HighPriority {
+			stats.RecordStreamOpenedPriority()
+		} else {
+			stats.RecordStreamOpenedBulk()
+		}
+	}
+	releaseSlot := sync.OnceFunc(func() {
+		if req.Probe {
+			slot.releaseProbe()
+			return
+		}
+		slot.releaseStream()
+	})
+	abortOpen := func(err error) error {
+		releaseSlot()
+		if !req.Probe {
+			stats.RecordStreamClosed()
+		}
+		return err
 	}
 
 	// 复核放在槽位计数 +1 之后：复核期间该槽位算"在用"，不会被回收或退役摘掉。
 	if slot.reverify.Load() {
 		t.reverifySlot(ctx, slot)
+	}
+	if err := t.stopErr(); err != nil {
+		return nil, abortOpen(err)
 	}
 
 	parentCtx := ctx
@@ -296,8 +323,10 @@ func (t *poolTransport) Open(ctx context.Context, req transport.OpenRequest) (tr
 		stopTransportCancel()
 		stopParentCancel()
 		stream.releaseHeavy()
-		slot.releaseStream()
-		stats.RecordStreamClosed()
+		releaseSlot()
+		if !req.Probe {
+			stats.RecordStreamClosed()
+		}
 		cancel()
 	})
 
@@ -328,28 +357,46 @@ func (t *poolTransport) Open(ctx context.Context, req transport.OpenRequest) (tr
 		stopParentCancel()
 		pw.Close() //nolint:errcheck
 		cancel()
-		slot.releaseStream()
-		stats.RecordStreamClosed()
-		return nil, err
+		return nil, abortOpen(err)
 	}
 	httpReq.Header.Set("User-Agent", t.userAgent)
 	httpReq.Header.Set("Content-Type", "application/octet-stream")
 	httpReq.Header.Set("Cache-Control", "no-store")
 	if req.Salt != "" {
-		httpReq.Header.Set("x-es", req.Salt)
+		httpReq.Header.Set(config.HeaderXES, req.Salt)
 	}
 
 	go func() {
-		// 池在提交这一刻取用；这条流落在哪条连接上由 trace 的 GotConn 单独记录。
-		gen := slot.generation()
-		stream.gen.Store(gen)
-		if gen == nil {
-			err := errors.New("connpool: generation is not ready")
-			stream.deliver(roundTripResult{err: err})
-			_ = pw.CloseWithError(err)
-			return
+		var (
+			resp *http.Response
+			err  error
+		)
+		for attempt := 0; ; attempt++ {
+			// 池在提交这一刻取用；封存后的槽位不再接受新流，已通过入口检查的开流也不能
+			// 在 Close 开始后继续拨号。
+			gen := slot.sendableGeneration()
+			if gen != nil {
+				if serr := t.stopErr(); serr != nil {
+					err = serr
+					break
+				}
+			}
+			stream.gen.Store(gen)
+			if gen == nil {
+				err = t.stopErr()
+				if err == nil {
+					err = errors.New("connpool: generation is not ready")
+				}
+				break
+			}
+			resp, err = gen.pool.RoundTrip(httpReq)
+			// 槽位刚被空闲回收/健康循环换代时，请求在池入口即被拒绝，body 尚未被读取；
+			// 改投新一代重试，不能让已分配给流的槽位变成一次假的连接故障。
+			if err != nil && attempt < maxRetiredGenRetries && errors.Is(err, transport.ErrPoolRetired) && t.stopErr() == nil {
+				continue
+			}
+			break
 		}
-		resp, err := gen.pool.RoundTrip(httpReq)
 		// 拒绝的响应体是 fallback/错误页面而非加密记录，必须立即失败，否则记录
 		// 读取器会把页面误解析为加密数据。
 		if err == nil && resp.StatusCode != http.StatusOK {
@@ -367,7 +414,7 @@ func (t *poolTransport) Open(ctx context.Context, req transport.OpenRequest) (tr
 			err = pageErr
 		}
 		// 质量探针只接受二进制载荷：网关或替代端点返回的 200 非载荷响应不能计为路径 goodput。
-		if err == nil && req.Probe && !isProbePayloadResponse(resp) {
+		if err == nil && req.Probe && !probeutil.IsPayloadContentType(resp.Header.Get("Content-Type")) {
 			probeErr := &transport.ProbeContentTypeError{ContentType: resp.Header.Get("Content-Type")}
 			_ = resp.Body.Close()
 			resp = nil
@@ -384,6 +431,10 @@ func (t *poolTransport) Open(ctx context.Context, req transport.OpenRequest) (tr
 
 	return stream, nil
 }
+
+// maxRetiredGenRetries 限制"入口被退役代拒绝后换新一代"的重试次数：每次重试都要求槽位
+// 已经换代，正常一次即成功；上限只防病态的连续回收把 goroutine 钉在循环里。
+const maxRetiredGenRetries = 3
 
 // reverifySlot 用一次 HEAD /v3/probe 复核带挂起嫌疑的槽位：时钟离差只产生嫌疑，判死
 // 必须由真实往返给出，假阳性只花一个 RTT。探测跑在 context.WithoutCancel 上。
@@ -459,7 +510,7 @@ func protoOfEndpoint(endpoint string) string {
 }
 
 func (t *poolTransport) recordGrowEvent(pool string, live int32, req transport.OpenRequest) {
-	t.appendGrowEvent(transport.GrowEvent{
+	t.appendGrowEvent(diag.GrowEvent{
 		Pool:     pool,
 		Live:     int(live),
 		Endpoint: req.Endpoint,
@@ -470,16 +521,16 @@ func (t *poolTransport) recordGrowEvent(pool string, live int32, req transport.O
 // recordSchedGrow 记录调度器内部发生的生长（h3 的 crowding / rotation）：没有触发请求，
 // 只有原因与增长后的存活槽位数。
 func (t *poolTransport) recordSchedGrow(live int, reason string) {
-	t.appendGrowEvent(transport.GrowEvent{Pool: t.protocol, Live: live, Reason: reason})
+	t.appendGrowEvent(diag.GrowEvent{Pool: t.protocol, Live: live, Reason: reason})
 }
 
-func (t *poolTransport) appendGrowEvent(ev transport.GrowEvent) {
+func (t *poolTransport) appendGrowEvent(ev diag.GrowEvent) {
 	ev.Time = time.Now()
 	t.growMu.Lock()
 	defer t.growMu.Unlock()
 	t.growEvents = append(t.growEvents, ev)
 	if len(t.growEvents) > maxGrowEvents {
-		t.growEvents = append([]transport.GrowEvent(nil), t.growEvents[len(t.growEvents)-maxGrowEvents:]...)
+		t.growEvents = append([]diag.GrowEvent(nil), t.growEvents[len(t.growEvents)-maxGrowEvents:]...)
 	}
 }
 
@@ -503,7 +554,7 @@ func (t *poolTransport) Stats() transport.TransportStats {
 		// h3 的连接与流单独计数：运维看到 H3Conns 才知道流量真的在 QUIC 上。
 		ts.H3Conns = ts.Conns
 		ts.H3ActiveStreams = ts.ActiveStreams
-		ts.H3State = "active"
+		ts.H3State = diag.H3StateActive
 		ts.H3ConnsStatus = ts.PriorityConnsStatus
 		ts.H3Congestion = t.h3CongestionStats()
 	}
@@ -519,7 +570,7 @@ func (t *poolTransport) Stats() transport.TransportStats {
 
 // h3CongestionStats 取第一个报了快照的存活槽位，优先非到期槽位：轮换排空期间到期槽位仍
 // 留在数组前部，真正在跑的是尾部的继任者，而老连接上挂一条长流就能把这个窗口拖到分钟级。
-func (t *poolTransport) h3CongestionStats() *transport.CongestionStats {
+func (t *poolTransport) h3CongestionStats() *diag.CongestionStats {
 	live := t.sched.LiveSlots()
 	for _, skipExpiring := range []bool{true, false} {
 		for _, slot := range live {
@@ -543,19 +594,40 @@ func (t *poolTransport) h3CongestionStats() *transport.CongestionStats {
 }
 
 func (t *poolTransport) Close() error {
-	t.cancel()
-	// 必须遍历全部槽位而不是活跃区间：shrink/退役把槽位移出活跃区间后仍持有这一代的池。
-	// h3 的池带着 UDP socket 与 quic.Transport 的 goroutine，只有 Pool.Close 能回收它们
-	// （CloseIdleConnections 只关空闲连接）。
-	var err error
-	for _, s := range t.sched.Slots() {
-		if p := s.pool(); p != nil {
-			if cerr := p.Close(); cerr != nil && err == nil {
+	t.closeOnce.Do(func() {
+		t.closing.Store(true)
+		if t.cancel != nil {
+			t.cancel()
+		}
+		// 必须遍历全部槽位而不是活跃区间：shrink/退役把槽位移出活跃区间后仍持有这一代的池。
+		// h3 的池带着 UDP socket 与 quic.Transport 的 goroutine，只有 Pool.Close 能回收它们
+		// （CloseIdleConnections 只关空闲连接）。seal 与换代在同一把锁下串行：封存前并发
+		// 换上的代会在这里被取到并关闭，封存后换代直接失败，不会再造出无人关闭的池。
+		var err error
+		for _, s := range t.sched.Slots() {
+			gen := s.seal()
+			if gen == nil || gen.pool == nil {
+				continue
+			}
+			if cerr := gen.pool.Close(); cerr != nil && err == nil {
 				err = cerr
 			}
 		}
+		t.closeErr = err
+	})
+	return t.closeErr
+}
+
+func (t *poolTransport) stopErr() error {
+	if t.ctx != nil {
+		if err := t.ctx.Err(); err != nil {
+			return err
+		}
 	}
-	return err
+	if t.closing.Load() {
+		return context.Canceled
+	}
+	return nil
 }
 
 var _ transport.Transport = (*poolTransport)(nil)

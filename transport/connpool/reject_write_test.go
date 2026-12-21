@@ -30,9 +30,11 @@ func (p *blockingRejectPool) RoundTrip(req *http.Request) (*http.Response, error
 		Request:    req,
 	}, nil
 }
-func (p *blockingRejectPool) CloseIdleConnections() {}
-func (p *blockingRejectPool) Close() error          { return nil }
-func (p *blockingRejectPool) ConnAlive() bool       { return true }
+func (p *blockingRejectPool) CloseIdleConnections()      {}
+func (p *blockingRejectPool) RetireNewDials()            {}
+func (p *blockingRejectPool) Close() error               { return nil }
+func (p *blockingRejectPool) ConnAlive() bool            { return true }
+func (p *blockingRejectPool) SameGenerationRedial() bool { return false }
 
 type blockingRejectFactory struct{ pool Pool }
 

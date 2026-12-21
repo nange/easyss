@@ -2,8 +2,12 @@ package http2
 
 import (
 	"context"
+	"errors"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -82,5 +86,103 @@ func TestUTLSDialNegotiatesHTTP2(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("the server never received the bootstrap request")
+	}
+}
+
+// dialCtx 是适配器自己的拨号预算：它先于调用方 ctx 到期时，即使底层拨号错误没有
+// 包装 ctx.Err()，错误链也必须带上 DeadlineExceeded，上层才能判为 h2 路径故障
+// 而不是调用方收尾。调用方 ctx 已结束时不做这种归一化。
+func TestInternalDialTimeoutCarriesDeadlineExceeded(t *testing.T) {
+	timeouts := config.Timeouts{Base: 3 * time.Second, Dial: 20 * time.Millisecond}.Normalize()
+	dialContext := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		<-ctx.Done()
+		return nil, errors.New("simulated blackhole dial")
+	}
+	tr := buildTransport(nil, nil, timeouts, dialContext)
+
+	_, err := tr.DialTLSContext(context.Background(), "tcp", "example.com:443")
+	if err == nil {
+		t.Fatal("expected a dial timeout error")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("dial error = %v, want the internal dialCtx DeadlineExceeded in the chain", err)
+	}
+	if !errors.Is(err, transport.ErrInternalDialTimeout) {
+		t.Fatalf("dial error = %v, want the internal dial timeout source marker", err)
+	}
+
+	callerCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := tr.DialTLSContext(callerCtx, "tcp", "example.com:443"); errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, transport.ErrInternalDialTimeout) {
+		t.Fatalf("caller-finished dial error = %v, must not be attributed to the internal deadline", err)
+	}
+}
+
+// 真实 http2 适配器必须在 GotConn 时回报连接身份，ConnAlive 才能把同连接 HEAD
+// 的结论归给本流；否则每次 bootstrap 响应迟到都会退化为 unknown 并触发重试。
+func TestAdapterStreamConnAliveUsesGotConnIdentity(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == config.EndpointProbe {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		buf := make([]byte, 1)
+		if _, err := io.ReadFull(r.Body, buf); err == nil {
+			once.Do(func() { close(started) })
+		}
+		<-release
+		w.WriteHeader(http.StatusOK)
+	}))
+	srv.EnableHTTP2 = true
+	srv.Config.Protocols = &http.Protocols{}
+	srv.Config.Protocols.SetHTTP2(true)
+	srv.StartTLS()
+	t.Cleanup(func() {
+		close(release)
+		srv.Close()
+	})
+
+	tr, err := New(Config{
+		ServerURL:    srv.URL,
+		MaxSlotCount: 1,
+		TLSConfig: &utls.Config{
+			InsecureSkipVerify: true, //nolint:gosec // 测试服务器自签证书
+			NextProtos:         config.NextProtos,
+		},
+		Timeouts:   config.Timeouts{Base: time.Second},
+		ProbeToken: "unused",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tr.Close() })
+
+	stream, err := tr.Open(context.Background(), transport.OpenRequest{
+		Endpoint:     config.EndpointTCP,
+		Salt:         "dGVzdHNhbHR0ZXN0c2FsdA",
+		HighPriority: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = stream.Close() })
+	if _, err := stream.Write([]byte("x")); err != nil {
+		t.Fatalf("write bootstrap: %v", err)
+	}
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("server never observed the in-flight request; GotConn should have fired")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	alive, known := stream.ConnAlive(ctx)
+	if !known || !alive {
+		t.Fatalf("ConnAlive = (%v, %v), want (true, true) through the real adapter identity", alive, known)
 	}
 }

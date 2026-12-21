@@ -18,6 +18,8 @@ import (
 // stallingStream 模拟传输层背压：第一次写开始后一直阻塞到 Close。
 // Close 关闭 release，使阻塞的写按 http2Stream 的语义返回 net.ErrClosed。
 type stallingStream struct {
+	transport.StreamBase
+
 	mu        sync.Mutex
 	closed    bool
 	writeOnce sync.Once
@@ -59,6 +61,8 @@ var _ transport.Stream = (*stallingStream)(nil)
 
 // recordingStream 记录全部密文，Close 后仍可读回，用于断言收尾记录。
 type recordingStream struct {
+	transport.StreamBase
+
 	mu     sync.Mutex
 	buf    bytes.Buffer
 	closed bool

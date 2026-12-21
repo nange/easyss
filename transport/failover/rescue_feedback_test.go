@@ -51,7 +51,7 @@ func TestRescueFailuresPauseH3(t *testing.T) {
 		if err != nil {
 			t.Fatalf("rescue Open: %v", err)
 		}
-		_ = stream.(transport.ResponseAwaiter).AwaitResponse(context.Background())
+		_ = stream.AwaitResponse(context.Background())
 	}
 	for range config.HTTP3RescueFailThreshold {
 		rescue()
@@ -87,7 +87,7 @@ func TestRescueSuccessResetsFailures(t *testing.T) {
 		if err != nil {
 			t.Fatalf("rescue Open: %v", err)
 		}
-		_ = stream.(transport.ResponseAwaiter).AwaitResponse(context.Background())
+		_ = stream.AwaitResponse(context.Background())
 	}
 
 	rescue()                         // 第 1 次失败

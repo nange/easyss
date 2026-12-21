@@ -24,7 +24,9 @@ func (p *closeTrackPool) Close() error {
 	return nil
 }
 
-func (p *closeTrackPool) ConnAlive() bool { return p.alive }
+func (p *closeTrackPool) ConnAlive() bool            { return p.alive }
+func (p *closeTrackPool) SameGenerationRedial() bool { return false }
+func (p *closeTrackPool) RetireNewDials()            {}
 
 type closeTrackFactory struct {
 	created atomic.Int32

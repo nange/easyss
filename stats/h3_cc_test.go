@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/nange/easyss/v3/transport"
+	"github.com/nange/easyss/v3/transport/diag"
 )
 
 // /stats 的 h3 拥塞快照是运维查询的契约：h3_congestion 以对象形式平铺进快照，
@@ -14,7 +15,7 @@ func TestSnapshotJSONCarriesH3Congestion(t *testing.T) {
 	snap.TransportStats = transport.TransportStats{
 		H3Conns: 1,
 		H3State: "active",
-		H3Congestion: &transport.CongestionStats{
+		H3Congestion: &diag.CongestionStats{
 			Mode:         "auto",
 			Active:       "brutal",
 			TargetBPS:    1_000_000,

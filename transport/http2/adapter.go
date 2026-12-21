@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"runtime"
+	"sync"
 	"time"
 
 	utls "github.com/refraction-networking/utls"
@@ -15,6 +15,7 @@ import (
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/transport"
 	"github.com/nange/easyss/v3/transport/connpool"
+	"github.com/nange/easyss/v3/transport/internal/browser"
 )
 
 // Config 是 h2 适配器的输入：调度参数交给 connpool，这里只管 uTLS 与拨号。
@@ -61,7 +62,7 @@ func New(cfg Config) (transport.Transport, error) {
 		Timeouts:          timeouts,
 		ConnMaxBytes:      cfg.ConnMaxBytes,
 		ProbeToken:        cfg.ProbeToken,
-		UserAgent:         chromeUserAgent(),
+		UserAgent:         browser.ChromeUserAgent(),
 		OnResponse:        cfg.OnResponse,
 	})
 }
@@ -74,17 +75,81 @@ type factory struct {
 }
 
 func (f *factory) NewPool(g connpool.Gen) connpool.Pool {
-	return &netHTTPPool{t: buildTransport(g, f.tlsCfg, f.timeouts, f.dial)}
+	gate := &dialGate{}
+	return &netHTTPPool{
+		t:    buildTransportWithGate(g, gate, f.tlsCfg, f.timeouts, f.dial),
+		gate: gate,
+	}
 }
+
+// dialGate 串行化旧池退役与收尾登记的临界区：退役之后不得再启动拨号，也不能把
+// 已经完成握手的连接登记回旧代。
+type dialGate struct {
+	mu      sync.Mutex
+	retired bool
+}
+
+func (g *dialGate) retire() {
+	g.mu.Lock()
+	g.retired = true
+	g.mu.Unlock()
+}
+
+func (g *dialGate) allowsDial() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return !g.retired
+}
+
+func (g *dialGate) registerIfActive(gen connpool.Gen, conn *utls.UConn) (*connpool.Conn, bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.retired || gen == nil {
+		return nil, false
+	}
+	return gen.RegisterConn(conn), true
+}
+
+var (
+	// errHTTP2PoolRetired 只用于 RoundTrip 入口拒绝：请求体未被读取，引擎可换新一代重试。
+	errHTTP2PoolRetired = fmt.Errorf("%w: %w", transport.ErrPoolRetired, net.ErrClosed)
+	// errHTTP2DialRetired 用于拨号/收尾登记拒绝：net/http 在 getConn 失败后会关闭请求体，
+	// 不能拿原请求重试，也不是路径故障。
+	errHTTP2DialRetired = fmt.Errorf("%w: %w", transport.ErrDialRetired, net.ErrClosed)
+)
 
 // netHTTPPool 把 *http.Transport 适配成 connpool.Pool。
 type netHTTPPool struct {
-	t *http.Transport
+	t    *http.Transport
+	gate *dialGate
 }
 
-func (p *netHTTPPool) RoundTrip(req *http.Request) (*http.Response, error) { return p.t.RoundTrip(req) }
-func (p *netHTTPPool) CloseIdleConnections()                               { p.t.CloseIdleConnections() }
-func (p *netHTTPPool) Close() error                                        { p.t.CloseIdleConnections(); return nil }
+func (p *netHTTPPool) RoundTrip(req *http.Request) (*http.Response, error) {
+	if p.gate != nil && !p.gate.allowsDial() {
+		return nil, errHTTP2PoolRetired
+	}
+	return p.t.RoundTrip(req)
+}
+
+// RetireNewDials 关闭旧池的拨号入口：已在 t.RoundTrip 内排队或重试的请求会在下一次
+// DialTLSContext/收尾登记处被拒绝。不在这里调用 CloseIdleConnections，因为本方法可能
+// 从 net/http 的关闭路径重入；空闲连接由正常关闭与 IdleConnTimeout 回收。
+func (p *netHTTPPool) RetireNewDials() {
+	if p.gate != nil {
+		p.gate.retire()
+	}
+}
+
+func (p *netHTTPPool) CloseIdleConnections() { p.t.CloseIdleConnections() }
+func (p *netHTTPPool) Close() error {
+	p.RetireNewDials()
+	p.t.CloseIdleConnections()
+	return nil
+}
+
+// SameGenerationRedial 报告同代第二连接是否仍应计入异常指标：net/http 的
+// MaxConnsPerHost=1 下，新连接顶替旧连接属于异常路径。
+func (p *netHTTPPool) SameGenerationRedial() bool { return false }
 
 // ConnAlive 恒为 false：h2 的连接身份由 adapters 经 GotConn 精确回报，池本身不持有
 // "当前连接"的视图，因此引擎把"没有身份"当成无法判定，而不是当成池已死。
@@ -93,6 +158,13 @@ func (p *netHTTPPool) ConnAlive() bool { return false }
 // buildTransport 构建一代连接池（MaxConnsPerHost=1）及其拨号路径，并把连接身份登记到
 // 这一代上，使身份与池同源。判死会重建一代，因此这里必须是纯配置。
 func buildTransport(g connpool.Gen, utlsCfg *utls.Config, timeouts config.Timeouts, dialContext func(context.Context, string, string) (net.Conn, error)) *http.Transport {
+	return buildTransportWithGate(g, &dialGate{}, utlsCfg, timeouts, dialContext)
+}
+
+func buildTransportWithGate(g connpool.Gen, gate *dialGate, utlsCfg *utls.Config, timeouts config.Timeouts, dialContext func(context.Context, string, string) (net.Conn, error)) *http.Transport {
+	if gate == nil {
+		gate = &dialGate{}
+	}
 	protos := &http.Protocols{}
 	protos.SetHTTP2(true)
 	protos.SetUnencryptedHTTP2(true)
@@ -118,13 +190,23 @@ func buildTransport(g connpool.Gen, utlsCfg *utls.Config, timeouts config.Timeou
 		IdleConnTimeout:        timeouts.IdleConn,
 		MaxResponseHeaderBytes: config.HTTP2ClientMaxResponseHeaderBytes,
 		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			// 拨号预算只包住 TCP 建连，TLS 握手由 ctx 约束。
-			dialCtx, cancel := context.WithTimeout(ctx, timeouts.Dial)
+			if !gate.allowsDial() {
+				return nil, errHTTP2DialRetired
+			}
+			// 拨号预算覆盖 TCP 建连与 TLS 握手：net/http 给自定义 DialTLSContext 的 ctx
+			// 从请求 ctx 脱离且没有 deadline，不能依赖它兜住握手。
+			dialCtx, cancel := context.WithTimeoutCause(ctx, timeouts.Dial, transport.ErrInternalDialTimeout)
 			defer cancel()
+			internalTimeout := func(err error) error {
+				if errors.Is(context.Cause(dialCtx), transport.ErrInternalDialTimeout) {
+					return fmt.Errorf("%w: %w: %w", transport.ErrInternalDialTimeout, dialCtx.Err(), err)
+				}
+				return err
+			}
 
 			tcpConn, err := dialContext(dialCtx, network, addr)
 			if err != nil {
-				return nil, err
+				return nil, internalTimeout(err)
 			}
 
 			ucfg := utlsCfg.Clone()
@@ -136,15 +218,19 @@ func buildTransport(g connpool.Gen, utlsCfg *utls.Config, timeouts config.Timeou
 			}
 
 			uconn := utls.UClient(tcpConn, ucfg, utls.HelloChrome_Auto)
-			if err := uconn.HandshakeContext(ctx); err != nil {
+			if err := uconn.HandshakeContext(dialCtx); err != nil {
 				_ = tcpConn.Close()
-				return nil, err
+				return nil, internalTimeout(err)
 			}
 			if proto := uconn.ConnectionState().NegotiatedProtocol; proto != "h2" {
 				_ = uconn.Close()
 				return nil, fmt.Errorf("server negotiated %q, want h2", proto)
 			}
-			tok := g.RegisterConn(uconn)
+			tok, ok := gate.registerIfActive(g, uconn)
+			if !ok {
+				_ = uconn.Close()
+				return nil, errHTTP2DialRetired
+			}
 			return &trackedConn{Conn: uconn, g: g, tok: tok}, nil
 		},
 	}
@@ -174,18 +260,4 @@ func defaultDialContext(ctx context.Context, network, addr string) (net.Conn, er
 		KeepAlive: 30 * time.Second,
 	}
 	return dialer.DialContext(ctx, network, addr)
-}
-
-func chromeUserAgent() string {
-	ver := utls.HelloChrome_Auto.Version
-	switch runtime.GOOS {
-	case "windows":
-		return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" + ver + ".0.0.0 Safari/537.36"
-	case "darwin":
-		return "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" + ver + ".0.0.0 Safari/537.36"
-	case "android":
-		return "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" + ver + ".0.0.0 Mobile Safari/537.36"
-	default:
-		return "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" + ver + ".0.0.0 Safari/537.36"
-	}
 }

@@ -2,6 +2,7 @@ package connpool
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -271,6 +272,18 @@ func TestHTTP2StreamWrapRetired(t *testing.T) {
 	}
 	if again := s.wrapRetired(got); again != got {
 		t.Fatalf("already wrapped error = %v, want no double wrap", again)
+	}
+	// 连接池换代把未发出的请求拒之门外不是连接判死：不得再包 ErrConnRetired 让 failover 判死 h2。
+	for _, poolErr := range []error{
+		fmt.Errorf("%w: %w", transport.ErrPoolRetired, io.ErrClosedPipe),
+		fmt.Errorf("%w: %w", transport.ErrDialRetired, io.ErrClosedPipe),
+	} {
+		if wrapped := s.wrapRetired(poolErr); wrapped != poolErr {
+			t.Fatalf("pool-retired error = %v, want original %v unchanged", wrapped, poolErr)
+		}
+		if errors.Is(s.wrapRetired(poolErr), transport.ErrConnRetired) {
+			t.Fatalf("pool-retired error = %v, must not gain ErrConnRetired", poolErr)
+		}
 	}
 	if got := s.wrapRetired(io.EOF); got != io.EOF {
 		t.Fatalf("io.EOF = %v, want io.EOF unchanged", got)

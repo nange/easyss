@@ -1,6 +1,8 @@
 package pacer
 
 import (
+	"math"
+	"math/bits"
 	"time"
 
 	quiccongestion "github.com/apernet/quic-go/congestion"
@@ -56,13 +58,37 @@ func (p *Pacer) Budget(now monotime.Time) quiccongestion.ByteCount {
 	if int64(idle/time.Second) > int64(maxBurst)/int64(bw) {
 		return maxBurst
 	}
-	budget := p.budgetAtLastSent + bw*quiccongestion.ByteCount(idle/time.Second) + bw*quiccongestion.ByteCount(idle%time.Second)/1_000_000_000
+	// 余数项同样不能直接 bw*ns：bw 到 ~9.2GB/s 时就会回绕。128 位乘除避免它，
+	// 整秒项已由上面的 maxBurst/bw 守卫保证不超过 maxBurst。
+	rem := quiccongestion.ByteCount(idle % time.Second)
+	var remBudget quiccongestion.ByteCount
+	if rem > 0 {
+		remBudget = quiccongestion.ByteCount(mulDivBillion(uint64(bw), uint64(rem)))
+	}
+	budget := p.budgetAtLastSent + bw*quiccongestion.ByteCount(idle/time.Second) + remBudget
 	return min(maxBurst, max(budget, 0))
 }
 
+// mulDivBillion 计算 v*n/1e9 的 floor，用 128 位中间值避免 v*n 的 int64 回绕。
+// 调用点的 n 只取最大突发时延纳秒（4e6）或不足一秒的余数（<1e9），hi < 1e9 恒成立。
+func mulDivBillion(v, n uint64) uint64 {
+	hi, lo := bits.Mul64(v, n)
+	if hi >= 1_000_000_000 {
+		return math.MaxInt64
+	}
+	q, _ := bits.Div64(hi, lo, 1_000_000_000)
+	return q
+}
+
 func (p *Pacer) maxBurstSize() quiccongestion.ByteCount {
+	bw := p.getBandwidth()
+	burst := quiccongestion.ByteCount(0)
+	if bw > 0 {
+		burstNS := uint64((maxBurstPacingDelayMultiplier * quiccongestion.MinPacingDelay).Nanoseconds())
+		burst = quiccongestion.ByteCount(mulDivBillion(uint64(bw), burstNS))
+	}
 	return max(
-		quiccongestion.ByteCount((maxBurstPacingDelayMultiplier*quiccongestion.MinPacingDelay).Nanoseconds())*p.getBandwidth()/1_000_000_000,
+		burst,
 		maxBurstPackets*p.maxDatagramSize,
 	)
 }

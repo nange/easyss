@@ -859,6 +859,9 @@ func (b *bbrSender) maybeAppLimited(bytesInFlight congestion.ByteCount) {
 // IsAppLimited 报告采样器是否处在应用受限段：在飞没顶到窗口时的低投递不能证明链路有问题。
 func (b *bbrSender) IsAppLimited() bool { return b.sampler.IsAppLimited() }
 
+// InProbeRtt 报告 ProbeRTT：该模式的最小窗口是主动排空，不是 recovery 钉住。
+func (b *bbrSender) InProbeRtt() bool { return b.mode == bbrModeProbeRtt }
+
 // Transitions from STARTUP to DRAIN and from DRAIN to PROBE_BW if
 // appropriate.
 func (b *bbrSender) maybeExitStartupOrDrain(now monotime.Time) {
@@ -1072,5 +1075,5 @@ func (b *bbrSender) shouldExitStartupDueToLoss(lastPacketSendState *sendTimeStat
 }
 
 func bdpFromRttAndBandwidth(rtt time.Duration, bandwidth Bandwidth) congestion.ByteCount {
-	return congestion.ByteCount(rtt) * congestion.ByteCount(bandwidth) / congestion.ByteCount(BytesPerSecond) / congestion.ByteCount(time.Second)
+	return bytesFromBandwidthAndDelta(bandwidth, rtt)
 }

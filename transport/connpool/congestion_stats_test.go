@@ -4,13 +4,13 @@ import (
 	"testing"
 
 	"github.com/nange/easyss/v3/config"
-	"github.com/nange/easyss/v3/transport"
+	"github.com/nange/easyss/v3/transport/diag"
 )
 
 // h3 的拥塞快照挂在池上，Stats() 必须把它带出来：托盘的 /stats 只从这里读。
 func TestH3StatsReportsCongestion(t *testing.T) {
 	sched, factory := newH3Fixture(t, 4)
-	factory.setCongestion(&transport.CongestionStats{Mode: "auto", Active: "brutal", TargetBPS: 1000})
+	factory.setCongestion(&diag.CongestionStats{Mode: "auto", Active: "brutal", TargetBPS: 1000})
 
 	slot := sched.Acquire(true)
 	defer slot.releaseStream()
@@ -36,8 +36,8 @@ func TestH3StatsPrefersLiveSuccessor(t *testing.T) {
 		t.Fatalf("live slots = %d, want 2", sched.live)
 	}
 
-	factory.pool(0).cc, factory.pool(0).hasCC = transport.CongestionStats{Active: "retiring"}, true
-	factory.pool(1).cc, factory.pool(1).hasCC = transport.CongestionStats{Active: "successor"}, true
+	factory.pool(0).cc, factory.pool(0).hasCC = diag.CongestionStats{Active: "retiring"}, true
+	factory.pool(1).cc, factory.pool(1).hasCC = diag.CongestionStats{Active: "successor"}, true
 
 	tr := &poolTransport{protocol: config.ProtocolH3, sched: sched}
 	if got := tr.Stats().H3Congestion; got == nil || got.Active != "retiring" {

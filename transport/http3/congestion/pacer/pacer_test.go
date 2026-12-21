@@ -55,3 +55,25 @@ func TestPacerBudgetSaturatesAfterLongIdle(t *testing.T) {
 		})
 	}
 }
+
+// 9.23GB/s × 999.99ms 的余数项在旧实现里 bw*ns 会回绕成负数，Budget 变成 0。
+func TestPacerLargeBandwidthBudgetDoesNotOverflow(t *testing.T) {
+	t.Parallel()
+
+	const bw = quiccongestion.ByteCount(9_230_000_000)
+	p := New(func() quiccongestion.ByteCount { return bw })
+	now := monotime.Now()
+	p.lastSentTime = now.Add(-999_990 * time.Microsecond)
+	p.budgetAtLastSent = 0
+	require.Positive(t, p.Budget(now))
+	require.Equal(t, p.maxBurstSize(), p.Budget(now))
+}
+
+// 极端带宽下 4ms×bw 的突发项同样不能回绕。
+func TestPacerMaxBurstSizeLargeBandwidth(t *testing.T) {
+	t.Parallel()
+
+	const bw = quiccongestion.ByteCount(1 << 60)
+	p := New(func() quiccongestion.ByteCount { return bw })
+	require.Equal(t, quiccongestion.ByteCount(4_611_686_018_427_387), p.maxBurstSize())
+}

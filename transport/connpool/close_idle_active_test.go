@@ -27,9 +27,11 @@ func (p *idleCountPool) RoundTrip(req *http.Request) (*http.Response, error) {
 	}, nil
 }
 
-func (p *idleCountPool) CloseIdleConnections() { p.idle.Add(1) }
-func (p *idleCountPool) Close() error          { return nil }
-func (p *idleCountPool) ConnAlive() bool       { return true }
+func (p *idleCountPool) CloseIdleConnections()      { p.idle.Add(1) }
+func (p *idleCountPool) RetireNewDials()            {}
+func (p *idleCountPool) Close() error               { return nil }
+func (p *idleCountPool) ConnAlive() bool            { return true }
+func (p *idleCountPool) SameGenerationRedial() bool { return false }
 
 // idleCountFactory 给每个槽位单独发池：预分配的槽位也各有一代池，只有承载流的那一个
 // 才允许收到 CloseIdleConnections。

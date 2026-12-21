@@ -5,7 +5,7 @@ import (
 	"time"
 
 	"github.com/nange/easyss/v3/stats"
-	"github.com/nange/easyss/v3/transport"
+	"github.com/nange/easyss/v3/transport/diag"
 )
 
 func attrsMap(attrs []any) map[string]any {
@@ -27,7 +27,7 @@ func TestH3StatsAttrsUpgradeDiagnostics(t *testing.T) {
 	lastProbeAt := time.Date(2026, 12, 17, 10, 50, 0, 0, time.UTC)
 	snap := stats.Snapshot{
 		H3State: "trial",
-		H3Upgrade: &transport.H3UpgradeStats{
+		H3Upgrade: &diag.H3UpgradeStats{
 			Phase: "trial", Reason: "repair",
 			H2GoodputBPS: 2 << 20, H3GoodputBPS: 4 << 20,
 			H2RTTMs: 10, H3RTTMs: 20,
@@ -61,7 +61,7 @@ func TestH3StatsAttrsUpgradeDiagnostics(t *testing.T) {
 	}
 
 	off := stats.Snapshot{
-		H3Upgrade: &transport.H3UpgradeStats{
+		H3Upgrade: &diag.H3UpgradeStats{
 			Phase: "off", LastExitReason: "h3 did not meet the quality threshold", CooldownMS: 300000,
 		},
 	}

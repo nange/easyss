@@ -595,9 +595,13 @@ func TestCoverInjectorSkipsDuringActiveStreaming(t *testing.T) {
 	var mu sync.Mutex
 	closed := atomic.Bool{}
 
+	// IdleTimeout 取足够大，使活跃期（约 100ms）即使遇到 CI 调度停顿也不会被误判为空闲。
+	// 过小的 50ms 超时叠加每 2ms 一次的 sleep，在慢 runner 上一次 >50ms 的停顿就会让
+	// 定时器按设计注入 cover 帧，测试便假失败。
+	const idleTimeoutMS = 400
 	ci := newCoverInjector(Cover{
 		BudgetRatio: 0.10,
-		IdleTimeout: 50,
+		IdleTimeout: idleTimeoutMS,
 		MinSize:     64,
 		MaxSize:     512,
 		BudgetCap:   64 * 1024,
@@ -612,9 +616,10 @@ func TestCoverInjectorSkipsDuringActiveStreaming(t *testing.T) {
 	}
 	defer ci.stop()
 
-	for range 100 {
+	activeUntil := time.Now().Add(time.Duration(idleTimeoutMS) * time.Millisecond / 4)
+	for time.Now().Before(activeUntil) {
 		ci.addBudget(1024)
-		time.Sleep(2 * time.Millisecond)
+		time.Sleep(time.Millisecond)
 	}
 
 	mu.Lock()
@@ -624,13 +629,20 @@ func TestCoverInjectorSkipsDuringActiveStreaming(t *testing.T) {
 		t.Fatalf("expected 0 cover frames during active streaming, got %d", count)
 	}
 
-	time.Sleep(300 * time.Millisecond)
-
-	mu.Lock()
-	count = len(injected)
-	mu.Unlock()
-	if count == 0 {
-		t.Fatal("expected cover frames after idle period, got 0")
+	// 空闲期：等定时器按 IdleTimeout 触发；第一次触发可能因离最后一条真实数据不足
+	// IdleTimeout 而顺延，轮询等待直到注入发生。
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		mu.Lock()
+		count = len(injected)
+		mu.Unlock()
+		if count > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("expected cover frames after idle period, got 0")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 
 	// 在锁下快照：注入回调会 append 共享切片，而跨 t.Fatalf 持锁会让锁永远不释放。

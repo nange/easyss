@@ -32,13 +32,18 @@ type transportSlot struct {
 	gen atomic.Pointer[slotTransport]
 	// 按构造参数重建一代，供 advanceGeneration 使用；为零表示没有池可换。
 	newGen func() *slotTransport
+	// genMu 串行化换代与 Close 的封存：封存后 advanceGeneration 不再造新池，
+	// 并发的 RegisterConn 也不会再重置槽位的连接状态。
+	genMu  sync.Mutex
+	sealed bool
 
-	active atomic.Int32
-	heavy  atomic.Int32 // 活跃 heavy 流数量
+	active      atomic.Int32
+	probeActive atomic.Int32 // 在飞探针流：占槽防回收/退役，但不计入业务 active
+	heavy       atomic.Int32 // 活跃 heavy 流数量
 	// idleMu 把 active 与 idleSince 配成原子对：首条流清零、最后一条流记时空闲，
 	// 避免并发开合留下“有活跃流但 idleSince 非零”的窗口。
 	idleMu sync.Mutex
-	// 连接进入空闲（active==0）的墙钟时刻（unix 纳秒；0 表示有活跃流或尚未登记）。
+	// 连接进入空闲（active 与 probeActive 都为 0）的墙钟时刻（unix 纳秒；0 表示有流或尚未登记）。
 	// 对端同样按墙钟判断空闲，睡眠跳变会让空闲连接立刻越过空闲阈值。
 	idleSince atomic.Int64
 
@@ -56,7 +61,10 @@ type transportSlot struct {
 	// 串行化挂起复核，避免流在复核进行中溜上尚未验证的连接。
 	reverifyMu sync.Mutex
 
-	// 以下状态仅由健康循环 goroutine 访问。
+	// sampleMu 保护 lastHeavy：Open 路径识别到挂起时也会重置它，健康循环同时在采样。
+	// 只在内存字段赋值期间持有，不跨探测或 I/O。
+	sampleMu sync.Mutex
+	// 以下状态仅由健康循环 goroutine 访问（lastHeavy 见 sampleMu）。
 	lastBytes     int64
 	lastHeavy     int // 跟踪 heavy 0->1 的转换
 	lowCycles     int
@@ -81,16 +89,14 @@ func (g *slotTransport) RegisterConn(c io.Closer) *Conn {
 	tok := NewConn(c)
 	// 用 Swap 而非 Store：归还非 nil 说明这一代已登记过连接——连接满流时 net/http 会
 	// 丢掉 persistConn 再拨一条，MaxConnsPerHost=1 挡不住。
-	if g.conn.Swap(tok) != nil {
+	if g.conn.Swap(tok) != nil && (g.pool == nil || !g.pool.SameGenerationRedial()) {
 		stats.RecordSecondConnInGeneration()
 		log.Warn("[TRANSPORT] second connection dialed in one generation",
 			"slot", g.slot.idx,
 			"active_streams", g.slot.active.Load())
 	}
 	// 只有仍是当前一代时才重置轮换状态：新一代的轮换状态不能被迟到的拨号抹掉。
-	if g.slot.generation() == g {
-		g.slot.resetConn(g.connLifetime)
-	} else {
+	if !g.slot.resetConnIfCurrent(g, g.connLifetime) {
 		// 落在已回收的一代上，不参与健康循环与轮换，直到自身空闲超时。
 		log.Debug("[TRANSPORT] dial landed on a retired generation", "slot", g.slot.idx)
 	}
@@ -130,26 +136,65 @@ func (s *transportSlot) resetConn(connLifetime time.Duration) {
 	s.markConnRegistered()
 }
 
+// resetConnIfCurrent 与换代串行：迟到的拨号不能把旧连接的状态写进新代。
+func (s *transportSlot) resetConnIfCurrent(gen *slotTransport, connLifetime time.Duration) bool {
+	s.genMu.Lock()
+	defer s.genMu.Unlock()
+	if s.sealed || s.gen.Load() != gen {
+		return false
+	}
+	s.resetConn(connLifetime)
+	return true
+}
+
 func (s *transportSlot) acquireStream() {
 	s.idleMu.Lock()
-	if s.active.Add(1) == 1 {
-		s.idleSince.Store(0)
-	}
+	s.active.Add(1)
+	s.idleSince.Store(0)
 	s.idleMu.Unlock()
 }
 
 func (s *transportSlot) releaseStream() {
 	s.idleMu.Lock()
-	if s.active.Add(-1) == 0 {
+	s.active.Add(-1)
+	if s.active.Load() == 0 && s.probeActive.Load() == 0 {
 		s.idleSince.Store(time.Now().UnixNano())
 	}
 	s.idleMu.Unlock()
 }
 
+func (s *transportSlot) acquireProbe() {
+	s.idleMu.Lock()
+	s.probeActive.Add(1)
+	s.idleSince.Store(0)
+	s.idleMu.Unlock()
+}
+
+func (s *transportSlot) releaseProbe() {
+	s.idleMu.Lock()
+	s.probeActive.Add(-1)
+	if s.active.Load() == 0 && s.probeActive.Load() == 0 {
+		s.idleSince.Store(time.Now().UnixNano())
+	}
+	s.idleMu.Unlock()
+}
+
+// inUse 报告槽位是否被业务流或探针流占用：这些路径不得回收、退役或关闭它脚下的连接。
+func (s *transportSlot) inUse() bool {
+	return s.active.Load() != 0 || s.probeActive.Load() != 0
+}
+
+// resetHeavyBaseline 丢弃当前 heavy 采样窗口：下次健康周期在第一笔新字节上重设基线。
+func (s *transportSlot) resetHeavyBaseline() {
+	s.sampleMu.Lock()
+	s.lastHeavy = 0
+	s.sampleMu.Unlock()
+}
+
 // markConnRegistered 在新连接登记时启动空闲计时；有活跃流时由 acquireStream 清零。
 func (s *transportSlot) markConnRegistered() {
 	s.idleMu.Lock()
-	if s.active.Load() == 0 {
+	if s.active.Load() == 0 && s.probeActive.Load() == 0 {
 		s.idleSince.Store(time.Now().UnixNano())
 	}
 	s.idleMu.Unlock()
@@ -186,8 +231,8 @@ func (s *transportSlot) connIdentity() *Conn {
 	return nil
 }
 
-// poolAlive 报告这一代是否还有可用连接。观测不到连接身份的适配器（h3）只有池粒度
-// 的信号，降级判定与复核必须退到它上面，否则这些路径对 h3 全是死代码。
+// poolAlive 报告这一代是否还有可用连接。尚未登记身份或适配器无法回报身份时，降级判定与
+// 复核必须退到池粒度信号上。
 func (s *transportSlot) poolAlive() bool {
 	p := s.pool()
 	return p != nil && p.ConnAlive()
@@ -196,10 +241,50 @@ func (s *transportSlot) poolAlive() bool {
 // advanceGeneration 把当前一代换成全新的空池，使下一条 Open 只能拨号。判死只关得掉底层
 // 连接，池何时把连接移出取决于标准库内部调度。
 func (s *transportSlot) advanceGeneration(gen *slotTransport) bool {
-	if s.newGen == nil || gen == nil {
+	return s.advanceGenerationLocked(gen, false)
+}
+
+// advanceGenerationReset 在换代的同时清掉连接作用域的状态：调用方用它保证新代不继承
+// 旧连接的截止时间、字节预算与降级/到期标记，且重置与换代对 RegisterConn 是原子的。
+func (s *transportSlot) advanceGenerationReset(gen *slotTransport) bool {
+	return s.advanceGenerationLocked(gen, true)
+}
+
+func (s *transportSlot) advanceGenerationLocked(gen *slotTransport, reset bool) bool {
+	if gen == nil {
 		return false
 	}
-	return s.gen.CompareAndSwap(gen, s.newGen())
+	s.genMu.Lock()
+	defer s.genMu.Unlock()
+	if s.sealed || s.gen.Load() != gen {
+		return false
+	}
+	if reset {
+		s.resetRotation()
+	}
+	if s.newGen == nil {
+		return false
+	}
+	s.gen.Store(s.newGen())
+	return true
+}
+
+// seal 封存槽位并返回当前一代：之后不再换代或接受新流提交，调用方负责在锁外关闭返回的池。
+func (s *transportSlot) seal() *slotTransport {
+	s.genMu.Lock()
+	defer s.genMu.Unlock()
+	s.sealed = true
+	return s.gen.Load()
+}
+
+// sendableGeneration 返回可提交新流的一代；槽位已随 Close 封存时返回 nil。
+func (s *transportSlot) sendableGeneration() *slotTransport {
+	s.genMu.Lock()
+	defer s.genMu.Unlock()
+	if s.sealed {
+		return nil
+	}
+	return s.gen.Load()
 }
 
 // takeConn 认领一代的连接身份：赢下 CAS 之后只有赢家有权关闭它。expect 为 nil 时认领该代
@@ -225,21 +310,41 @@ func (s *transportSlot) takeConn(gen *slotTransport, expect *Conn) *Conn {
 // 调用者会执行，因此同一条连接不会作废两代。
 func (s *transportSlot) retireGeneration(gen *slotTransport, conn *Conn) {
 	if s.takeConn(gen, conn) != nil {
-		s.advanceGeneration(gen)
+		s.retireClaimedGeneration(gen, false)
 	}
 }
 
-// invalidateConnIf 只在这一代仍持有 expect 时失效：身份已被替换（同池重拨）时什么都不关。
-// 判死方必须传自己实际用过的那条连接——按"这一代的当前身份"关，会把对方刚拨出来、还没
-// 参与判定的好连接一起关掉。换代先于关闭，否则并发的开流会拿到刚关掉的连接。
+// retireClaimedGeneration 在连接身份已被认领后推进槽位代并永久关闭旧池的拨号入口。
+// closeIdle 只给不来自适配器关闭回调的路径使用：net/http 的连接关闭可能正位于
+// CloseIdleConnections 的锁内，在那里重入会死锁。
+func (s *transportSlot) retireClaimedGeneration(gen *slotTransport, closeIdle bool) {
+	if gen == nil {
+		return
+	}
+	if s.gen.Load() == gen && s.advanceGenerationReset(gen) {
+		if gen.pool != nil {
+			gen.pool.RetireNewDials()
+			if closeIdle {
+				gen.pool.CloseIdleConnections()
+			}
+		}
+		return
+	}
+	// 槽位已经提前换代或封存，但这条连接所在的旧池仍须停止接受新拨号。
+	if gen.pool != nil {
+		gen.pool.RetireNewDials()
+	}
+}
+
+// invalidateConnIf 按连接身份失效：expect 仍是当前身份时先换代再关闭；已被同代重拨顶替或
+// 属于旧代时只关闭 expect 自身，绝不碰当前代的新连接。同一令牌只由一个调用者认领。
 func (s *transportSlot) invalidateConnIf(gen *slotTransport, expect *Conn, reason string) bool {
-	// 认领当前身份只留给 retireIdleConn（它直接走 retireConn）：判死必须有确切身份。
-	if expect == nil {
+	if gen == nil || expect == nil || !expect.claimInvalidation() {
 		return false
 	}
 	sc, ok := s.retireConn(gen, expect)
 	if !ok {
-		return false
+		sc = expect
 	}
 	_ = sc.Close()
 	log.Info("[TRANSPORT] connection invalidated",
@@ -249,20 +354,18 @@ func (s *transportSlot) invalidateConnIf(gen *slotTransport, expect *Conn, reaso
 	return true
 }
 
-// invalidatePool 是按代失效：适配器观测不到连接身份时（h3 的 GotConn 只给一个假连接），
-// 整个池就是那一条连接，换代即换代并关池。
+// invalidatePool 是缺少连接身份时的兜底：只换代并封住这一代的拨号入口，旧池里的连接
+// 按各自的在飞流排空回收。不能硬关整代——同代可能并存多条连接（h3 重拨），关整池会
+// 打断其它流正在使用的健康连接。
 func (s *transportSlot) invalidatePool(gen *slotTransport, reason string) bool {
 	// 池里没有活连接时失效没有对象：既清不掉也可能把一个正在起重拨的代换掉。
 	if gen == nil || s.gen.Load() != gen || !gen.pool.ConnAlive() {
 		return false
 	}
-	s.resetRotation()
-	if !s.advanceGeneration(gen) {
+	if !s.advanceGenerationReset(gen) {
 		return false
 	}
-	if err := gen.pool.Close(); err != nil {
-		log.Debug("[TRANSPORT] pool close failed", "slot", s.idx, "err", err)
-	}
+	gen.pool.RetireNewDials()
 	log.Info("[TRANSPORT] connection invalidated",
 		"slot", s.idx,
 		"active_streams", s.active.Load(),
@@ -291,14 +394,7 @@ func (s *transportSlot) retireConn(gen *slotTransport, expect *Conn) (*Conn, boo
 	if sc == nil {
 		return nil, false
 	}
-	// 只有这一代仍是当前一代时才清状态并换代：否则当前池属于更新的一代，不能连带抛弃它。
-	if s.gen.Load() == gen {
-		s.resetRotation()
-		if s.advanceGeneration(gen) {
-			// 不能放进 advanceGeneration：适配器的连接关闭路径可能正跑在池的空闲回收里，
-			// 对同一张池重入 CloseIdleConnections 会重复加同一把锁。
-			gen.pool.CloseIdleConnections()
-		}
-	}
+	// 只有这一代仍是当前一代时才清状态并换代；旧池无论换代是否成功都不能再接受新拨号。
+	s.retireClaimedGeneration(gen, true)
 	return sc, true
 }
