@@ -124,16 +124,51 @@ func TestEnableDesktopFailureWithoutSessionEnvIsResidual(t *testing.T) {
 	}
 }
 
-func TestDisableReportsDesktopFailure(t *testing.T) {
+// 从未启用系统代理的实例只做收尾调用，不得清空用户已有的代理设置。
+func TestDisableWithoutTakeoverDoesNotWriteDesktop(t *testing.T) {
 	t.Parallel()
 
-	closeErr := errors.New("registry locked")
-	fake := &fakeDesktop{setErr: closeErr}
+	original := wsysproxy.Settings{
+		HTTP: "user-http.example:8080", HTTPS: "user-https.example:8443",
+		SOCKS: "user-socks.example:1080", PAC: "http://pac.example/proxy.pac",
+		NoProxy: []string{"user-bypass.example"}, AutoDetect: true,
+	}
+	fake := &fakeDesktop{settings: original}
 	state := newFakeDesktopState(t, fake)
+
+	if err := state.Disable(); err != nil {
+		t.Fatalf("Disable: %v", err)
+	}
+	if got := fake.callCount(); got != 0 {
+		t.Fatalf("desktop Set calls = %d, want none without a preceding Enable", got)
+	}
+	requireDesktopSettings(t, fake.current(), original)
+}
+
+func TestDisableReportsDesktopFailureAfterTakeover(t *testing.T) {
+	t.Parallel()
+
+	const addr = "127.0.0.1:5080"
+	closeErr := errors.New("registry locked")
+	fake := &fakeDesktop{}
+	state := newFakeDesktopState(t, fake)
+	if err := state.Enable(addr); err != nil {
+		t.Fatalf("Enable: %v", err)
+	}
+	fake.setErr = closeErr
 
 	if err := state.Disable(); !errors.Is(err, closeErr) {
 		t.Fatalf("Disable = %v, want desktop Set error", err)
 	}
+	if got := fake.callCount(); got != 2 {
+		t.Fatalf("desktop Set calls = %d, want enable and clear attempts", got)
+	}
+
+	fake.setErr = nil
+	if err := state.Disable(); err != nil {
+		t.Fatalf("retry Disable: %v", err)
+	}
+	requireDesktopSettings(t, fake.current(), wsysproxy.Settings{})
 }
 
 // 完整的 Enable/Disable 必须串行：第一次写入阻塞时，后续关闭不得绕过锁先完成。

@@ -362,7 +362,7 @@ func TestEnableFallsBackToSessionEnvWhenDesktopSetFails(t *testing.T) {
 	}
 }
 
-// 即使会话环境撤销成功，桌面关闭失败也必须上报，不能把残留的桌面代理当作已关闭。
+// 桌面接管确认成功后，即使会话环境撤销成功，桌面关闭失败也必须上报。
 func TestDisableReportsDesktopFailureWhenSessionEnvSucceeds(t *testing.T) {
 	t.Parallel()
 
@@ -396,6 +396,26 @@ func TestDisableReportsDesktopFailureWhenSessionEnvSucceeds(t *testing.T) {
 		t.Fatalf("retry Disable: %v", err)
 	}
 	requireDesktopSettings(t, fake.current(), wsysproxy.Settings{})
+}
+
+// 桌面写入未确认成功、仅会话环境生效时，桌面清理失败只记警告，关闭必须成功。
+func TestDisableToleratesDesktopFailureAfterEnvOnlyEnable(t *testing.T) {
+	t.Parallel()
+
+	const addr = "127.0.0.1:5080"
+	state, _ := stubProxyEnvExec(t, sysProxyEnvDump, false)
+	fake := &fakeDesktop{setErr: errors.New("dconf unavailable")}
+	state.setDesktop = fake.set
+
+	if err := state.Enable(addr); err != nil {
+		t.Fatalf("Enable: %v", err)
+	}
+	if err := state.Disable(); err != nil {
+		t.Fatalf("Disable = %v, want session environment cleanup to succeed", err)
+	}
+	if got := fake.callCount(); got != 2 {
+		t.Fatalf("desktop Set calls = %d, want enable and clear attempts", got)
+	}
 }
 
 // 桌面设置已关闭时，会话环境撤销失败同样必须上报，避免新应用继承指向失效入口的变量。

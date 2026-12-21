@@ -32,6 +32,10 @@ var ErrResidual = errors.New("system proxy settings may be partially applied; cl
 type desktopState struct {
 	desktopMu  sync.Mutex
 	setDesktop func(wsysproxy.Settings) error
+	// desktopDirty 表示本实例调用过桌面 Set，关闭时需要尝试清空。
+	desktopDirty bool
+	// desktopApplied 表示桌面 Set 曾成功，关闭失败必须上报，不能靠会话环境成功掩盖。
+	desktopApplied bool
 }
 
 // New 返回平台实现的系统代理状态。
@@ -52,7 +56,11 @@ func (s *State) Enable(addr string) error {
 		HTTPS:   addr,
 		NoProxy: strings.Split(sysProxyNoProxy, ","),
 	}
+	s.desktopDirty = true
 	settingsErr := wrapProxyErr("set desktop proxy settings", s.setDesktop(desired))
+	if settingsErr == nil {
+		s.desktopApplied = true
+	}
 	envApplied, envErr := s.set(addr)
 
 	if settingsErr != nil {
@@ -69,17 +77,30 @@ func (s *State) Enable(addr string) error {
 	return nil
 }
 
-// Disable 将全部桌面代理设置置空并撤销 Linux 会话环境。任一清理步骤失败都必须上报，
-// 不能把仍可能指向本地入口的代理设置当作已关闭。
+// Disable 在本实例接管过桌面设置时写入空 Settings 将其关闭，并撤销 Linux 会话环境。
+// 未接管桌面时不写桌面设置；仅会话环境生效时，桌面清理失败只记警告。
 func (s *State) Disable() error {
 	s.desktopMu.Lock()
 	defer s.desktopMu.Unlock()
 
-	settingsErr := wrapProxyErr("disable desktop proxy settings", s.setDesktop(wsysproxy.Settings{}))
+	var settingsErr error
+	if s.desktopDirty {
+		settingsErr = wrapProxyErr("disable desktop proxy settings", s.setDesktop(wsysproxy.Settings{}))
+		if settingsErr == nil {
+			s.desktopDirty = false
+			s.desktopApplied = false
+		}
+	}
 	_, envErr := s.unset()
 
-	if err := errors.Join(settingsErr, envErr); err != nil {
-		return err
+	if settingsErr != nil {
+		if s.desktopApplied {
+			return errors.Join(settingsErr, envErr)
+		}
+		log.Warn("[SYSPROXY] desktop proxy settings not cleared after an unconfirmed takeover", "err", settingsErr)
+	}
+	if envErr != nil {
+		return envErr
 	}
 
 	log.Info("[SYSPROXY] proxy disabled")

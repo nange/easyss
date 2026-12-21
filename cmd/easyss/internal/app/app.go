@@ -194,8 +194,8 @@ func (a *App) Stop() {
 	a.sess.stop()
 }
 
-// Close 是托盘的退出/切换入口：与 Stop 的区别是无条件撤销系统代理，用于清理上一次
-// 运行或异步开关留下的、可能指向本地端口的代理。
+// Close 是托盘的退出/切换入口：与 Stop 的区别是无条件执行收尾，但只有本进程
+// 接管过的桌面设置才会被关闭。
 func (a *App) Close() {
 	if err := a.setSysProxyOff(); err != nil {
 		log.Error("[EASYSS-V3] close: set sysproxy off", "err", err)
