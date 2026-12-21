@@ -1,14 +1,14 @@
 package crypto
 
 import (
+	"crypto/hkdf"
+	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"io"
-
-	"golang.org/x/crypto/hkdf"
-	"golang.org/x/crypto/pbkdf2"
 )
 
 const (
@@ -30,9 +30,9 @@ func DeriveMasterKey(password string) ([]byte, error) {
 	if password == "" {
 		return nil, ErrPasswordEmpty
 	}
-	key := pbkdf2.Key([]byte(password), []byte(masterKDFInfo), masterKDFIterations, keySize, sha256.New)
-	if len(key) != keySize {
-		return nil, errors.New("crypto: failed to derive master key")
+	key, err := pbkdf2.Key(sha256.New, password, []byte(masterKDFInfo), masterKDFIterations, keySize)
+	if err != nil {
+		return nil, fmt.Errorf("crypto: failed to derive master key: %w", err)
 	}
 	return key, nil
 }
@@ -44,13 +44,14 @@ type BootstrapKeys struct {
 
 func DeriveBootstrapKeys(masterKey, salt []byte) (BootstrapKeys, error) {
 	var bk BootstrapKeys
-	reader := hkdf.New(sha256.New, masterKey, salt, []byte(bootstrapKDFInfo))
-
-	if _, err := io.ReadFull(reader, bk.Key[:]); err != nil {
+	keyLen := len(bk.Key) + len(bk.NoncePrefix)
+	key, err := hkdf.Key(sha256.New, masterKey, salt, bootstrapKDFInfo, keyLen)
+	if err != nil {
 		return bk, err
 	}
-	if _, err := io.ReadFull(reader, bk.NoncePrefix[:]); err != nil {
-		return bk, err
+	offset := 0
+	for _, dst := range [][]byte{bk.Key[:], bk.NoncePrefix[:]} {
+		offset += copy(dst, key[offset:])
 	}
 	return bk, nil
 }
@@ -64,19 +65,14 @@ type SessionKeys struct {
 
 func DeriveSessionKeys(masterKey, salt []byte) (SessionKeys, error) {
 	var sk SessionKeys
-	reader := hkdf.New(sha256.New, masterKey, salt, []byte(sessionKDFInfo))
-
-	if _, err := io.ReadFull(reader, sk.C2SKey[:]); err != nil {
+	keyLen := len(sk.C2SKey) + len(sk.S2CKey) + len(sk.C2SNoncePrefix) + len(sk.S2CNoncePrefix)
+	key, err := hkdf.Key(sha256.New, masterKey, salt, sessionKDFInfo, keyLen)
+	if err != nil {
 		return sk, err
 	}
-	if _, err := io.ReadFull(reader, sk.S2CKey[:]); err != nil {
-		return sk, err
-	}
-	if _, err := io.ReadFull(reader, sk.C2SNoncePrefix[:]); err != nil {
-		return sk, err
-	}
-	if _, err := io.ReadFull(reader, sk.S2CNoncePrefix[:]); err != nil {
-		return sk, err
+	offset := 0
+	for _, dst := range [][]byte{sk.C2SKey[:], sk.S2CKey[:], sk.C2SNoncePrefix[:], sk.S2CNoncePrefix[:]} {
+		offset += copy(dst, key[offset:])
 	}
 	return sk, nil
 }
@@ -93,9 +89,8 @@ func GenerateSalt() ([]byte, error) {
 // 客户端和服务端从主密钥派生相同的 16 字节值；
 // 经 base64url 编码后，与代理握手所用的 x-es salt 形状在线路上完全一致。
 func ProbeToken(masterKey []byte) (string, error) {
-	reader := hkdf.New(sha256.New, masterKey, nil, []byte(probeKDFInfo))
-	b := make([]byte, saltSize)
-	if _, err := io.ReadFull(reader, b); err != nil {
+	b, err := hkdf.Key(sha256.New, masterKey, nil, probeKDFInfo, saltSize)
+	if err != nil {
 		return "", err
 	}
 	return base64.RawURLEncoding.EncodeToString(b), nil
