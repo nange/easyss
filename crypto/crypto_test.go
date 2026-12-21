@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"encoding/binary"
+	"encoding/hex"
 	"sync"
 	"testing"
 
@@ -60,6 +61,30 @@ func TestDeriveSessionKeys(t *testing.T) {
 
 	require.NotEqual(t, sk1.C2SKey, sk1.S2CKey)
 	require.NotEqual(t, sk1.C2SNoncePrefix, sk1.S2CNoncePrefix)
+}
+
+// 派生结果属于线上协议契约，必须与旧实现逐字节一致，避免客户端/服务端升级后互不兼容。
+func TestKDFGoldenVectors(t *testing.T) {
+	masterKey, err := DeriveMasterKey("test-password")
+	require.NoError(t, err)
+	require.Equal(t, "a7bb954782e5cb9ca047c880600ce28d0056061548b578a7424a938b8757d84a", hex.EncodeToString(masterKey))
+
+	salt := []byte("1234567890123456")
+	bk, err := DeriveBootstrapKeys(masterKey, salt)
+	require.NoError(t, err)
+	require.Equal(t, "c73218dd284a35e1f1cd694b14542b8f16a2839733d79b2c6f2fb660c3b4e474", hex.EncodeToString(bk.Key[:]))
+	require.Equal(t, "54abfb56", hex.EncodeToString(bk.NoncePrefix[:]))
+
+	sk, err := DeriveSessionKeys(masterKey, salt)
+	require.NoError(t, err)
+	require.Equal(t, "cac2006eafade06dbe61f60fc78f4aabae06bef7d22fc28ba509d35a306576ae", hex.EncodeToString(sk.C2SKey[:]))
+	require.Equal(t, "76996f11de77c6da0ed9bef0a1e6d5d3d820f5efa40092e8a738c2f9c2aa6582", hex.EncodeToString(sk.S2CKey[:]))
+	require.Equal(t, "0d311c7c", hex.EncodeToString(sk.C2SNoncePrefix[:]))
+	require.Equal(t, "d46ae375", hex.EncodeToString(sk.S2CNoncePrefix[:]))
+
+	token, err := ProbeToken(masterKey)
+	require.NoError(t, err)
+	require.Equal(t, "zan2PLQ9l9lgys7V7kg5CA", token)
 }
 
 func TestCounterNonce(t *testing.T) {
