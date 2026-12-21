@@ -37,11 +37,12 @@ func (lc *h2Health) tick(interval time.Duration) {
 // onSuspend 处理一次系统挂起：先重置吞吐采样基线（挂起期间的零吞吐不是降级证据），
 // 再退役越过 h2 空闲阈值的空闲连接，最后把仍有连接信号的槽位标记为待复核。
 func (lc *h2Health) onSuspend(now time.Time) (armed, retired int) {
-	for _, ls := range lc.sched.LiveSlots() {
+	slots := lc.sched.occupiedSlots()
+	for _, ls := range slots {
 		ls.Slot.resetHeavyBaseline()
 	}
 	retired = lc.retireIdlePastH2Timeout(now)
-	return armSuspects(lc.sched.LiveSlots(), lc.probeFunc != nil), retired
+	return armSuspects(slots, lc.probeFunc != nil), retired
 }
 
 // retireIdlePastH2Timeout 退役"h2 已经不会复用"的空闲连接：net/http 用墙钟算 tooIdle，
@@ -50,21 +51,14 @@ func (lc *h2Health) retireIdlePastH2Timeout(now time.Time) (retired int) {
 	if lc.idleTimeout <= 0 {
 		return 0
 	}
-	for _, pool := range []*slotPool{lc.sched.priority, lc.sched.bulk} {
-		lc.sched.mu.RLock()
-		live := int(pool.liveCount.Load())
-		slots := make([]*transportSlot, live)
-		copy(slots, pool.slots[:live])
-		lc.sched.mu.RUnlock()
-
-		for _, s := range slots {
-			gen := s.generation()
-			if gen == nil || s.inUse() || s.idleFor(now) <= lc.idleTimeout {
-				continue
-			}
-			if s.retireIdleConn(gen, "suspend outlived h2 idle timeout") {
-				retired++
-			}
+	for _, ls := range lc.sched.occupiedSlots() {
+		s := ls.Slot
+		gen := s.generation()
+		if gen == nil || s.inUse() || s.idleFor(now) <= lc.idleTimeout {
+			continue
+		}
+		if s.retireIdleConn(gen, "suspend outlived h2 idle timeout") {
+			retired++
 		}
 	}
 	return retired

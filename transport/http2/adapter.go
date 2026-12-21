@@ -110,7 +110,13 @@ func (g *dialGate) registerIfActive(gen connpool.Gen, conn *utls.UConn) (*connpo
 	return gen.RegisterConn(conn), true
 }
 
-var errHTTP2PoolRetired = fmt.Errorf("%w: %w", transport.ErrConnRetired, net.ErrClosed)
+var (
+	// errHTTP2PoolRetired 只用于 RoundTrip 入口拒绝：请求体未被读取，引擎可换新一代重试。
+	errHTTP2PoolRetired = fmt.Errorf("%w: %w", transport.ErrPoolRetired, net.ErrClosed)
+	// errHTTP2DialRetired 用于拨号/收尾登记拒绝：net/http 在 getConn 失败后会关闭请求体，
+	// 不能拿原请求重试，也不是路径故障。
+	errHTTP2DialRetired = fmt.Errorf("%w: %w", transport.ErrDialRetired, net.ErrClosed)
+)
 
 // netHTTPPool 把 *http.Transport 适配成 connpool.Pool。
 type netHTTPPool struct {
@@ -185,7 +191,7 @@ func buildTransportWithGate(g connpool.Gen, gate *dialGate, utlsCfg *utls.Config
 		MaxResponseHeaderBytes: config.HTTP2ClientMaxResponseHeaderBytes,
 		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			if !gate.allowsDial() {
-				return nil, errHTTP2PoolRetired
+				return nil, errHTTP2DialRetired
 			}
 			// 拨号预算覆盖 TCP 建连与 TLS 握手：net/http 给自定义 DialTLSContext 的 ctx
 			// 从请求 ctx 脱离且没有 deadline，不能依赖它兜住握手。
@@ -223,7 +229,7 @@ func buildTransportWithGate(g connpool.Gen, gate *dialGate, utlsCfg *utls.Config
 			tok, ok := gate.registerIfActive(g, uconn)
 			if !ok {
 				_ = uconn.Close()
-				return nil, errHTTP2PoolRetired
+				return nil, errHTTP2DialRetired
 			}
 			return &trackedConn{Conn: uconn, g: g, tok: tok}, nil
 		},

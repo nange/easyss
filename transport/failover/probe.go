@@ -49,7 +49,9 @@ func probeTransportMultiplier(ctx context.Context, tr transport.Transport, endpo
 	if tr == nil || endpoint == "" || token == "" {
 		return probeOutcome{status: probeFailed}
 	}
-	ctx, cancel := probeutil.WithPayloadTimeout(ctx, mult)
+	// 预热请求（mult=1）承担建连/握手与首 RTT，不能按载荷倍率缩到 ProbeTimeout；与正式
+	// 测量一样至少给 H3UpgradeProbeTimeout，更大载荷再按倍率同比例放大。
+	ctx, cancel := context.WithTimeout(ctx, max(probeutil.PayloadTimeout(mult), config.H3UpgradeProbeTimeout))
 	defer cancel()
 
 	start := time.Now()

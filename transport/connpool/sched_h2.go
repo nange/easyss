@@ -622,6 +622,26 @@ func (s *h2Scheduler) LiveSlots() []LiveSlot {
 	return out
 }
 
+// occupiedSlots 返回所有登记了连接身份的槽位，包括已缩到 live 区间之外、仅由探针拨出
+// 连接的预分配槽位：挂起复核与空闲退役必须覆盖它们，否则恢复后首个业务流会复用一条
+// 未经复核的休眠前连接。
+func (s *h2Scheduler) occupiedSlots() []LiveSlot {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]LiveSlot, 0, s.priority.maxSlots+s.bulk.maxSlots)
+	for _, ps := range []struct {
+		name string
+		pool *slotPool
+	}{{"priority", s.priority}, {"bulk", s.bulk}} {
+		for _, sl := range ps.pool.slots {
+			if sl.connIdentity() != nil || sl.poolAlive() {
+				out = append(out, LiveSlot{Pool: ps.name, Slot: sl})
+			}
+		}
+	}
+	return out
+}
+
 // Slots 实现 Scheduler。
 func (s *h2Scheduler) Slots() []*transportSlot {
 	s.mu.RLock()

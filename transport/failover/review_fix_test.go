@@ -494,6 +494,55 @@ func TestRetainedStreamFailureEvidenceSchedulesDelayedUrgent(t *testing.T) {
 	h.waitProbeCalls(t, &calls, 4)
 }
 
+// 探针刚结束（不在飞）但仍在 30s 最小间隔内：达阈值的真实流失败必须立即挂起 urgent 并
+// 把短退避排到最早可发起时刻，到期后无需新的失败或周期探针也能自动发起归因探针。
+func TestStreamFailureEvidenceSchedulesUrgentAfterProbeFinished(t *testing.T) {
+	h := newUpgradeHarness(t)
+	h.startUpgraded(t, time.Now())
+	epoch := h.tr.upgradeEpoch.Load()
+	now := time.Now()
+	h.tr.stateMu.Lock()
+	h.tr.probeInFlight = false
+	h.tr.nextProbeAt = now.Add(time.Hour)
+	h.tr.lastProbeAt = now
+	h.tr.stateMu.Unlock()
+	for range config.H3UpgradeStreamFailThreshold {
+		h.tr.observeUpgradeResult(epoch, false)
+	}
+	h.tr.stateMu.Lock()
+	pending := h.tr.probeUrgentPending
+	streak := h.tr.upgradeFailStreak
+	backoff := h.tr.probeUrgentBackoffUntil
+	h.tr.stateMu.Unlock()
+	if !pending || streak != config.H3UpgradeStreamFailThreshold {
+		t.Fatalf("after probe finished: pending=%v streak=%d, want true/%d",
+			pending, streak, config.H3UpgradeStreamFailThreshold)
+	}
+	if !backoff.After(time.Now()) || backoff.Sub(now) > config.H3UpgradeStreamProbeMinInterval+time.Second {
+		t.Fatalf("probeUrgentBackoffUntil = %v (from %v), want the 30s min interval", backoff, now)
+	}
+
+	var calls atomic.Int32
+	h.tr.probeFn = func(_ context.Context, tr transport.Transport) probeOutcome {
+		calls.Add(1)
+		if tr == h.primary {
+			return outcomeOK(1<<20, 60*time.Millisecond)
+		}
+		return outcomeOK(2<<20, 60*time.Millisecond)
+	}
+	// 最小间隔内不发起。
+	h.tr.upgradeTick(time.Now())
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("urgent probe launched inside the min interval: calls=%d", got)
+	}
+	// 短退避到期后由判定周期自动发起，不依赖新的真实流失败。
+	h.tr.stateMu.Lock()
+	h.tr.probeUrgentBackoffUntil = time.Now().Add(-time.Second)
+	h.tr.stateMu.Unlock()
+	h.tr.upgradeTick(time.Now())
+	h.waitProbeCalls(t, &calls, 2)
+}
+
 // h2 判死但 h3 池尚未建出时，Stats 必须显示 active，不能遮成 standby。
 func TestStatsH2DownWithoutSecondaryPool(t *testing.T) {
 	primary := &fakeTransport{}
@@ -627,5 +676,74 @@ func TestInvalidateConnWithoutInnerSupportDoesNotMarkH2Down(t *testing.T) {
 	stream.InvalidateConn()
 	if tr.h2Down.Load() {
 		t.Fatal("InvalidateConn without inner support must not mark h2 down")
+	}
+}
+
+// ConnAlive 的探测 ctx 已结束（例如 ICMP 5s 预算在 4s bootstrap 窗口后只剩约 1s）时，
+// 不能把 HEAD 被 ctx 打断当成已知失败上报：未知结果不得累加 h3Failures 或触发冷却。
+func TestConnAliveExpiredContextDoesNotReportFailure(t *testing.T) {
+	primary := &fakeTransport{openErr: errors.New("tcp blocked")}
+	secondary := &fakeTransport{stream: &fakeStream{aliveSet: true, alive: false, aliveKnown: true}}
+	tr := newTestTransport(primary, secondary, []time.Duration{time.Hour})
+	t.Cleanup(func() { _ = tr.Close() })
+	if _, err := tr.Open(context.Background(), transport.OpenRequest{}); err == nil {
+		t.Fatal("expected the h2 open error")
+	}
+	stream, err := tr.Open(context.Background(), transport.OpenRequest{})
+	if err != nil {
+		t.Fatalf("rescue Open: %v", err)
+	}
+	expired, cancel := context.WithCancel(context.Background())
+	cancel()
+	if alive, known := stream.ConnAlive(expired); alive || known {
+		t.Fatalf("ConnAlive(expired) = (%v,%v), want unknown", alive, known)
+	}
+	if got := tr.h3Failures.Load(); got != 0 {
+		t.Fatalf("expired ConnAlive counted as h3 failure: %d", got)
+	}
+	if tr.h3CoolingDown() {
+		t.Fatal("expired ConnAlive must not arm the h3 rescue cooldown")
+	}
+}
+
+// 连接池换代把未发出的请求拒之门外（入口拒绝 ErrPoolRetired / 拨号阶段 ErrDialRetired）
+// 不是路径故障：未 bootstrap 的首写失败不得判死 h2，也不得上报救援/升级负反馈；错误仍保留
+// io.ErrClosedPipe 供代理层换一条新流重试。
+func TestBootstrapWritePoolRetiredDoesNotMarkH2Down(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"dial retired", fmt.Errorf("%w: %w: %w", io.ErrClosedPipe, transport.ErrDialRetired, io.ErrClosedPipe)},
+		{"entry retired", fmt.Errorf("%w: %w", io.ErrClosedPipe, transport.ErrPoolRetired)},
+		{"dial retired wrapped with conn retired", fmt.Errorf("%w: %w: %w", io.ErrClosedPipe, transport.ErrDialRetired, transport.ErrConnRetired)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			primary := &fakeTransport{stream: &fakeStream{writeErr: tc.err}}
+			secondary := &fakeTransport{}
+			tr := newTestTransport(primary, secondary, []time.Duration{time.Hour})
+			t.Cleanup(func() { _ = tr.Close() })
+
+			stream, err := tr.Open(context.Background(), transport.OpenRequest{})
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			if _, err := stream.Write([]byte("bootstrap")); !errors.Is(err, io.ErrClosedPipe) {
+				t.Fatalf("write error = %v, want io.ErrClosedPipe preserved for proxy retry", err)
+			}
+			if tr.h2Down.Load() {
+				t.Fatal("pool-generation retirement must not mark healthy h2 down")
+			}
+			before := primary.opened.Load()
+			next, err := tr.Open(context.Background(), transport.OpenRequest{})
+			if err != nil {
+				t.Fatalf("Open after pool-retired teardown: %v", err)
+			}
+			_ = next.Close()
+			if primary.opened.Load() != before+1 || secondary.opened.Load() != 0 {
+				t.Fatalf("next Open must stay on h2: primary=%d secondary=%d",
+					primary.opened.Load(), secondary.opened.Load())
+			}
+		})
 	}
 }

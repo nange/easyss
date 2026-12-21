@@ -46,11 +46,14 @@ type probeTestTransport struct {
 	stream transport.Stream
 	req    transport.OpenRequest
 	opens  int
+	// deadline 是最近一次 Open 收到的 ctx 截止时间，用来断言单次探测的预算。
+	deadline time.Time
 }
 
-func (t *probeTestTransport) Open(_ context.Context, req transport.OpenRequest) (transport.Stream, error) {
+func (t *probeTestTransport) Open(ctx context.Context, req transport.OpenRequest) (transport.Stream, error) {
 	t.opens++
 	t.req = req
+	t.deadline, _ = ctx.Deadline()
 	if t.stream == nil {
 		return nil, errors.New("no stream")
 	}
@@ -207,5 +210,30 @@ func TestProbeBodyGoodputExcludesFirstChunk(t *testing.T) {
 	got = probeutil.Goodput(64<<10, 64<<10, time.Second)
 	if got != float64(64<<10) {
 		t.Fatalf("single-read goodput = %v, want total/elapsed", got)
+	}
+}
+
+// 预热请求（mult=1）承担建连/握手与首 RTT，预算不能按载荷倍率缩到 ProbeTimeout；
+// 正式测量仍按倍率同比例放大。
+func TestProbeWarmupKeepsFullTimeoutBudget(t *testing.T) {
+	warm := &probeTestTransport{stream: &probeTestStream{data: make([]byte, config.ProbePayloadSize)}}
+	before := time.Now()
+	if out := probeTransportMultiplier(context.Background(), warm, config.EndpointProbe, "token", config.H3UpgradeProbeWarmupMultiplier); out.status != probeOK {
+		t.Fatalf("warmup status = %v, want OK", out.status)
+	}
+	if warm.deadline.IsZero() {
+		t.Fatal("warmup Open received no deadline")
+	}
+	if got := warm.deadline.Sub(before); got < config.H3UpgradeProbeTimeout-100*time.Millisecond {
+		t.Fatalf("warmup budget = %v, want at least H3UpgradeProbeTimeout=%v", got, config.H3UpgradeProbeTimeout)
+	}
+
+	measure := &probeTestTransport{stream: &probeTestStream{data: make([]byte, config.ProbePayloadSize*config.H3UpgradeProbeMultiplier)}}
+	before = time.Now()
+	if out := probeTransportMultiplier(context.Background(), measure, config.EndpointProbe, "token", config.H3UpgradeProbeMultiplier); out.status != probeOK {
+		t.Fatalf("measure status = %v, want OK", out.status)
+	}
+	if got := measure.deadline.Sub(before); got < config.H3UpgradeProbeTimeout-100*time.Millisecond || got > config.H3UpgradeProbeTimeout+time.Second {
+		t.Fatalf("measure budget = %v, want H3UpgradeProbeTimeout=%v", got, config.H3UpgradeProbeTimeout)
 	}
 }

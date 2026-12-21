@@ -884,8 +884,16 @@ func (t *Transport) observeUpgradeResult(epoch uint64, ok bool) {
 			return
 		}
 	}
-	if t.requestUpgradeProbeLocked(time.Now()) {
+	now := time.Now()
+	if t.requestUpgradeProbeLocked(now) {
 		t.upgradeFailStreak = 0
+		return
+	}
+	// 探针不在飞（刚结束）但仍在最小间隔/短退避内：证据不能滞留到下一次周期探针，
+	// 与探针结束时的处理一致，挂起 urgent 并把短退避排到最早可发起时刻。探针在飞时
+	// 由 runProbeRound 结束时统一重放，避免在飞期间被成功结果清掉的退避被提前占位。
+	if !t.probeInFlight {
+		t.retryRetainedUpgradeProbeLocked(now)
 	}
 }
 

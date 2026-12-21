@@ -643,7 +643,8 @@ func isTransientStreamError(err error) bool {
 		transport.IsServerAnsweredWithPage(err) {
 		return true
 	}
-	if errors.Is(err, transport.ErrConnRetired) || isLocalSendResourceError(err) {
+	if errors.Is(err, transport.ErrConnRetired) || errors.Is(err, transport.ErrPoolRetired) ||
+		errors.Is(err, transport.ErrDialRetired) || isLocalSendResourceError(err) {
 		return true
 	}
 	if err == nil {

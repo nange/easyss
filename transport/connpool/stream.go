@@ -242,7 +242,8 @@ func (s *poolStream) awaitRoundTripErr() error {
 // 给连接代已作废的读写错误加上 transport.ErrConnRetired：判死与池的自然回收都会换代，
 // 代不一致即说明这条流不可能再健康。io.EOF 是正常结束，不能包装。
 func (s *poolStream) wrapRetired(err error) error {
-	if err == nil || errors.Is(err, io.EOF) || errors.Is(err, transport.ErrConnRetired) {
+	if err == nil || errors.Is(err, io.EOF) || errors.Is(err, transport.ErrConnRetired) ||
+		errors.Is(err, transport.ErrPoolRetired) || errors.Is(err, transport.ErrDialRetired) {
 		return err
 	}
 	gen := s.gen.Load()

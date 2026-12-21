@@ -354,8 +354,9 @@ func (s *transportSlot) invalidateConnIf(gen *slotTransport, expect *Conn, reaso
 	return true
 }
 
-// invalidatePool 是缺少连接身份时的兜底：适配器无法解析本流连接，只能换代并关闭这一代
-// 的全部连接。
+// invalidatePool 是缺少连接身份时的兜底：只换代并封住这一代的拨号入口，旧池里的连接
+// 按各自的在飞流排空回收。不能硬关整代——同代可能并存多条连接（h3 重拨），关整池会
+// 打断其它流正在使用的健康连接。
 func (s *transportSlot) invalidatePool(gen *slotTransport, reason string) bool {
 	// 池里没有活连接时失效没有对象：既清不掉也可能把一个正在起重拨的代换掉。
 	if gen == nil || s.gen.Load() != gen || !gen.pool.ConnAlive() {
@@ -364,9 +365,7 @@ func (s *transportSlot) invalidatePool(gen *slotTransport, reason string) bool {
 	if !s.advanceGenerationReset(gen) {
 		return false
 	}
-	if err := gen.pool.Close(); err != nil {
-		log.Debug("[TRANSPORT] pool close failed", "slot", s.idx, "err", err)
-	}
+	gen.pool.RetireNewDials()
 	log.Info("[TRANSPORT] connection invalidated",
 		"slot", s.idx,
 		"active_streams", s.active.Load(),

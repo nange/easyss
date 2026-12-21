@@ -367,28 +367,36 @@ func (t *poolTransport) Open(ctx context.Context, req transport.OpenRequest) (tr
 	}
 
 	go func() {
-		// 池在提交这一刻取用；封存后的槽位不再接受新流，已通过入口检查的开流也不能
-		// 在 Close 开始后继续拨号。
-		gen := slot.sendableGeneration()
-		if gen != nil {
-			if err := t.stopErr(); err != nil {
-				gen = nil
-				stream.deliver(roundTripResult{err: err})
-				_ = pw.CloseWithError(err)
-				return
+		var (
+			resp *http.Response
+			err  error
+		)
+		for attempt := 0; ; attempt++ {
+			// 池在提交这一刻取用；封存后的槽位不再接受新流，已通过入口检查的开流也不能
+			// 在 Close 开始后继续拨号。
+			gen := slot.sendableGeneration()
+			if gen != nil {
+				if serr := t.stopErr(); serr != nil {
+					err = serr
+					break
+				}
 			}
-		}
-		stream.gen.Store(gen)
-		if gen == nil {
-			err := t.stopErr()
-			if err == nil {
-				err = errors.New("connpool: generation is not ready")
+			stream.gen.Store(gen)
+			if gen == nil {
+				err = t.stopErr()
+				if err == nil {
+					err = errors.New("connpool: generation is not ready")
+				}
+				break
 			}
-			stream.deliver(roundTripResult{err: err})
-			_ = pw.CloseWithError(err)
-			return
+			resp, err = gen.pool.RoundTrip(httpReq)
+			// 槽位刚被空闲回收/健康循环换代时，请求在池入口即被拒绝，body 尚未被读取；
+			// 改投新一代重试，不能让已分配给流的槽位变成一次假的连接故障。
+			if err != nil && attempt < maxRetiredGenRetries && errors.Is(err, transport.ErrPoolRetired) && t.stopErr() == nil {
+				continue
+			}
+			break
 		}
-		resp, err := gen.pool.RoundTrip(httpReq)
 		// 拒绝的响应体是 fallback/错误页面而非加密记录，必须立即失败，否则记录
 		// 读取器会把页面误解析为加密数据。
 		if err == nil && resp.StatusCode != http.StatusOK {
@@ -423,6 +431,10 @@ func (t *poolTransport) Open(ctx context.Context, req transport.OpenRequest) (tr
 
 	return stream, nil
 }
+
+// maxRetiredGenRetries 限制"入口被退役代拒绝后换新一代"的重试次数：每次重试都要求槽位
+// 已经换代，正常一次即成功；上限只防病态的连续回收把 goroutine 钉在循环里。
+const maxRetiredGenRetries = 3
 
 // reverifySlot 用一次 HEAD /v3/probe 复核带挂起嫌疑的槽位：时钟离差只产生嫌疑，判死
 // 必须由真实往返给出，假阳性只花一个 RTT。探测跑在 context.WithoutCancel 上。

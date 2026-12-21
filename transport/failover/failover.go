@@ -803,6 +803,11 @@ func (s *watchStream) isTeardown(err error) bool {
 	if errors.Is(err, io.EOF) {
 		return true
 	}
+	// 连接池换代把尚未发出的请求拒之门外（入口拒绝或拨号阶段被拒）：请求没有到达
+	// 服务端，不是路径故障，由代理层换一条新流重试即可。
+	if errors.Is(err, transport.ErrPoolRetired) || errors.Is(err, transport.ErrDialRetired) {
+		return true
+	}
 	// 来源标记优先于调用方 ctx 的当前状态：拨号预算已先到期时，即使调用方随后也到期，
 	// 这次失败仍属于 h2 路径故障，不能因处理得晚而丢失。
 	if errors.Is(err, transport.ErrInternalDialTimeout) {
@@ -829,7 +834,8 @@ func (s *watchStream) observe(err error) {
 	}
 	// onDead 为 nil 表示这一侧没有降级动作（h3 救援路径）：连接换代由连接池自己重拨，
 	// 这里什么都不做，绝不能对 nil 求值。
-	if s.onDead != nil && errors.Is(err, transport.ErrConnRetired) {
+	if s.onDead != nil && errors.Is(err, transport.ErrConnRetired) &&
+		!errors.Is(err, transport.ErrPoolRetired) && !errors.Is(err, transport.ErrDialRetired) {
 		s.onDead(err)
 	}
 }
@@ -856,12 +862,18 @@ func isContextDone(ctx context.Context) bool {
 }
 
 func (s *watchStream) ConnAlive(ctx context.Context) (alive, ok bool) {
-	alive, ok = s.Stream.ConnAlive(ctx)
-	if ok {
-		// bootstrap 等待窗口到期后，调用方会问同连接是否存活：这是首个真实结论，
-		// 慢成功要清掉旧失败，死连接要计入救援/升级负反馈。
-		s.reportRescue(alive)
+	if ctx.Err() != nil {
+		return false, false
 	}
+	alive, ok = s.Stream.ConnAlive(ctx)
+	if !ok || ctx.Err() != nil {
+		// 探测 ctx 已结束（调用方超时或判活预算到期）不是已知结论，不上报失败；
+		// 真实失效由 InvalidateConn 成功时补报。
+		return false, false
+	}
+	// bootstrap 等待窗口到期后，调用方会问同连接是否存活：这是首个真实结论，
+	// 慢成功要清掉旧失败，死连接要计入救援/升级负反馈。
+	s.reportRescue(alive)
 	return alive, ok
 }
 

@@ -217,6 +217,9 @@ type quicPool struct {
 	// http3.Transport 用 useCount 判空闲，而它在 RoundTrip 一返回（响应头到达）就归零，
 	// 流式读响应体的连接会被 CloseIdleConnections 整条关掉，同连接的流一起断。
 	inflight atomic.Int64
+	// dialWait 是此刻仍在 rt.RoundTrip 里等待连接/响应的请求数。已退役池只接收还有请求
+	// 在等的拨号（同代重拨），其余迟到拨号仍须拒绝，否则没有在飞请求会再触发排空。
+	dialWait atomic.Int64
 }
 
 func (p *quicPool) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -243,12 +246,15 @@ func (p *quicPool) RoundTrip(req *http.Request) (*http.Response, error) {
 		once.Do(func() {
 			tracker.release()
 			if p.inflight.Add(-1) == 0 {
-				p.closeDrained()
+				p.maybeDrain()
 			}
 		})
 	}
 	stopCancel := context.AfterFunc(req.Context(), release)
+	p.dialWait.Add(1)
 	resp, err := rt.RoundTrip(req)
+	p.dialWait.Add(-1)
+	p.maybeDrain()
 	if err != nil || resp == nil {
 		stopCancel()
 		release()
@@ -269,7 +275,8 @@ func (p *quicPool) RoundTrip(req *http.Request) (*http.Response, error) {
 	return resp, nil
 }
 
-var errH3PoolRetired = fmt.Errorf("%w: %w", transport.ErrConnRetired, net.ErrClosed)
+// errH3PoolRetired 只用于 RoundTrip 入口拒绝：请求体未被读取，引擎可换新一代重试。
+var errH3PoolRetired = fmt.Errorf("%w: %w", transport.ErrPoolRetired, net.ErrClosed)
 
 // requestConnTracker 把一个请求的在飞归属记到它实际通过 GotConn 拿到的连接上；同一次
 // RoundTrip 因 quic-go 内部重试改换连接时，把计数从旧连接转给新连接。
@@ -490,15 +497,18 @@ func (p *quicPool) connEnded(m *managedQuicConn) {
 
 // closeDrained 按每条连接自己的在飞数回收不再用于新请求的连接：正常代只清掉被顶替且
 // 自身已排空的旧连接，已退役的代则连当前连接也收走；同代其他连接上的长流不再拖住它。
+// 退役池里还有请求在等待连接（同代重拨未 GotConn）时，当前连接仍会被它们使用，不能
+// 按空闲回收——所有释放路径都经过这里，检查必须放在本函数内。
 func (p *quicPool) closeDrained() {
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
 		return
 	}
+	waiting := p.retired && p.dialWait.Load() > 0
 	var closers []*managedQuicConn
 	for m := range p.conns {
-		if !p.retired && m == p.connMgr {
+		if m == p.connMgr && (!p.retired || waiting) {
 			continue
 		}
 		if m.inflight.Load() != 0 {
@@ -559,7 +569,7 @@ func (p *quicPool) dial(ctx context.Context, addr string, tlsCfg *tls.Config, qu
 		}
 		if !p.installOrClose(qt, pc, conn, connCC) {
 			// Close/退役已经发生：这一代不再接受新连接，socket 必须就地回收。
-			return nil, net.ErrClosed
+			return nil, fmt.Errorf("%w: %w", transport.ErrDialRetired, net.ErrClosed)
 		}
 		return conn, nil
 	}
@@ -645,16 +655,20 @@ func (p *quicPool) installOrClose(qt *quic.Transport, pc net.PacketConn, conn *q
 	return false
 }
 
-// install 收下这次拨号的 socket 与连接；池已关闭或退役时拒绝，由调用方就地回收。
+// install 收下这次拨号的 socket 与连接；池已关闭时拒绝，由调用方就地回收。
+// 已退役（但未关闭）的池仍收下同代重拨：拨号是由已在池内的请求发起的，拒绝它会把
+// 一次本可透明的重拨变成请求失败；该连接不挂新请求，随最后一条在飞请求排空回收。
+// 没有请求在等待的迟到拨号（例如触发它的请求已取消）仍拒绝并就地回收。
 // 仍有在飞流的旧连接不在这里关闭；已被顶替且自身已排空的旧连接会立即回收。
 func (p *quicPool) install(qt *quic.Transport, pc net.PacketConn, conn *quic.Conn, cc *congestion.Conn) bool {
 	p.identityMu.Lock()
 	p.mu.Lock()
-	if p.closed || p.retired {
+	if p.closed || (p.retired && p.dialWait.Load() == 0) {
 		p.mu.Unlock()
 		p.identityMu.Unlock()
 		return false
 	}
+	retired := p.retired
 	localAddr := ""
 	if conn != nil && conn.LocalAddr() != nil {
 		localAddr = conn.LocalAddr().String()
@@ -675,11 +689,23 @@ func (p *quicPool) install(qt *quic.Transport, pc net.PacketConn, conn *quic.Con
 	p.identityMu.Unlock()
 	// 新连接成为当前身份后，已经没有自身在飞流的旧连接可以立即回收；仍有旧流的
 	// 连接会在各自最后一个请求释放时由 requestConnTracker 触发 closeDrained。
-	p.closeDrained()
+	// 退役池里的新连接还没有 GotConn 归属，此刻排空会把它连同触发重拨的请求一起关掉。
+	if !retired {
+		p.closeDrained()
+	}
 	if conn != nil {
 		go m.watch()
 	}
 	return true
+}
+
+// maybeDrain 在池已退役且既没有在飞请求也没有等待连接的请求时回收全部连接：退役后装进来
+// 的同代重拨没有其他排空触发点，必须由这里兜底。
+func (p *quicPool) maybeDrain() {
+	if p.inflight.Load() != 0 || p.dialWait.Load() != 0 {
+		return
+	}
+	p.closeDrained()
 }
 
 // listenPacket 造 QUIC 用的未连接 UDP socket。回环目标必须绕开绑定物理网卡的拨号器：

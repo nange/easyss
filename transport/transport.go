@@ -72,6 +72,14 @@ type ServerAddrDescriber interface {
 // 不必匹配 stdlib 的错误文本。
 var ErrConnRetired = errors.New("transport: connection retired")
 
+// ErrPoolRetired 表示连接池这一代已退役，请求在池入口即被拒绝：请求体尚未被读取，引擎
+// 可安全地改投新一代重试。它不是路径故障。
+var ErrPoolRetired = errors.New("transport: pool retired")
+
+// ErrDialRetired 表示拨号/收尾登记阶段遇到连接池换代被拒：HTTP 栈此时可能已关闭请求体，
+// 不能用原请求重试，但同样不是路径故障，应由上层换一条新流。
+var ErrDialRetired = errors.New("transport: pool retired during dial")
+
 // ErrInternalDialTimeout 标记传输层自己的拨号预算先于调用方上下文到期。
 // 上层据此仍把这次写失败归为路径故障，即使调用方 ctx 在错误送达前也已经结束。
 var ErrInternalDialTimeout = errors.New("transport: internal dial timeout")

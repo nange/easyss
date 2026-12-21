@@ -113,11 +113,16 @@ func TestRetiredHTTP2PoolRejectsNewRoundTripsAndDials(t *testing.T) {
 	pool.RetireNewDials()
 
 	req := httptest.NewRequest(http.MethodPost, "https://example.com/v3/tcp", nil)
-	if _, err := pool.RoundTrip(req); !errors.Is(err, transport.ErrConnRetired) || !errors.Is(err, net.ErrClosed) {
-		t.Fatalf("RoundTrip after retire = %v, want ErrConnRetired + net.ErrClosed", err)
+	// 引擎靠 ErrPoolRetired 识别"入口即被退役代拒绝、请求体未读"，据此改投新一代重试；
+	// 它不是连接判死（ErrConnRetired），不会让 failover 把 h2 判死。
+	if _, err := pool.RoundTrip(req); !errors.Is(err, transport.ErrPoolRetired) || !errors.Is(err, net.ErrClosed) || errors.Is(err, transport.ErrConnRetired) {
+		t.Fatalf("RoundTrip after retire = %v, want ErrPoolRetired + net.ErrClosed without ErrConnRetired", err)
 	}
-	if _, err := tr.DialTLSContext(context.Background(), "tcp", "example.com:443"); !errors.Is(err, transport.ErrConnRetired) {
-		t.Fatalf("late dial after retire = %v, want ErrConnRetired", err)
+	// 拨号阶段被拒时 net/http 已可能关闭请求体：标记为 ErrDialRetired（换新流重试、非路径
+	// 故障），既不是可复用原请求重试的 ErrPoolRetired，也不是连接判死的 ErrConnRetired。
+	if _, err := tr.DialTLSContext(context.Background(), "tcp", "example.com:443"); !errors.Is(err, transport.ErrDialRetired) || !errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, transport.ErrPoolRetired) || errors.Is(err, transport.ErrConnRetired) {
+		t.Fatalf("late dial after retire = %v, want ErrDialRetired + net.ErrClosed only", err)
 	}
 	if _, ok := gate.registerIfActive(gen, nil); ok {
 		t.Fatal("retired gate accepted a final handshake registration")
@@ -133,5 +138,63 @@ func TestRetiredHTTP2PoolRejectsNewRoundTripsAndDials(t *testing.T) {
 func TestH2SameGenerationRedialIsAnomalous(t *testing.T) {
 	if (&netHTTPPool{}).SameGenerationRedial() {
 		t.Fatal("h2 same-generation second connection must stay an anomalous metric")
+	}
+}
+
+// 拨号阶段 gate 退役：net/http 在 getConn 失败后会先关闭请求体再返回错误。该错误必须只
+// 标记 ErrDialRetired（换新流重试、非路径故障），不能是可复用原请求重试的 ErrPoolRetired，
+// 否则引擎会拿已被关闭的 io.PipeReader 重试并再次失败。
+func TestDialPhaseRetirementReturnsErrDialRetiredAndClosesBody(t *testing.T) {
+	srv, _ := newH2TestServer(t)
+	gate := &dialGate{}
+	gen := &retiredTestGen{}
+	dialStarted := make(chan struct{})
+	dialRelease := make(chan struct{})
+	tr := buildTransportWithGate(gen, gate, &utls.Config{
+		InsecureSkipVerify: true, //nolint:gosec // 测试自签证书
+		NextProtos:         config.NextProtos,
+	}, config.Timeouts{Base: time.Second}.Normalize(), func(ctx context.Context, network, addr string) (net.Conn, error) {
+		close(dialStarted)
+		<-dialRelease
+		return (&net.Dialer{}).DialContext(ctx, network, addr)
+	})
+	pool := &netHTTPPool{t: tr, gate: gate}
+
+	pr, pw := io.Pipe()
+	writeErr := make(chan error, 1)
+	go func() {
+		_, err := pw.Write([]byte("bootstrap"))
+		writeErr <- err
+	}()
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, srv.URL+"/v3/tcp", pr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rtErr := make(chan error, 1)
+	go func() {
+		_, err := pool.RoundTrip(req)
+		rtErr <- err
+	}()
+	select {
+	case <-dialStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("dial did not start")
+	}
+	// 入口检查已通过，随后 gate 在拨号途中退役。
+	pool.RetireNewDials()
+	close(dialRelease)
+	err = <-rtErr
+	if err == nil {
+		t.Fatal("RoundTrip succeeded on a retired gate")
+	}
+	if !errors.Is(err, transport.ErrDialRetired) || !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("RoundTrip error = %v, want ErrDialRetired + net.ErrClosed", err)
+	}
+	if errors.Is(err, transport.ErrPoolRetired) || errors.Is(err, transport.ErrConnRetired) {
+		t.Fatalf("dial-phase rejection must not be entry-retryable or connection death: %v", err)
+	}
+	// net/http 已关闭请求体：原 io.PipeReader 不能重放。
+	if werr := <-writeErr; !errors.Is(werr, io.ErrClosedPipe) {
+		t.Fatalf("pipe write after dial failure = %v, want io.ErrClosedPipe", werr)
 	}
 }

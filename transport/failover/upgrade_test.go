@@ -702,7 +702,8 @@ func TestUpgradeStreamFailureRequiresCurrentEpoch(t *testing.T) {
 	}
 }
 
-// 真实流失败触发的即时探针受最小间隔节流；间隔过后再次失败可以提前下一轮探针。
+// 真实流失败触发的即时探针受最小间隔节流：间隔内保留证据并把 urgent 排到最早可发起
+// 时刻，到期后由判定周期自动发起，不依赖新的失败或下一轮周期探针。
 func TestUpgradeStreamProbeTriggerThrottled(t *testing.T) {
 	h := newUpgradeHarness(t)
 	h.startUpgraded(t, time.Now())
@@ -718,21 +719,36 @@ func TestUpgradeStreamProbeTriggerThrottled(t *testing.T) {
 	}
 	h.tr.stateMu.Lock()
 	streak, next, pending := h.tr.upgradeFailStreak, h.tr.nextProbeAt, h.tr.probeUrgentPending
+	backoff := h.tr.probeUrgentBackoffUntil
 	h.tr.stateMu.Unlock()
-	if !next.Equal(now.Add(time.Hour)) || streak != config.H3UpgradeStreamFailThreshold || pending {
-		t.Fatalf("next=%v streak=%d pending=%v, want throttled with the failure evidence retained", next, streak, pending)
+	if !next.Equal(now.Add(time.Hour)) || streak != config.H3UpgradeStreamFailThreshold || !pending {
+		t.Fatalf("next=%v streak=%d pending=%v, want evidence retained and urgent probe scheduled", next, streak, pending)
+	}
+	if !backoff.After(time.Now()) || backoff.Sub(now) > config.H3UpgradeStreamProbeMinInterval+time.Second {
+		t.Fatalf("probeUrgentBackoffUntil = %v (from %v), want the min interval", backoff, now)
 	}
 
+	var calls atomic.Int32
+	h.tr.probeFn = func(_ context.Context, tr transport.Transport) probeOutcome {
+		calls.Add(1)
+		if tr == h.primary {
+			return outcomeOK(1<<20, 60*time.Millisecond)
+		}
+		return outcomeOK(2<<20, 60*time.Millisecond)
+	}
+	// 最小间隔内判定周期不发起。
+	h.tr.upgradeTick(now.Add(time.Second))
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("urgent probe launched inside the min interval: calls=%d", got)
+	}
+	// 间隔到期后无需新的失败或周期探针即可自动发起。
+	h.tr.upgradeTick(now.Add(config.H3UpgradeStreamProbeMinInterval + time.Second))
+	h.waitProbeCalls(t, &calls, 2)
 	h.tr.stateMu.Lock()
-	h.tr.lastProbeAt = now.Add(-config.H3UpgradeStreamProbeMinInterval - time.Second)
-	h.tr.nextProbeAt = now.Add(time.Hour)
+	streak, pending = h.tr.upgradeFailStreak, h.tr.probeUrgentPending
 	h.tr.stateMu.Unlock()
-	h.tr.observeUpgradeResult(epoch, false)
-	h.tr.stateMu.Lock()
-	streak, next, pending = h.tr.upgradeFailStreak, h.tr.nextProbeAt, h.tr.probeUrgentPending
-	h.tr.stateMu.Unlock()
-	if !next.IsZero() || streak != 0 || !pending {
-		t.Fatalf("next=%v streak=%d pending=%v, want immediate probe from the retained evidence", next, streak, pending)
+	if streak != 0 || pending {
+		t.Fatalf("after urgent probe launch: streak=%d pending=%v, want 0/false", streak, pending)
 	}
 }
 
@@ -892,9 +908,11 @@ func TestPeriodicRateLimitBackoffDoesNotBlockUrgentAttribution(t *testing.T) {
 	}
 	h.tr.stateMu.Lock()
 	streak, next, pending := h.tr.upgradeFailStreak, h.tr.nextProbeAt, h.tr.probeUrgentPending
+	urgentBackoff := h.tr.probeUrgentBackoffUntil
 	h.tr.stateMu.Unlock()
-	if streak != config.H3UpgradeStreamFailThreshold || !next.Equal(backoffUntil) || pending {
-		t.Fatalf("streak=%d next=%v pending=%v, want request rejected during urgent rate-limit backoff", streak, next, pending)
+	if streak != config.H3UpgradeStreamFailThreshold || !next.Equal(backoffUntil) || !pending || !urgentBackoff.Equal(urgentBackoffUntil) {
+		t.Fatalf("streak=%d next=%v pending=%v urgentBackoff=%v, want evidence pending until the urgent backoff expires",
+			streak, next, pending, urgentBackoff)
 	}
 
 	now := time.Now()
@@ -906,8 +924,8 @@ func TestPeriodicRateLimitBackoffDoesNotBlockUrgentAttribution(t *testing.T) {
 	h.tr.stateMu.Lock()
 	streak, next, pending = h.tr.upgradeFailStreak, h.tr.nextProbeAt, h.tr.probeUrgentPending
 	h.tr.stateMu.Unlock()
-	if streak != 0 || !next.IsZero() || !pending {
-		t.Fatalf("streak=%d next=%v pending=%v, want retained failures to trigger after urgent backoff expires", streak, next, pending)
+	if streak != 0 || !pending {
+		t.Fatalf("streak=%d next=%v pending=%v, want retained failures to stay pending after urgent backoff expires", streak, next, pending)
 	}
 	h.tr.upgradeTick(now)
 	deadline := time.Now().Add(3 * time.Second)

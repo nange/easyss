@@ -74,6 +74,9 @@ func ClassifyError(err error) Outcome {
 		return OutcomeOK
 	case transport.IsServerAnsweredWithPage(err), transport.IsProbeContentTypeMismatch(err):
 		return OutcomeUnsupported
+	case errors.Is(err, transport.ErrPoolRetired), errors.Is(err, transport.ErrDialRetired):
+		// 连接池换代拒绝未发出的请求，不是路径质量信号。
+		return OutcomeInconclusive
 	case errors.Is(err, context.Canceled):
 		return OutcomeInconclusive
 	case transport.IsHandshakeRejected(err):

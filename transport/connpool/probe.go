@@ -2,11 +2,13 @@ package connpool
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"time"
 
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/stats"
+	"github.com/nange/easyss/v3/transport"
 	"github.com/nange/easyss/v3/transport/internal/probeutil"
 )
 
@@ -56,6 +58,10 @@ func (p *slotProber) alive(ctx context.Context, gen *slotTransport) (alive, ok b
 	stats.RecordSlotProbeHead()
 	resp, err := gen.pool.RoundTrip(req)
 	if err != nil {
+		if errors.Is(err, transport.ErrPoolRetired) || errors.Is(err, transport.ErrDialRetired) {
+			// 这一代已被换代退役，HEAD 没有发出：不能据此断定连接已死。
+			return false, false
+		}
 		return false, true
 	}
 	_ = resp.Body.Close()
