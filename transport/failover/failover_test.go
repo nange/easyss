@@ -13,12 +13,17 @@ import (
 
 // fakeStream 只有代理层真正用到的能力：失效信号与等待响应，便于验证降级判定。
 type fakeStream struct {
-	writeErr     error
-	readErr      error
-	awaitErr     error
-	blockAwait   chan struct{}
-	invalidated  atomic.Int32
-	bootstrapped atomic.Int32
+	writeErr      error
+	readErr       error
+	awaitErr      error
+	blockAwait    chan struct{}
+	invalidated   atomic.Int32
+	bootstrapped  atomic.Int32
+	alive         bool
+	aliveKnown    bool
+	aliveSet      bool
+	invalidateOK  bool
+	invalidateSet bool
 }
 
 func (s *fakeStream) Read([]byte) (int, error) {
@@ -49,11 +54,19 @@ func (s *fakeStream) AwaitResponse(ctx context.Context) error {
 
 func (s *fakeStream) InvalidateConn() bool {
 	s.invalidated.Add(1)
+	if s.invalidateSet {
+		return s.invalidateOK
+	}
 	return true
 }
-func (s *fakeStream) ConnAlive(context.Context) (bool, bool) { return true, true }
-func (s *fakeStream) MarkBootstrapSent()                     { s.bootstrapped.Add(1) }
-func (s *fakeStream) SlotDraining() bool                     { return false }
+func (s *fakeStream) ConnAlive(context.Context) (bool, bool) {
+	if s.aliveSet {
+		return s.alive, s.aliveKnown
+	}
+	return true, true
+}
+func (s *fakeStream) MarkBootstrapSent() { s.bootstrapped.Add(1) }
+func (s *fakeStream) SlotDraining() bool { return false }
 
 type fakeTransport struct {
 	openErr     error

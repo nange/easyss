@@ -314,3 +314,208 @@ func TestCloseReclaimsAllConnectionsAndSockets(t *testing.T) {
 	require.Len(t, retired, 2, "every closed connection must retire its own token")
 	require.Equal(t, 1, advances)
 }
+
+// 退役池不再接受迟到拨号；被拒绝的新连接和 socket 必须就地回收，不能挂到池上。
+func TestRetiredPoolRejectsLateInstall(t *testing.T) {
+	addr := startLifecycleQUICServer(t)
+	g := &lifecycleRecordingGen{}
+	p := &quicPool{g: g, tr: &qhttp3.Transport{}}
+	t.Cleanup(func() { _ = p.Close() })
+	qt1, pc1, conn1 := dialLifecycleQUIC(t, addr)
+	require.True(t, p.install(qt1, pc1, conn1, nil))
+	_, registered, _, _ := g.snapshot()
+	require.Len(t, registered, 1)
+	require.NoError(t, registered[0].Close())
+	require.Eventually(t, func() bool {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		return p.retired && len(p.conns) == 0
+	}, 2*time.Second, 10*time.Millisecond)
+
+	qt, pc, conn := dialLifecycleQUIC(t, addr)
+
+	require.False(t, p.installOrClose(qt, pc, conn, nil))
+	require.Greater(t, pc.closed.Load(), int32(0), "rejected dial socket was not closed")
+	require.Eventually(t, func() bool { return conn.Context().Err() != nil },
+		2*time.Second, 10*time.Millisecond)
+
+	p.mu.Lock()
+	require.Empty(t, p.conns)
+	require.Nil(t, p.connMgr)
+	p.mu.Unlock()
+	_, registered, _, _ = g.snapshot()
+	require.Len(t, registered, 1, "retired pool must not register a late dial")
+}
+
+// GOAWAY 后旧流仍在 m1 上；失效 m2 上的新流只能关 m2，不能按池失效把旧流一起断掉。
+func TestInvalidateNewConnKeepsOldStreamAlive(t *testing.T) {
+	releaseA := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseA) }) }
+	t.Cleanup(release)
+
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		buf := make([]byte, 4)
+		if _, err := io.ReadFull(r.Body, buf); err != nil {
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.WriteHeader(http.StatusOK)
+		if r.Header.Get("x-es") == "A" {
+			_, _ = w.Write([]byte("pong"))
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			select {
+			case <-releaseA:
+			case <-r.Context().Done():
+				return
+			}
+			_, _ = w.Write([]byte("tail"))
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			return
+		}
+		_, _ = w.Write([]byte("pong"))
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		<-r.Context().Done()
+	})
+
+	cert := selfSignedCert(t)
+	ln, err := quic.ListenAddr("127.0.0.1:0", &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		NextProtos:   []string{"h3"},
+	}, &quic.Config{})
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(func() {
+		cancel()
+		_ = ln.Close()
+	})
+
+	srvOld := &qhttp3.Server{Handler: handler}
+	srvNew := &qhttp3.Server{Handler: handler}
+	var useNew atomic.Bool
+	var accepted atomic.Int32
+	go func() {
+		for {
+			conn, err := ln.Accept(ctx)
+			if err != nil {
+				return
+			}
+			accepted.Add(1)
+			srv := srvOld
+			if useNew.Load() {
+				srv = srvNew
+			}
+			go func() { _ = srv.ServeQUICConn(conn) }()
+		}
+	}()
+
+	tr, err := New(Config{
+		ServerURL: "https://" + ln.Addr().String(),
+		TLSConfig: &tls.Config{
+			InsecureSkipVerify: true, //nolint:gosec // 测试服务器自签证书
+			NextProtos:         []string{"h3"},
+		},
+		Timeouts: config.Timeouts{Base: 2 * time.Second},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = tr.Close() })
+
+	open := func(salt string) transport.Stream {
+		t.Helper()
+		stream, err := tr.Open(context.Background(), transport.OpenRequest{
+			Endpoint:     config.EndpointTCP,
+			Salt:         salt,
+			HighPriority: true,
+		})
+		require.NoError(t, err)
+		_, err = stream.Write([]byte("ping"))
+		require.NoError(t, err)
+		waitCtx, waitCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer waitCancel()
+		require.NoError(t, stream.(transport.ResponseAwaiter).AwaitResponse(waitCtx))
+		return stream
+	}
+	openBestEffort := func(salt string) (transport.Stream, error) {
+		stream, err := tr.Open(context.Background(), transport.OpenRequest{
+			Endpoint:     config.EndpointTCP,
+			Salt:         salt,
+			HighPriority: true,
+		})
+		if err != nil {
+			return nil, err
+		}
+		if _, err := stream.Write([]byte("ping")); err != nil {
+			_ = stream.Close()
+			return nil, err
+		}
+		waitCtx, waitCancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+		defer waitCancel()
+		if err := stream.(transport.ResponseAwaiter).AwaitResponse(waitCtx); err != nil {
+			_ = stream.Close()
+			return nil, err
+		}
+		return stream, nil
+	}
+
+	streamA := open("A")
+	t.Cleanup(func() { _ = streamA.Close() })
+	require.Equal(t, []byte("pong"), readWithinTimeout(t, streamA, 4))
+
+	go func() { _ = srvOld.Shutdown(context.Background()) }()
+	useNew.Store(true)
+	var streamB transport.Stream
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		time.Sleep(100 * time.Millisecond)
+		stream, err := openBestEffort("B")
+		if err == nil && accepted.Load() >= 2 {
+			streamB = stream
+			break
+		}
+		if stream != nil {
+			_ = stream.Close()
+		}
+	}
+	require.NotNil(t, streamB, "client did not redial a second connection after GOAWAY")
+	t.Cleanup(func() { _ = streamB.Close() })
+	require.Equal(t, []byte("pong"), readWithinTimeout(t, streamB, 4))
+
+	inv, ok := streamB.(transport.ConnInvalidator)
+	require.True(t, ok)
+	require.True(t, inv.InvalidateConn(), "new stream must resolve its own connection token")
+	release()
+	require.Equal(t, []byte("tail"), readWithinTimeout(t, streamA, 4))
+}
+
+type lifecycleAddrConn struct {
+	net.Conn
+	local net.Addr
+}
+
+func (c *lifecycleAddrConn) LocalAddr() net.Addr { return c.local }
+
+func TestManagedConnResolvesLocalAddrAndCountsBytes(t *testing.T) {
+	addr := startLifecycleQUICServer(t)
+	g := &lifecycleRecordingGen{}
+	p := &quicPool{g: g, tr: &qhttp3.Transport{}}
+	t.Cleanup(func() { _ = p.Close() })
+	qt, pc, conn := dialLifecycleQUIC(t, addr)
+	require.True(t, p.install(qt, pc, conn, nil))
+
+	p.mu.Lock()
+	m := p.connMgr
+	p.mu.Unlock()
+	require.NotNil(t, m)
+	require.Equal(t, m.tok, p.ResolveConn(&lifecycleAddrConn{local: conn.LocalAddr()}))
+
+	m.AddBytes(42)
+	used, ok := m.tok.BytesUsed()
+	require.True(t, ok)
+	require.Equal(t, int64(42), used)
+}

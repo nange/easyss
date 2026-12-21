@@ -396,10 +396,12 @@ func (s *h2Scheduler) grow(highPriority bool) (*slotPool, int32) {
 	return target, live + 1
 }
 
-// resetRevivedSlot 清掉槽位上一代留下的连接作用域状态；正在承载探针的槽位已有自己的
-// 连接状态，不能被重新激活顺手抹掉。
+// resetRevivedSlot 只在槽位没有登记连接或存活池时清掉上一代留下的连接作用域状态；
+// 探针可能已在尚未 Grow 的槽位上拨出连接，其轮换与健康状态不能被顺手抹掉。
 func resetRevivedSlot(sl *transportSlot) {
-	if !sl.inUse() {
+	sl.genMu.Lock()
+	defer sl.genMu.Unlock()
+	if sl.connIdentity() == nil && !sl.poolAlive() {
 		sl.resetRotation()
 	}
 }
@@ -521,8 +523,8 @@ func (s *h2Scheduler) AcquireProbe(highPriority bool) *transportSlot {
 	pool := s.poolOf(highPriority)
 	slot := s.pickAt(highPriority, false)
 	if pool.liveCount.Load() == 0 && slot.probeActive.Load() == 0 && slot.active.Load() == 0 {
-		// 冷启动的第一次开流是探针：槽位尚未进活跃区间，先清掉可能残留的上一轮标记。
-		slot.resetRotation()
+		// 冷启动的探针尚未触发 Grow；无连接信号时才清掉上一轮残留，已有探针连接必须保留。
+		resetRevivedSlot(slot)
 	}
 	slot.acquireProbe()
 	s.mu.RUnlock()

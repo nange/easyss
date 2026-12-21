@@ -42,10 +42,10 @@ type poolStream struct {
 	// gen 是本流提交请求时所用的那一代连接，由发起 RoundTrip 的 goroutine 在提交前写入。
 	gen atomic.Pointer[slotTransport]
 
-	// trace 由本流独占。适配器在写出请求之前回报身份（h2 经 GotConn，h3 无身份可观测），
-	// 因此这条流实际落在哪条连接上不靠猜：同一代里可能重拨并换掉身份。
+	// trace 由本流独占。适配器在写出请求之前回报身份（h2 经 IdentityConn，h3 经池按
+	// GotConn 的 LocalAddr 解析），因此这条流实际落在哪条连接上不靠猜。
 	trace httptrace.ClientTrace
-	// conn 是 trace 记录的身份；nil 表示这条流从未拿到连接，或适配器观测不到身份。
+	// conn 是 trace 记录的身份；nil 表示这条流尚未拿到连接，或适配器无法解析身份。
 	conn atomic.Pointer[Conn]
 
 	// onResponse 观察响应头（服务端能力发现），nil 表示不观察。
@@ -92,7 +92,7 @@ func (s *poolStream) trackRead(n int) {
 		return
 	}
 	s.slot.bytesRecv.Add(int64(n))
-	s.slot.connBytes.Add(int64(n))
+	s.countConnBytes(n)
 	s.accumulate(n)
 }
 
@@ -104,8 +104,16 @@ func (s *poolStream) trackWrite(n int) {
 	if s.probe || s.slot == nil {
 		return
 	}
-	s.slot.connBytes.Add(int64(n))
+	s.countConnBytes(n)
 	s.accumulate(n)
+}
+
+// 连接令牌支持连接级统计时优先记到该连接，避免同代旧连接上的流污染新连接的字节预算。
+func (s *poolStream) countConnBytes(n int) {
+	if conn := s.conn.Load(); conn != nil && conn.AddBytes(int64(n)) {
+		return
+	}
+	s.slot.connBytes.Add(int64(n))
 }
 
 // 首次够格时标记槽位：跨越快速大小阈值，或存活足够久且承载了慢速阈值。
@@ -319,21 +327,31 @@ func (s *poolStream) ConnAlive(ctx context.Context) (alive, ok bool) {
 }
 
 // GotConn 在写出请求前触发。一次 RoundTrip 可能因 errClientConnUnusable 带未读 body
-// 重试并再次触发，记最后一条：那才是这条流实际承载在的那条连接。适配器回报的连接不是
-// connpool.IdentityConn 时（h3 给的是 http3 的假连接）不记身份，失效退化为池粒度。
+// 重试并再次触发，记最后一条：那才是这条流实际承载在的那条连接。h3 的 GotConn 回报
+// 适配器自己的 net.Conn，由该代的池按连接身份解析出令牌。
 func (s *poolStream) noteConn(info httptrace.GotConnInfo) {
-	ic, ok := info.Conn.(IdentityConn)
+	if ic, ok := info.Conn.(IdentityConn); ok {
+		if tok := ic.TransportConn(); tok != nil {
+			s.conn.Store(tok)
+		}
+		return
+	}
+	gen := s.gen.Load()
+	if gen == nil || gen.pool == nil {
+		return
+	}
+	resolver, ok := gen.pool.(ConnResolver)
 	if !ok {
 		return
 	}
-	if tok := ic.TransportConn(); tok != nil {
+	if tok := resolver.ResolveConn(info.Conn); tok != nil {
 		s.conn.Store(tok)
 	}
 }
 
 // 身份来自 GotConn，是本流最后一次尝试落到的连接：本流自己重试换到的连接会被关（那正是
-// 实际承载它的那条），其他流拨出的替代者不受影响。没有身份说明这条流从未拿到连接，或者
-// 适配器观测不到身份——那时整个池就是那一条连接，按代失效。
+// 实际承载它的那条），其他流拨出的替代者不受影响。尚未拿到连接或适配器无法解析身份时，
+// 才退回按代失效。
 func (s *poolStream) InvalidateConn() bool {
 	gen := s.gen.Load()
 	if s.slot == nil || gen == nil {

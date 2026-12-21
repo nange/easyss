@@ -207,8 +207,7 @@ func (lc *h2Health) evaluateProbes(linkOK bool) {
 				continue
 			}
 			if s.connIdentity() == nil && !s.poolAlive() {
-				// 被怀疑的连接已不在这一代：嫌疑失去对象，一并作废。池还活着时必须继续：
-				// 观测不到连接身份的适配器（h3）没有别的降级判据。
+				// 连接身份未登记且池也没有存活连接：嫌疑已失去对象，一并作废；池仍存活则继续。
 				s.resetProbeState()
 				continue
 			}

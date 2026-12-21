@@ -2,6 +2,7 @@ package connpool
 
 import (
 	"io"
+	"net"
 	"net/http"
 
 	"github.com/nange/easyss/v3/transport"
@@ -33,6 +34,13 @@ type Conn struct {
 	closer io.Closer
 }
 
+// ByteUsage 由能按连接累计承载字节数的底层载体实现。引擎优先把流的字节记到
+// 流实际使用的连接令牌；未实现时回退到槽位级 connBytes（net/http 的行为）。
+type ByteUsage interface {
+	AddBytes(n int64)
+	BytesUsed() int64
+}
+
 // NewConn 把一条底层连接包装成身份令牌。
 func NewConn(c io.Closer) *Conn { return &Conn{closer: c} }
 
@@ -42,6 +50,31 @@ func (c *Conn) Close() error {
 		return nil
 	}
 	return c.closer.Close()
+}
+
+// AddBytes 把 n 字节记到令牌对应的连接；载体不支持连接级字节统计时返回 false。
+func (c *Conn) AddBytes(n int64) bool {
+	if c == nil || n <= 0 {
+		return false
+	}
+	u, ok := c.closer.(ByteUsage)
+	if !ok {
+		return false
+	}
+	u.AddBytes(n)
+	return true
+}
+
+// BytesUsed 返回令牌对应连接累计承载的字节数；载体不支持时 ok=false。
+func (c *Conn) BytesUsed() (n int64, ok bool) {
+	if c == nil {
+		return 0, false
+	}
+	u, ok := c.closer.(ByteUsage)
+	if !ok {
+		return 0, false
+	}
+	return u.BytesUsed(), true
 }
 
 // Gen 是引擎交给适配器的一代：适配器在拨出连接时登记身份，连接关闭时作废这一代。
@@ -59,6 +92,12 @@ type Gen interface {
 // 映射回身份令牌，引擎据此按连接判死（同代重拨会顶替身份，只有最后一条是对的）。
 type IdentityConn interface {
 	TransportConn() *Conn
+}
+
+// ConnResolver 由无法通过 IdentityConn 回报身份的适配器实现：GotConn 给的是适配器
+// 自己的 net.Conn（如 h3 的 fakeConn），池按它解析出该请求实际使用的连接令牌。
+type ConnResolver interface {
+	ResolveConn(net.Conn) *Conn
 }
 
 // Factory 为每个槽位造一代连接池。实现必须无副作用：引擎在判死、退役与轮换时随时调用。

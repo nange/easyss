@@ -13,9 +13,9 @@ import (
 	"github.com/nange/easyss/v3/transport"
 )
 
-// bootstrap 首写期间调用方 ctx 超时（错误链里带 context.DeadlineExceeded）不是路径失败：
-// 不能把整条 h2 判死，下一次请求仍应走 h2。
-func TestBootstrapWriteDeadlineDoesNotMarkH2Down(t *testing.T) {
+// bootstrap 首写期间错误链里的 DeadlineExceeded 若来自传输内部（例如 http2 的 dialCtx
+// 预算到期）且调用方 ctx 仍存活，就是 h2 路径故障：必须判死并让重试落到 h3。
+func TestBootstrapWriteInternalDeadlineMarksH2Down(t *testing.T) {
 	primary := &fakeTransport{stream: &fakeStream{
 		writeErr: fmt.Errorf("%w: %w", io.ErrClosedPipe, context.DeadlineExceeded),
 	}}
@@ -27,22 +27,231 @@ func TestBootstrapWriteDeadlineDoesNotMarkH2Down(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	if _, err := stream.Write([]byte("bootstrap")); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("write error = %v, want DeadlineExceeded preserved", err)
+	_, err = stream.Write([]byte("bootstrap"))
+	if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("write error = %v, want both ErrClosedPipe (retryable) and DeadlineExceeded", err)
 	}
-	if tr.h2Down.Load() {
-		t.Fatal("a caller deadline during the first write must not mark h2 down")
+	if !tr.h2Down.Load() {
+		t.Fatal("an internal deadline while the caller ctx is alive must mark h2 down")
 	}
-	before := primary.opened.Load()
-	next, err := tr.Open(context.Background(), transport.OpenRequest{})
+	if _, err := tr.Open(context.Background(), transport.OpenRequest{}); err != nil {
+		t.Fatalf("rescue Open: %v", err)
+	}
+	if secondary.opened.Load() != 1 {
+		t.Fatalf("retry after the failed first write must land on h3: secondary opened %d", secondary.opened.Load())
+	}
+}
+
+// 调用方 ctx 已结束（主动取消或 deadline 到期）时，首写期间错误链里的 context 错误是
+// 调用方收尾，不是路径失败：不判死 h2，下一次请求仍走 h2。
+func TestBootstrapWriteCallerContextDoneDoesNotMarkH2Down(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ctx  func() (context.Context, context.CancelFunc)
+	}{
+		{
+			name: "canceled",
+			ctx: func() (context.Context, context.CancelFunc) {
+				ctx, cancel := context.WithCancel(context.Background())
+				cancel()
+				return ctx, cancel
+			},
+		},
+		{
+			name: "deadline exceeded",
+			ctx: func() (context.Context, context.CancelFunc) {
+				return context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			primary := &fakeTransport{stream: &fakeStream{
+				writeErr: fmt.Errorf("%w: %w", io.ErrClosedPipe, context.DeadlineExceeded),
+			}}
+			secondary := &fakeTransport{}
+			tr := newTestTransport(primary, secondary, []time.Duration{time.Hour})
+			t.Cleanup(func() { _ = tr.Close() })
+
+			ctx, cancel := tc.ctx()
+			defer cancel()
+			stream, err := tr.Open(ctx, transport.OpenRequest{})
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			if _, err := stream.Write([]byte("bootstrap")); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("write error = %v, want DeadlineExceeded preserved", err)
+			}
+			if tr.h2Down.Load() {
+				t.Fatal("a caller-finished ctx during the first write must not mark h2 down")
+			}
+			before := primary.opened.Load()
+			next, err := tr.Open(context.Background(), transport.OpenRequest{})
+			if err != nil {
+				t.Fatalf("Open after caller teardown: %v", err)
+			}
+			_ = next.Close()
+			if primary.opened.Load() != before+1 || secondary.opened.Load() != 0 {
+				t.Fatalf("next Open must stay on h2: primary=%d secondary=%d",
+					primary.opened.Load(), secondary.opened.Load())
+			}
+		})
+	}
+}
+
+// 等待窗口超时后，ConnAlive 的 known 结果是这条流真正拿到首个路径结论的时机：
+// alive=true 要能清掉旧失败（慢成功），alive=false 要计入救援失败并触发冷却。
+func TestConnAliveReportsRescueResult(t *testing.T) {
+	primary := &fakeTransport{openErr: errors.New("tcp blocked")}
+	secondary := &fakeTransport{stream: &fakeStream{
+		aliveSet: true, alive: false, aliveKnown: true,
+	}}
+	tr := newTestTransport(primary, secondary, []time.Duration{time.Hour})
+	t.Cleanup(func() { _ = tr.Close() })
+
+	if _, err := tr.Open(context.Background(), transport.OpenRequest{}); err == nil {
+		t.Fatal("expected the h2 open error")
+	}
+	connAlive := func() (bool, bool) {
+		t.Helper()
+		stream, err := tr.Open(context.Background(), transport.OpenRequest{})
+		if err != nil {
+			t.Fatalf("rescue Open: %v", err)
+		}
+		return stream.(transport.ConnLiveness).ConnAlive(context.Background())
+	}
+	if alive, known := connAlive(); alive || !known {
+		t.Fatalf("ConnAlive = (%v,%v), want (false,true)", alive, known)
+	}
+	if got := tr.h3Failures.Load(); got != 1 {
+		t.Fatalf("h3Failures after ConnAlive(false) = %d, want 1", got)
+	}
+	// 第二次失败由 InvalidateConn 实际失效成功补报，合计达到阈值后进入救援冷却。
+	stream, err := tr.Open(context.Background(), transport.OpenRequest{})
 	if err != nil {
-		t.Fatalf("Open after deadline: %v", err)
+		t.Fatalf("rescue Open: %v", err)
 	}
-	_ = next.Close()
-	if primary.opened.Load() != before+1 || secondary.opened.Load() != 0 {
-		t.Fatalf("next Open must stay on h2: primary=%d secondary=%d",
-			primary.opened.Load(), secondary.opened.Load())
+	if !stream.(transport.ConnInvalidator).InvalidateConn() {
+		t.Fatal("fake inner invalidator should succeed")
 	}
+	if !tr.h3CoolingDown() {
+		t.Fatal("two reported h3 failures must arm the rescue cooldown")
+	}
+	if got := tr.Stats().H3State; got != transport.H3StateCooling {
+		t.Fatalf("H3State = %q, want cooling", got)
+	}
+
+	// 慢成功：alive=true 的 known 结果清掉此前失败状态。
+	tr2 := newTestTransport(
+		&fakeTransport{openErr: errors.New("tcp blocked")},
+		&fakeTransport{stream: &fakeStream{aliveSet: true, alive: true, aliveKnown: true}},
+		[]time.Duration{time.Hour},
+	)
+	t.Cleanup(func() { _ = tr2.Close() })
+	if _, err := tr2.Open(context.Background(), transport.OpenRequest{}); err == nil {
+		t.Fatal("expected the h2 open error")
+	}
+	first, err := tr2.Open(context.Background(), transport.OpenRequest{})
+	if err != nil {
+		t.Fatalf("rescue Open: %v", err)
+	}
+	if err := first.(transport.ResponseAwaiter).AwaitResponse(context.Background()); err != nil {
+		t.Fatalf("first rescue AwaitResponse: %v", err)
+	}
+	tr2.h3Failures.Store(1)
+	second, err := tr2.Open(context.Background(), transport.OpenRequest{})
+	if err != nil {
+		t.Fatalf("rescue Open: %v", err)
+	}
+	if alive, known := second.(transport.ConnLiveness).ConnAlive(context.Background()); !alive || !known {
+		t.Fatalf("ConnAlive = (%v,%v), want (true,true)", alive, known)
+	}
+	if got := tr2.h3Failures.Load(); got != 0 {
+		t.Fatalf("h3Failures after ConnAlive(true) = %d, want cleared to 0", got)
+	}
+}
+
+// 升级/救援流的等待窗口超时后，若 ConnAlive 无法判定，最终 InvalidateConn 真正失效成功
+// 时要补报失败；slow-success 的 ConnAlive(true) 会清掉旧失败，且只上报一次结论。
+func TestConnAliveAndInvalidateFeedUpgradeStreamState(t *testing.T) {
+	h := newUpgradeHarness(t)
+	h.startUpgraded(t, time.Now())
+	h.secondary.stream = &fakeStream{awaitErr: context.DeadlineExceeded}
+	failed, err := h.tr.Open(context.Background(), transport.OpenRequest{})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := failed.(transport.ResponseAwaiter).AwaitResponse(context.Background()); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("AwaitResponse = %v, want DeadlineExceeded", err)
+	}
+	if got := h.tr.upgradeFailStreak; got != 1 {
+		t.Fatalf("upgradeFailStreak = %d, want 1", got)
+	}
+
+	h.secondary.stream = &fakeStream{aliveSet: true, alive: true, aliveKnown: true, awaitErr: context.DeadlineExceeded}
+	slow, err := h.tr.Open(context.Background(), transport.OpenRequest{})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if alive, known := slow.(transport.ConnLiveness).ConnAlive(context.Background()); !alive || !known {
+		t.Fatalf("ConnAlive = (%v,%v), want (true,true)", alive, known)
+	}
+	if got := h.tr.upgradeFailStreak; got != 0 {
+		t.Fatalf("slow success must clear upgradeFailStreak, got %d", got)
+	}
+	// 已上报成功的同一条流，后续错误不能再次计为失败（one-shot）。
+	_ = slow.(transport.ResponseAwaiter).AwaitResponse(context.Background())
+	if got := h.tr.upgradeFailStreak; got != 0 {
+		t.Fatalf("one-shot violated: upgradeFailStreak = %d, want 0", got)
+	}
+
+	// 未知的 ConnAlive 不下结论；随后 InvalidateConn 失效成功补报失败。
+	h.secondary.stream = &fakeStream{aliveSet: true, aliveKnown: false}
+	unknown, err := h.tr.Open(context.Background(), transport.OpenRequest{})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if alive, known := unknown.(transport.ConnLiveness).ConnAlive(context.Background()); alive || known {
+		t.Fatalf("ConnAlive = (%v,%v), want unknown", alive, known)
+	}
+	if got := h.tr.upgradeFailStreak; got != 0 {
+		t.Fatalf("unknown ConnAlive must not report, got streak %d", got)
+	}
+	if !unknown.(transport.ConnInvalidator).InvalidateConn() {
+		t.Fatal("fake inner invalidator should succeed")
+	}
+	if got := h.tr.upgradeFailStreak; got != 1 {
+		t.Fatalf("InvalidateConn success must report failure once, streak = %d", got)
+	}
+	if !unknown.(transport.ConnInvalidator).InvalidateConn() {
+		t.Fatal("second invalidate should still be delegated")
+	}
+	if got := h.tr.upgradeFailStreak; got != 1 {
+		t.Fatalf("InvalidateConn must stay one-shot, streak = %d", got)
+	}
+}
+
+// 升级流两次 InvalidateConn 成功补报失败达到阈值后必须请求 urgent 故障归因探针。
+func TestInvalidateConnFailuresRequestUrgentProbe(t *testing.T) {
+	h := newUpgradeHarness(t)
+	h.startUpgraded(t, time.Now())
+	epoch := h.tr.upgradeEpoch.Load()
+	for range config.H3UpgradeStreamFailThreshold {
+		h.secondary.stream = &fakeStream{}
+		stream, err := h.tr.Open(context.Background(), transport.OpenRequest{})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		if !stream.(transport.ConnInvalidator).InvalidateConn() {
+			t.Fatal("fake inner invalidator should succeed")
+		}
+	}
+	h.tr.stateMu.Lock()
+	pending, streak := h.tr.probeUrgentPending, h.tr.upgradeFailStreak
+	h.tr.stateMu.Unlock()
+	if !pending || streak != 0 {
+		t.Fatalf("pending=%v streak=%d, want urgent probe requested after threshold", pending, streak)
+	}
+	_ = epoch
 }
 
 // 升级流的 bootstrap 等待窗口到期（等待 ctx 已超时）不能当作 h3 路径失败；但 awaiter 自己

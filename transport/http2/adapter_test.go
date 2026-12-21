@@ -2,6 +2,8 @@ package http2
 
 import (
 	"context"
+	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -82,5 +84,31 @@ func TestUTLSDialNegotiatesHTTP2(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("the server never received the bootstrap request")
+	}
+}
+
+// dialCtx 是适配器自己的拨号预算：它先于调用方 ctx 到期时，即使底层拨号错误没有
+// 包装 ctx.Err()，错误链也必须带上 DeadlineExceeded，上层才能判为 h2 路径故障
+// 而不是调用方收尾。调用方 ctx 已结束时不做这种归一化。
+func TestInternalDialTimeoutCarriesDeadlineExceeded(t *testing.T) {
+	timeouts := config.Timeouts{Base: 3 * time.Second, Dial: 20 * time.Millisecond}.Normalize()
+	dialContext := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		<-ctx.Done()
+		return nil, errors.New("simulated blackhole dial")
+	}
+	tr := buildTransport(nil, nil, timeouts, dialContext)
+
+	_, err := tr.DialTLSContext(context.Background(), "tcp", "example.com:443")
+	if err == nil {
+		t.Fatal("expected a dial timeout error")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("dial error = %v, want the internal dialCtx DeadlineExceeded in the chain", err)
+	}
+
+	callerCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := tr.DialTLSContext(callerCtx, "tcp", "example.com:443"); errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("caller-finished dial error = %v, must not be attributed to the internal deadline", err)
 	}
 }

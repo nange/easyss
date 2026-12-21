@@ -122,6 +122,9 @@ type managedQuicConn struct {
 	pc   net.PacketConn
 	conn *quic.Conn
 	tok  *connpool.Conn
+	// localAddr 是 GotConn 回报的 fakeConn 对应的连接地址，用来反查这条连接的身份。
+	localAddr string
+	bytes     atomic.Int64
 
 	closeOnce  sync.Once
 	retireOnce sync.Once
@@ -129,6 +132,17 @@ type managedQuicConn struct {
 
 // Close 是 Gen 持有的连接身份：按身份关闭只影响这一条连接，同代更新的连接不会被连带关闭。
 func (m *managedQuicConn) Close() error {
+	if m.pool != nil {
+		p := m.pool
+		p.mu.Lock()
+		if p.connMgr == m {
+			p.connMgr = nil
+			p.udp, p.pc, p.conn, p.cc = nil, nil, nil, nil
+			p.peerBPS = 0
+			p.retired = true
+		}
+		p.mu.Unlock()
+	}
 	if m.conn != nil {
 		_ = m.conn.CloseWithError(0, "")
 	}
@@ -151,6 +165,14 @@ func (m *managedQuicConn) watch() {
 	<-m.conn.Context().Done()
 	m.pool.connEnded(m)
 }
+
+func (m *managedQuicConn) AddBytes(n int64) {
+	if n > 0 {
+		m.bytes.Add(n)
+	}
+}
+
+func (m *managedQuicConn) BytesUsed() int64 { return m.bytes.Load() }
 
 // quicPool 是一代 QUIC 连接池：一个 http3.Transport（每 host 一条当前连接），但同代内可因
 // 重试并存多条连接，每条连接各自持有一套 quic.Transport/UDP socket，直到该连接结束。
@@ -450,11 +472,8 @@ func (p *quicPool) dial(ctx context.Context, addr string, tlsCfg *tls.Config, qu
 				"target_mbps", config.BPSToMbps(snap.TargetBPS),
 				"remote", ua.String())
 		}
-		if !p.install(qt, pc, conn, connCC) {
-			// Close 已经跑过：这一代不再需要连接，socket 必须就地回收。
-			_ = conn.CloseWithError(0, "")
-			_ = qt.Close()
-			_ = pc.Close()
+		if !p.installOrClose(qt, pc, conn, connCC) {
+			// Close/退役已经发生：这一代不再接受新连接，socket 必须就地回收。
 			return nil, net.ErrClosed
 		}
 		return conn, nil
@@ -465,17 +484,69 @@ func (p *quicPool) dial(ctx context.Context, addr string, tlsCfg *tls.Config, qu
 	return nil, lastErr
 }
 
-// install 收下这次拨号的 socket 与连接；池已关闭时拒绝，并由调用方就地回收。
+// ResolveConn 把 h3 GotConn 回报的 fakeConn 解析成这次请求实际使用的连接令牌。
+// 每条连接各自绑定一个 UDP socket，因此 LocalAddr 在池内唯一。
+func (p *quicPool) ResolveConn(c net.Conn) *connpool.Conn {
+	if c == nil {
+		return nil
+	}
+	addr := c.LocalAddr()
+	if addr == nil {
+		return nil
+	}
+	local := addr.String()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var fallback *connpool.Conn
+	for m := range p.conns {
+		if m.localAddr == local {
+			if m == p.connMgr {
+				return m.tok
+			}
+			if fallback == nil {
+				fallback = m.tok
+			}
+		}
+	}
+	return fallback
+}
+
+func closeQuicConn(conn *quic.Conn, qt *quic.Transport, pc net.PacketConn) {
+	if conn != nil {
+		_ = conn.CloseWithError(0, "")
+	}
+	if qt != nil {
+		_ = qt.Close()
+	}
+	if pc != nil {
+		_ = pc.Close()
+	}
+}
+
+// installOrClose 在池已关闭或退役时拒收迟到的拨号，并就地回收这次拨号的连接与 socket。
+func (p *quicPool) installOrClose(qt *quic.Transport, pc net.PacketConn, conn *quic.Conn, cc *congestion.Conn) bool {
+	if p.install(qt, pc, conn, cc) {
+		return true
+	}
+	closeQuicConn(conn, qt, pc)
+	return false
+}
+
+// install 收下这次拨号的 socket 与连接；池已关闭或退役时拒绝，由调用方就地回收。
 // 旧连接不在这里关闭：http3.Transport 可能因 GOAWAY/可重试错误重拨，旧连接仍承载活动流。
 func (p *quicPool) install(qt *quic.Transport, pc net.PacketConn, conn *quic.Conn, cc *congestion.Conn) bool {
 	p.identityMu.Lock()
 	p.mu.Lock()
-	if p.closed {
+	if p.closed || p.retired {
 		p.mu.Unlock()
 		p.identityMu.Unlock()
 		return false
 	}
-	m := &managedQuicConn{pool: p, qt: qt, pc: pc, conn: conn}
+	localAddr := ""
+	if conn != nil && conn.LocalAddr() != nil {
+		localAddr = conn.LocalAddr().String()
+	}
+	m := &managedQuicConn{pool: p, qt: qt, pc: pc, conn: conn, localAddr: localAddr}
 	if p.g != nil {
 		m.tok = p.g.RegisterConn(m)
 	}
@@ -526,3 +597,8 @@ func (p *quicPool) serverAddrs(ctx context.Context) ([]*net.UDPAddr, error) {
 	}
 	return []*net.UDPAddr{ua}, nil
 }
+
+var (
+	_ connpool.ByteUsage    = (*managedQuicConn)(nil)
+	_ connpool.ConnResolver = (*quicPool)(nil)
+)

@@ -124,6 +124,11 @@ func buildTransport(g connpool.Gen, utlsCfg *utls.Config, timeouts config.Timeou
 
 			tcpConn, err := dialContext(dialCtx, network, addr)
 			if err != nil {
+				// 内部拨号预算先于调用方 ctx 到期时必须把该事实带进错误链：上层据此把
+				// 它归为 h2 路径故障，而不是把错误链里的 DeadlineExceeded 误当调用方收尾。
+				if dialCtx.Err() != nil && ctx.Err() == nil {
+					return nil, fmt.Errorf("%w: %w", dialCtx.Err(), err)
+				}
 				return nil, err
 			}
 

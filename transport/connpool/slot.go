@@ -231,8 +231,8 @@ func (s *transportSlot) connIdentity() *Conn {
 	return nil
 }
 
-// poolAlive 报告这一代是否还有可用连接。观测不到连接身份的适配器（h3）只有池粒度
-// 的信号，降级判定与复核必须退到它上面，否则这些路径对 h3 全是死代码。
+// poolAlive 报告这一代是否还有可用连接。尚未登记身份或适配器无法回报身份时，降级判定与
+// 复核必须退到池粒度信号上。
 func (s *transportSlot) poolAlive() bool {
 	p := s.pool()
 	return p != nil && p.ConnAlive()
@@ -334,8 +334,8 @@ func (s *transportSlot) invalidateConnIf(gen *slotTransport, expect *Conn, reaso
 	return true
 }
 
-// invalidatePool 是按代失效：适配器观测不到连接身份时（h3 的 GotConn 只给一个假连接），
-// 整个池就是那一条连接，换代即换代并关池。
+// invalidatePool 是缺少连接身份时的兜底：适配器无法解析本流连接，只能换代并关闭这一代
+// 的全部连接。
 func (s *transportSlot) invalidatePool(gen *slotTransport, reason string) bool {
 	// 池里没有活连接时失效没有对象：既清不掉也可能把一个正在起重拨的代换掉。
 	if gen == nil || s.gen.Load() != gen || !gen.pool.ConnAlive() {

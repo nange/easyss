@@ -42,7 +42,7 @@ func (p *slotProber) alive(ctx context.Context, gen *slotTransport) (alive, ok b
 	if gen == nil || gen.pool == nil {
 		return false, false
 	}
-	// 观测不到连接身份的适配器（h3）只有池粒度的活连接信号。
+	// 没有登记连接身份时，退化为池粒度的活连接信号。
 	conn := gen.conn.Load()
 	if conn == nil && !gen.pool.ConnAlive() {
 		return false, false

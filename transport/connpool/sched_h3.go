@@ -100,9 +100,8 @@ func (s *h3Scheduler) Tick(now time.Time, _ time.Duration) {
 	closePools(retired)
 }
 
-// armDeadlinesLocked 给"已经拨通、还没起算轮换时钟"的槽位盖上截止时间。h3 观测不到连接
-// 身份（适配器不登记身份、GotConn 只回一个假连接），时钟只能按池的存活信号起算，这也是
-// h3 轮换唯一的触发器。
+// armDeadlinesLocked 给尚无连接身份、还没起算轮换时钟的槽位按池存活信号兜底盖上截止时间；
+// 正常连接已在 RegisterConn 时按真实登记时间起算。
 func (s *h3Scheduler) armDeadlinesLocked(now time.Time) {
 	for i := range s.live {
 		sl := s.slots[i]

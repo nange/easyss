@@ -213,7 +213,7 @@ func (t *Transport) openPrimary(ctx context.Context, req transport.OpenRequest, 
 		return nil, err
 	}
 	dead := func(err error) { t.markH2DownForGen(gen, err) }
-	return &watchStream{inner: stream, onDead: dead, onWriteError: dead}, nil
+	return &watchStream{inner: stream, callerCtx: ctx, onDead: dead, onWriteError: dead}, nil
 }
 
 // shouldRouteH2 决定 trial 里的新流是否仍走 h2：机会型 trial 只把 1/4 新流作为 canary 交给
@@ -251,8 +251,9 @@ func (t *Transport) openUpgraded(ctx context.Context, req transport.OpenRequest,
 		return t.openPrimary(ctx, req, gen)
 	}
 	return &watchStream{
-		inner:    stream,
-		onRescue: func(ok bool) { t.observeUpgradeResult(epoch, ok) },
+		inner:     stream,
+		callerCtx: ctx,
+		onRescue:  func(ok bool) { t.observeUpgradeResult(epoch, ok) },
 	}, nil
 }
 
@@ -283,7 +284,11 @@ func (t *Transport) openSecondary(ctx context.Context, req transport.OpenRequest
 	}
 	// 这里不挂 onDead：某条 QUIC 连接死掉由连接池自己换代重拨，判成"服务端不支持 h3"
 	// 会让一次网络切换永久关掉救援路径。onRescue 只消费首个真实结果。
-	return &watchStream{inner: stream, onRescue: func(ok bool) { t.observeRescue(gen, ok) }}, nil
+	return &watchStream{
+		inner:     stream,
+		callerCtx: ctx,
+		onRescue:  func(ok bool) { t.observeRescue(gen, ok) },
+	}, nil
 }
 
 func (t *Transport) secondaryTransport() (transport.Transport, error) {
@@ -749,6 +754,9 @@ func (t *Transport) ServerAddr() string {
 // 带 transport.ErrConnRetired 说明这一代连接已作废。两种都只发生一次（由 failover 侧 CAS）。
 type watchStream struct {
 	inner transport.Stream
+	// callerCtx 是 Open 时的调用方上下文：只有它已结束时，写错误里的 context 取消/超时
+	// 才是调用方收尾；否则是传输内部超时（如 http2 dialCtx），必须按路径故障处理。
+	callerCtx context.Context
 	// onDead 由失效信号触发（InvalidateConn / ErrConnRetired）；nil 表示这一侧没有降级动作。
 	onDead func(error)
 	// onWriteError 只在 h2 侧设置，且只在 bootstrap 记录写出去之前生效：那时还写不进去，
@@ -772,7 +780,7 @@ func (s *watchStream) Read(p []byte) (int, error) {
 
 func (s *watchStream) Write(p []byte) (int, error) {
 	n, err := s.inner.Write(p)
-	if err != nil && !s.bootstrapped.Load() && !isStreamTeardown(err) {
+	if err != nil && !s.bootstrapped.Load() && !s.isTeardown(err) {
 		// 服务端明确拒绝不是传输层失败：原样返回交给代理层分类。判死会永久关掉这条传输，
 		// 而恢复探测打的是同一个服务端，拒绝的原因不会自己消失。
 		if transport.IsHandshakeRejected(err) || transport.IsServerAnsweredWithPage(err) {
@@ -791,9 +799,18 @@ func (s *watchStream) Write(p []byte) (int, error) {
 	return n, err
 }
 
-// isStreamTeardown 报告写错误是否只是流在收尾（对端关闭、调用方取消/超时），与连接可用性无关。
-func isStreamTeardown(err error) bool {
-	return errors.Is(err, io.EOF) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+// isTeardown 报告写错误是否只是流在收尾（对端关闭、调用方取消/超时），与连接可用性无关。
+// 调用方 ctx 已结束时任何写错误都可能是收尾（取消同时关闭连接）；调用方 ctx 仍存活时
+// 只有对端正常关闭算收尾，DeadlineExceeded 等可能是内部拨号预算（http2 dialCtx）到期。
+func (s *watchStream) isTeardown(err error) bool {
+	if errors.Is(err, io.EOF) {
+		return true
+	}
+	if s.callerCtx != nil {
+		return s.callerCtx.Err() != nil
+	}
+	// 未携带调用方 ctx 时保留旧的 Canceled 收尾口径；DeadlineExceeded 默认按故障处理。
+	return errors.Is(err, context.Canceled)
 }
 
 // reportRescue 上报 h3 流的首个结果；无回调与重复调用都是空操作。
@@ -830,7 +847,8 @@ func (s *watchStream) AwaitResponse(ctx context.Context) error {
 		s.reportRescue(true)
 	case errors.Is(err, context.Canceled) || isContextDone(ctx):
 		// 调用方取消/超时（含 bootstrap 响应窗口到期）不是路径失败，与 Write 路径的
-		// isStreamTeardown 口径一致。awaiter 自己返回的 DeadlineExceeded 仍按失败计。
+		// isTeardown 口径一致。awaiter 自己返回的 DeadlineExceeded 仍按失败计；
+		// 等待窗口到期后的真实结论由随后 ConnAlive/InvalidateConn 的首个 known 结果上报。
 	case !transport.IsHandshakeRejected(err):
 		s.reportRescue(false)
 	}
@@ -847,7 +865,13 @@ func (s *watchStream) ConnAlive(ctx context.Context) (alive, ok bool) {
 	if !ok {
 		return false, false
 	}
-	return liveness.ConnAlive(ctx)
+	alive, ok = liveness.ConnAlive(ctx)
+	if ok {
+		// bootstrap 等待窗口到期后，调用方会问同连接是否存活：这是首个真实结论，
+		// 慢成功要清掉旧失败，死连接要计入救援/升级负反馈。
+		s.reportRescue(alive)
+	}
+	return alive, ok
 }
 
 func (s *watchStream) InvalidateConn() bool {
@@ -862,6 +886,9 @@ func (s *watchStream) InvalidateConn() bool {
 	if s.onDead != nil {
 		s.onDead(errInvalidated)
 	}
+	// 等待窗口与 ConnAlive 都没能给出结论、最终由判死重试收尾时，失效本身证明这条
+	// 路径拿不到响应。reported 保证与 ConnAlive/AwaitResponse 的首个结论 one-shot。
+	s.reportRescue(false)
 	return true
 }
 
