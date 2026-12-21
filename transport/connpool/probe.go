@@ -48,13 +48,10 @@ func (p *slotProber) alive(ctx context.Context, gen *slotTransport) (alive, ok b
 		return false, false
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodHead, p.serverURL+config.EndpointProbe, nil)
+	req, err := probeutil.HTTPRequest(ctx, http.MethodHead, p.serverURL, config.EndpointProbe, p.token, p.userAgent)
 	if err != nil {
 		return false, false
 	}
-	req.Header.Set("x-es", p.token)
-	req.Header.Set("Cache-Control", "no-store")
-	req.Header.Set("User-Agent", p.userAgent)
 
 	stats.RecordSlotProbeHead()
 	resp, err := gen.pool.RoundTrip(req)
@@ -63,8 +60,7 @@ func (p *slotProber) alive(ctx context.Context, gen *slotTransport) (alive, ok b
 	}
 	_ = resp.Body.Close()
 	// 这一代的连接已不可用时，net/http 会在同一张池里再拨一条（ErrNoCachedConn 路径，
-	// MaxConnsPerHost=1 挡不住）：响应来自新连接而不是被探测的那条，不能据此判活。
-	// 已知限制：同代本来就有两条连接时，这个前后比对看不出 HEAD 落到了哪一条。
+	// MaxConnsPerHost=1 挡不住）：身份在探测前后变化就不能把响应算到原连接上。
 	if gen.conn.Load() != conn {
 		return false, true
 	}
@@ -73,16 +69,13 @@ func (p *slotProber) alive(ctx context.Context, gen *slotTransport) (alive, ok b
 
 // probe 下载探测载荷并报告响应体吞吐量（不含 TTFB），结论按绝对降级阈值给出。
 func (p *slotProber) probe(ctx context.Context, slot *transportSlot) (float64, probeVerdict) {
-	probeCtx, cancel := context.WithTimeout(ctx, config.ProbeTimeout)
+	probeCtx, cancel := probeutil.WithPayloadTimeout(ctx, 1)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, p.serverURL+config.EndpointProbe, nil)
+	req, err := probeutil.HTTPRequest(probeCtx, http.MethodGet, p.serverURL, config.EndpointProbe, p.token, p.userAgent)
 	if err != nil {
 		return 0, probeInconclusive
 	}
-	req.Header.Set("x-es", p.token)
-	req.Header.Set("Cache-Control", "no-store")
-	req.Header.Set("User-Agent", p.userAgent)
 
 	// 发起前与 alive 同一条不变量：这一代已无连接时不得白拨一条——那会得出关于另一条连接的
 	// 吞吐结论，连接还会滞留在无人引用的池里。探测期间身份变了，结论由 probeSlot 丢弃。
@@ -103,58 +96,36 @@ func (p *slotProber) probe(ctx context.Context, slot *transportSlot) (float64, p
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	if resp.StatusCode != http.StatusOK {
-		return 0, probeInconclusive
-	}
-	if !probeutil.IsPayloadContentType(resp.Header.Get("Content-Type")) {
+	switch probeutil.ClassifyResponse(resp) {
+	case probeutil.ResponseUnsupported:
 		// 200 但不是探测载荷类型（例如回落到 fallback HTML 页面）：端点不存在。
 		return 0, probeUnsupported
-	}
-	// 长度不可用或越界只说明这次拿不到可测载荷（流式响应、服务端换过尺寸），不足以断定
-	// 端点不存在：unsupported 是永久的，会把尺寸变化重新变成静默退回被动检测。
-	want := resp.ContentLength
-	if want < probeutil.MinBodySize || want > probeutil.MaxBodySize {
+	case probeutil.ResponseInconclusive:
 		return 0, probeInconclusive
 	}
+	want := resp.ContentLength
+	// 首块计时与 RTT 采样仍由槽位探针负责：服务端在拨号源端之前就已提交响应，
+	// 因此首块到达前的耗时是纯路径 RTT。越界样本标上与请求不同的来源。
+	payload := probeutil.ReadPayload(probeCtx, resp.Body, func(_ int64, at time.Time) {
+		d := at.Sub(ttfbStart)
+		stats.RecordRTT(d)
+		p.slowRTT.log(d, slowRTTSample{
+			source:   slowRTTSourceProbe,
+			endpoint: config.EndpointProbe,
+			slot:     slot,
+		})
+	})
 
-	buf := make([]byte, 32*1024)
-	var total, first int64
-	var start time.Time
-	timed := false
-	for {
-		n, rErr := resp.Body.Read(buf)
-		if n > 0 {
-			total += int64(n)
-			if !timed {
-				timed = true
-				first = int64(n)
-				start = time.Now()
-				// 服务端在拨号源端之前就已提交响应，因此这是纯路径 RTT。越界样本
-				// 标上与请求不同的来源，否则会与真正慢的请求混为一谈。
-				d := time.Since(ttfbStart)
-				stats.RecordRTT(d)
-				p.slowRTT.log(d, slowRTTSample{
-					source:   slowRTTSourceProbe,
-					endpoint: config.EndpointProbe,
-					slot:     slot,
-				})
-			}
-		}
-		if rErr != nil {
-			break // EOF、超时或 RST 都算结束，是否送达完整由长度判定
-		}
-	}
-
-	if total < want && probeCtx.Err() == nil {
+	if payload.Total < want && probeCtx.Err() == nil {
 		// 服务端提前结束这条流（截断/RST）：按已到达字节算出的吞吐不可比，一律记慢。
 		return 0, probeSlow
 	}
-	if !timed {
+	if !payload.Timed {
 		// 超时前一个字节都没到：没有可测的速率。
 		return 0, probeSlow
 	}
 
-	speed := probeutil.Goodput(total, first, time.Since(start))
+	speed := payload.Goodput(time.Now())
 	if speed < float64(config.DegradedThroughputThreshold) {
 		return speed, probeSlow
 	}

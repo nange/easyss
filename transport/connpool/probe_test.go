@@ -94,7 +94,7 @@ func TestProbeStreamRejectsNonPayloadContentType(t *testing.T) {
 	}
 	defer stream.Close() //nolint:errcheck
 
-	err = stream.(transport.ResponseAwaiter).AwaitResponse(context.Background())
+	err = stream.AwaitResponse(context.Background())
 	if !transport.IsProbeContentTypeMismatch(err) {
 		t.Fatalf("AwaitResponse err = %v, want ProbeContentTypeError", err)
 	}

@@ -31,6 +31,7 @@ func (p *blockingRejectPool) RoundTrip(req *http.Request) (*http.Response, error
 	}, nil
 }
 func (p *blockingRejectPool) CloseIdleConnections() {}
+func (p *blockingRejectPool) RetireNewDials()       {}
 func (p *blockingRejectPool) Close() error          { return nil }
 func (p *blockingRejectPool) ConnAlive() bool       { return true }
 

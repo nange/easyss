@@ -28,6 +28,7 @@ func (p *idleCountPool) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 func (p *idleCountPool) CloseIdleConnections() { p.idle.Add(1) }
+func (p *idleCountPool) RetireNewDials()       {}
 func (p *idleCountPool) Close() error          { return nil }
 func (p *idleCountPool) ConnAlive() bool       { return true }
 

@@ -15,6 +15,7 @@ type stubPool struct{ alive bool }
 
 func (p stubPool) RoundTrip(*http.Request) (*http.Response, error) { return nil, http.ErrNotSupported }
 func (p stubPool) CloseIdleConnections()                           {}
+func (p stubPool) RetireNewDials()                                 {}
 func (p stubPool) Close() error                                    { return nil }
 func (p stubPool) ConnAlive() bool                                 { return p.alive }
 
@@ -34,6 +35,7 @@ func (p *realPool) Close() error {
 
 // ConnAlive 报告池是否拨出过连接：引擎只在观测不到连接身份时用它，语义与 h3 适配器一致。
 func (p *realPool) ConnAlive() bool { return p.alive.Load() }
+func (p *realPool) RetireNewDials() {}
 
 // realFactory 造真实的 net/http 池（无 TLS 指纹伪装），使引擎测试能在环拨号。
 type realFactory struct {
@@ -59,14 +61,22 @@ func (f realFactory) NewPool(g Gen) Pool {
 			if err != nil {
 				return nil, err
 			}
-			// 生产里由适配器的拨号路径登记身份；测试工厂复刻同一语义。
-			g.RegisterConn(c)
+			// 生产里由适配器的拨号路径登记并回报身份；测试工厂复刻同一语义，
+			// 否则 GotConn 后无法把流绑定到它实际使用的连接。
+			tok := g.RegisterConn(c)
 			pool.alive.Store(true)
-			return c, nil
+			return &realTrackedConn{Conn: c, tok: tok}, nil
 		},
 	}
 	return pool
 }
+
+type realTrackedConn struct {
+	net.Conn
+	tok *Conn
+}
+
+func (c *realTrackedConn) TransportConn() *Conn { return c.tok }
 
 // slotWithPool 返回一个池已就绪、但没有池工厂的槽位：判死路径只清空连接身份
 // （那一代的 conn CAS），不会动池——没有工厂时 advanceGeneration 直接返回，既不

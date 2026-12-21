@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nange/easyss/v3/transport"
+	"github.com/nange/easyss/v3/transport/diag"
 )
 
 func TestResetStartTime(t *testing.T) {
@@ -248,7 +248,7 @@ func TestSnapshotJSONKeys(t *testing.T) {
 	snap.PriorityConnsStatus = "0:1:active"
 	snap.BulkConnsStatus = "0:0:idle"
 	snap.H3ConnsStatus = "[0:2:active, 1:0:idle]"
-	snap.GrowEvents = []transport.GrowEvent{{Pool: "bulk", Live: 1, Endpoint: "bulk", Target: "example.com:443"}}
+	snap.GrowEvents = []diag.GrowEvent{{Pool: "bulk", Live: 1, Endpoint: "bulk", Target: "example.com:443"}}
 
 	raw, err := json.Marshal(snap)
 	if err != nil {

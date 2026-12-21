@@ -21,6 +21,7 @@ import (
 	"github.com/nange/easyss/v3/log"
 	"github.com/nange/easyss/v3/transport"
 	"github.com/nange/easyss/v3/transport/connpool"
+	"github.com/nange/easyss/v3/transport/diag"
 	"github.com/nange/easyss/v3/transport/http3/congestion"
 	"github.com/nange/easyss/v3/transport/internal/browser"
 )
@@ -199,7 +200,7 @@ type quicPool struct {
 	// closed 由 Close 置位：拨号与关闭是并发路径，握手收尾可能晚于 Close，装进来的
 	// socket 之后再也没人能关。
 	closed bool
-	// retired 表示这一代自己的当前连接已结束（或已被换代）；inflight 归零后残余连接必须关闭。
+	// retired 表示这一代已被槽位换代退役，或当前连接已结束；inflight 归零后残余连接必须关闭。
 	retired bool
 	// identityMu 串行化登记新连接与退役旧身份：两者都调用 connpool.Gen，先后顺序决定换代归属。
 	identityMu sync.Mutex
@@ -304,6 +305,17 @@ func (p *quicPool) CloseIdleConnections() {
 	p.closeDrained()
 }
 
+// RetireNewDials 让槽位换代与旧池拒收迟到拨号原子于同一把锁：安装路径持 identityMu→p.mu，
+// 这里同序置 retired，随后由 closeDrained 收走换代窗口内已经滑入的连接。
+func (p *quicPool) RetireNewDials() {
+	p.identityMu.Lock()
+	p.mu.Lock()
+	p.retired = true
+	p.mu.Unlock()
+	p.identityMu.Unlock()
+	p.closeDrained()
+}
+
 func (p *quicPool) Close() error {
 	p.mu.Lock()
 	if p.closed {
@@ -339,15 +351,15 @@ func (p *quicPool) ConnAlive() bool {
 
 // CongestionStats 实现 connpool.CongestionReporter：把当前连接的控制器快照映射成传输层
 // 统计类型。cc 会随关闭与重拨被替换，读之前必须先拿 p.mu。
-func (p *quicPool) CongestionStats() (transport.CongestionStats, bool) {
+func (p *quicPool) CongestionStats() (diag.CongestionStats, bool) {
 	p.mu.Lock()
 	cc := p.cc
 	p.mu.Unlock()
 	if cc == nil {
-		return transport.CongestionStats{}, false
+		return diag.CongestionStats{}, false
 	}
 	s := cc.Snapshot()
-	return transport.CongestionStats{
+	return diag.CongestionStats{
 		Mode:          s.Mode,
 		Active:        s.Active,
 		TargetBPS:     s.TargetBPS,
@@ -599,6 +611,7 @@ func (p *quicPool) serverAddrs(ctx context.Context) ([]*net.UDPAddr, error) {
 }
 
 var (
+	_ connpool.Pool         = (*quicPool)(nil)
 	_ connpool.ByteUsage    = (*managedQuicConn)(nil)
 	_ connpool.ConnResolver = (*quicPool)(nil)
 )

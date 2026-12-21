@@ -15,6 +15,8 @@ import (
 )
 
 type probeTestStream struct {
+	transport.StreamBase
+
 	data     []byte
 	awaitErr error
 	readErr  error

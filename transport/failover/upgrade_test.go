@@ -549,7 +549,7 @@ func TestUpgradeStreamLivenessFeedback(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Open during trial: %v", err)
 		}
-		_ = stream.(transport.ResponseAwaiter).AwaitResponse(context.Background())
+		_ = stream.AwaitResponse(context.Background())
 		_ = stream.Close()
 	}
 	streak := func() int {
@@ -622,7 +622,7 @@ func TestUpgradedStreamFailureRequestsProbe(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Open during upgraded phase: %v", err)
 		}
-		_ = stream.(transport.ResponseAwaiter).AwaitResponse(context.Background())
+		_ = stream.AwaitResponse(context.Background())
 		_ = stream.Close()
 		if phase := phaseOf(h.tr); phase != upgradeUpgraded {
 			t.Fatalf("phase = %v after %d failure(s), want upgraded until the probe decides", phase, i)
@@ -770,7 +770,7 @@ func TestUrgentProbeRunsWhileBusyAndReverts(t *testing.T) {
 					if err != nil {
 						t.Fatalf("Open during %v: %v", wantPhase, err)
 					}
-					_ = stream.(transport.ResponseAwaiter).AwaitResponse(context.Background())
+					_ = stream.AwaitResponse(context.Background())
 					_ = stream.Close()
 				}
 			}

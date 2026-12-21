@@ -53,6 +53,7 @@ func (p *reviewPool) Close() error {
 }
 
 func (p *reviewPool) ConnAlive() bool { return p.alive.Load() }
+func (p *reviewPool) RetireNewDials() {}
 
 func (f *reviewFactory) NewPool(Gen) Pool {
 	f.mu.Lock()
@@ -630,6 +631,7 @@ func (p *probeReviewPool) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 func (p *probeReviewPool) CloseIdleConnections() { p.idle.Add(1) }
+func (p *probeReviewPool) RetireNewDials()       {}
 func (p *probeReviewPool) Close() error          { p.closed.Add(1); return nil }
 func (p *probeReviewPool) ConnAlive() bool       { return true }
 

@@ -14,6 +14,7 @@ import (
 	"github.com/nange/easyss/v3/log"
 	"github.com/nange/easyss/v3/stats"
 	"github.com/nange/easyss/v3/transport"
+	"github.com/nange/easyss/v3/transport/diag"
 )
 
 // Config 组合 h2 与 h3 两条传输：h2 是默认路径，被判死时启用 h3 救援；
@@ -213,7 +214,7 @@ func (t *Transport) openPrimary(ctx context.Context, req transport.OpenRequest, 
 		return nil, err
 	}
 	dead := func(err error) { t.markH2DownForGen(gen, err) }
-	return &watchStream{inner: stream, callerCtx: ctx, onDead: dead, onWriteError: dead}, nil
+	return &watchStream{Stream: stream, callerCtx: ctx, onDead: dead, onWriteError: dead}, nil
 }
 
 // shouldRouteH2 决定 trial 里的新流是否仍走 h2：机会型 trial 只把 1/4 新流作为 canary 交给
@@ -251,7 +252,7 @@ func (t *Transport) openUpgraded(ctx context.Context, req transport.OpenRequest,
 		return t.openPrimary(ctx, req, gen)
 	}
 	return &watchStream{
-		inner:     stream,
+		Stream:    stream,
 		callerCtx: ctx,
 		onRescue:  func(ok bool) { t.observeUpgradeResult(epoch, ok) },
 	}, nil
@@ -285,7 +286,7 @@ func (t *Transport) openSecondary(ctx context.Context, req transport.OpenRequest
 	// 这里不挂 onDead：某条 QUIC 连接死掉由连接池自己换代重拨，判成"服务端不支持 h3"
 	// 会让一次网络切换永久关掉救援路径。onRescue 只消费首个真实结果。
 	return &watchStream{
-		inner:     stream,
+		Stream:    stream,
 		callerCtx: ctx,
 		onRescue:  func(ok bool) { t.observeRescue(gen, ok) },
 	}, nil
@@ -630,11 +631,7 @@ func (t *Transport) probeLiveness(tr transport.Transport) bool {
 		return false
 	}
 	defer stream.Close() //nolint:errcheck
-	awaiter, ok := stream.(transport.ResponseAwaiter)
-	if !ok {
-		return true
-	}
-	return awaiter.AwaitResponse(ctx) == nil
+	return stream.AwaitResponse(ctx) == nil
 }
 
 func (t *Transport) CloseIdle() {
@@ -692,19 +689,19 @@ func (t *Transport) Stats() transport.TransportStats {
 		// 否则它们恰好发生在池没建出来的时候（构建立即失败、救援先失败）会被遮成 standby。
 		switch {
 		case t.h3Unsupported.Load():
-			ts.H3State = transport.H3StateUnsupported
+			ts.H3State = diag.H3StateUnsupported
 		case t.h3CoolingDown():
-			ts.H3State = transport.H3StateCooling
+			ts.H3State = diag.H3StateCooling
 		case t.cfg.BuildSecondary == nil:
-			ts.H3State = transport.H3StateOff
+			ts.H3State = diag.H3StateOff
 		case t.h2Down.Load():
-			ts.H3State = transport.H3StateActive
+			ts.H3State = diag.H3StateActive
 		case phase == upgradeTrial:
-			ts.H3State = transport.H3StateTrial
+			ts.H3State = diag.H3StateTrial
 		case phase == upgradeUpgraded:
-			ts.H3State = transport.H3StateUpgraded
+			ts.H3State = diag.H3StateUpgraded
 		default:
-			ts.H3State = transport.H3StateStandby
+			ts.H3State = diag.H3StateStandby
 		}
 		return ts
 	}
@@ -716,27 +713,27 @@ func (t *Transport) Stats() transport.TransportStats {
 	if len(h3.GrowEvents) > 0 {
 		// 两条传输各自维护自己的环形缓冲；合并后仍按时间最新在前，避免只看 h2 的
 		// 增长事件而漏掉 h3 的 crowding/rotation。
-		merged := make([]transport.GrowEvent, 0, len(ts.GrowEvents)+len(h3.GrowEvents))
+		merged := make([]diag.GrowEvent, 0, len(ts.GrowEvents)+len(h3.GrowEvents))
 		merged = append(merged, ts.GrowEvents...)
 		merged = append(merged, h3.GrowEvents...)
-		slices.SortStableFunc(merged, func(a, b transport.GrowEvent) int {
+		slices.SortStableFunc(merged, func(a, b diag.GrowEvent) int {
 			return b.Time.Compare(a.Time)
 		})
 		ts.GrowEvents = merged
 	}
 	switch {
 	case t.h3Unsupported.Load():
-		ts.H3State = transport.H3StateUnsupported
+		ts.H3State = diag.H3StateUnsupported
 	case t.h3CoolingDown():
-		ts.H3State = transport.H3StateCooling
+		ts.H3State = diag.H3StateCooling
 	case t.h2Down.Load():
-		ts.H3State = transport.H3StateActive
+		ts.H3State = diag.H3StateActive
 	case phase == upgradeTrial:
-		ts.H3State = transport.H3StateTrial
+		ts.H3State = diag.H3StateTrial
 	case phase == upgradeUpgraded:
-		ts.H3State = transport.H3StateUpgraded
+		ts.H3State = diag.H3StateUpgraded
 	default:
-		ts.H3State = transport.H3StateStandby
+		ts.H3State = diag.H3StateStandby
 	}
 	return ts
 }
@@ -753,7 +750,7 @@ func (t *Transport) ServerAddr() string {
 // watchStream 把底层流的失效信号转成降级判定：引擎在判死时调 InvalidateConn，读写错误里
 // 带 transport.ErrConnRetired 说明这一代连接已作废。两种都只发生一次（由 failover 侧 CAS）。
 type watchStream struct {
-	inner transport.Stream
+	transport.Stream
 	// callerCtx 是 Open 时的调用方上下文：只有它已结束时，写错误里的 context 取消/超时
 	// 才是调用方收尾；否则是传输内部超时（如 http2 dialCtx），必须按路径故障处理。
 	callerCtx context.Context
@@ -773,13 +770,13 @@ type watchStream struct {
 }
 
 func (s *watchStream) Read(p []byte) (int, error) {
-	n, err := s.inner.Read(p)
+	n, err := s.Stream.Read(p)
 	s.observe(err)
 	return n, err
 }
 
 func (s *watchStream) Write(p []byte) (int, error) {
-	n, err := s.inner.Write(p)
+	n, err := s.Stream.Write(p)
 	if err != nil && !s.bootstrapped.Load() && !s.isTeardown(err) {
 		// 服务端明确拒绝不是传输层失败：原样返回交给代理层分类。判死会永久关掉这条传输，
 		// 而恢复探测打的是同一个服务端，拒绝的原因不会自己消失。
@@ -806,6 +803,11 @@ func (s *watchStream) isTeardown(err error) bool {
 	if errors.Is(err, io.EOF) {
 		return true
 	}
+	// 来源标记优先于调用方 ctx 的当前状态：拨号预算已先到期时，即使调用方随后也到期，
+	// 这次失败仍属于 h2 路径故障，不能因处理得晚而丢失。
+	if errors.Is(err, transport.ErrInternalDialTimeout) {
+		return false
+	}
 	if s.callerCtx != nil {
 		return s.callerCtx.Err() != nil
 	}
@@ -821,9 +823,6 @@ func (s *watchStream) reportRescue(ok bool) {
 	s.onRescue(ok)
 }
 
-func (s *watchStream) CloseWrite() error { return s.inner.CloseWrite() }
-func (s *watchStream) Close() error      { return s.inner.Close() }
-
 func (s *watchStream) observe(err error) {
 	if err == nil || errors.Is(err, io.EOF) {
 		return
@@ -836,11 +835,7 @@ func (s *watchStream) observe(err error) {
 }
 
 func (s *watchStream) AwaitResponse(ctx context.Context) error {
-	awaiter, ok := s.inner.(transport.ResponseAwaiter)
-	if !ok {
-		return nil
-	}
-	err := awaiter.AwaitResponse(ctx)
+	err := s.Stream.AwaitResponse(ctx)
 	switch {
 	case err == nil || transport.IsServerAnsweredWithPage(err):
 		// 拿到任何响应都证明救援通路可用：网页应答是配置问题，不是传输问题。
@@ -861,11 +856,7 @@ func isContextDone(ctx context.Context) bool {
 }
 
 func (s *watchStream) ConnAlive(ctx context.Context) (alive, ok bool) {
-	liveness, ok := s.inner.(transport.ConnLiveness)
-	if !ok {
-		return false, false
-	}
-	alive, ok = liveness.ConnAlive(ctx)
+	alive, ok = s.Stream.ConnAlive(ctx)
 	if ok {
 		// bootstrap 等待窗口到期后，调用方会问同连接是否存活：这是首个真实结论，
 		// 慢成功要清掉旧失败，死连接要计入救援/升级负反馈。
@@ -875,12 +866,8 @@ func (s *watchStream) ConnAlive(ctx context.Context) (alive, ok bool) {
 }
 
 func (s *watchStream) InvalidateConn() bool {
-	inv, ok := s.inner.(transport.ConnInvalidator)
-	if !ok {
-		// 底层流无法按代失效时没有真正采取任何动作，不能据此判死整条传输。
-		return false
-	}
-	if !inv.InvalidateConn() {
+	// 底层流无法按代失效时没有真正采取任何动作，不能据此判死整条传输。
+	if !s.Stream.InvalidateConn() {
 		return false
 	}
 	if s.onDead != nil {
@@ -894,16 +881,7 @@ func (s *watchStream) InvalidateConn() bool {
 
 func (s *watchStream) MarkBootstrapSent() {
 	s.bootstrapped.Store(true)
-	if m, ok := s.inner.(transport.BootstrapSentMarker); ok {
-		m.MarkBootstrapSent()
-	}
-}
-
-func (s *watchStream) SlotDraining() bool {
-	if d, ok := s.inner.(transport.SlotDrainingStream); ok {
-		return d.SlotDraining()
-	}
-	return false
+	s.Stream.MarkBootstrapSent()
 }
 
 var (
@@ -912,10 +890,5 @@ var (
 )
 
 var (
-	_ transport.Stream              = (*watchStream)(nil)
-	_ transport.ResponseAwaiter     = (*watchStream)(nil)
-	_ transport.ConnLiveness        = (*watchStream)(nil)
-	_ transport.ConnInvalidator     = (*watchStream)(nil)
-	_ transport.BootstrapSentMarker = (*watchStream)(nil)
-	_ transport.SlotDrainingStream  = (*watchStream)(nil)
+	_ transport.Stream = (*watchStream)(nil)
 )

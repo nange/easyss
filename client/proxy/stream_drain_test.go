@@ -13,12 +13,15 @@ import (
 	"github.com/nange/easyss/v3/protocol"
 	"github.com/nange/easyss/v3/shaper"
 	"github.com/nange/easyss/v3/stats"
+	"github.com/nange/easyss/v3/transport"
 )
 
 // drainMockStream 是一个 transport.Stream，其 Read 会阻塞直到 Close 被调用，
 // 并带有可配置的 SlotDraining 判定结果，这样测试无需真实的 HTTP/2 传输层
 // 即可覆盖中继的排空（drain）逻辑。
 type drainMockStream struct {
+	transport.StreamBase
+
 	slotDraining bool
 	closedCh     chan struct{}
 	closeOnce    sync.Once

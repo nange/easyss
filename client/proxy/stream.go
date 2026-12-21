@@ -250,9 +250,7 @@ func (h *StreamHandler) openAndBootstrap(ctx context.Context, req streamRequest)
 		h.sendFault.clear()
 
 		// 服务端在拨号源站之前就应答，传输层据此记录纯 client<->server 路径的 RTT。
-		if m, ok := stream.(transport.BootstrapSentMarker); ok {
-			m.MarkBootstrapSent()
-		}
+		stream.MarkBootstrapSent()
 
 		err = h.awaitBootstrapResponse(ctx, stream)
 		if err == nil {
@@ -304,13 +302,8 @@ func (h *StreamHandler) openAndBootstrap(ctx context.Context, req streamRequest)
 
 // 窗口到点时用一次同连接探测区分"连接已死"与"服务端还没答复"。
 func (h *StreamHandler) awaitBootstrapResponse(ctx context.Context, stream transport.Stream) error {
-	ra, ok := stream.(transport.ResponseAwaiter)
-	if !ok {
-		return nil
-	}
-
 	waitCtx, cancel := context.WithTimeout(ctx, bootstrapResponseTimeout)
-	err := ra.AwaitResponse(waitCtx)
+	err := stream.AwaitResponse(waitCtx)
 	cancel()
 
 	if err == nil {
@@ -325,15 +318,13 @@ func (h *StreamHandler) awaitBootstrapResponse(ctx context.Context, stream trans
 	}
 
 	// 先问这条连接还能不能往返：服务端在解析目标域名之后才提交响应头，迟到不等于已死。
-	if cl, ok := stream.(transport.ConnLiveness); ok {
-		liveCtx, cancelLive := context.WithTimeout(ctx, bootstrapLivenessTimeout)
-		alive, known := cl.ConnAlive(liveCtx)
-		cancelLive()
-		if known && alive {
-			log.Debug("[STREAM] bootstrap response late but connection is alive, keep waiting",
-				"response_timeout", bootstrapResponseTimeout)
-			return nil
-		}
+	liveCtx, cancelLive := context.WithTimeout(ctx, bootstrapLivenessTimeout)
+	alive, known := stream.ConnAlive(liveCtx)
+	cancelLive()
+	if known && alive {
+		log.Debug("[STREAM] bootstrap response late but connection is alive, keep waiting",
+			"response_timeout", bootstrapResponseTimeout)
+		return nil
 	}
 	return err
 }
@@ -341,23 +332,15 @@ func (h *StreamHandler) awaitBootstrapResponse(ctx context.Context, stream trans
 // 判死重试必须换连接，而 CloseIdleConnections 关不掉承载活跃流的连接。返回 false 表示
 // 传输层不支持按代失效，调用方只能退回全局 CloseIdle。
 func invalidateDeadStream(stream transport.Stream) bool {
-	inv, ok := stream.(transport.ConnInvalidator)
-	if !ok {
-		return false
-	}
-	return inv.InvalidateConn()
+	return stream.InvalidateConn()
 }
 
 // 等已关闭的流的 RoundTrip 收敛：没有按代失效能力时，只有这时 CloseIdle 才能丢掉这条
 // 正在死的连接。
 func settleDeadStream(stream transport.Stream) {
-	ra, ok := stream.(transport.ResponseAwaiter)
-	if !ok {
-		return
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), bootstrapSettleTimeout)
 	defer cancel()
-	_ = ra.AwaitResponse(ctx)
+	_ = stream.AwaitResponse(ctx)
 }
 
 // 只分类第一次读取：流中途的失败意味着真正的流损坏，不是握手被拒。
@@ -482,10 +465,7 @@ func (h *StreamHandler) relay(target string, localConn net.Conn, tx shaper.Shape
 
 	// 提前关闭即将被驱逐的 slot 上的空闲流：它们就是残留的 keep-alive 或半关闭连接，关掉能
 	// 让 slot 的轮换不必等完整的空闲超时。
-	var drainWhen func() bool
-	if ds, ok := stream.(transport.SlotDrainingStream); ok {
-		drainWhen = ds.SlotDraining
-	}
+	drainWhen := stream.SlotDraining
 	drainIdle := h.drainIdle
 	if drainIdle <= 0 {
 		drainIdle = config.ExpiringStreamDrainIdle

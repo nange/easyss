@@ -4,9 +4,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"net/http"
-	"strconv"
-	"strings"
 	"time"
 
 	"github.com/nange/easyss/v3/config"
@@ -14,14 +11,14 @@ import (
 	"github.com/nange/easyss/v3/transport/internal/probeutil"
 )
 
-type probeStatus int
+type probeStatus = probeutil.Outcome
 
 const (
-	probeOK probeStatus = iota
-	probeUnsupported
-	probeRateLimited
-	probeInconclusive
-	probeFailed
+	probeOK           = probeutil.OutcomeOK
+	probeUnsupported  = probeutil.OutcomeUnsupported
+	probeRateLimited  = probeutil.OutcomeRateLimited
+	probeInconclusive = probeutil.OutcomeInconclusive
+	probeFailed       = probeutil.OutcomeFailed
 )
 
 // probeOutcome 是单条传输一次 /v3/probe 的结果：rtt 是 Open→响应头的等待时间，bps 是
@@ -52,58 +49,32 @@ func probeTransportMultiplier(ctx context.Context, tr transport.Transport, endpo
 	if tr == nil || endpoint == "" || token == "" {
 		return probeOutcome{status: probeFailed}
 	}
-	ctx, cancel := context.WithTimeout(ctx, config.H3UpgradeProbeTimeout)
+	ctx, cancel := probeutil.WithPayloadTimeout(ctx, mult)
 	defer cancel()
 
 	start := time.Now()
-	stream, err := tr.Open(ctx, transport.OpenRequest{
-		Endpoint:     probeEndpointWithMultiplier(endpoint, mult),
-		Salt:         token,
-		HighPriority: true,
-		Probe:        true,
-		Target:       "probe",
-	})
+	stream, err := tr.Open(ctx, probeutil.OpenRequest(endpoint, token, mult))
 	if err != nil {
 		return classifyProbeError(err)
 	}
 	defer stream.Close() //nolint:errcheck
 
-	if awaiter, ok := stream.(transport.ResponseAwaiter); ok {
-		if err := awaiter.AwaitResponse(ctx); err != nil {
-			return classifyProbeError(err)
-		}
+	if err := stream.AwaitResponse(ctx); err != nil {
+		return classifyProbeError(err)
 	}
 	rtt := time.Since(start)
 	if rtt <= 0 {
 		rtt = time.Microsecond
 	}
 
-	buf := make([]byte, 32*1024)
-	var total, first int64
-	var bodyStart time.Time
-	for {
-		n, readErr := stream.Read(buf)
-		if n > 0 {
-			if first == 0 {
-				first = int64(n)
-				bodyStart = time.Now()
-			}
-			total += int64(n)
-		}
-		if readErr != nil {
-			if errors.Is(readErr, io.EOF) {
-				break
-			}
-			return classifyProbeError(readErr)
-		}
-		if ctx.Err() != nil {
-			return classifyProbeError(ctx.Err())
-		}
+	payload := probeutil.ReadPayload(ctx, stream, nil)
+	if payload.Err != nil && !errors.Is(payload.Err, io.EOF) {
+		return classifyProbeError(payload.Err)
 	}
-	if total < probeutil.MinBodySize || total > probeutil.MaxBodySize {
+	if !probeutil.PayloadSizeOK(payload.Total) {
 		return probeOutcome{status: probeInconclusive}
 	}
-	bps := probeutil.Goodput(total, first, time.Since(bodyStart))
+	bps := payload.Goodput(time.Now())
 	if bps <= 0 {
 		return probeOutcome{status: probeInconclusive}
 	}
@@ -111,29 +82,5 @@ func probeTransportMultiplier(ctx context.Context, tr transport.Transport, endpo
 }
 
 func classifyProbeError(err error) probeOutcome {
-	switch {
-	case err == nil:
-		return probeOutcome{status: probeOK}
-	case transport.IsServerAnsweredWithPage(err), transport.IsProbeContentTypeMismatch(err):
-		return probeOutcome{status: probeUnsupported}
-	case errors.Is(err, context.Canceled):
-		return probeOutcome{status: probeInconclusive}
-	case transport.IsHandshakeRejected(err):
-		var rejected *transport.HandshakeRejectedError
-		if errors.As(err, &rejected) && rejected.StatusCode == http.StatusTooManyRequests {
-			return probeOutcome{status: probeRateLimited}
-		}
-		return probeOutcome{status: probeFailed}
-	default:
-		return probeOutcome{status: probeFailed}
-	}
-}
-
-// probeEndpointWithMultiplier 保留已有查询参数并附加探针的载荷倍率。
-func probeEndpointWithMultiplier(endpoint string, mult int) string {
-	sep := "?"
-	if strings.Contains(endpoint, "?") {
-		sep = "&"
-	}
-	return endpoint + sep + config.ProbeMultiplierQueryParam + "=" + strconv.Itoa(mult)
+	return probeOutcome{status: probeutil.ClassifyError(err)}
 }

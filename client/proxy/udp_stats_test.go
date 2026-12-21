@@ -26,6 +26,8 @@ import (
 
 // scriptedUDPStream 是 transport.Stream：Write 追加到可回读缓冲，Read 从注入缓冲读取。
 type scriptedUDPStream struct {
+	transport.StreamBase
+
 	mu       sync.Mutex
 	written  []byte
 	injected bytes.Buffer

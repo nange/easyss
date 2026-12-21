@@ -22,6 +22,8 @@ type roundTripResult struct {
 }
 
 type poolStream struct {
+	transport.StreamBase
+
 	w      *io.PipeWriter
 	cancel context.CancelFunc
 	done   func()
@@ -313,8 +315,8 @@ func (s *poolStream) AwaitResponse(ctx context.Context) error {
 	}
 }
 
-// ok=false 表示无法判定（未配置探测令牌或尚未提交）。探测以代为粒度：HEAD 可能落到同代
-// 的另一条连接（重拨出来的，或本来就在池里的旧连接），结论不一定对这条流的那条成立。
+// ok=false 表示无法判定：未配置探测令牌、尚未绑定连接身份，或 HEAD 只能落在同代的另一条
+// 连接上。探测只在流实际使用的连接仍是这一代当前连接、且探测期间身份未变时采信。
 func (s *poolStream) ConnAlive(ctx context.Context) (alive, ok bool) {
 	if s.liveness == nil {
 		return false, false
@@ -323,7 +325,19 @@ func (s *poolStream) ConnAlive(ctx context.Context) (alive, ok bool) {
 	if gen == nil {
 		return false, false
 	}
-	return s.liveness(ctx, gen)
+	conn := s.conn.Load()
+	if conn == nil || gen.conn.Load() != conn {
+		// 同代重拨已经换了当前连接：对池当前连接的 HEAD 成功能证明另一条连接可用，
+		// 不能证明本流所在的旧连接可用；反过来也是一样。此时把结论交给调用方的
+		// InvalidateConn 兜底，它按本流身份精确失效。
+		return false, false
+	}
+	alive, ok = s.liveness(ctx, gen)
+	if !ok || gen.conn.Load() != conn {
+		// 探测期间发生重拨：HEAD 可能落在替代连接上，不能把结果归因给本流。
+		return false, false
+	}
+	return alive, ok
 }
 
 // GotConn 在写出请求前触发。一次 RoundTrip 可能因 errClientConnUnusable 带未读 body
@@ -390,10 +404,7 @@ func (s *poolStream) Close() error {
 }
 
 var (
-	_ transport.Stream          = (*poolStream)(nil)
-	_ transport.ResponseAwaiter = (*poolStream)(nil)
-	_ transport.ConnLiveness    = (*poolStream)(nil)
-	_ transport.ConnInvalidator = (*poolStream)(nil)
+	_ transport.Stream = (*poolStream)(nil)
 )
 
 // 代理层据此用 relay.BidirectionalWithDrain 提前关闭空闲流，使 keep-alive 与半关闭连接

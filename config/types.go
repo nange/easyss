@@ -231,6 +231,8 @@ const (
 	EndpointUDP   = "/v3/udp"
 	EndpointICMP  = "/v3/icmp"
 	EndpointProbe = "/v3/probe"
+	// HeaderXES 承载代理握手 salt 与探针 token，服务端凭它区分真实客户端与回退页面。
+	HeaderXES = "x-es"
 
 	// TUN 设备名的唯一来源：client/tun.New 与 util.IsTunIface 都必须引用，后者靠它识别
 	// easyss 的 TUN 设备，使直连拨号器永不绑定到它。

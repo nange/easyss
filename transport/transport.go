@@ -5,7 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"time"
+
+	"github.com/nange/easyss/v3/transport/diag"
 )
 
 // HandshakeRejectedError 表示服务器以非 200 状态应答 bootstrap 握手，流在交换任何会话记录
@@ -71,44 +72,59 @@ type ServerAddrDescriber interface {
 // 不必匹配 stdlib 的错误文本。
 var ErrConnRetired = errors.New("transport: connection retired")
 
+// ErrInternalDialTimeout 标记传输层自己的拨号预算先于调用方上下文到期。
+// 上层据此仍把这次写失败归为路径故障，即使调用方 ctx 在错误送达前也已经结束。
+var ErrInternalDialTimeout = errors.New("transport: internal dial timeout")
+
 type Stream interface {
 	io.Reader
 	io.Writer
 	CloseWrite() error
 	Close() error
+	StreamCapabilities
 }
 
-// SlotDrainingStream 由槽位即将被驱逐的流实现，代理层断言它以提前排空空闲流，使残留的
-// keep-alive 与半关闭连接无法把轮换推迟到完整的中继空闲超时。
-type SlotDrainingStream interface {
+// StreamCapabilities 是包装层必须一起转发的流级能力集合。把它纳入 Stream 让新增能力在
+// 编译期暴露给所有实现与包装层，调用方无需按方法集合做类型断言。
+type StreamCapabilities interface {
+	// SlotDraining 报告槽位是否即将被驱逐；代理层据此提前排空空闲流，使残留的 keep-alive
+	// 与半关闭连接无法把轮换推迟到完整的中继空闲超时。
 	SlotDraining() bool
-}
-
-// BootstrapSentMarker 由能采样纯 client<->server 路径 RTT 的流实现：代理标记 bootstrap 记录
-// 刷出的时刻，传输层在响应头到达时记录往返（服务器在拨号源站之前就提交响应，源站延迟不进入样本）。
-type BootstrapSentMarker interface {
+	// MarkBootstrapSent 标记 bootstrap 记录已冲刷，用于采样纯 client<->server 路径 RTT；
+	// 传输层在响应头到达时记录往返（服务器在拨号源站之前就提交响应，源站延迟不进入样本）。
 	MarkBootstrapSent()
-}
-
-// ResponseAwaiter 由能在不消费响应体的情况下等待响应就绪的流实现。响应已就绪（含以非 200
-// 拒绝握手，已转成 HandshakeRejectedError）返回 nil；"200 但返回网页"
-// （ServerAnsweredWithPageError）与其余传输层错误一样返回该错误，调用方据此快速失败。
-type ResponseAwaiter interface {
+	// AwaitResponse 在不消费响应体的情况下等待响应就绪。响应已就绪（含以非 200 拒绝握手，
+	// 已转成 HandshakeRejectedError）返回 nil；"200 但返回网页"（ServerAnsweredWithPageError）
+	// 与其余传输层错误一样返回该错误，调用方据此快速失败。
 	AwaitResponse(ctx context.Context) error
-}
-
-// ConnLiveness 由能在本流所在连接上做存活探测的流实现：响应头迟到既可能是连接已死，也可能是
-// 服务端仍在解析目标域名。ok=false 表示无法判定，调用方按原样返回超时错误。
-type ConnLiveness interface {
+	// ConnAlive 在本流所在连接上做存活探测：响应头迟到既可能是连接已死，也可能是服务端仍在
+	// 解析目标域名。ok=false 表示无法判定，调用方按原样返回超时错误。
 	ConnAlive(ctx context.Context) (alive, ok bool)
-}
-
-// ConnInvalidator 由能强制关闭本流底层连接的流实现。http.Transport 只暴露
-// CloseIdleConnections，关不掉承载活跃流的连接，判死重试因此需要按连接身份精确关闭。
-// 返回 false 表示这次调用没有实际失效任何连接，调用方仍需走 CloseIdle 兜底。
-type ConnInvalidator interface {
+	// InvalidateConn 强制关闭本流底层连接。http.Transport 只暴露 CloseIdleConnections，关不掉
+	// 承载活跃流的连接，判死重试因此需要按连接身份精确关闭。返回 false 表示没有实际失效任何
+	// 连接，调用方仍需走 CloseIdle 兜底。
 	InvalidateConn() bool
 }
+
+// StreamBase 为不支持流级扩展能力的实现提供默认语义。嵌入它即可满足 StreamCapabilities；
+// 新增能力时已有嵌入者自动获得安全的默认行为，而不是静默漏转发。包装层应嵌入内层 Stream，
+// 让未拦截的能力继续自动转发。
+type StreamBase struct{}
+
+// SlotDraining 默认报告不排空。
+func (StreamBase) SlotDraining() bool { return false }
+
+// MarkBootstrapSent 默认不记录 bootstrap 时刻。
+func (StreamBase) MarkBootstrapSent() {}
+
+// AwaitResponse 默认视为无需等待；不支持响应等待的流按原行为继续。
+func (StreamBase) AwaitResponse(context.Context) error { return nil }
+
+// ConnAlive 默认无法判定。
+func (StreamBase) ConnAlive(context.Context) (alive, ok bool) { return false, false }
+
+// InvalidateConn 默认没有实际失效任何连接。
+func (StreamBase) InvalidateConn() bool { return false }
 
 type OpenRequest struct {
 	Endpoint     string
@@ -120,19 +136,6 @@ type OpenRequest struct {
 	// Target 是目标地址 "host:port"，从不参与调度，只用于把槽位增长事件归因到触发它的请求。
 	Target string
 }
-
-// H3State 是 h3 连接/升级状态在诊断快照中的枚举值。
-type H3State string
-
-const (
-	H3StateStandby     H3State = "standby"
-	H3StateActive      H3State = "active"
-	H3StateTrial       H3State = "trial"
-	H3StateUpgraded    H3State = "upgraded"
-	H3StateUnsupported H3State = "unsupported"
-	H3StateCooling     H3State = "cooling"
-	H3StateOff         H3State = "off"
-)
 
 type TransportStats struct {
 	Conns                 int `json:"conns"`
@@ -148,83 +151,17 @@ type TransportStats struct {
 	// active（h2 已判死、流量正在走 h3）/trial（路径质量满足条件，正在用探针试用 h3）/
 	// upgraded（质量确认后保留 h3）/unsupported（服务端没有 h3）/cooling（连续 h3 失败后暂停）/
 	// off（没有 h3 能力）。
-	H3Conns         int     `json:"h3_conns,omitempty"`
-	H3ActiveStreams int     `json:"h3_active_streams,omitempty"`
-	H3State         H3State `json:"h3_state,omitempty"`
+	H3Conns         int          `json:"h3_conns,omitempty"`
+	H3ActiveStreams int          `json:"h3_active_streams,omitempty"`
+	H3State         diag.H3State `json:"h3_state,omitempty"`
 	// H3ConnsStatus 是 h3 存活槽位的状态摘要，元素形如 "<index>:<active>:<status>"；没有 h3 池时省略。
 	H3ConnsStatus string `json:"h3_conns_status,omitempty"`
 	// H3Congestion 是当前存活 QUIC 连接上拥塞控制器的时点快照，h3 没建连接时为 nil。
-	H3Congestion *CongestionStats `json:"h3_congestion,omitempty"`
+	H3Congestion *diag.CongestionStats `json:"h3_congestion,omitempty"`
 	// H3Upgrade 是 auto 模式 h3 升级判定的时点依据；显式 h2/h3 模式没有该快照。
-	H3Upgrade *H3UpgradeStats `json:"h3_upgrade,omitempty"`
+	H3Upgrade *diag.H3UpgradeStats `json:"h3_upgrade,omitempty"`
 	// GrowEvents 是最近的槽位增长事件，最新在前，使连接数的突然跳升可以归因到触发它的流量。
-	GrowEvents []GrowEvent `json:"recent_grow_events,omitempty"`
-}
-
-// H3UpgradeStats 是 h2/h3 路径质量与升级状态的时点快照，字段名只服务诊断，不是稳定契约。
-// 速率单位是 bytes/sec，RTT 是毫秒。
-type H3UpgradeStats struct {
-	Phase            string     `json:"phase,omitempty"`
-	Reason           string     `json:"reason,omitempty"`
-	H2GoodputBPS     float64    `json:"h2_goodput_bps,omitempty"`
-	H3GoodputBPS     float64    `json:"h3_goodput_bps,omitempty"`
-	H2RTTMs          float64    `json:"h2_rtt_ms,omitempty"`
-	H3RTTMs          float64    `json:"h3_rtt_ms,omitempty"`
-	H2ProbeStatus    string     `json:"h2_probe_status,omitempty"`
-	H3ProbeStatus    string     `json:"h3_probe_status,omitempty"`
-	ProbePaired      bool       `json:"probe_paired,omitempty"`
-	ProbeFloorBPS    int64      `json:"probe_floor_bps,omitempty"`
-	ProbeIdleSkips   uint64     `json:"probe_idle_skips,omitempty"`
-	ProbeUnsupported bool       `json:"probe_unsupported,omitempty"`
-	TrialStartedAt   *time.Time `json:"trial_started_at,omitempty"` // 最近一次 trial 的开始时间；退出后保留到下次 trial
-	TrialConfirm     int        `json:"trial_confirm,omitempty"`    // 最近一次 trial 满足质量判据的确认轮数
-	TrialReject      int        `json:"trial_reject,omitempty"`     // 最近一次 trial 未达到质量判据的轮数
-	LastProbeAt      *time.Time `json:"last_probe_at,omitempty"`    // 最近一轮探针（含故障归因探针）的发起时间
-	ProbeRound       uint64     `json:"probe_round,omitempty"`      // 最近一轮探针（含故障归因探针）发出的轮次
-	LastExitReason   string     `json:"last_exit_reason,omitempty"`
-	BlockedReason    string     `json:"blocked_reason,omitempty"` // 当前未进入 trial 的阻塞原因；进入 trial 后清空
-	NextProbeAt      *time.Time `json:"next_probe_at,omitempty"`  // 下一次质量探针的排期；无未来排期时省略，到点仍受空闲门控约束（启动首轮、trial 确认、冷却重试与故障恢复复核除外）
-	CooldownMS       int64      `json:"cooldown_ms,omitempty"`
-}
-
-// CongestionStats 是一条 QUIC 连接上拥塞控制器的时点快照：模式与当前活跃算法、发送目标
-// 与对端声明、算法内部状态（实测带宽/pacing/窗口/在飞）、链路信号（丢包/RTT）与切换记录。
-// 速率单位一律是 bytes/sec，RTT 是毫秒。
-type CongestionStats struct {
-	Mode   string `json:"mode"`
-	Active string `json:"active"`
-	// TargetBPS 是当前发送目标；bbr 没有目标（缺省），brutal/auto 恒为正。
-	TargetBPS uint64 `json:"target_bps,omitempty"`
-	PeerBPS   uint64 `json:"peer_bps,omitempty"`
-	// CapBPS 是 auto 探索阶段压低发送目标的上限；0 表示没有（目标只由本端/对端决定）。
-	CapBPS        uint64  `json:"cap_bps,omitempty"`
-	LocalBinds    bool    `json:"local_binds"`
-	EstimateBPS   uint64  `json:"estimate_bps,omitempty"`
-	PacingBPS     uint64  `json:"pacing_bps,omitempty"`
-	CwndBytes     int64   `json:"cwnd_bytes,omitempty"`
-	InflightBytes int64   `json:"inflight_bytes,omitempty"`
-	SlowStart     bool    `json:"slow_start,omitempty"`
-	LossPct       float64 `json:"loss_pct"`
-	LossSamples   uint64  `json:"loss_samples,omitempty"`
-	// DeliveredBPS 是 5 秒窗口内确认字节的速率（goodput），与 LossPct 同源；显式 bbr 模式没有字节窗口。
-	DeliveredBPS uint64  `json:"delivered_bps,omitempty"`
-	SRTTMs       float64 `json:"srtt_ms,omitempty"`
-	MinRTTMs     float64 `json:"min_rtt_ms,omitempty"`
-	// RTTBaseMs 是 auto 判 RTT 膨胀用的最近窗口（30 秒）每秒 srtt 的下四分位；显式 bbr/brutal 缺省。
-	RTTBaseMs  float64 `json:"rtt_base_ms,omitempty"`
-	Switches   uint64  `json:"switches,omitempty"`
-	LastReason string  `json:"last_reason,omitempty"`
-}
-
-// GrowEvent 是一次槽位增长：哪个池、增长后的存活槽位数、原因与触发它的请求。h2 由请求
-// 触发（Endpoint/Target 有值），h3 由拥挤或轮换触发（只有 Reason）。
-type GrowEvent struct {
-	Time     time.Time `json:"time"`
-	Pool     string    `json:"pool"` // "priority"/"bulk"（h2）或 "h3"
-	Live     int       `json:"live"` // 增长后的存活槽位数
-	Reason   string    `json:"reason,omitempty"`
-	Endpoint string    `json:"endpoint"`
-	Target   string    `json:"target"`
+	GrowEvents []diag.GrowEvent `json:"recent_grow_events,omitempty"`
 }
 
 type Transport interface {

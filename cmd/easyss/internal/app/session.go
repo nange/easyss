@@ -18,7 +18,7 @@ import (
 	"github.com/nange/easyss/v3/pprof"
 	"github.com/nange/easyss/v3/runner"
 	"github.com/nange/easyss/v3/stats"
-	"github.com/nange/easyss/v3/transport"
+	"github.com/nange/easyss/v3/transport/diag"
 	"github.com/nange/easyss/v3/util"
 )
 
@@ -535,7 +535,7 @@ func (s *session) logStatsOnce() {
 // 显式 h2/h3 部署没有升级快照（H3Upgrade 为 nil）时，周期日志保持原样，细节留在 /stats 里。
 func h3StatsAttrs(snap stats.Snapshot) []any {
 	var attrs []any
-	if state := snap.H3State; state != "" && state != transport.H3StateOff && state != transport.H3StateStandby {
+	if state := snap.H3State; state != "" && state != diag.H3StateOff && state != diag.H3StateStandby {
 		attrs = append(attrs, "h3_state", string(state))
 	}
 	if snap.H3ConnsStatus != "" {

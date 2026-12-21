@@ -132,7 +132,7 @@ func (h *ProxyHandler) preflight(w http.ResponseWriter, r *http.Request) (handsh
 		return handshakeResult{}, false
 	}
 
-	salt, err := decodeXES(r.Header.Get("x-es"))
+	salt, err := decodeXES(r.Header.Get(config.HeaderXES))
 	if err != nil || len(salt) != 16 {
 		h.serveFallback(w, r)
 		return handshakeResult{}, false

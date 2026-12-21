@@ -11,6 +11,7 @@ import (
 
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/transport"
+	"github.com/nange/easyss/v3/transport/diag"
 )
 
 // bootstrap 首写期间错误链里的 DeadlineExceeded 若来自传输内部（例如 http2 的 dialCtx
@@ -98,6 +99,36 @@ func TestBootstrapWriteCallerContextDoneDoesNotMarkH2Down(t *testing.T) {
 	}
 }
 
+// 内部拨号超时的来源标记不受调用方 ctx 何时到期影响：即使处理写错误时调用方也已结束，
+// 仍必须判 h2 down，避免下一次请求重新撞上同一个已耗尽的内部拨号预算。
+func TestBootstrapWriteInternalDeadlineSurvivesCallerContextExpiry(t *testing.T) {
+	primary := &fakeTransport{stream: &fakeStream{
+		writeErr: fmt.Errorf("%w: %w: %w", io.ErrClosedPipe, transport.ErrInternalDialTimeout, context.DeadlineExceeded),
+	}}
+	secondary := &fakeTransport{}
+	tr := newTestTransport(primary, secondary, []time.Duration{time.Hour})
+	t.Cleanup(func() { _ = tr.Close() })
+
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	stream, err := tr.Open(ctx, transport.OpenRequest{})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if _, err := stream.Write([]byte("bootstrap")); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("write error = %v, want DeadlineExceeded preserved", err)
+	}
+	if !tr.h2Down.Load() {
+		t.Fatal("internal dial timeout must mark h2 down even if the caller ctx ended before handling")
+	}
+	if _, err := tr.Open(context.Background(), transport.OpenRequest{}); err != nil {
+		t.Fatalf("rescue Open: %v", err)
+	}
+	if secondary.opened.Load() != 1 {
+		t.Fatalf("secondary opened %d times, want rescue probe stream on h3", secondary.opened.Load())
+	}
+}
+
 // 等待窗口超时后，ConnAlive 的 known 结果是这条流真正拿到首个路径结论的时机：
 // alive=true 要能清掉旧失败（慢成功），alive=false 要计入救援失败并触发冷却。
 func TestConnAliveReportsRescueResult(t *testing.T) {
@@ -117,7 +148,7 @@ func TestConnAliveReportsRescueResult(t *testing.T) {
 		if err != nil {
 			t.Fatalf("rescue Open: %v", err)
 		}
-		return stream.(transport.ConnLiveness).ConnAlive(context.Background())
+		return stream.ConnAlive(context.Background())
 	}
 	if alive, known := connAlive(); alive || !known {
 		t.Fatalf("ConnAlive = (%v,%v), want (false,true)", alive, known)
@@ -130,13 +161,13 @@ func TestConnAliveReportsRescueResult(t *testing.T) {
 	if err != nil {
 		t.Fatalf("rescue Open: %v", err)
 	}
-	if !stream.(transport.ConnInvalidator).InvalidateConn() {
+	if !stream.InvalidateConn() {
 		t.Fatal("fake inner invalidator should succeed")
 	}
 	if !tr.h3CoolingDown() {
 		t.Fatal("two reported h3 failures must arm the rescue cooldown")
 	}
-	if got := tr.Stats().H3State; got != transport.H3StateCooling {
+	if got := tr.Stats().H3State; got != diag.H3StateCooling {
 		t.Fatalf("H3State = %q, want cooling", got)
 	}
 
@@ -154,7 +185,7 @@ func TestConnAliveReportsRescueResult(t *testing.T) {
 	if err != nil {
 		t.Fatalf("rescue Open: %v", err)
 	}
-	if err := first.(transport.ResponseAwaiter).AwaitResponse(context.Background()); err != nil {
+	if err := first.AwaitResponse(context.Background()); err != nil {
 		t.Fatalf("first rescue AwaitResponse: %v", err)
 	}
 	tr2.h3Failures.Store(1)
@@ -162,7 +193,7 @@ func TestConnAliveReportsRescueResult(t *testing.T) {
 	if err != nil {
 		t.Fatalf("rescue Open: %v", err)
 	}
-	if alive, known := second.(transport.ConnLiveness).ConnAlive(context.Background()); !alive || !known {
+	if alive, known := second.ConnAlive(context.Background()); !alive || !known {
 		t.Fatalf("ConnAlive = (%v,%v), want (true,true)", alive, known)
 	}
 	if got := tr2.h3Failures.Load(); got != 0 {
@@ -180,7 +211,7 @@ func TestConnAliveAndInvalidateFeedUpgradeStreamState(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	if err := failed.(transport.ResponseAwaiter).AwaitResponse(context.Background()); !errors.Is(err, context.DeadlineExceeded) {
+	if err := failed.AwaitResponse(context.Background()); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("AwaitResponse = %v, want DeadlineExceeded", err)
 	}
 	if got := h.tr.upgradeFailStreak; got != 1 {
@@ -192,14 +223,14 @@ func TestConnAliveAndInvalidateFeedUpgradeStreamState(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	if alive, known := slow.(transport.ConnLiveness).ConnAlive(context.Background()); !alive || !known {
+	if alive, known := slow.ConnAlive(context.Background()); !alive || !known {
 		t.Fatalf("ConnAlive = (%v,%v), want (true,true)", alive, known)
 	}
 	if got := h.tr.upgradeFailStreak; got != 0 {
 		t.Fatalf("slow success must clear upgradeFailStreak, got %d", got)
 	}
 	// 已上报成功的同一条流，后续错误不能再次计为失败（one-shot）。
-	_ = slow.(transport.ResponseAwaiter).AwaitResponse(context.Background())
+	_ = slow.AwaitResponse(context.Background())
 	if got := h.tr.upgradeFailStreak; got != 0 {
 		t.Fatalf("one-shot violated: upgradeFailStreak = %d, want 0", got)
 	}
@@ -210,19 +241,19 @@ func TestConnAliveAndInvalidateFeedUpgradeStreamState(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	if alive, known := unknown.(transport.ConnLiveness).ConnAlive(context.Background()); alive || known {
+	if alive, known := unknown.ConnAlive(context.Background()); alive || known {
 		t.Fatalf("ConnAlive = (%v,%v), want unknown", alive, known)
 	}
 	if got := h.tr.upgradeFailStreak; got != 0 {
 		t.Fatalf("unknown ConnAlive must not report, got streak %d", got)
 	}
-	if !unknown.(transport.ConnInvalidator).InvalidateConn() {
+	if !unknown.InvalidateConn() {
 		t.Fatal("fake inner invalidator should succeed")
 	}
 	if got := h.tr.upgradeFailStreak; got != 1 {
 		t.Fatalf("InvalidateConn success must report failure once, streak = %d", got)
 	}
-	if !unknown.(transport.ConnInvalidator).InvalidateConn() {
+	if !unknown.InvalidateConn() {
 		t.Fatal("second invalidate should still be delegated")
 	}
 	if got := h.tr.upgradeFailStreak; got != 1 {
@@ -241,7 +272,7 @@ func TestInvalidateConnFailuresRequestUrgentProbe(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Open: %v", err)
 		}
-		if !stream.(transport.ConnInvalidator).InvalidateConn() {
+		if !stream.InvalidateConn() {
 			t.Fatal("fake inner invalidator should succeed")
 		}
 	}
@@ -268,13 +299,13 @@ func TestBootstrapAwaitDeadlineDependsOnWaitContext(t *testing.T) {
 		}
 		expired, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 		defer cancel()
-		if err := stream.(transport.ResponseAwaiter).AwaitResponse(expired); !errors.Is(err, context.DeadlineExceeded) {
+		if err := stream.AwaitResponse(expired); !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("AwaitResponse = %v, want DeadlineExceeded", err)
 		}
 		if got := h.tr.upgradeFailStreak; got != 0 {
 			t.Fatalf("upgradeFailStreak after expired wait ctx = %d, want 0", got)
 		}
-		if err := stream.(transport.ResponseAwaiter).AwaitResponse(context.Background()); !errors.Is(err, context.DeadlineExceeded) {
+		if err := stream.AwaitResponse(context.Background()); !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("AwaitResponse = %v, want DeadlineExceeded", err)
 		}
 		if got := h.tr.upgradeFailStreak; got != 1 {
@@ -297,7 +328,7 @@ func TestBootstrapAwaitDeadlineDependsOnWaitContext(t *testing.T) {
 		}
 		expired, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 		defer cancel()
-		if err := stream.(transport.ResponseAwaiter).AwaitResponse(expired); !errors.Is(err, context.DeadlineExceeded) {
+		if err := stream.AwaitResponse(expired); !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("AwaitResponse = %v, want DeadlineExceeded", err)
 		}
 		if got := tr.h3Failures.Load(); got != 0 {
@@ -306,7 +337,7 @@ func TestBootstrapAwaitDeadlineDependsOnWaitContext(t *testing.T) {
 		if tr.h3CoolingDown() {
 			t.Fatal("expired wait ctx must not arm the rescue cooldown")
 		}
-		if err := stream.(transport.ResponseAwaiter).AwaitResponse(context.Background()); !errors.Is(err, context.DeadlineExceeded) {
+		if err := stream.AwaitResponse(context.Background()); !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("AwaitResponse = %v, want DeadlineExceeded", err)
 		}
 		if got := tr.h3Failures.Load(); got != 1 {
@@ -331,7 +362,7 @@ func TestStaleH2StreamSignalsIgnoredAfterRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open s2: %v", err)
 	}
-	s1.(transport.ConnInvalidator).InvalidateConn()
+	s1.InvalidateConn()
 	if !tr.h2Down.Load() {
 		t.Fatal("current-generation invalidation must mark h2 down")
 	}
@@ -344,7 +375,7 @@ func TestStaleH2StreamSignalsIgnoredAfterRecovery(t *testing.T) {
 	}
 
 	// 旧代流 S2 的迟到失效：InvalidateConn 与 ErrConnRetired 都不能重新判死。
-	s2.(transport.ConnInvalidator).InvalidateConn()
+	s2.InvalidateConn()
 	if tr.h2Down.Load() {
 		t.Fatal("a pre-recovery watchStream must not re-mark recovered h2 down via InvalidateConn")
 	}
@@ -482,10 +513,10 @@ func TestStatsH2DownWithoutSecondaryPool(t *testing.T) {
 func TestStatsMergesSecondaryGrowEvents(t *testing.T) {
 	older := time.Now().Add(-time.Minute)
 	newer := time.Now()
-	primary := &fakeTransport{stats: transport.TransportStats{GrowEvents: []transport.GrowEvent{
+	primary := &fakeTransport{stats: transport.TransportStats{GrowEvents: []diag.GrowEvent{
 		{Time: older, Pool: "priority", Live: 1},
 	}}}
-	secondary := &fakeTransport{stats: transport.TransportStats{GrowEvents: []transport.GrowEvent{
+	secondary := &fakeTransport{stats: transport.TransportStats{GrowEvents: []diag.GrowEvent{
 		{Time: newer, Pool: "h3", Live: 2, Reason: "rotation"},
 	}}}
 	tr := newTestTransport(primary, secondary, nil)
@@ -564,8 +595,10 @@ func TestUrgentProbeUpdatesProbeStats(t *testing.T) {
 	}
 }
 
-// inner 不支持 ConnInvalidator 时 watchStream.InvalidateConn 没有真正失效任何连接，不能判死传输。
-type plainOnlyStream struct{}
+// inner 只有默认失效实现时 watchStream.InvalidateConn 没有真正失效任何连接，不能判死传输。
+type plainOnlyStream struct {
+	transport.StreamBase
+}
 
 func (s *plainOnlyStream) Read([]byte) (int, error)    { return 0, io.EOF }
 func (s *plainOnlyStream) Write(p []byte) (int, error) { return len(p), nil }
@@ -591,11 +624,7 @@ func TestInvalidateConnWithoutInnerSupportDoesNotMarkH2Down(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	inv, ok := stream.(transport.ConnInvalidator)
-	if !ok {
-		t.Fatal("watchStream must keep exposing ConnInvalidator")
-	}
-	inv.InvalidateConn()
+	stream.InvalidateConn()
 	if tr.h2Down.Load() {
 		t.Fatal("InvalidateConn without inner support must not mark h2 down")
 	}

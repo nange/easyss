@@ -16,6 +16,7 @@ import (
 	"github.com/nange/easyss/v3/log"
 	"github.com/nange/easyss/v3/stats"
 	"github.com/nange/easyss/v3/transport"
+	"github.com/nange/easyss/v3/transport/diag"
 	"github.com/nange/easyss/v3/transport/internal/probeutil"
 )
 
@@ -47,7 +48,7 @@ type poolTransport struct {
 	slowRTT *slowRTTLogLimiter
 
 	// 增长事件的有界环形缓冲，最旧在前，由 growMu 保护。
-	growEvents []transport.GrowEvent
+	growEvents []diag.GrowEvent
 	growMu     sync.Mutex
 
 	ctx    context.Context
@@ -362,7 +363,7 @@ func (t *poolTransport) Open(ctx context.Context, req transport.OpenRequest) (tr
 	httpReq.Header.Set("Content-Type", "application/octet-stream")
 	httpReq.Header.Set("Cache-Control", "no-store")
 	if req.Salt != "" {
-		httpReq.Header.Set("x-es", req.Salt)
+		httpReq.Header.Set(config.HeaderXES, req.Salt)
 	}
 
 	go func() {
@@ -497,7 +498,7 @@ func protoOfEndpoint(endpoint string) string {
 }
 
 func (t *poolTransport) recordGrowEvent(pool string, live int32, req transport.OpenRequest) {
-	t.appendGrowEvent(transport.GrowEvent{
+	t.appendGrowEvent(diag.GrowEvent{
 		Pool:     pool,
 		Live:     int(live),
 		Endpoint: req.Endpoint,
@@ -508,16 +509,16 @@ func (t *poolTransport) recordGrowEvent(pool string, live int32, req transport.O
 // recordSchedGrow 记录调度器内部发生的生长（h3 的 crowding / rotation）：没有触发请求，
 // 只有原因与增长后的存活槽位数。
 func (t *poolTransport) recordSchedGrow(live int, reason string) {
-	t.appendGrowEvent(transport.GrowEvent{Pool: t.protocol, Live: live, Reason: reason})
+	t.appendGrowEvent(diag.GrowEvent{Pool: t.protocol, Live: live, Reason: reason})
 }
 
-func (t *poolTransport) appendGrowEvent(ev transport.GrowEvent) {
+func (t *poolTransport) appendGrowEvent(ev diag.GrowEvent) {
 	ev.Time = time.Now()
 	t.growMu.Lock()
 	defer t.growMu.Unlock()
 	t.growEvents = append(t.growEvents, ev)
 	if len(t.growEvents) > maxGrowEvents {
-		t.growEvents = append([]transport.GrowEvent(nil), t.growEvents[len(t.growEvents)-maxGrowEvents:]...)
+		t.growEvents = append([]diag.GrowEvent(nil), t.growEvents[len(t.growEvents)-maxGrowEvents:]...)
 	}
 }
 
@@ -541,7 +542,7 @@ func (t *poolTransport) Stats() transport.TransportStats {
 		// h3 的连接与流单独计数：运维看到 H3Conns 才知道流量真的在 QUIC 上。
 		ts.H3Conns = ts.Conns
 		ts.H3ActiveStreams = ts.ActiveStreams
-		ts.H3State = transport.H3StateActive
+		ts.H3State = diag.H3StateActive
 		ts.H3ConnsStatus = ts.PriorityConnsStatus
 		ts.H3Congestion = t.h3CongestionStats()
 	}
@@ -557,7 +558,7 @@ func (t *poolTransport) Stats() transport.TransportStats {
 
 // h3CongestionStats 取第一个报了快照的存活槽位，优先非到期槽位：轮换排空期间到期槽位仍
 // 留在数组前部，真正在跑的是尾部的继任者，而老连接上挂一条长流就能把这个窗口拖到分钟级。
-func (t *poolTransport) h3CongestionStats() *transport.CongestionStats {
+func (t *poolTransport) h3CongestionStats() *diag.CongestionStats {
 	live := t.sched.LiveSlots()
 	for _, skipExpiring := range []bool{true, false} {
 		for _, slot := range live {

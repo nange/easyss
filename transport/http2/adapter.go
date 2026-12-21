@@ -83,8 +83,12 @@ type netHTTPPool struct {
 }
 
 func (p *netHTTPPool) RoundTrip(req *http.Request) (*http.Response, error) { return p.t.RoundTrip(req) }
-func (p *netHTTPPool) CloseIdleConnections()                               { p.t.CloseIdleConnections() }
-func (p *netHTTPPool) Close() error                                        { p.t.CloseIdleConnections(); return nil }
+
+// RetireNewDials 对 net/http 是空操作：它没有可拦截的异步拨号；换代由 trackedConn.Retire
+// 与 CloseIdleConnections 完成，只有 h3 需要显式拒绝握手收尾晚于换代的拨号。
+func (p *netHTTPPool) RetireNewDials()       {}
+func (p *netHTTPPool) CloseIdleConnections() { p.t.CloseIdleConnections() }
+func (p *netHTTPPool) Close() error          { p.t.CloseIdleConnections(); return nil }
 
 // ConnAlive 恒为 false：h2 的连接身份由 adapters 经 GotConn 精确回报，池本身不持有
 // "当前连接"的视图，因此引擎把"没有身份"当成无法判定，而不是当成池已死。
@@ -124,10 +128,10 @@ func buildTransport(g connpool.Gen, utlsCfg *utls.Config, timeouts config.Timeou
 
 			tcpConn, err := dialContext(dialCtx, network, addr)
 			if err != nil {
-				// 内部拨号预算先于调用方 ctx 到期时必须把该事实带进错误链：上层据此把
-				// 它归为 h2 路径故障，而不是把错误链里的 DeadlineExceeded 误当调用方收尾。
+				// 内部拨号预算先于调用方 ctx 到期时带上来源标记：上层不能在处理错误时
+				// 只看已结束的调用方 ctx，否则会把已经发生的拨号超时误归为调用方收尾。
 				if dialCtx.Err() != nil && ctx.Err() == nil {
-					return nil, fmt.Errorf("%w: %w", dialCtx.Err(), err)
+					return nil, fmt.Errorf("%w: %w: %w", transport.ErrInternalDialTimeout, dialCtx.Err(), err)
 				}
 				return nil, err
 			}

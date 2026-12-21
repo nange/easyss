@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/nange/easyss/v3/config"
-	"github.com/nange/easyss/v3/transport"
+	"github.com/nange/easyss/v3/transport/diag"
 )
 
 // h3SpyPool 记录关闭次数，并让测试控制"这一代还有没有可用的连接"。
@@ -18,7 +18,7 @@ type h3SpyPool struct {
 	idleCloses atomic.Int32
 	alive      atomic.Bool
 	// cc/hasCC 让测试控制这个池上报的拥塞快照。
-	cc    transport.CongestionStats
+	cc    diag.CongestionStats
 	hasCC bool
 }
 
@@ -26,20 +26,21 @@ func (p *h3SpyPool) RoundTrip(*http.Request) (*http.Response, error) {
 	return nil, errors.New("h3SpyPool: unused")
 }
 func (p *h3SpyPool) CloseIdleConnections() { p.idleCloses.Add(1) }
+func (p *h3SpyPool) RetireNewDials()       {}
 func (p *h3SpyPool) Close() error          { p.closes.Add(1); return nil }
 func (p *h3SpyPool) ConnAlive() bool       { return p.alive.Load() }
-func (p *h3SpyPool) CongestionStats() (transport.CongestionStats, bool) {
+func (p *h3SpyPool) CongestionStats() (diag.CongestionStats, bool) {
 	return p.cc, p.hasCC
 }
 
 type h3SpyFactory struct {
 	mu    sync.Mutex
 	pools []*h3SpyPool
-	cc    *transport.CongestionStats
+	cc    *diag.CongestionStats
 }
 
 // setCongestion 让这一代及之后创建的池上报这份快照。
-func (f *h3SpyFactory) setCongestion(cs *transport.CongestionStats) {
+func (f *h3SpyFactory) setCongestion(cs *diag.CongestionStats) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.cc = cs

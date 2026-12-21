@@ -70,7 +70,7 @@ func TestOpenAndBootstrap_LocalSendFaultFallsBackToCloseIdle(t *testing.T) {
 	defer bs.stream.Close() //nolint:errcheck
 
 	if got := tr.closeIdleCalls(); got != 1 {
-		t.Errorf("CloseIdle calls = %d, want 1 (fallback without ConnInvalidator)", got)
+		t.Errorf("CloseIdle calls = %d, want 1 (fallback when the stream only has default invalidation)", got)
 	}
 }
 

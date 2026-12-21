@@ -243,11 +243,9 @@ func TestCloseIdleKeepsStreamingTunnel(t *testing.T) {
 
 	_, err = stream.Write([]byte("ping"))
 	require.NoError(t, err)
-	awaiter, ok := stream.(transport.ResponseAwaiter)
-	require.True(t, ok, "h3 stream must implement transport.ResponseAwaiter")
 	waitCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	require.NoError(t, awaiter.AwaitResponse(waitCtx))
+	require.NoError(t, stream.AwaitResponse(waitCtx))
 	require.Equal(t, []byte("pong"), readWithinTimeout(t, stream, 4))
 
 	// 240s 定时器到点的语义：响应体还在流动时下发空闲回收。

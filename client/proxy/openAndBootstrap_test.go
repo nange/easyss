@@ -16,6 +16,8 @@ import (
 )
 
 type mockStream struct {
+	transport.StreamBase
+
 	writeErr error
 	written  []byte
 }
@@ -31,7 +33,7 @@ func (s *mockStream) Write(p []byte) (int, error) {
 func (s *mockStream) CloseWrite() error { return nil }
 func (s *mockStream) Close() error      { return nil }
 
-// awaitableStream 实现 ResponseAwaiter/ConnLiveness/ConnInvalidator 三个可选接口，
+// awaitableStream 覆写等待响应、判活与按连接失效三项流能力，
 // 用来驱动引导状态机：判死重试、判活后继续等、以及取消时不失效连接。
 type awaitableStream struct {
 	mockStream
@@ -87,12 +89,7 @@ func (s *awaitableStream) counters() (await, alive, invalidates, closes int) {
 	return s.awaitCalls, s.aliveCalls, s.invalidates, s.closes
 }
 
-var (
-	_ transport.Stream          = (*awaitableStream)(nil)
-	_ transport.ResponseAwaiter = (*awaitableStream)(nil)
-	_ transport.ConnLiveness    = (*awaitableStream)(nil)
-	_ transport.ConnInvalidator = (*awaitableStream)(nil)
-)
+var _ transport.Stream = (*awaitableStream)(nil)
 
 // alwaysDeadline 模拟窗口到点且连接不可往返：AwaitResponse 直接报告超时。
 func alwaysDeadline(context.Context) error { return context.DeadlineExceeded }
@@ -269,7 +266,7 @@ func TestOpenAndBootstrap_ServerPageFailsWithoutRetry(t *testing.T) {
 	}
 }
 
-// awaiterStream 只实现 ResponseAwaiter：没有按代失效能力时，判死重试必须退回
+// awaiterStream 只覆写等待响应：使用默认的无效化实现时，判死重试必须退回
 // "等本流收敛 → 全局 CloseIdle" 的老路径，否则重试可能再次拿到正在死的连接。
 type awaiterStream struct {
 	mockStream

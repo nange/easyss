@@ -107,7 +107,7 @@ func TestGoAwayRedialKeepsOldStreamAlive(t *testing.T) {
 		require.NoError(t, err)
 		waitCtx, waitCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer waitCancel()
-		require.NoError(t, stream.(transport.ResponseAwaiter).AwaitResponse(waitCtx))
+		require.NoError(t, stream.AwaitResponse(waitCtx))
 		return stream
 	}
 	openBestEffort := func(salt string) (transport.Stream, error) {
@@ -125,7 +125,7 @@ func TestGoAwayRedialKeepsOldStreamAlive(t *testing.T) {
 		}
 		waitCtx, waitCancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 		defer waitCancel()
-		if err := stream.(transport.ResponseAwaiter).AwaitResponse(waitCtx); err != nil {
+		if err := stream.AwaitResponse(waitCtx); err != nil {
 			_ = stream.Close()
 			return nil, err
 		}
@@ -347,6 +347,52 @@ func TestRetiredPoolRejectsLateInstall(t *testing.T) {
 	require.Len(t, registered, 1, "retired pool must not register a late dial")
 }
 
+// 换代先标记旧池不再接收新拨号：在标记前已经滑入的迟到连接由 closeDrained 收走，
+// 标记后完成的拨号也不得再登记，从而不依赖随后关闭某条旧连接来触发退役。
+func TestRetireNewDialsReclaimsRacedInstallAndRejectsNextDial(t *testing.T) {
+	addr := startLifecycleQUICServer(t)
+	g := &lifecycleRecordingGen{}
+	p := &quicPool{g: g, tr: &qhttp3.Transport{}}
+	t.Cleanup(func() { _ = p.Close() })
+	p.inflight.Store(1) // 旧代仍有在飞流时退役：回收必须等它归零，不能拒收后漏掉连接
+
+	qt1, pc1, conn1 := dialLifecycleQUIC(t, addr)
+	require.True(t, p.install(qt1, pc1, conn1, nil))
+
+	// 槽位已换代但 RetireNewDials 尚未执行：m2 在这个窗口里完成安装。
+	qt2, pc2, conn2 := dialLifecycleQUIC(t, addr)
+	require.True(t, p.install(qt2, pc2, conn2, nil))
+	p.RetireNewDials()
+
+	// 退役已生效：即使旧代还有流，新的完成拨号也必须当场回收，不能挂进 p.conns。
+	qt3, pc3, conn3 := dialLifecycleQUIC(t, addr)
+	require.False(t, p.installOrClose(qt3, pc3, conn3, nil))
+	require.Greater(t, pc3.closed.Load(), int32(0), "dial after retire leaked its socket")
+	require.Eventually(t, func() bool { return conn3.Context().Err() != nil },
+		2*time.Second, 10*time.Millisecond)
+
+	p.mu.Lock()
+	require.True(t, p.retired)
+	require.Len(t, p.conns, 2, "only m1 and the already-installed m2 may remain while draining")
+	p.mu.Unlock()
+	_, _, retired, _ := g.snapshot()
+	require.Len(t, retired, 0, "RetireNewDials must not register rejected dials")
+
+	// 旧代在飞流归零后，退役前安装的 m2 也必须一起回收。
+	p.inflight.Store(0)
+	p.closeDrained()
+	require.Eventually(t, func() bool {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		return len(p.conns) == 0
+	}, 2*time.Second, 10*time.Millisecond)
+	require.Greater(t, pc1.closed.Load(), int32(0))
+	require.Greater(t, pc2.closed.Load(), int32(0), "m2 installed in the retire window leaked its socket")
+	require.Eventually(t, func() bool {
+		return conn1.Context().Err() != nil && conn2.Context().Err() != nil
+	}, 2*time.Second, 10*time.Millisecond)
+}
+
 // GOAWAY 后旧流仍在 m1 上；失效 m2 上的新流只能关 m2，不能按池失效把旧流一起断掉。
 func TestInvalidateNewConnKeepsOldStreamAlive(t *testing.T) {
 	releaseA := make(chan struct{})
@@ -438,7 +484,7 @@ func TestInvalidateNewConnKeepsOldStreamAlive(t *testing.T) {
 		require.NoError(t, err)
 		waitCtx, waitCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer waitCancel()
-		require.NoError(t, stream.(transport.ResponseAwaiter).AwaitResponse(waitCtx))
+		require.NoError(t, stream.AwaitResponse(waitCtx))
 		return stream
 	}
 	openBestEffort := func(salt string) (transport.Stream, error) {
@@ -456,7 +502,7 @@ func TestInvalidateNewConnKeepsOldStreamAlive(t *testing.T) {
 		}
 		waitCtx, waitCancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 		defer waitCancel()
-		if err := stream.(transport.ResponseAwaiter).AwaitResponse(waitCtx); err != nil {
+		if err := stream.AwaitResponse(waitCtx); err != nil {
 			_ = stream.Close()
 			return nil, err
 		}
@@ -486,9 +532,7 @@ func TestInvalidateNewConnKeepsOldStreamAlive(t *testing.T) {
 	t.Cleanup(func() { _ = streamB.Close() })
 	require.Equal(t, []byte("pong"), readWithinTimeout(t, streamB, 4))
 
-	inv, ok := streamB.(transport.ConnInvalidator)
-	require.True(t, ok)
-	require.True(t, inv.InvalidateConn(), "new stream must resolve its own connection token")
+	require.True(t, streamB.InvalidateConn(), "new stream must resolve its own connection token")
 	release()
 	require.Equal(t, []byte("tail"), readWithinTimeout(t, streamA, 4))
 }
@@ -518,4 +562,78 @@ func TestManagedConnResolvesLocalAddrAndCountsBytes(t *testing.T) {
 	used, ok := m.tok.BytesUsed()
 	require.True(t, ok)
 	require.Equal(t, int64(42), used)
+}
+
+// 真实 h3 流必须经 GotConn 绑定到承载它的那条 QUIC 连接，ConnAlive 才会采信同连接 HEAD；
+// 身份解析断链时这里会退化为 unknown，导致所有迟到的 bootstrap 响应都被当成超时重试。
+func TestH3StreamConnAliveUsesActualConnectionIdentity(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == config.EndpointProbe {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		buf := make([]byte, 4)
+		if _, err := io.ReadFull(r.Body, buf); err == nil {
+			once.Do(func() { close(started) })
+		}
+		<-release
+		w.WriteHeader(http.StatusOK)
+	})
+	ln, err := quic.ListenAddr("127.0.0.1:0", &tls.Config{
+		Certificates: []tls.Certificate{selfSignedCert(t)},
+		NextProtos:   []string{"h3"},
+	}, &quic.Config{})
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(func() {
+		cancel()
+		close(release)
+		_ = ln.Close()
+	})
+	srv := &qhttp3.Server{Handler: handler}
+	go func() {
+		for {
+			conn, err := ln.Accept(ctx)
+			if err != nil {
+				return
+			}
+			go func() { _ = srv.ServeQUICConn(conn) }()
+		}
+	}()
+
+	tr, err := New(Config{
+		ServerURL: "https://" + ln.Addr().String(),
+		TLSConfig: &tls.Config{
+			InsecureSkipVerify: true, //nolint:gosec // 测试服务器自签证书
+			NextProtos:         []string{"h3"},
+		},
+		Timeouts:   config.Timeouts{Base: time.Second},
+		ProbeToken: "unused",
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = tr.Close() })
+
+	stream, err := tr.Open(context.Background(), transport.OpenRequest{
+		Endpoint:     config.EndpointTCP,
+		Salt:         "dGVzdHNhbHR0ZXN0c2FsdA",
+		HighPriority: true,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = stream.Close() })
+	_, err = stream.Write([]byte("ping"))
+	require.NoError(t, err)
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("server never observed the in-flight h3 request")
+	}
+
+	liveCtx, cancelLive := context.WithTimeout(context.Background(), time.Second)
+	defer cancelLive()
+	alive, known := stream.ConnAlive(liveCtx)
+	require.True(t, known, "h3 stream must have a verified connection identity for ConnAlive")
+	require.True(t, alive, "HEAD /v3/probe on the stream's connection must count as alive")
 }

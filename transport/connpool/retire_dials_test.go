@@ -1,0 +1,60 @@
+package connpool
+
+import (
+	"io"
+	"net/http"
+	"sync"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+type retireOrderRecorder struct {
+	mu     sync.Mutex
+	events []string
+}
+
+func (r *retireOrderRecorder) add(event string) {
+	r.mu.Lock()
+	r.events = append(r.events, event)
+	r.mu.Unlock()
+}
+
+func (r *retireOrderRecorder) snapshot() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.events...)
+}
+
+type retireOrderCloser struct{ rec *retireOrderRecorder }
+
+func (c *retireOrderCloser) Close() error {
+	c.rec.add("close_token")
+	return nil
+}
+
+type retireOrderPool struct{ rec *retireOrderRecorder }
+
+func (p *retireOrderPool) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, io.EOF
+}
+func (p *retireOrderPool) RetireNewDials()       { p.rec.add("retire_dials") }
+func (p *retireOrderPool) CloseIdleConnections() { p.rec.add("close_idle") }
+func (p *retireOrderPool) Close() error          { return nil }
+func (p *retireOrderPool) ConnAlive() bool       { return true }
+
+// 换代后的旧池必须先停止接收新拨号，再关闭旧身份并清理空闲连接。
+func TestRetireConnRetiresNewDialsBeforeClosingOldIdentity(t *testing.T) {
+	rec := &retireOrderRecorder{}
+	slot := &transportSlot{}
+	gen := &slotTransport{slot: slot, pool: &retireOrderPool{rec: rec}}
+	tok := NewConn(&retireOrderCloser{rec: rec})
+	gen.conn.Store(tok)
+	slot.newGen = func() *slotTransport {
+		return &slotTransport{slot: slot, pool: &retireOrderPool{rec: rec}}
+	}
+	slot.gen.Store(gen)
+
+	require.True(t, slot.invalidateConnIf(gen, tok, "test"))
+	require.Equal(t, []string{"retire_dials", "close_idle", "close_token"}, rec.snapshot())
+}

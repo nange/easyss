@@ -378,6 +378,9 @@ func (s *transportSlot) retireConn(gen *slotTransport, expect *Conn) (*Conn, boo
 	// 只有这一代仍是当前一代时才清状态并换代：否则当前池属于更新的一代，不能连带抛弃它。
 	if s.gen.Load() == gen {
 		if s.advanceGenerationReset(gen) {
+			// 换代先于关闭旧身份：安装路径会在持有 identityMu→p.mu 时回调 RegisterConn
+			// 并获取 genMu，所以这里必须已释放 genMu 再退役这一代的拨号入口。
+			gen.pool.RetireNewDials()
 			// 不能放进 advanceGeneration：适配器的连接关闭路径可能正跑在池的空闲回收里，
 			// 对同一张池重入 CloseIdleConnections 会重复加同一把锁。
 			gen.pool.CloseIdleConnections()

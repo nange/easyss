@@ -101,13 +101,9 @@ func TestOpenAndRoundTrip(t *testing.T) {
 	if _, err := stream.Write([]byte("ping")); err != nil {
 		t.Fatalf("write: %v", err)
 	}
-	awaiter, ok := stream.(transport.ResponseAwaiter)
-	if !ok {
-		t.Fatal("h3 stream must implement transport.ResponseAwaiter")
-	}
 	waitCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := awaiter.AwaitResponse(waitCtx); err != nil {
+	if err := stream.AwaitResponse(waitCtx); err != nil {
 		t.Fatalf("await response: %v", err)
 	}
 	body, err := io.ReadAll(stream)
@@ -175,9 +171,8 @@ func TestUnreachableServerFailsFast(t *testing.T) {
 		HighPriority: true,
 	})
 	if err == nil {
-		awaiter := stream.(transport.ResponseAwaiter)
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		err = awaiter.AwaitResponse(ctx)
+		err = stream.AwaitResponse(ctx)
 		cancel()
 		_ = stream.Close()
 	}

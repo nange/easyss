@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/stats"
 )
 
@@ -503,7 +504,7 @@ func (fb *Fallback) Serve(w http.ResponseWriter, r *http.Request) {
 		}
 		// 剥离 easyss 特有的请求头，上游服务看不到代理协议痕迹。
 		r2 := r.Clone(r.Context())
-		r2.Header.Del("x-es")
+		r2.Header.Del(config.HeaderXES)
 		ctx := context.WithValue(r2.Context(), ctxOrigHost, r2.Host)
 		ctx = context.WithValue(ctx, ctxOrigScheme, scheme)
 		ctx = context.WithValue(ctx, ctxOrigAcceptEncoding, r2.Header.Get("Accept-Encoding"))
