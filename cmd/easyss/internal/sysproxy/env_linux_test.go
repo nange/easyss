@@ -341,20 +341,19 @@ func TestProxyEnvStateUnsetKeepsStateWhenRestoreFails(t *testing.T) {
 	}
 }
 
-// 桌面设置读取失败时不得写入桌面，但 Linux 会话环境仍可独立生效并让 Enable 成功。
-func TestEnableFallsBackToSessionEnvWhenDesktopGetFails(t *testing.T) {
+// 桌面设置写入失败时，Linux 会话环境仍可独立生效并让 Enable 成功。
+func TestEnableFallsBackToSessionEnvWhenDesktopSetFails(t *testing.T) {
 	t.Parallel()
 
 	state, cmds := stubProxyEnvExec(t, sysProxyEnvDump, false)
-	fake := newFakeDesktop(fullDesktopSettings())
-	fake.getErr = errors.New("session bus unavailable")
-	state.desktop = desktopProxy{get: fake.get, set: fake.set}
+	fake := &fakeDesktop{setErr: errors.New("session bus unavailable")}
+	state.setDesktop = fake.set
 
 	if err := state.Enable("127.0.0.1:5080"); err != nil {
 		t.Fatalf("Enable = %v, want the session environment fallback to succeed", err)
 	}
-	if got := fake.setCallCount(); got != 0 {
-		t.Fatalf("desktop Set calls = %d, want none after Get failed", got)
+	if got := fake.callCount(); got != 1 {
+		t.Fatalf("desktop Set calls = %d, want 1", got)
 	}
 
 	wanted := append([]string{"--user", "set-environment"}, sysProxyAssignments("127.0.0.1:5080")...)
@@ -363,39 +362,71 @@ func TestEnableFallsBackToSessionEnvWhenDesktopGetFails(t *testing.T) {
 	}
 }
 
-// 已接管桌面设置时，即使会话环境撤销成功，桌面恢复失败也不能视为已关闭。
-func TestDisableReportsDesktopRestoreFailureWhenSessionEnvSucceeds(t *testing.T) {
+// 即使会话环境撤销成功，桌面关闭失败也必须上报，不能把残留的桌面代理当作已关闭。
+func TestDisableReportsDesktopFailureWhenSessionEnvSucceeds(t *testing.T) {
 	t.Parallel()
 
 	const addr = "127.0.0.1:5080"
-	original := fullDesktopSettings()
 	state, _ := stubProxyEnvExec(t, sysProxyEnvDump, false)
-	fake := newFakeDesktop(original)
-	state.desktop = desktopProxy{get: fake.get, set: fake.set}
+	fake := &fakeDesktop{}
+	state.setDesktop = fake.set
 
 	if err := state.Enable(addr); err != nil {
 		t.Fatalf("Enable: %v", err)
 	}
-	restoreErr := errors.New("restore locked")
+	closeErr := errors.New("close locked")
 	fake.mu.Lock()
 	fake.onSet = func(call int, store *wsysproxy.Settings, desired wsysproxy.Settings) error {
 		if call == 2 {
-			return restoreErr
+			return closeErr
 		}
-		*store = cloneSettings(desired)
+		*store = cloneDesktopSettings(desired)
 		return nil
 	}
 	fake.mu.Unlock()
 
-	if err := state.Disable(addr); !errors.Is(err, restoreErr) {
-		t.Fatalf("Disable = %v, want desktop restore failure", err)
+	if err := state.Disable(); !errors.Is(err, closeErr) {
+		t.Fatalf("Disable = %v, want desktop close failure", err)
 	}
 
 	fake.mu.Lock()
 	fake.onSet = nil
 	fake.mu.Unlock()
-	if err := state.Disable(addr); err != nil {
+	if err := state.Disable(); err != nil {
 		t.Fatalf("retry Disable: %v", err)
 	}
-	requireSettingsEqual(t, fake.current(), original, "desktop settings after retry")
+	requireDesktopSettings(t, fake.current(), wsysproxy.Settings{})
+}
+
+// 桌面设置已关闭时，会话环境撤销失败同样必须上报，避免新应用继承指向失效入口的变量。
+func TestDisableReportsSessionEnvFailureWhenDesktopCleared(t *testing.T) {
+	t.Parallel()
+
+	const addr = "127.0.0.1:5080"
+	failEnv := false
+	state := &State{exec: func(name string, args ...string) (string, error) {
+		if failEnv {
+			return "", errors.New("session bus unavailable")
+		}
+		if name == "systemctl" && slices.Contains(args, "show-environment") {
+			return sysProxyEnvDump, nil
+		}
+		return "", nil
+	}}
+	fake := &fakeDesktop{}
+	state.setDesktop = fake.set
+
+	if err := state.Enable(addr); err != nil {
+		t.Fatalf("Enable: %v", err)
+	}
+	failEnv = true
+	if err := state.Disable(); err == nil {
+		t.Fatal("Disable = nil, want session environment failure")
+	}
+
+	failEnv = false
+	if err := state.Disable(); err != nil {
+		t.Fatalf("retry Disable: %v", err)
+	}
+	requireDesktopSettings(t, fake.current(), wsysproxy.Settings{})
 }

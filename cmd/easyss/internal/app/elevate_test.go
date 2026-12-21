@@ -24,7 +24,7 @@ func newElevationTestApp(t *testing.T, request func(*App) error) *trayApp {
 	a.deps.requestElevation = request
 	a.deps.isElevated = func() bool { return false }
 	a.deps.sysProxyApply = func(string) error { return nil }
-	a.deps.sysProxyRevert = func(string) error { return nil }
+	a.deps.sysProxyRevert = func() error { return nil }
 	return a
 }
 

@@ -205,7 +205,7 @@ func TestSwitchServerSerializesConcurrentSwitches(t *testing.T) {
 func TestRestartServiceRollsBackToThePreviousServer(t *testing.T) {
 	a := newSwitchTestApp(t)
 	// newSwitchTestApp 的系统代理项默认勾选，才能验证回滚之后它被恢复回来。
-	applied, reverted := stubSysProxy(a.App, nil)
+	applied, reverts := stubSysProxy(a.App, nil)
 	a.updateConfig(func(c *clientconfig.ClientConfig) { c.Local.HTTPPort = 5080 })
 
 	errBoom := errors.New("listen tcp 127.0.0.1:4080: bind: address already in use")
@@ -228,7 +228,7 @@ func TestRestartServiceRollsBackToThePreviousServer(t *testing.T) {
 	require.Equal(t, []string{"b.example:443", "a.example:443"}, started,
 		"切换失败后必须用切换前的配置再起一次")
 	require.Equal(t, "a.example:443", a.currentConfig().DefaultServerAddr())
-	require.GreaterOrEqual(t, len(*reverted), 1, "closeService 必须先把系统代理撤下来")
+	require.GreaterOrEqual(t, *reverts, 1, "closeService 必须先把系统代理撤下来")
 	require.Equal(t, []string{"127.0.0.1:5080"}, *applied,
 		"回滚成功后必须把系统代理恢复回来，且地址来自当前配置的本地 HTTP 入口")
 }
@@ -268,9 +268,9 @@ func TestRestartServiceDoesNotClobberMenuChangesFromAStaleTarget(t *testing.T) {
 	// 停服务期间的菜单点击：撤销系统代理是 closeService 的必经步骤，把这次
 	// 改动挂在那里，就精确落进了"目标配置已取好、但还没起服务"的窗口。
 	revert := a.deps.sysProxyRevert
-	a.deps.sysProxyRevert = func(addr string) error {
+	a.deps.sysProxyRevert = func() error {
 		a.updateConfig(func(c *clientconfig.ClientConfig) { c.Routing.ProxyRule = "direct" })
-		return revert(addr)
+		return revert()
 	}
 
 	// 目标配置在这之前就取好了（生产里由 switchServer 取），因此对那次切换而言
