@@ -36,6 +36,8 @@ type desktopState struct {
 	desktopDirty bool
 	// desktopApplied 表示桌面 Set 曾成功，关闭失败必须上报，不能靠会话环境成功掩盖。
 	desktopApplied bool
+	// desktopResidual 表示开启返回了 ErrResidual：桌面 Set 可能已部分写入且没有会话环境回退。
+	desktopResidual bool
 }
 
 // New 返回平台实现的系统代理状态。
@@ -60,11 +62,13 @@ func (s *State) Enable(addr string) error {
 	settingsErr := wrapProxyErr("set desktop proxy settings", s.setDesktop(desired))
 	if settingsErr == nil {
 		s.desktopApplied = true
+		s.desktopResidual = false
 	}
 	envApplied, envErr := s.set(addr)
 
 	if settingsErr != nil {
 		if !envApplied {
+			s.desktopResidual = true
 			return fmt.Errorf("%w: %w", ErrResidual, errors.Join(settingsErr, envErr))
 		}
 		log.Warn("[SYSPROXY] desktop proxy settings not applied cleanly, relying on the session environment", "err", settingsErr)
@@ -78,7 +82,7 @@ func (s *State) Enable(addr string) error {
 }
 
 // Disable 在本实例接管过桌面设置时写入空 Settings 将其关闭，并撤销 Linux 会话环境。
-// 未接管桌面时不写桌面设置；仅会话环境生效时，桌面清理失败只记警告。
+// 已确认接管或开启返回过 ErrResidual 时桌面关闭失败必须上报并保留重试；仅会话环境生效时只记警告。
 func (s *State) Disable() error {
 	s.desktopMu.Lock()
 	defer s.desktopMu.Unlock()
@@ -89,12 +93,13 @@ func (s *State) Disable() error {
 		if settingsErr == nil {
 			s.desktopDirty = false
 			s.desktopApplied = false
+			s.desktopResidual = false
 		}
 	}
 	_, envErr := s.unset()
 
 	if settingsErr != nil {
-		if s.desktopApplied {
+		if s.desktopApplied || s.desktopResidual {
 			return errors.Join(settingsErr, envErr)
 		}
 		log.Warn("[SYSPROXY] desktop proxy settings not cleared after an unconfirmed takeover", "err", settingsErr)

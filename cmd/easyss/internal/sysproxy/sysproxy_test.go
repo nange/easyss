@@ -171,6 +171,51 @@ func TestDisableReportsDesktopFailureAfterTakeover(t *testing.T) {
 	requireDesktopSettings(t, fake.current(), wsysproxy.Settings{})
 }
 
+// 开启部分写入返回 ErrResidual 后，退出清理失败仍必须上报并保留重试。
+func TestDisableReportsFailureAndRetriesAfterResidualEnable(t *testing.T) {
+	t.Parallel()
+
+	writeErr := errors.New("registry locked")
+	closeErr := errors.New("registry still locked")
+	fake := &fakeDesktop{}
+	fake.onSet = func(call int, store *wsysproxy.Settings, desired wsysproxy.Settings) error {
+		switch call {
+		case 1:
+			store.HTTP = desired.HTTP
+			return writeErr
+		case 2:
+			return closeErr
+		default:
+			*store = cloneDesktopSettings(desired)
+			return nil
+		}
+	}
+	state := newFakeDesktopState(t, fake)
+
+	err := state.Enable("127.0.0.1:5080")
+	if !errors.Is(err, ErrResidual) || !errors.Is(err, writeErr) {
+		t.Fatalf("Enable = %v, want ErrResidual wrapping the desktop Set error", err)
+	}
+	if got := fake.callCount(); got != 1 {
+		t.Fatalf("desktop Set calls = %d, want 1", got)
+	}
+
+	if err := state.Disable(); !errors.Is(err, closeErr) {
+		t.Fatalf("Disable = %v, want the failed cleanup reported", err)
+	}
+	if got := fake.callCount(); got != 2 {
+		t.Fatalf("desktop Set calls after failed cleanup = %d, want 2", got)
+	}
+
+	if err := state.Disable(); err != nil {
+		t.Fatalf("retry Disable: %v", err)
+	}
+	if got := fake.callCount(); got != 3 {
+		t.Fatalf("desktop Set calls after retry = %d, want 3", got)
+	}
+	requireDesktopSettings(t, fake.current(), wsysproxy.Settings{})
+}
+
 // 完整的 Enable/Disable 必须串行：第一次写入阻塞时，后续关闭不得绕过锁先完成。
 func TestEnableDisableSerializesDesktopWrites(t *testing.T) {
 	t.Parallel()
