@@ -74,6 +74,27 @@ func TestOpenAndBootstrap_LocalSendFaultFallsBackToCloseIdle(t *testing.T) {
 	}
 }
 
+// 按代失效返回 false（连接已换代或没有对象）时，同样必须走全局回收兜底。
+func TestOpenAndBootstrap_InvalidateNoOpFallsBackToCloseIdle(t *testing.T) {
+	first := failingBootstrapStream()
+	first.invalidateFails = true
+	tr := &mockTransport{streams: []transport.Stream{first, &awaitableStream{}}}
+	h := newSendFaultTestHandler(tr, 5*time.Millisecond)
+
+	bs, err := h.openAndBootstrap(context.Background(), testTCPRequest("example.com:443"))
+	if err != nil {
+		t.Fatalf("expected success after retry, got: %v", err)
+	}
+	defer bs.stream.Close() //nolint:errcheck
+
+	if got := tr.closeIdleCalls(); got != 1 {
+		t.Fatalf("CloseIdle calls = %d, want 1 when InvalidateConn reports no-op", got)
+	}
+	if _, _, invalidates, closes := first.counters(); invalidates != 1 || closes != 1 {
+		t.Fatalf("first stream: invalidates=%d closes=%d, want 1/1", invalidates, closes)
+	}
+}
+
 // 堵点在本机时第三次拨号不会更好：一次重试后就放弃，别把重试预算烧成 socket 风暴。
 func TestOpenAndBootstrap_LocalSendFaultStopsAfterOneRetry(t *testing.T) {
 	tr := &mockTransport{streams: []transport.Stream{

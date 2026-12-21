@@ -45,6 +45,25 @@ func saturatedSentBytes(b *brutalSender) uint64 {
 	return uint64(float64(target) / b.minAckRate)
 }
 
+// holdAuto 在 from→to 之间以短于静默阈值的事件间隔刷新窗口统计并 evaluate，模拟持续有
+// ACK 事件，让 hold 计时不被事件间隔清零。fill 为 nil 时只维持事件心跳。
+func holdAuto(a *autoSender, from, to monotime.Time, fill func(at monotime.Time)) {
+	step := max(min(a.eventIdleGap()/2, 500*time.Millisecond), 20*time.Millisecond)
+	for at := from; ; {
+		if fill != nil {
+			fill(at)
+		}
+		a.evaluate(at)
+		if !at.Before(to) {
+			return
+		}
+		at = at.Add(step)
+		if at.After(to) {
+			at = to
+		}
+	}
+}
+
 // reseedBBR 只覆盖重播种测试用到的接口，其余方法由嵌入的 nil 接口占位（测试不会调到）。
 type reseedBBR struct {
 	quiccongestion.CongestionControlEx
@@ -52,12 +71,14 @@ type reseedBBR struct {
 	resets     int
 	inRecovery bool
 	appLimited bool
+	inProbeRtt bool
 }
 
 func (h *reseedBBR) GetCongestionWindow() quiccongestion.ByteCount { return h.cwnd }
 func (h *reseedBBR) InSlowStart() bool                             { return false }
 func (h *reseedBBR) InRecovery() bool                              { return h.inRecovery }
 func (h *reseedBBR) IsAppLimited() bool                            { return h.appLimited }
+func (h *reseedBBR) InProbeRtt() bool                              { return h.inProbeRtt }
 
 func (h *reseedBBR) ReseedWindow() {
 	h.resets++
@@ -80,8 +101,7 @@ func TestAutoReseedsBBRWindowWhenRevertingFromBrutal(t *testing.T) {
 	require.Zero(t, spy.resets)
 
 	t1 := t0.Add(autoCongestionHold)
-	fillLossSlots(a.brutal, t1, 40, 60)
-	a.evaluate(t1)
+	holdAuto(a, t0, t1, func(at monotime.Time) { fillLossSlots(a.brutal, at, 40, 60) })
 	require.Equal(t, autoModeBBR, a.currentMode())
 	require.Equal(t, 1, spy.resets, "从 Brutal 回切时必须重新播种 BBR 窗口")
 }
@@ -99,14 +119,16 @@ func TestAutoReseedsStalledBBRWindow(t *testing.T) {
 	// 窗口受限的流在每次事件之前都会补发过包。
 	send := func() { a.sentSinceEvent = true }
 
-	send()
-	a.evaluate(t0)
-	send()
-	a.evaluate(t0.Add(time.Second))
+	drive := func(from, to monotime.Time) {
+		for at := from; !at.After(to); at = at.Add(a.eventIdleGap() / 2) {
+			send()
+			a.evaluate(at)
+		}
+	}
+	drive(t0, t0.Add(time.Second))
 	require.Zero(t, spy.resets, "低于保持时长不得重播种")
 
-	send()
-	a.evaluate(t0.Add(autoBBRStallHold))
+	drive(t0.Add(time.Second+a.eventIdleGap()/2), t0.Add(autoBBRStallHold))
 	require.Equal(t, 1, spy.resets, "recovery 窗口被钉住时必须重播种")
 
 	// 两次事件之间没有补发就不算活跃。
@@ -167,9 +189,8 @@ func TestAutoUpgradesOnRandomLossAndRevertsOnCongestion(t *testing.T) {
 	require.Equal(t, autoModeBBR, a.currentMode(), "must hold for the upgrade duration")
 	require.False(t, a.upgradeSince.IsZero())
 
-	t1 := t0.Add(2 * time.Second)
-	fillLossSlots(a.brutal, t1, 88, 12)
-	a.evaluate(t1)
+	t1 := t0.Add(autoUpgradeHold)
+	holdAuto(a, t0, t1, func(at monotime.Time) { fillLossSlots(a.brutal, at, 88, 12) })
 	require.Equal(t, autoModeBrutal, a.currentMode(), "stable random loss must upgrade to brutal")
 
 	// 冷却期内的拥塞信号不切换。
@@ -180,11 +201,7 @@ func TestAutoUpgradesOnRandomLossAndRevertsOnCongestion(t *testing.T) {
 
 	// 冷却结束后，持续 3s 的真实拥塞回退 BBR。
 	t3 := t1.Add(20 * time.Second)
-	fillLossSlots(a.brutal, t3, 40, 60)
-	a.evaluate(t3)
-	t4 := t3.Add(3 * time.Second)
-	fillLossSlots(a.brutal, t4, 40, 60)
-	a.evaluate(t4)
+	holdAuto(a, t3, t3.Add(autoCongestionHold), func(at monotime.Time) { fillLossSlots(a.brutal, at, 40, 60) })
 	require.Equal(t, autoModeBBR, a.currentMode())
 }
 
@@ -198,11 +215,11 @@ func TestAutoRevertsWhenLinkClears(t *testing.T) {
 	fillLossSlots(clear.brutal, start, 99, 1)
 	clear.evaluate(start)
 	require.False(t, clear.recoverSince.IsZero())
-	fillLossSlots(clear.brutal, start.Add(autoRecoverHold/2), 99, 1)
-	clear.evaluate(start.Add(autoRecoverHold / 2))
+	half := start.Add(autoRecoverHold / 2)
+	holdAuto(clear, start, half, func(at monotime.Time) { fillLossSlots(clear.brutal, at, 99, 1) })
 	require.Equal(t, autoModeBrutal, clear.currentMode(), "short clean stretch must not revert")
-	fillLossSlots(clear.brutal, start.Add(autoRecoverHold), 99, 1)
-	clear.evaluate(start.Add(autoRecoverHold))
+	end := start.Add(autoRecoverHold)
+	holdAuto(clear, half, end, func(at monotime.Time) { fillLossSlots(clear.brutal, at, 99, 1) })
 	require.Equal(t, autoModeBBR, clear.currentMode(), "sustained link clear must revert to BBR")
 
 }
@@ -234,13 +251,11 @@ func TestAutoLinkClearNeedsSustainedLowLoss(t *testing.T) {
 	a.evaluate(restart)
 	require.False(t, a.recoverSince.IsZero())
 	early := restart.Add(autoRecoverHold - time.Second)
-	fillLossSlots(a.brutal, early, 99, 1)
-	a.evaluate(early)
+	holdAuto(a, restart, early, func(at monotime.Time) { fillLossSlots(a.brutal, at, 99, 1) })
 	require.Equal(t, autoModeBrutal, a.currentMode(), "low loss must persist for the whole confirmation period")
 
 	at := restart.Add(autoRecoverHold)
-	fillLossSlots(a.brutal, at, 99, 1)
-	a.evaluate(at)
+	holdAuto(a, early, at, func(at monotime.Time) { fillLossSlots(a.brutal, at, 99, 1) })
 	require.Equal(t, autoModeBBR, a.currentMode())
 }
 
@@ -280,8 +295,9 @@ func TestAutoUpgradeBlockedBelowMeasuredBandwidth(t *testing.T) {
 	t0 := monotime.Now()
 	fillLossSlotsBytes(a.brutal, t0, 88, 12, config.MbpsToBPS(400))
 	a.evaluate(t0)
-	fillLossSlotsBytes(a.brutal, t0.Add(2*time.Second), 88, 12, config.MbpsToBPS(400))
-	a.evaluate(t0.Add(2 * time.Second))
+	holdAuto(a, t0, t0.Add(2*time.Second), func(at monotime.Time) {
+		fillLossSlotsBytes(a.brutal, at, 88, 12, config.MbpsToBPS(400))
+	})
 	require.Equal(t, autoModeBBR, a.currentMode(), "50 Mbps target must not replace a measured 400 Mbps link")
 
 	allowed := newAutoSender(newHandle(config.MbpsToBPS(50)), nil)
@@ -289,8 +305,9 @@ func TestAutoUpgradeBlockedBelowMeasuredBandwidth(t *testing.T) {
 	allowed.bbrEstimate = func() uint64 { return config.MbpsToBPS(55) }
 	fillLossSlotsBytes(allowed.brutal, t0, 88, 12, config.MbpsToBPS(40))
 	allowed.evaluate(t0)
-	fillLossSlotsBytes(allowed.brutal, t0.Add(2*time.Second), 88, 12, config.MbpsToBPS(40))
-	allowed.evaluate(t0.Add(2 * time.Second))
+	holdAuto(allowed, t0, t0.Add(2*time.Second), func(at monotime.Time) {
+		fillLossSlotsBytes(allowed.brutal, at, 88, 12, config.MbpsToBPS(40))
+	})
 	require.Equal(t, autoModeBrutal, allowed.currentMode(), "target above the delivered rate must upgrade")
 }
 
@@ -306,8 +323,9 @@ func TestAutoUpgradesWhenTargetBeatsDeliveredDespiteStaleEstimate(t *testing.T) 
 	t0 := monotime.Now()
 	fillLossSlotsBytes(a.brutal, t0, 88, 12, config.MbpsToBPS(42))
 	a.evaluate(t0)
-	fillLossSlotsBytes(a.brutal, t0.Add(2*time.Second), 88, 12, config.MbpsToBPS(42))
-	a.evaluate(t0.Add(2 * time.Second))
+	holdAuto(a, t0, t0.Add(2*time.Second), func(at monotime.Time) {
+		fillLossSlotsBytes(a.brutal, at, 88, 12, config.MbpsToBPS(42))
+	})
 
 	require.Equal(t, autoModeBrutal, a.currentMode(), "目标已高于实际投递时必须能入场，不得等 estimate 衰减")
 	require.Zero(t, a.handle.CapBPS(), "目标未超过实测 125% 时不得额外加上限")
@@ -329,8 +347,7 @@ func TestAutoCapsUpgradeTargetAboveMeasuredBandwidth(t *testing.T) {
 	t0 := monotime.Now()
 	fillLossSlots(a.brutal, t0, 88, 12)
 	a.evaluate(t0)
-	fillLossSlots(a.brutal, t0.Add(2*time.Second), 88, 12)
-	a.evaluate(t0.Add(2 * time.Second))
+	holdAuto(a, t0, t0.Add(2*time.Second), func(at monotime.Time) { fillLossSlots(a.brutal, at, 88, 12) })
 	require.Equal(t, autoModeBrutal, a.currentMode(), "目标高于实测能力时必须能以上限入场")
 	require.Equal(t, wantCap, a.handle.CapBPS())
 	require.Equal(t, wantCap, a.handle.TargetBPS(), "入场目标必须被压到实测能力的 125%，不能按配置值超发")
@@ -382,10 +399,9 @@ func TestAutoCapsUpgradeTargetForLossyVideoConnection(t *testing.T) {
 	a.bbrEstimate = func() uint64 { return estimate }
 
 	t0 := monotime.Now()
-	for _, at := range []time.Duration{0, 2 * time.Second} {
-		fillLossSlotsBytes(a.brutal, t0.Add(at), 88, 12, config.MbpsToBPS(9))
-		a.evaluate(t0.Add(at))
-	}
+	holdAuto(a, t0, t0.Add(2*time.Second), func(at monotime.Time) {
+		fillLossSlotsBytes(a.brutal, at, 88, 12, config.MbpsToBPS(9))
+	})
 	require.Equal(t, autoModeBrutal, a.currentMode())
 	require.Equal(t, wantCap, a.handle.CapBPS())
 	require.Equal(t, wantCap, a.handle.TargetBPS())
@@ -431,10 +447,9 @@ func TestAutoUpgradeCapGrowsByStep(t *testing.T) {
 	a.bbrEstimate = func() uint64 { return estimate }
 
 	t0 := monotime.Now()
-	for _, at := range []time.Duration{0, 2 * time.Second} {
-		fillLossSlotsBytes(a.brutal, t0.Add(at), 88, 12, config.MbpsToBPS(12))
-		a.evaluate(t0.Add(at))
-	}
+	holdAuto(a, t0, t0.Add(2*time.Second), func(at monotime.Time) {
+		fillLossSlotsBytes(a.brutal, at, 88, 12, config.MbpsToBPS(12))
+	})
 	require.Equal(t, autoModeBrutal, a.currentMode())
 	require.Equal(t, wantCap, a.handle.TargetBPS())
 
@@ -462,11 +477,11 @@ func TestAutoRevertsWhenTargetFarBelowMeasured(t *testing.T) {
 	fillLossSlots(a.brutal, start, 99, 1)
 	a.evaluate(start)
 	require.False(t, a.lowTargetSince.IsZero())
-	fillLossSlots(a.brutal, start.Add(autoTargetLowHold/2), 99, 1)
-	a.evaluate(start.Add(autoTargetLowHold / 2))
+	half := start.Add(autoTargetLowHold / 2)
+	holdAuto(a, start, half, func(at monotime.Time) { fillLossSlots(a.brutal, at, 99, 1) })
 	require.Equal(t, autoModeBrutal, a.currentMode(), "short clean stretch must not revert")
-	fillLossSlots(a.brutal, start.Add(autoTargetLowHold), 99, 1)
-	a.evaluate(start.Add(autoTargetLowHold))
+	end := start.Add(autoTargetLowHold)
+	holdAuto(a, half, end, func(at monotime.Time) { fillLossSlots(a.brutal, at, 99, 1) })
 	require.Equal(t, autoModeBBR, a.currentMode())
 }
 
@@ -499,11 +514,11 @@ func TestAutoRevertsAtFivePercentLoss(t *testing.T) {
 	fillLossSlots(a.brutal, start, 95, 5)
 	a.evaluate(start)
 	require.False(t, a.recoverSince.IsZero())
-	fillLossSlots(a.brutal, start.Add(autoRecoverHold-5*time.Second), 95, 5)
-	a.evaluate(start.Add(autoRecoverHold - 5*time.Second))
+	mid := start.Add(autoRecoverHold - 5*time.Second)
+	holdAuto(a, start, mid, func(at monotime.Time) { fillLossSlots(a.brutal, at, 95, 5) })
 	require.Equal(t, autoModeBrutal, a.currentMode(), "5% loss must be sustained before recovery")
-	fillLossSlots(a.brutal, start.Add(autoRecoverHold), 95, 5)
-	a.evaluate(start.Add(autoRecoverHold))
+	end := start.Add(autoRecoverHold)
+	holdAuto(a, mid, end, func(at monotime.Time) { fillLossSlots(a.brutal, at, 95, 5) })
 	require.Equal(t, autoModeBBR, a.currentMode(), "sustained 5% loss must be treated as link recovery")
 }
 
@@ -516,11 +531,16 @@ func TestAutoRevertsOnRTTInflation(t *testing.T) {
 	a.mode = autoModeBrutal
 
 	start := monotime.Now()
-	a.evaluate(start.Add(-5 * time.Second))
+	// 真实活跃连接的基准窗口是满的：先用过去 30 秒的低 RTT 每秒槽位铺满，避免只有
+	// 两三个高 RTT 秒时下四分位立刻翻上去（那会让 3s 的 RTT 膨胀永远攒不够 hold）。
+	for i := 30; i >= 1; i-- {
+		a.noteRTT(start.Add(-time.Duration(i) * time.Second))
+	}
+	a.evaluate(start)
 	a.SetRTTStatsProvider(fakeRTTStats{srtt: 300 * time.Millisecond, minRTT: 100 * time.Millisecond})
 	a.evaluate(start)
 	require.False(t, a.congestionSince.IsZero())
-	a.evaluate(start.Add(3 * time.Second))
+	holdAuto(a, start, start.Add(autoCongestionHold), nil)
 	require.Equal(t, autoModeBBR, a.currentMode())
 }
 
@@ -586,8 +606,9 @@ func TestAutoRTTBaselineSeedsFromCurrentSrtt(t *testing.T) {
 			fillLossSlotsBytes(a.brutal, t0, 88, 12, config.MbpsToBPS(40))
 			a.evaluate(t0)
 			require.Equal(t, 300*time.Millisecond, a.rttBaseline(), "首个事件用当前 srtt 播种，不回落 minRTT")
-			fillLossSlotsBytes(a.brutal, t0.Add(2*time.Second), 88, 12, config.MbpsToBPS(40))
-			a.evaluate(t0.Add(2 * time.Second))
+			holdAuto(a, t0, t0.Add(2*time.Second), func(at monotime.Time) {
+				fillLossSlotsBytes(a.brutal, at, 88, 12, config.MbpsToBPS(40))
+			})
 			require.Equal(t, autoModeBrutal, a.currentMode(), "基准由首事件播种，不应被历史 minRTT 拦住")
 		})
 	}
@@ -610,11 +631,13 @@ func TestAutoUpgradesAfterPersistentRTTShift(t *testing.T) {
 		require.Equal(t, autoModeBBR, a.currentMode(), "低 RTT 样本仍在基准窗口内时不得入场")
 	}
 
-	fillLossSlotsBytes(a.brutal, t0.Add(31*time.Second), 88, 12, config.MbpsToBPS(40))
-	a.evaluate(t0.Add(31 * time.Second))
+	at31 := t0.Add(31 * time.Second)
+	fillLossSlotsBytes(a.brutal, at31, 88, 12, config.MbpsToBPS(40))
+	a.evaluate(at31)
 	require.Equal(t, autoModeBBR, a.currentMode())
-	fillLossSlotsBytes(a.brutal, t0.Add(33*time.Second), 88, 12, config.MbpsToBPS(40))
-	a.evaluate(t0.Add(33 * time.Second))
+	holdAuto(a, at31, t0.Add(33*time.Second), func(at monotime.Time) {
+		fillLossSlotsBytes(a.brutal, at, 88, 12, config.MbpsToBPS(40))
+	})
 	require.Equal(t, autoModeBrutal, a.currentMode(), "持续抬升超过窗口后必须能入场")
 }
 
@@ -634,24 +657,22 @@ func TestAutoEscalatesWhenTargetFarAboveMeasured(t *testing.T) {
 	require.False(t, a.starvedSince.IsZero())
 
 	t1 := t0.Add(autoStarvedHold)
-	fillLossSlotsBytes(a.brutal, t1, 100, 0, config.MbpsToBPS(1))
-	a.evaluate(t1)
+	holdAuto(a, t0, t1, func(at monotime.Time) {
+		fillLossSlotsBytes(a.brutal, at, 100, 0, config.MbpsToBPS(1))
+	})
 	require.Equal(t, autoModeBrutal, a.currentMode(), "clean link far below target must hand over to brutal")
 	startCap := uint64(float64(config.MbpsToBPS(1)) * autoStarvedCapRatio)
 	require.Equal(t, startCap, a.handle.TargetBPS(), "escalation must start from a capped target")
 
 	t2 := t1.Add(a.starvedGrowHold())
-	fillLossSlotsBytes(a.brutal, t2, 100, 0, config.MbpsToBPS(1))
-	a.evaluate(t2)
+	holdAuto(a, t1, t2, func(at monotime.Time) {
+		fillLossSlotsBytes(a.brutal, at, 100, 0, config.MbpsToBPS(1))
+	})
 	require.Equal(t, startCap*2, a.handle.TargetBPS(), "clean escalation must double the cap")
 
 	// 冷却结束后持续拥塞必须回 BBR，并把探索上限撤掉。
 	t3 := t1.Add(20 * time.Second)
-	fillLossSlots(a.brutal, t3, 40, 60)
-	a.evaluate(t3)
-	t4 := t3.Add(autoCongestionHold)
-	fillLossSlots(a.brutal, t4, 40, 60)
-	a.evaluate(t4)
+	holdAuto(a, t3, t3.Add(autoCongestionHold), func(at monotime.Time) { fillLossSlots(a.brutal, at, 40, 60) })
 	require.Equal(t, autoModeBBR, a.currentMode())
 	require.Zero(t, a.handle.CapBPS())
 }
@@ -669,8 +690,7 @@ func TestAutoStarvedBoostStaysUntilEstimateRecovers(t *testing.T) {
 	fillLossSlots(a.brutal, t0, 100, 0)
 	a.evaluate(t0)
 	t1 := t0.Add(autoStarvedHold)
-	fillLossSlots(a.brutal, t1, 100, 0)
-	a.evaluate(t1)
+	holdAuto(a, t0, t1, func(at monotime.Time) { fillLossSlots(a.brutal, at, 100, 0) })
 	require.Equal(t, autoModeBrutal, a.currentMode())
 
 	for _, d := range []time.Duration{20 * time.Second, 30 * time.Second, 40 * time.Second} {
@@ -683,11 +703,9 @@ func TestAutoStarvedBoostStaysUntilEstimateRecovers(t *testing.T) {
 	// 估计回到目标/2.5 以上：BBR 重新可用，随后的正常回切（估计驱动）把它接回去。
 	a.bbrEstimate = func() uint64 { return config.MbpsToBPS(100) }
 	t2 := t1.Add(50 * time.Second)
-	for i := range 3 {
-		at := t2.Add(time.Duration(i) * autoRecoverHold)
-		fillLossSlots(a.brutal, at, 100, 0)
-		a.evaluate(at)
-	}
+	// 接管时目标仍低于估计的一半，lowTarget 分支会先挡住 recover 计时；上限爬满后
+	// 才开始 30s 低丢包确认，所以持续活跃事件要覆盖爬坡 + 完整确认期。
+	holdAuto(a, t2, t2.Add(autoRecoverHold+5*time.Second), func(at monotime.Time) { fillLossSlots(a.brutal, at, 100, 0) })
 	require.Equal(t, autoModeBBR, a.currentMode(), "估计恢复后必须允许回到 BBR")
 	require.Zero(t, a.handle.CapBPS())
 }
@@ -710,8 +728,9 @@ func TestAutoStarvedStartCapBelowPeerFloor(t *testing.T) {
 		require.False(t, a.starvedSince.IsZero(), "delivered=%d 时接管计时必须开始", delivered)
 
 		t1 := t0.Add(autoStarvedHold)
-		fillLossSlotsBytes(a.brutal, t1, 100, 0, delivered)
-		a.evaluate(t1)
+		holdAuto(a, t0, t1, func(at monotime.Time) {
+			fillLossSlotsBytes(a.brutal, at, 100, 0, delivered)
+		})
 		require.Equal(t, autoModeBrutal, a.currentMode(), "delivered=%d", delivered)
 		require.Equal(t, wantCap, a.handle.TargetBPS(), "delivered=%d 必须从配置目标的份额起步", delivered)
 		require.Greater(t, a.handle.TargetBPS(), uint64(float64(MinPeerBPS)*autoStarvedCapRatio),
@@ -726,8 +745,9 @@ func TestAutoStarvedStartCapBelowPeerFloor(t *testing.T) {
 	fillLossSlotsBytes(a.brutal, t0, 100, 0, config.MbpsToBPS(1))
 	a.evaluate(t0)
 	t1 := t0.Add(autoStarvedHold)
-	fillLossSlotsBytes(a.brutal, t1, 100, 0, config.MbpsToBPS(1))
-	a.evaluate(t1)
+	holdAuto(a, t0, t1, func(at monotime.Time) {
+		fillLossSlotsBytes(a.brutal, at, 100, 0, config.MbpsToBPS(1))
+	})
 	require.Equal(t, uint64(float64(config.MbpsToBPS(1))*autoStarvedCapRatio), a.handle.TargetBPS())
 }
 
@@ -746,8 +766,9 @@ func TestAutoStarvedEntryIgnoresInflatedEstimate(t *testing.T) {
 	require.False(t, a.starvedSince.IsZero(), "目标 ≥ 投递 2.5 倍时必须开始接管计时")
 
 	t1 := t0.Add(autoStarvedHold)
-	fillLossSlotsBytes(a.brutal, t1, 100, 0, config.MbpsToBPS(10))
-	a.evaluate(t1)
+	holdAuto(a, t0, t1, func(at monotime.Time) {
+		fillLossSlotsBytes(a.brutal, at, 100, 0, config.MbpsToBPS(10))
+	})
 	require.Equal(t, autoModeBrutal, a.currentMode())
 	require.Equal(t, uint64(float64(config.MbpsToBPS(10))*autoStarvedCapRatio), a.handle.TargetBPS())
 }
@@ -756,13 +777,18 @@ func TestAutoStarvedEntryIgnoresInflatedEstimate(t *testing.T) {
 func TestStarvedRetryBackoffDependsOnProbeProgress(t *testing.T) {
 	t.Parallel()
 
-	a := newAutoSender(newHandle(config.MbpsToBPS(200)), nil)
-	a.starvedStart = config.MbpsToBPS(10)
-	a.handle.SetCapBPS(config.MbpsToBPS(10))
+	a := newAutoSender(newHandle(config.MbpsToBPS(20)), nil)
 	require.Equal(t, autoStarvedRetryBackoffProbe, a.starvedRetryBackoff())
 
-	a.handle.SetCapBPS(config.MbpsToBPS(100))
-	require.Equal(t, autoStarvedRetryBackoffRamp, a.starvedRetryBackoff())
+	a.starvedStart = config.MbpsToBPS(10)
+	a.handle.SetCapBPS(config.MbpsToBPS(10))
+	a.starvedCapSince = monotime.Now().Add(-a.starvedGrowHold())
+	a.growStarvedCap(monotime.Now(), 0, brutalMinSamples)
+	require.Zero(t, a.handle.CapBPS(), "一步涨到配置目标：SetCapBPS(0) 撤掉上限")
+	require.Equal(t, autoStarvedRetryBackoffRamp, a.starvedRetryBackoff(), "上限被清掉后仍必须按已爬坡走短退避")
+
+	a.handle.SetPeerBPS(config.MbpsToBPS(5))
+	require.Equal(t, autoStarvedRetryBackoffRamp, a.starvedRetryBackoff(), "peer 下调不得改变已爬坡的判定")
 }
 
 // 翻倍间隔跟随 RTT：慢链路上不早于一个往返，快链路上用 250ms 下限。
@@ -825,8 +851,7 @@ func TestAutoUpgradesAtEightPercentLoss(t *testing.T) {
 	t0 := monotime.Now()
 	fillLossSlots(a.brutal, t0, 92, 8)
 	a.evaluate(t0)
-	fillLossSlots(a.brutal, t0.Add(autoUpgradeHold), 92, 8)
-	a.evaluate(t0.Add(autoUpgradeHold))
+	holdAuto(a, t0, t0.Add(autoUpgradeHold), func(at monotime.Time) { fillLossSlots(a.brutal, at, 92, 8) })
 	require.Equal(t, autoModeBrutal, a.currentMode())
 }
 
@@ -842,16 +867,12 @@ func TestAutoStarvedRetryBacksOffAfterFailure(t *testing.T) {
 	fillLossSlots(a.brutal, t0, 100, 0)
 	a.evaluate(t0)
 	t1 := t0.Add(autoStarvedHold)
-	fillLossSlots(a.brutal, t1, 100, 0)
-	a.evaluate(t1)
+	holdAuto(a, t0, t1, func(at monotime.Time) { fillLossSlots(a.brutal, at, 100, 0) })
 	require.Equal(t, autoModeBrutal, a.currentMode())
 
 	t2 := t1.Add(20 * time.Second)
-	fillLossSlots(a.brutal, t2, 80, 20)
-	a.evaluate(t2)
 	t3 := t2.Add(autoStarvedFailHold)
-	fillLossSlots(a.brutal, t3, 80, 20)
-	a.evaluate(t3)
+	holdAuto(a, t2, t3, func(at monotime.Time) { fillLossSlots(a.brutal, at, 80, 20) })
 	require.Equal(t, autoModeBBR, a.currentMode(), "接管期持续丢包必须交回 BBR")
 
 	for _, d := range []time.Duration{20 * time.Second, autoStarvedRetryBackoffProbe / 2, autoStarvedRetryBackoffProbe - 10*time.Second} {
@@ -865,8 +886,7 @@ func TestAutoStarvedRetryBacksOffAfterFailure(t *testing.T) {
 	fillLossSlots(a.brutal, t4, 100, 0)
 	a.evaluate(t4)
 	t5 := t4.Add(autoStarvedHold)
-	fillLossSlots(a.brutal, t5, 100, 0)
-	a.evaluate(t5)
+	holdAuto(a, t4, t5, func(at monotime.Time) { fillLossSlots(a.brutal, at, 100, 0) })
 	require.Equal(t, autoModeBrutal, a.currentMode(), "退避结束后允许重试")
 }
 
@@ -882,8 +902,7 @@ func TestAutoStarvedFailureExitsDuringCooldown(t *testing.T) {
 	fillLossSlots(a.brutal, t0, 100, 0)
 	a.evaluate(t0)
 	t1 := t0.Add(autoStarvedHold)
-	fillLossSlots(a.brutal, t1, 100, 0)
-	a.evaluate(t1)
+	holdAuto(a, t0, t1, func(at monotime.Time) { fillLossSlots(a.brutal, at, 100, 0) })
 	require.Equal(t, autoModeBrutal, a.currentMode())
 
 	// 冷却期（12s）内出现 20% 丢包：失败保持期一到就必须交回 BBR。
@@ -893,8 +912,7 @@ func TestAutoStarvedFailureExitsDuringCooldown(t *testing.T) {
 	require.Equal(t, autoModeBrutal, a.currentMode())
 
 	t3 := t2.Add(autoStarvedFailHold)
-	fillLossSlots(a.brutal, t3, 80, 20)
-	a.evaluate(t3)
+	holdAuto(a, t2, t3, func(at monotime.Time) { fillLossSlots(a.brutal, at, 80, 20) })
 	require.Equal(t, autoModeBBR, a.currentMode(), "失败判定不得被切换冷却挡住")
 }
 
@@ -936,8 +954,7 @@ func TestAutoEscalationRequiresCleanSignals(t *testing.T) {
 		fillLossSlots(a.brutal, t0, 100, 0)
 		a.evaluate(t0)
 		t1 := t0.Add(autoStarvedHold)
-		fillLossSlots(a.brutal, t1, 100, 0)
-		a.evaluate(t1)
+		holdAuto(a, t0, t1, func(at monotime.Time) { fillLossSlots(a.brutal, at, 100, 0) })
 		require.Equal(t, autoModeBrutal, a.currentMode())
 
 		capped := a.handle.TargetBPS()
@@ -956,15 +973,13 @@ func TestAutoEscalationRequiresCleanSignals(t *testing.T) {
 		fillLossSlots(a.brutal, t0, 100, 0)
 		a.evaluate(t0)
 		t1 := t0.Add(autoStarvedHold)
-		fillLossSlots(a.brutal, t1, 100, 0)
-		a.evaluate(t1)
+		holdAuto(a, t0, t1, func(at monotime.Time) { fillLossSlots(a.brutal, at, 100, 0) })
 		require.Equal(t, autoModeBrutal, a.currentMode())
 		capped := a.handle.TargetBPS()
 
 		// 3% 背景丢包：接管阈值（2%）不允许进入，但爬坡预算（5%）允许继续翻倍。
 		t2 := t1.Add(a.starvedGrowHold())
-		fillLossSlots(a.brutal, t2, 97, 3)
-		a.evaluate(t2)
+		holdAuto(a, t1, t2, func(at monotime.Time) { fillLossSlots(a.brutal, at, 97, 3) })
 		require.Equal(t, capped*2, a.handle.TargetBPS(), "背景丢包不得冻结爬坡")
 	})
 
@@ -978,8 +993,7 @@ func TestAutoEscalationRequiresCleanSignals(t *testing.T) {
 		fillLossSlots(a.brutal, t0, 100, 0)
 		a.evaluate(t0)
 		t1 := t0.Add(autoStarvedHold)
-		fillLossSlots(a.brutal, t1, 100, 0)
-		a.evaluate(t1)
+		holdAuto(a, t0, t1, func(at monotime.Time) { fillLossSlots(a.brutal, at, 100, 0) })
 		require.Equal(t, autoModeBrutal, a.currentMode())
 		capped := a.handle.TargetBPS()
 
@@ -1017,8 +1031,7 @@ func TestAutoLinkClearFlapBacksOffUpgrade(t *testing.T) {
 
 	// 回切时距接管 43s，仍小于 60s 的抖动判定窗口，计数一次。
 	recoveredAt := cleanStart.Add(autoRecoverHold)
-	fillLossSlots(a.brutal, recoveredAt, 99, 1)
-	a.evaluate(recoveredAt)
+	holdAuto(a, cleanStart, recoveredAt, func(at monotime.Time) { fillLossSlots(a.brutal, at, 99, 1) })
 	require.Equal(t, autoModeBBR, a.currentMode())
 	require.Equal(t, uint8(1), a.flapStreak)
 	require.Equal(t, 2*autoUpgradeHold, a.upgradeHold(), "抖动一次，确认时长翻倍")
@@ -1027,12 +1040,12 @@ func TestAutoLinkClearFlapBacksOffUpgrade(t *testing.T) {
 	back := recoveredAt.Add(autoCooldown)
 	fillLossSlots(a.brutal, back, 92, 8)
 	a.evaluate(back)
-	fillLossSlots(a.brutal, back.Add(autoUpgradeHold), 92, 8)
-	a.evaluate(back.Add(autoUpgradeHold))
+	half := back.Add(autoUpgradeHold)
+	holdAuto(a, back, half, func(at monotime.Time) { fillLossSlots(a.brutal, at, 92, 8) })
 	require.Equal(t, autoModeBBR, a.currentMode(), "确认时长翻倍后 1.5s 不足以再进")
 
-	fillLossSlots(a.brutal, back.Add(2*autoUpgradeHold), 92, 8)
-	a.evaluate(back.Add(2 * autoUpgradeHold))
+	end := back.Add(2 * autoUpgradeHold)
+	holdAuto(a, half, end, func(at monotime.Time) { fillLossSlots(a.brutal, at, 92, 8) })
 	require.Equal(t, autoModeBrutal, a.currentMode())
 }
 
@@ -1049,8 +1062,7 @@ func TestAutoFlapStreakResetsAfterLongSession(t *testing.T) {
 
 	fillLossSlots(a.brutal, t0, 99, 1)
 	a.evaluate(t0)
-	fillLossSlots(a.brutal, t0.Add(autoRecoverHold), 99, 1)
-	a.evaluate(t0.Add(autoRecoverHold))
+	holdAuto(a, t0, t0.Add(autoRecoverHold), func(at monotime.Time) { fillLossSlots(a.brutal, at, 99, 1) })
 
 	require.Equal(t, autoModeBBR, a.currentMode())
 	require.Zero(t, a.flapStreak, "活过抖动窗口的接管必须清零")
@@ -1108,8 +1120,9 @@ func TestAutoExitsOnHighLossWithoutDeliveredGain(t *testing.T) {
 
 	fillLossSlotsBytes(a.brutal, t0, 530, 470, config.MbpsToBPS(18))
 	a.evaluate(t0)
-	fillLossSlotsBytes(a.brutal, t0.Add(autoCongestionHold), 530, 470, config.MbpsToBPS(18))
-	a.evaluate(t0.Add(autoCongestionHold))
+	holdAuto(a, t0, t0.Add(autoCongestionHold), func(at monotime.Time) {
+		fillLossSlotsBytes(a.brutal, at, 530, 470, config.MbpsToBPS(18))
+	})
 
 	require.Equal(t, autoModeBBR, a.currentMode(), "丢包高且投递没有增量时必须退出")
 }
@@ -1137,8 +1150,9 @@ func TestAutoKeepsBrutalOnLowTargetWhenLinkIsLossy(t *testing.T) {
 	clean := t0.Add(30 * time.Second)
 	fillLossSlotsBytes(a.brutal, clean, 99, 1, config.MbpsToBPS(34))
 	a.evaluate(clean)
-	fillLossSlotsBytes(a.brutal, clean.Add(autoTargetLowHold), 99, 1, config.MbpsToBPS(34))
-	a.evaluate(clean.Add(autoTargetLowHold))
+	holdAuto(a, clean, clean.Add(autoTargetLowHold), func(at monotime.Time) {
+		fillLossSlotsBytes(a.brutal, at, 99, 1, config.MbpsToBPS(34))
+	})
 	require.Equal(t, autoModeBBR, a.currentMode())
 }
 
@@ -1163,8 +1177,9 @@ func TestAutoNoStarvedTakeoverWhenAppLimited(t *testing.T) {
 	a.evaluate(t1)
 	require.False(t, a.starvedSince.IsZero(), "不再受限后必须开始计时")
 	t2 := t1.Add(autoStarvedHold)
-	fillLossSlotsBytes(a.brutal, t2, 100, 0, config.MbpsToBPS(10))
-	a.evaluate(t2)
+	holdAuto(a, t1, t2, func(at monotime.Time) {
+		fillLossSlotsBytes(a.brutal, at, 100, 0, config.MbpsToBPS(10))
+	})
 	require.Equal(t, autoModeBrutal, a.currentMode())
 }
 
@@ -1197,10 +1212,9 @@ func TestAutoExitsAtTargetCapWithNoGain(t *testing.T) {
 	a.lastSwitch = t0.Add(-2 * time.Minute)
 
 	// 饱和：容量 40 Mbps、发送 = 50/0.7 ≈ 71 Mbps → 丢包 44%、投递 40 Mbps。
-	for _, at := range []time.Duration{0, autoCongestionHold} {
-		fillLossSlotsBytes(a.brutal, t0.Add(at), 56, 44, config.MbpsToBPS(40))
-		a.evaluate(t0.Add(at))
-	}
+	holdAuto(a, t0, t0.Add(autoCongestionHold), func(at monotime.Time) {
+		fillLossSlotsBytes(a.brutal, at, 56, 44, config.MbpsToBPS(40))
+	})
 
 	require.Equal(t, autoModeBBR, a.currentMode(), "目标在上限、没有增益时高丢包必须还能触发退出")
 }
@@ -1225,4 +1239,255 @@ func TestAutoKeepsBrutalWhenPacingNotSaturated(t *testing.T) {
 
 	require.Equal(t, autoModeBrutal, a.currentMode(), "实际发送远未达到 pacing 预算时，高丢包不得按无增益退出")
 	require.True(t, a.congestionSince.IsZero(), "应用受限时不得开始拥塞计时")
+}
+
+// 事件间隔达到静默阈值时各 hold 计时必须归零：空闲前攒下的确认不能靠静默时间在
+// 下一个事件上直接兑现。覆盖 upgrade/starved/congestion/recover/lowTarget/capRaise。
+func TestAutoHoldsResetAfterEventIdleGap(t *testing.T) {
+	t.Parallel()
+
+	t.Run("upgrade", func(t *testing.T) {
+		t.Parallel()
+		a := newAutoSender(newHandle(config.MbpsToBPS(50)), nil)
+		a.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
+		a.bbrEstimate = func() uint64 { return config.MbpsToBPS(50) }
+
+		t0 := monotime.Now()
+		fillLossSlots(a.brutal, t0, 88, 12)
+		a.evaluate(t0)
+		require.False(t, a.upgradeSince.IsZero())
+
+		t1 := t0.Add(autoUpgradeHold + time.Second)
+		fillLossSlots(a.brutal, t1, 88, 12)
+		a.evaluate(t1)
+		require.Equal(t, autoModeBBR, a.currentMode(), "空闲后的首个事件不得直接兑现升级确认期")
+		require.Equal(t, t1, a.upgradeSince, "upgradeSince 必须从当前事件重新计时")
+	})
+
+	t.Run("starved", func(t *testing.T) {
+		t.Parallel()
+		a := newAutoSender(newHandle(config.MbpsToBPS(200)), nil)
+		a.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
+		a.bbrEstimate = func() uint64 { return config.MbpsToBPS(1) }
+
+		t0 := monotime.Now()
+		fillLossSlotsBytes(a.brutal, t0, 100, 0, config.MbpsToBPS(1))
+		a.evaluate(t0)
+		require.False(t, a.starvedSince.IsZero())
+
+		t1 := t0.Add(autoStarvedHold)
+		fillLossSlotsBytes(a.brutal, t1, 100, 0, config.MbpsToBPS(1))
+		a.evaluate(t1)
+		require.Equal(t, autoModeBBR, a.currentMode(), "正好一个 hold 的静默不得直接触发饥饿接管")
+		require.Equal(t, t1, a.starvedSince)
+	})
+
+	t.Run("congestion", func(t *testing.T) {
+		t.Parallel()
+		a := newAutoSender(newHandle(config.MbpsToBPS(45)), nil)
+		a.SetRTTStatsProvider(fakeRTTStats{srtt: 230 * time.Millisecond, minRTT: 228 * time.Millisecond})
+		a.mode = autoModeBrutal
+		a.entryDelivered = config.MbpsToBPS(20)
+		t0 := monotime.Now()
+		a.lastSwitch = t0.Add(-2 * time.Minute)
+
+		fillLossSlotsBytes(a.brutal, t0, 530, 470, config.MbpsToBPS(18))
+		a.evaluate(t0)
+		require.False(t, a.congestionSince.IsZero())
+
+		t1 := t0.Add(autoCongestionHold)
+		fillLossSlotsBytes(a.brutal, t1, 530, 470, config.MbpsToBPS(18))
+		a.evaluate(t1)
+		require.Equal(t, autoModeBrutal, a.currentMode(), "静默后的首个事件不得直接兑现拥塞保持期")
+		require.Equal(t, t1, a.congestionSince)
+	})
+
+	t.Run("recover", func(t *testing.T) {
+		t.Parallel()
+		a := newAutoSender(newHandle(config.MbpsToBPS(50)), nil)
+		a.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
+		a.bbrEstimate = func() uint64 { return config.MbpsToBPS(50) }
+		a.mode = autoModeBrutal
+		t0 := monotime.Now()
+		a.lastSwitch = t0.Add(-2 * time.Minute)
+
+		fillLossSlots(a.brutal, t0, 99, 1)
+		a.evaluate(t0)
+		require.False(t, a.recoverSince.IsZero())
+
+		t1 := t0.Add(autoRecoverHold)
+		fillLossSlots(a.brutal, t1, 99, 1)
+		a.evaluate(t1)
+		require.Equal(t, autoModeBrutal, a.currentMode(), "空闲后的首个事件不得直接兑现 30s 恢复确认期")
+		require.Equal(t, t1, a.recoverSince)
+	})
+
+	t.Run("low target", func(t *testing.T) {
+		t.Parallel()
+		a := newAutoSender(newHandle(config.MbpsToBPS(50)), nil)
+		a.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
+		a.bbrEstimate = func() uint64 { return config.MbpsToBPS(400) }
+		a.mode = autoModeBrutal
+		t0 := monotime.Now()
+		a.lastSwitch = t0.Add(-2 * time.Minute)
+
+		fillLossSlots(a.brutal, t0, 99, 1)
+		a.evaluate(t0)
+		require.False(t, a.lowTargetSince.IsZero())
+
+		t1 := t0.Add(autoTargetLowHold)
+		fillLossSlots(a.brutal, t1, 99, 1)
+		a.evaluate(t1)
+		require.Equal(t, autoModeBrutal, a.currentMode(), "空闲后的首个事件不得直接兑现目标过低确认期")
+		require.Equal(t, t1, a.lowTargetSince)
+	})
+
+	t.Run("cap raise", func(t *testing.T) {
+		t.Parallel()
+		a := newAutoSender(newHandle(config.MbpsToBPS(45)), nil)
+		a.SetRTTStatsProvider(fakeRTTStats{srtt: 224 * time.Millisecond, minRTT: 220 * time.Millisecond})
+		a.mode = autoModeBrutal
+		t0 := monotime.Now()
+		a.lastSwitch = t0.Add(-2 * time.Minute)
+		a.handle.SetCapBPS(config.MbpsToBPS(20))
+		capped := a.handle.TargetBPS()
+
+		fillLossSlotsBytes(a.brutal, t0, 88, 12, config.MbpsToBPS(35))
+		a.evaluate(t0)
+		require.False(t, a.capRaiseSince.IsZero())
+
+		t1 := t0.Add(3 * time.Second)
+		fillLossSlotsBytes(a.brutal, t1, 88, 12, config.MbpsToBPS(35))
+		a.evaluate(t1)
+		require.Equal(t, capped, a.handle.TargetBPS(), "静默不能把 cap 的抬升计时当连续观察")
+		require.Equal(t, t1, a.capRaiseSince)
+	})
+
+	t.Run("starved cap", func(t *testing.T) {
+		t.Parallel()
+		a := newAutoSender(newHandle(config.MbpsToBPS(45)), nil)
+		a.SetRTTStatsProvider(fakeRTTStats{srtt: 224 * time.Millisecond, minRTT: 220 * time.Millisecond})
+		a.mode = autoModeBrutal
+		a.starvedEntry = true
+		a.handle.SetCapBPS(config.MbpsToBPS(20))
+		capped := a.handle.TargetBPS()
+
+		t0 := monotime.Now()
+		fillLossSlots(a.brutal, t0, 100, 0)
+		a.evaluate(t0)
+		require.False(t, a.starvedCapSince.IsZero())
+
+		t1 := t0.Add(3 * time.Second)
+		fillLossSlots(a.brutal, t1, 100, 0)
+		a.evaluate(t1)
+		require.Equal(t, capped, a.handle.TargetBPS(), "静默不能直接兑现翻倍间隔")
+		require.Equal(t, t1, a.starvedCapSince)
+	})
+
+	t.Run("starved cap short idle", func(t *testing.T) {
+		t.Parallel()
+		a := newAutoSender(newHandle(config.MbpsToBPS(45)), nil)
+		a.SetRTTStatsProvider(fakeRTTStats{srtt: 50 * time.Millisecond, minRTT: 45 * time.Millisecond})
+		a.mode = autoModeBrutal
+		a.starvedEntry = true
+		a.handle.SetCapBPS(config.MbpsToBPS(20))
+		capped := a.handle.TargetBPS()
+
+		t0 := monotime.Now()
+		fillLossSlots(a.brutal, t0, 100, 0)
+		a.evaluate(t0)
+		require.False(t, a.starvedCapSince.IsZero())
+
+		// 1s 虽超过 250ms 的翻倍保持期，但已超过事件静默阈值，同样不能兑现。
+		t1 := t0.Add(time.Second)
+		fillLossSlots(a.brutal, t1, 100, 0)
+		a.evaluate(t1)
+		require.Equal(t, capped, a.handle.TargetBPS(), "短于旧 2s 阈值的空闲也不能兑现翻倍保持期")
+		require.Equal(t, t1, a.starvedCapSince)
+	})
+}
+
+// 非 link_clear 的长会话退出同样必须复位 flapStreak（接管存活超过抖动窗口即有效）。
+func TestAutoFlapStreakResetsOnLongNonLinkClearExit(t *testing.T) {
+	t.Parallel()
+
+	a := newAutoSender(newHandle(config.MbpsToBPS(45)), nil)
+	a.SetRTTStatsProvider(fakeRTTStats{srtt: 230 * time.Millisecond, minRTT: 228 * time.Millisecond})
+	a.mode = autoModeBrutal
+	a.entryDelivered = config.MbpsToBPS(20)
+	a.flapStreak = 2
+	t0 := monotime.Now()
+	a.lastSwitch = t0.Add(-(autoRecoverFlapWindow + time.Second))
+
+	holdAuto(a, t0, t0.Add(autoCongestionHold), func(at monotime.Time) {
+		fillLossSlotsBytes(a.brutal, at, 530, 470, config.MbpsToBPS(18))
+	})
+	require.Equal(t, autoModeBBR, a.currentMode())
+	require.Zero(t, a.flapStreak, "非 link_clear 的长会话退出同样必须复位抖动计数")
+}
+
+// 窗口内的非 link_clear 退出既不加也不减：flapStreak 只记录 link_clear 抖动。
+func TestAutoFlapStreakKeptOnShortNonLinkClearExit(t *testing.T) {
+	t.Parallel()
+
+	a := newAutoSender(newHandle(config.MbpsToBPS(45)), nil)
+	a.SetRTTStatsProvider(fakeRTTStats{srtt: 230 * time.Millisecond, minRTT: 228 * time.Millisecond})
+	a.mode = autoModeBrutal
+	a.entryDelivered = config.MbpsToBPS(20)
+	a.flapStreak = 2
+	t0 := monotime.Now()
+	a.lastSwitch = t0.Add(-5 * time.Second)
+
+	holdAuto(a, t0, t0.Add(autoCooldown+autoCongestionHold), func(at monotime.Time) {
+		fillLossSlotsBytes(a.brutal, at, 530, 470, config.MbpsToBPS(18))
+	})
+	require.Equal(t, autoModeBBR, a.currentMode())
+	require.Equal(t, uint8(2), a.flapStreak)
+}
+
+// ProbeRTT 的最小窗口是主动排空，auto 的 recovery 钉窗重播种不得在 ProbeRTT 里触发；
+// 同一状态离开 ProbeRTT 后仍必须正常重播种。
+func TestAutoDoesNotReseedProbeRttAsStalled(t *testing.T) {
+	t.Parallel()
+
+	a := newAutoSender(newHandle(config.MbpsToBPS(50)), nil)
+	a.SetRTTStatsProvider(fakeRTTStats{srtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond})
+	a.bbrEstimate = func() uint64 { return config.MbpsToBPS(100) }
+	spy := &reseedBBR{cwnd: 6 << 10, inRecovery: true, inProbeRtt: true}
+	a.bbr = spy
+
+	t0 := monotime.Now()
+	keepSending := func(at monotime.Time) { a.sentSinceEvent = true }
+	probeEnd := t0.Add(autoBBRStallHold + time.Second)
+	holdAuto(a, t0, probeEnd, keepSending)
+	require.Zero(t, spy.resets, "ProbeRTT 的最小窗口是主动排空，不是 recovery 钉窗")
+
+	spy.inProbeRtt = false
+	holdAuto(a, probeEnd, probeEnd.Add(autoBBRStallHold+time.Second), keepSending)
+	require.Equal(t, 1, spy.resets, "离开 ProbeRTT 后 recovery 钉窗仍需识别并重播种")
+}
+
+// peer 下调 raw target 时 growStarvedCap 会把 cap 重算回 raw（实际是降不是爬坡），不能算作 ramp 进度。
+func TestStarvedRetryBackoffIgnoresPeerCapDrop(t *testing.T) {
+	t.Parallel()
+
+	a := newAutoSender(newHandle(config.MbpsToBPS(200)), nil)
+	a.starvedStart = config.MbpsToBPS(10)
+	a.handle.SetCapBPS(config.MbpsToBPS(100))
+	a.handle.SetPeerBPS(config.MbpsToBPS(5))
+	a.starvedCapSince = monotime.Now().Add(-a.starvedGrowHold())
+	a.growStarvedCap(monotime.Now(), 0, brutalMinSamples)
+	require.Equal(t, config.MbpsToBPS(5), a.handle.CapBPS())
+	require.Equal(t, autoStarvedRetryBackoffProbe, a.starvedRetryBackoff(), "peer 下调导致的 cap 重算不算已爬坡")
+}
+
+func TestAutoEventIdleGapFollowsSmoothedRTT(t *testing.T) {
+	t.Parallel()
+
+	noRTT := newAutoSender(newHandle(config.MbpsToBPS(50)), nil)
+	require.Equal(t, autoEventIdleMin, noRTT.eventIdleGap())
+
+	slow := newAutoSender(newHandle(config.MbpsToBPS(50)), nil)
+	slow.SetRTTStatsProvider(fakeRTTStats{srtt: 1500 * time.Millisecond, minRTT: 1200 * time.Millisecond})
+	require.Equal(t, 3*time.Second, slow.eventIdleGap())
 }

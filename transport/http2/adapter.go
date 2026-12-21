@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"runtime"
 	"time"
 
 	utls "github.com/refraction-networking/utls"
@@ -15,6 +14,7 @@ import (
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/transport"
 	"github.com/nange/easyss/v3/transport/connpool"
+	"github.com/nange/easyss/v3/transport/internal/browser"
 )
 
 // Config 是 h2 适配器的输入：调度参数交给 connpool，这里只管 uTLS 与拨号。
@@ -61,7 +61,7 @@ func New(cfg Config) (transport.Transport, error) {
 		Timeouts:          timeouts,
 		ConnMaxBytes:      cfg.ConnMaxBytes,
 		ProbeToken:        cfg.ProbeToken,
-		UserAgent:         chromeUserAgent(),
+		UserAgent:         browser.ChromeUserAgent(),
 		OnResponse:        cfg.OnResponse,
 	})
 }
@@ -174,18 +174,4 @@ func defaultDialContext(ctx context.Context, network, addr string) (net.Conn, er
 		KeepAlive: 30 * time.Second,
 	}
 	return dialer.DialContext(ctx, network, addr)
-}
-
-func chromeUserAgent() string {
-	ver := utls.HelloChrome_Auto.Version
-	switch runtime.GOOS {
-	case "windows":
-		return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" + ver + ".0.0.0 Safari/537.36"
-	case "darwin":
-		return "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" + ver + ".0.0.0 Safari/537.36"
-	case "android":
-		return "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" + ver + ".0.0.0 Mobile Safari/537.36"
-	default:
-		return "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" + ver + ".0.0.0 Safari/537.36"
-	}
 }

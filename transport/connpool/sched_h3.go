@@ -53,6 +53,15 @@ func (s *h3Scheduler) Acquire(_ bool) *transportSlot {
 	return slot
 }
 
+// AcquireProbe 实现 Scheduler：探针只占槽位，不触发拥挤生长，也不计业务调度统计。
+func (s *h3Scheduler) AcquireProbe(_ bool) *transportSlot {
+	s.mu.Lock()
+	slot := s.pickLocked()
+	slot.acquireProbe()
+	s.mu.Unlock()
+	return slot
+}
+
 // Grow 实现 Scheduler：h3 的形状变化都在 Acquire/Tick 内部完成。
 func (s *h3Scheduler) Grow(bool) (string, int32) { return "", 0 }
 
@@ -61,7 +70,7 @@ func (s *h3Scheduler) CloseIdle() []*slotTransport {
 	s.mu.Lock()
 	idle := make([]*transportSlot, 0, s.live)
 	for i := range s.live {
-		if s.slots[i].active.Load() == 0 {
+		if !s.slots[i].inUse() {
 			idle = append(idle, s.slots[i])
 		}
 	}
@@ -99,8 +108,9 @@ func (s *h3Scheduler) armDeadlinesLocked(now time.Time) {
 		sl := s.slots[i]
 		if !sl.poolAlive() {
 			// 连接不在了（还没拨通，或被空闲回收/静默断开）：轮换时钟随之作废，重拨出来的
-			// 新连接重新起算，不会继承旧连接的截止时间。
+			// 新连接重新起算，不会继承旧连接的截止时间与字节预算。
 			sl.expireAt.Store(0)
+			sl.connBytes.Store(0)
 			continue
 		}
 		if sl.expireAt.Load() != 0 {
@@ -203,6 +213,9 @@ func (s *h3Scheduler) rotateLocked(now time.Time) {
 	}
 	for i := range s.live {
 		sl := s.slots[i]
+		if !sl.poolAlive() {
+			continue
+		}
 		if !s.rot.due(sl, now) {
 			continue
 		}
@@ -238,7 +251,7 @@ func (s *h3Scheduler) drainLocked() []*slotTransport {
 	i := 0
 	for i < s.live {
 		sl := s.slots[i]
-		if !sl.expiring.Load() || sl.active.Load() != 0 {
+		if !sl.expiring.Load() || sl.inUse() {
 			i++
 			continue
 		}
@@ -260,7 +273,7 @@ func (s *h3Scheduler) shrinkIdleLocked() []*slotTransport {
 		dropped := false
 		for i := range s.live {
 			sl := s.slots[i]
-			if sl.expiring.Load() || sl.active.Load() != 0 {
+			if sl.expiring.Load() || sl.inUse() {
 				continue
 			}
 			retired = append(retired, s.dropLocked(i)...)

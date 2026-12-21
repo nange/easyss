@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -97,18 +98,17 @@ type Transport struct {
 	quality                 qualityTracker
 	upgradeFailStreak       int // 升级流首响应传输失败连续次数；达到阈值只请求即时探针
 	probeInFlight           bool
-	startupProbePending     bool // 启动后首轮质量探针绕过空闲门控；发起即消费
-	retryProbePending       bool // 试用失败进入冷却后的下一次质量探针绕过空闲门控；发起或进入新 trial 即消费
-	probeRound              uint64
+	startupProbePending     bool   // 启动后首轮质量探针绕过空闲门控；发起即消费
+	retryProbePending       bool   // 试用失败进入冷却后的下一次质量探针绕过空闲门控；发起或进入新 trial 即消费
+	probeRound              uint64 // 最近一轮探针（含故障归因探针）的轮次
 	nextProbeAt             time.Time
-	lastProbeAt             time.Time // 上次探针发起时间，用于节流真实流失败触发的探测
+	lastProbeAt             time.Time // 最近一轮探针（含故障归因探针）发起时间，用于节流真实流失败触发的探测
 	probeUrgentPending      bool      // 真实流失败请求的故障归因探针，等待下一判定周期发起
 	probeBackoffUntil       time.Time // 周期探针的端点限流退避截止，独立于可被提前的 nextProbeAt
 	probeUrgentBackoffUntil time.Time // 故障归因探针的短限流退避截止，不随复核周期放大
 	probeBackoff            time.Duration
 	// off 相位单侧 h3 质量探针失败的短退避状态，由 stateMu 保护。
 	probeRetryCount   int
-	probeRetryBackoff time.Duration
 	probeRetryQuality bool // 本次短退避序列由启动首轮质量不达标触发
 	h3ProbeFailStreak int
 	h3RescueBackoff   time.Duration
@@ -185,6 +185,9 @@ func (t *Transport) Open(ctx context.Context, req transport.OpenRequest) (transp
 	if t.closing() {
 		return nil, errClosed
 	}
+	// 代次与 epoch 都在相位读取前捕获：期间若判死/相位切换，旧代流的结果只作用在旧代上，
+	// 不会撤销新相位或把已恢复的 h2 再次判死。
+	gen := t.h2DownGen.Load()
 	// epoch 在相位读取前捕获：期间若相位切换，旧 epoch 的结果/失败只会被忽略，
 	// 不会撤销新相位。
 	epoch := t.upgradeEpoch.Load()
@@ -192,24 +195,25 @@ func (t *Transport) Open(ctx context.Context, req transport.OpenRequest) (transp
 	case t.h2Down.Load():
 		return t.openSecondary(ctx, req, errH2Unavailable)
 	case upgradePhase(t.upgrade.Load()) != upgradeOff:
-		return t.openUpgraded(ctx, req, epoch)
+		return t.openUpgraded(ctx, req, epoch, gen)
 	default:
-		return t.openPrimary(ctx, req)
+		return t.openPrimary(ctx, req, gen)
 	}
 }
 
 // openPrimary 在 h2 上开流：开流阶段失败就是 h2 不可用，本次把错误如实返回，代理层按自己的
 // 重试预算重来时会直接走 h3。
-func (t *Transport) openPrimary(ctx context.Context, req transport.OpenRequest) (transport.Stream, error) {
+func (t *Transport) openPrimary(ctx context.Context, req transport.OpenRequest, gen uint64) (transport.Stream, error) {
 	stream, err := t.cfg.Primary.Open(ctx, req)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, err
 		}
-		t.markH2Down(err)
+		t.markH2DownForGen(gen, err)
 		return nil, err
 	}
-	return &watchStream{inner: stream, onDead: t.markH2Down, onWriteError: t.markH2Down}, nil
+	dead := func(err error) { t.markH2DownForGen(gen, err) }
+	return &watchStream{inner: stream, onDead: dead, onWriteError: dead}, nil
 }
 
 // shouldRouteH2 决定 trial 里的新流是否仍走 h2：机会型 trial 只把 1/4 新流作为 canary 交给
@@ -223,19 +227,19 @@ func (t *Transport) shouldRouteH2() bool {
 
 // openUpgraded 在升级到 h3 的相位里开流：机会型 trial 的 h2 canary 走主传输；h3 不可用或
 // 开流失败时让本次请求回到 h2。开流失败计入真实流失败信号，是否撤销升级由成对探针判定。
-func (t *Transport) openUpgraded(ctx context.Context, req transport.OpenRequest, epoch uint64) (transport.Stream, error) {
+func (t *Transport) openUpgraded(ctx context.Context, req transport.OpenRequest, epoch, gen uint64) (transport.Stream, error) {
 	if t.shouldRouteH2() {
-		return t.openPrimary(ctx, req)
+		return t.openPrimary(ctx, req, gen)
 	}
 	if t.h3Skipped() {
 		t.abandonUpgrade(epoch, "h3 unavailable during the upgrade")
-		return t.openPrimary(ctx, req)
+		return t.openPrimary(ctx, req, gen)
 	}
 	secondary, err := t.secondaryTransport()
 	if err != nil {
 		t.markH3Unsupported(err)
 		t.abandonUpgrade(epoch, "h3 transport unavailable")
-		return t.openPrimary(ctx, req)
+		return t.openPrimary(ctx, req, gen)
 	}
 	t.warnH3Once()
 	stream, err := secondary.Open(ctx, req)
@@ -244,7 +248,7 @@ func (t *Transport) openUpgraded(ctx context.Context, req transport.OpenRequest,
 			return nil, err
 		}
 		t.observeUpgradeResult(epoch, false)
-		return t.openPrimary(ctx, req)
+		return t.openPrimary(ctx, req, gen)
 	}
 	return &watchStream{
 		inner:    stream,
@@ -315,8 +319,14 @@ func (t *Transport) warnH3Once() {
 }
 
 func (t *Transport) markH2Down(cause error) {
+	t.markH2DownForGen(t.h2DownGen.Load(), cause)
+}
+
+// markH2DownForGen 只接受属于 gen 这一代的失效信号：h2 恢复后，旧代流迟到的
+// InvalidateConn/ErrConnRetired 不能把新代重新判死。
+func (t *Transport) markH2DownForGen(gen uint64, cause error) {
 	t.h2DownMu.Lock()
-	if t.h2Down.Load() {
+	if t.h2Down.Load() || t.h2DownGen.Load() != gen {
 		t.h2DownMu.Unlock()
 		return
 	}
@@ -677,17 +687,19 @@ func (t *Transport) Stats() transport.TransportStats {
 		// 否则它们恰好发生在池没建出来的时候（构建立即失败、救援先失败）会被遮成 standby。
 		switch {
 		case t.h3Unsupported.Load():
-			ts.H3State = "unsupported"
+			ts.H3State = transport.H3StateUnsupported
 		case t.h3CoolingDown():
-			ts.H3State = "cooling"
-		case phase == upgradeTrial:
-			ts.H3State = "trial"
-		case phase == upgradeUpgraded:
-			ts.H3State = "upgraded"
+			ts.H3State = transport.H3StateCooling
 		case t.cfg.BuildSecondary == nil:
-			ts.H3State = "off"
+			ts.H3State = transport.H3StateOff
+		case t.h2Down.Load():
+			ts.H3State = transport.H3StateActive
+		case phase == upgradeTrial:
+			ts.H3State = transport.H3StateTrial
+		case phase == upgradeUpgraded:
+			ts.H3State = transport.H3StateUpgraded
 		default:
-			ts.H3State = "standby"
+			ts.H3State = transport.H3StateStandby
 		}
 		return ts
 	}
@@ -696,19 +708,30 @@ func (t *Transport) Stats() transport.TransportStats {
 	ts.H3ActiveStreams = h3.ActiveStreams
 	ts.H3ConnsStatus = h3.H3ConnsStatus
 	ts.H3Congestion = h3.H3Congestion
+	if len(h3.GrowEvents) > 0 {
+		// 两条传输各自维护自己的环形缓冲；合并后仍按时间最新在前，避免只看 h2 的
+		// 增长事件而漏掉 h3 的 crowding/rotation。
+		merged := make([]transport.GrowEvent, 0, len(ts.GrowEvents)+len(h3.GrowEvents))
+		merged = append(merged, ts.GrowEvents...)
+		merged = append(merged, h3.GrowEvents...)
+		slices.SortStableFunc(merged, func(a, b transport.GrowEvent) int {
+			return b.Time.Compare(a.Time)
+		})
+		ts.GrowEvents = merged
+	}
 	switch {
 	case t.h3Unsupported.Load():
-		ts.H3State = "unsupported"
+		ts.H3State = transport.H3StateUnsupported
 	case t.h3CoolingDown():
-		ts.H3State = "cooling"
+		ts.H3State = transport.H3StateCooling
 	case t.h2Down.Load():
-		ts.H3State = "active"
+		ts.H3State = transport.H3StateActive
 	case phase == upgradeTrial:
-		ts.H3State = "trial"
+		ts.H3State = transport.H3StateTrial
 	case phase == upgradeUpgraded:
-		ts.H3State = "upgraded"
+		ts.H3State = transport.H3StateUpgraded
 	default:
-		ts.H3State = "standby"
+		ts.H3State = transport.H3StateStandby
 	}
 	return ts
 }
@@ -768,9 +791,9 @@ func (s *watchStream) Write(p []byte) (int, error) {
 	return n, err
 }
 
-// isStreamTeardown 报告写错误是否只是流在收尾（对端关闭、调用方取消），与连接可用性无关。
+// isStreamTeardown 报告写错误是否只是流在收尾（对端关闭、调用方取消/超时），与连接可用性无关。
 func isStreamTeardown(err error) bool {
-	return errors.Is(err, io.EOF) || errors.Is(err, context.Canceled)
+	return errors.Is(err, io.EOF) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
 // reportRescue 上报 h3 流的首个结果；无回调与重复调用都是空操作。
@@ -805,12 +828,18 @@ func (s *watchStream) AwaitResponse(ctx context.Context) error {
 	case err == nil || transport.IsServerAnsweredWithPage(err):
 		// 拿到任何响应都证明救援通路可用：网页应答是配置问题，不是传输问题。
 		s.reportRescue(true)
-	case errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled):
-		// 调用方取消不是路径失败；与 Write 路径的 isStreamTeardown 口径一致。
+	case errors.Is(err, context.Canceled) || isContextDone(ctx):
+		// 调用方取消/超时（含 bootstrap 响应窗口到期）不是路径失败，与 Write 路径的
+		// isStreamTeardown 口径一致。awaiter 自己返回的 DeadlineExceeded 仍按失败计。
 	case !transport.IsHandshakeRejected(err):
 		s.reportRescue(false)
 	}
 	return err
+}
+
+// isContextDone 报告等待响应所用 ctx 是否已因调用方取消/超时而结束。
+func isContextDone(ctx context.Context) bool {
+	return errors.Is(ctx.Err(), context.Canceled) || errors.Is(ctx.Err(), context.DeadlineExceeded)
 }
 
 func (s *watchStream) ConnAlive(ctx context.Context) (alive, ok bool) {
@@ -821,13 +850,19 @@ func (s *watchStream) ConnAlive(ctx context.Context) (alive, ok bool) {
 	return liveness.ConnAlive(ctx)
 }
 
-func (s *watchStream) InvalidateConn() {
-	if inv, ok := s.inner.(transport.ConnInvalidator); ok {
-		inv.InvalidateConn()
+func (s *watchStream) InvalidateConn() bool {
+	inv, ok := s.inner.(transport.ConnInvalidator)
+	if !ok {
+		// 底层流无法按代失效时没有真正采取任何动作，不能据此判死整条传输。
+		return false
+	}
+	if !inv.InvalidateConn() {
+		return false
 	}
 	if s.onDead != nil {
 		s.onDead(errInvalidated)
 	}
+	return true
 }
 
 func (s *watchStream) MarkBootstrapSent() {

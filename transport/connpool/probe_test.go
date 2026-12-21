@@ -17,6 +17,7 @@ import (
 	"github.com/nange/easyss/v3/server/handler"
 	"github.com/nange/easyss/v3/stats"
 	"github.com/nange/easyss/v3/transport"
+	"github.com/nange/easyss/v3/transport/internal/probeutil"
 )
 
 const testProbePayloadSize = 64 * 1024
@@ -144,7 +145,7 @@ func TestSlotProberCountsHeadProbes(t *testing.T) {
 // 载荷长度是服务端侧的可调参数：客户端接受服务端声明的任意可测长度，否则调整
 // ProbePayloadSize 会让旧客户端把探测判成 unsupported 并永久退回被动检测。
 func TestSlotProberAcceptsAnyServerPayloadSize(t *testing.T) {
-	for _, size := range []int{probeMinBodySize, config.ProbePayloadSize, 512 * 1024} {
+	for _, size := range []int{probeutil.MinBodySize, config.ProbePayloadSize, 512 * 1024} {
 		ts, token := newProbeServer(t, size)
 		prober := &slotProber{serverURL: ts.URL, token: token}
 
@@ -169,14 +170,14 @@ func TestProbeSpeed(t *testing.T) {
 		{"first chunk excluded can cross the threshold", 128 * kib, 32 * kib, 2400 * time.Millisecond, 40 * kib},
 		{"whole payload timed", 128 * kib, 0, 1600 * time.Millisecond, 80 * kib},
 		{"nothing delivered", 0, 0, time.Second, 0},
-		{"no measurable window", 128 * kib, 128 * kib, 0, maxProbeSpeed},
-		{"clamped to the cap", 128 * kib, 32 * kib, time.Microsecond, maxProbeSpeed},
+		{"no measurable window", 128 * kib, 128 * kib, 0, probeutil.MaxGoodput},
+		{"clamped to the cap", 128 * kib, 32 * kib, time.Microsecond, probeutil.MaxGoodput},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := probeSpeed(tc.total, tc.first, tc.elapsed)
+			got := probeutil.Goodput(tc.total, tc.first, tc.elapsed)
 			if math.Abs(got-tc.want) > 1 {
-				t.Fatalf("probeSpeed(%d, %d, %v) = %v, want %v",
+				t.Fatalf("Goodput(%d, %d, %v) = %v, want %v",
 					tc.total, tc.first, tc.elapsed, got, tc.want)
 			}
 		})
@@ -196,12 +197,12 @@ func TestSlotProberInconclusiveOnUnmeasurableLength(t *testing.T) {
 		}},
 		{"below the measurable window", func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/octet-stream")
-			w.Header().Set("Content-Length", strconv.Itoa(probeMinBodySize-1))
+			w.Header().Set("Content-Length", strconv.Itoa(probeutil.MinBodySize-1))
 			w.WriteHeader(http.StatusOK)
 		}},
 		{"above the measurable window", func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/octet-stream")
-			w.Header().Set("Content-Length", strconv.Itoa(probeMaxBodySize+1))
+			w.Header().Set("Content-Length", strconv.Itoa(probeutil.MaxBodySize+1))
 			w.WriteHeader(http.StatusOK)
 		}},
 	}

@@ -47,7 +47,10 @@ func (s *fakeStream) AwaitResponse(ctx context.Context) error {
 	return s.awaitErr
 }
 
-func (s *fakeStream) InvalidateConn()                        { s.invalidated.Add(1) }
+func (s *fakeStream) InvalidateConn() bool {
+	s.invalidated.Add(1)
+	return true
+}
 func (s *fakeStream) ConnAlive(context.Context) (bool, bool) { return true, true }
 func (s *fakeStream) MarkBootstrapSent()                     { s.bootstrapped.Add(1) }
 func (s *fakeStream) SlotDraining() bool                     { return false }

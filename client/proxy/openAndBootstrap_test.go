@@ -39,6 +39,8 @@ type awaitableStream struct {
 	await      func(ctx context.Context) error
 	alive      bool
 	aliveKnown bool
+	// invalidateFails 模拟按代失效落空：例如连接已被替换，调用没有实际关闭连接。
+	invalidateFails bool
 
 	mu          sync.Mutex
 	awaitCalls  int
@@ -65,10 +67,11 @@ func (s *awaitableStream) ConnAlive(context.Context) (bool, bool) {
 	return s.alive, s.aliveKnown
 }
 
-func (s *awaitableStream) InvalidateConn() {
+func (s *awaitableStream) InvalidateConn() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.invalidates++
+	return !s.invalidateFails
 }
 
 func (s *awaitableStream) Close() error {

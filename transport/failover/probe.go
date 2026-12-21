@@ -11,6 +11,7 @@ import (
 
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/transport"
+	"github.com/nange/easyss/v3/transport/internal/probeutil"
 )
 
 type probeStatus int
@@ -99,10 +100,10 @@ func probeTransportMultiplier(ctx context.Context, tr transport.Transport, endpo
 			return classifyProbeError(ctx.Err())
 		}
 	}
-	if total < config.H3UpgradeProbeMinBody || total > config.H3UpgradeProbeMaxBody {
+	if total < probeutil.MinBodySize || total > probeutil.MaxBodySize {
 		return probeOutcome{status: probeInconclusive}
 	}
-	bps := probeBodyGoodput(total, first, time.Since(bodyStart))
+	bps := probeutil.Goodput(total, first, time.Since(bodyStart))
 	if bps <= 0 {
 		return probeOutcome{status: probeInconclusive}
 	}
@@ -135,22 +136,4 @@ func probeEndpointWithMultiplier(endpoint string, mult int) string {
 		sep = "&"
 	}
 	return endpoint + sep + config.ProbeMultiplierQueryParam + "=" + strconv.Itoa(mult)
-}
-
-const maxProbeGoodput = 1 << 30
-
-// probeBodyGoodput 与 connpool 的 probeSpeed 同口径：首块在计时起点前已到达，只按后续
-// 字节折算速率；载荷被一次读完时退回总量估计。
-func probeBodyGoodput(total, first int64, elapsed time.Duration) float64 {
-	if total <= 0 {
-		return 0
-	}
-	if elapsed <= 0 {
-		return float64(maxProbeGoodput)
-	}
-	measured := total - first
-	if measured <= 0 {
-		measured = total
-	}
-	return min(float64(measured)/elapsed.Seconds(), float64(maxProbeGoodput))
 }

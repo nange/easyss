@@ -105,20 +105,34 @@ type ConnLiveness interface {
 
 // ConnInvalidator 由能强制关闭本流底层连接的流实现。http.Transport 只暴露
 // CloseIdleConnections，关不掉承载活跃流的连接，判死重试因此需要按连接身份精确关闭。
+// 返回 false 表示这次调用没有实际失效任何连接，调用方仍需走 CloseIdle 兜底。
 type ConnInvalidator interface {
-	InvalidateConn()
+	InvalidateConn() bool
 }
 
 type OpenRequest struct {
 	Endpoint     string
 	Salt         string
 	HighPriority bool
-	// Probe 标记质量探针流：不进入槽位健康、重流与槽位字节统计，只用于路径测量；
-	// 200 响应须为 application/octet-stream，否则按端点不可用报错。
+	// Probe 标记质量探针流：不进入槽位健康、重流、槽位字节与业务统计，不触发扩容，
+	// 只占用槽位防止回收并用于路径测量；200 响应须为 application/octet-stream，否则按端点不可用报错。
 	Probe bool
 	// Target 是目标地址 "host:port"，从不参与调度，只用于把槽位增长事件归因到触发它的请求。
 	Target string
 }
+
+// H3State 是 h3 连接/升级状态在诊断快照中的枚举值。
+type H3State string
+
+const (
+	H3StateStandby     H3State = "standby"
+	H3StateActive      H3State = "active"
+	H3StateTrial       H3State = "trial"
+	H3StateUpgraded    H3State = "upgraded"
+	H3StateUnsupported H3State = "unsupported"
+	H3StateCooling     H3State = "cooling"
+	H3StateOff         H3State = "off"
+)
 
 type TransportStats struct {
 	Conns                 int `json:"conns"`
@@ -134,9 +148,9 @@ type TransportStats struct {
 	// active（h2 已判死、流量正在走 h3）/trial（路径质量满足条件，正在用探针试用 h3）/
 	// upgraded（质量确认后保留 h3）/unsupported（服务端没有 h3）/cooling（连续 h3 失败后暂停）/
 	// off（没有 h3 能力）。
-	H3Conns         int    `json:"h3_conns,omitempty"`
-	H3ActiveStreams int    `json:"h3_active_streams,omitempty"`
-	H3State         string `json:"h3_state,omitempty"`
+	H3Conns         int     `json:"h3_conns,omitempty"`
+	H3ActiveStreams int     `json:"h3_active_streams,omitempty"`
+	H3State         H3State `json:"h3_state,omitempty"`
 	// H3ConnsStatus 是 h3 存活槽位的状态摘要，元素形如 "<index>:<active>:<status>"；没有 h3 池时省略。
 	H3ConnsStatus string `json:"h3_conns_status,omitempty"`
 	// H3Congestion 是当前存活 QUIC 连接上拥塞控制器的时点快照，h3 没建连接时为 nil。
@@ -165,8 +179,8 @@ type H3UpgradeStats struct {
 	TrialStartedAt   *time.Time `json:"trial_started_at,omitempty"` // 最近一次 trial 的开始时间；退出后保留到下次 trial
 	TrialConfirm     int        `json:"trial_confirm,omitempty"`    // 最近一次 trial 满足质量判据的确认轮数
 	TrialReject      int        `json:"trial_reject,omitempty"`     // 最近一次 trial 未达到质量判据的轮数
-	LastProbeAt      *time.Time `json:"last_probe_at,omitempty"`    // 最近一轮质量探针的发起时间
-	ProbeRound       uint64     `json:"probe_round,omitempty"`      // 最近一轮质量探针发出的轮次
+	LastProbeAt      *time.Time `json:"last_probe_at,omitempty"`    // 最近一轮探针（含故障归因探针）的发起时间
+	ProbeRound       uint64     `json:"probe_round,omitempty"`      // 最近一轮探针（含故障归因探针）发出的轮次
 	LastExitReason   string     `json:"last_exit_reason,omitempty"`
 	BlockedReason    string     `json:"blocked_reason,omitempty"` // 当前未进入 trial 的阻塞原因；进入 trial 后清空
 	NextProbeAt      *time.Time `json:"next_probe_at,omitempty"`  // 下一次质量探针的排期；无未来排期时省略，到点仍受空闲门控约束（启动首轮、trial 确认、冷却重试与故障恢复复核除外）

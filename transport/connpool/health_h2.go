@@ -38,7 +38,7 @@ func (lc *h2Health) tick(interval time.Duration) {
 // 再退役越过 h2 空闲阈值的空闲连接，最后把仍有连接信号的槽位标记为待复核。
 func (lc *h2Health) onSuspend(now time.Time) (armed, retired int) {
 	for _, ls := range lc.sched.LiveSlots() {
-		ls.Slot.lastHeavy = 0
+		ls.Slot.resetHeavyBaseline()
 	}
 	retired = lc.retireIdlePastH2Timeout(now)
 	return armSuspects(lc.sched.LiveSlots(), lc.probeFunc != nil), retired
@@ -59,7 +59,7 @@ func (lc *h2Health) retireIdlePastH2Timeout(now time.Time) (retired int) {
 
 		for _, s := range slots {
 			gen := s.generation()
-			if gen == nil || s.active.Load() != 0 || s.idleFor(now) <= lc.idleTimeout {
+			if gen == nil || s.inUse() || s.idleFor(now) <= lc.idleTimeout {
 				continue
 			}
 			if s.retireIdleConn(gen, "suspend outlived h2 idle timeout") {
@@ -86,7 +86,7 @@ func (lc *h2Health) evaluate(interval time.Duration) {
 		for i, s := range slots {
 			lc.evaluateSlotHealth(i, s, interval, linkOK)
 			lc.evaluateRotation(i, s)
-			if linkOK && s.degraded.Load() && s.active.Load() == 0 {
+			if linkOK && s.degraded.Load() && !s.inUse() {
 				lc.retire(i, s)
 			}
 		}
@@ -116,6 +116,8 @@ func (s *transportSlot) clearProbeProgress() {
 }
 
 func (lc *h2Health) evaluateSlotHealth(idx int, s *transportSlot, interval time.Duration, linkOK bool) {
+	s.sampleMu.Lock()
+	defer s.sampleMu.Unlock()
 	if s.probeStateStale() {
 		s.resetProbeState()
 	}
@@ -287,7 +289,7 @@ func (lc *h2Health) probeSlot(idx int, s *transportSlot, now time.Time) {
 // 标记 expiring 后只在 idle 时收尾，绝不打断在飞流。
 func (lc *h2Health) evaluateRotation(idx int, s *transportSlot) {
 	if s.expiring.Load() {
-		if s.active.Load() == 0 {
+		if !s.inUse() {
 			if p := s.pool(); p != nil {
 				p.CloseIdleConnections()
 			}
@@ -314,13 +316,14 @@ func (lc *h2Health) retire(idx int, s *transportSlot) {
 	if p := s.pool(); p != nil {
 		p.CloseIdleConnections()
 	}
-	if !lc.sched.remove(s) {
+	gen, removed := lc.sched.retireSlot(s)
+	if !removed {
 		return
 	}
 	// 退役的槽位留在预分配数组里等下次扩容，它这一代的池必须就地关掉：h3 的池带着
 	// UDP socket 与 quic.Transport 的收发 goroutine，等重新扩容或整体 Close 才回收
 	// 等于把它们挂在没人用的槽位上。
-	if gen := s.generation(); gen != nil && s.advanceGeneration(gen) {
+	if gen != nil {
 		if err := gen.pool.Close(); err != nil {
 			log.Debug("[TRANSPORT] pool close failed", "slot", idx, "err", err)
 		}

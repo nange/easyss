@@ -345,8 +345,7 @@ func invalidateDeadStream(stream transport.Stream) bool {
 	if !ok {
 		return false
 	}
-	inv.InvalidateConn()
-	return true
+	return inv.InvalidateConn()
 }
 
 // 等已关闭的流的 RoundTrip 收敛：没有按代失效能力时，只有这时 CloseIdle 才能丢掉这条

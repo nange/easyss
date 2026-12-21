@@ -212,7 +212,7 @@ func TestHTTP2Stream_InvalidateConnClosesExactlyOnce(t *testing.T) {
 
 	var wg sync.WaitGroup
 	for _, s := range streamsOnConn {
-		wg.Go(s.InvalidateConn)
+		wg.Go(func() { s.InvalidateConn() })
 	}
 	wg.Wait()
 

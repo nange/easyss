@@ -108,6 +108,9 @@ const (
 	autoStarvedFailHold          = 2 * time.Second
 
 	autoCooldown = 12 * time.Second
+	// autoEventIdleMin 是相邻拥塞事件间隔的静默下界，取最短 hold（starved cap 的 RTT 下限）。
+	// 达到它（或 2×srtt，高 RTT 链路的事件间隔天然接近 RTT）就不能再把空档算作连续观察。
+	autoEventIdleMin = autoStarvedGrowHoldMin
 
 	// BBR 的窗口被 recovery 钉在远低于自身估计 BDP 的水平时重新播种：这条链路每轮都有
 	// 丢包，recoveryWindow 与在飞字节互相锁死，不抬起来会一直停在 4 个包。
@@ -130,6 +133,7 @@ type bbrResetter interface {
 	quiccongestion.CongestionControlEx
 	ReseedWindow()
 	IsAppLimited() bool
+	InProbeRtt() bool
 }
 
 // autoRTTSlot 是 1 秒槽位里观察到的最小 srtt，时间戳用来丢弃滑出窗口的旧值。
@@ -155,7 +159,7 @@ type autoSender struct {
 	congestionSince monotime.Time
 	recoverSince    monotime.Time
 	lowTargetSince  monotime.Time
-	lastEval        monotime.Time
+	lastEvent       monotime.Time
 	bbrStallSince   monotime.Time
 	// sentSinceEvent 表示上一次拥塞事件之后发过包：窗口受限的流每次事件前都会补发，
 	// 空闲流不会。用时间近似做不到这一点（钉住的窗口每轮首发之后恰好隔一个 RTT）。
@@ -171,6 +175,9 @@ type autoSender struct {
 	// starvedEntry 表示当前 Brutal 是通过"目标远高于实测"接管进来的：这类接管要粘到
 	// BBR 的估计恢复为止，否则 link_clear 会在 20s 后把连接送回低速率 BBR，形成锯齿。
 	starvedEntry bool
+	// starvedRamped 表示本次接管的上限已经抬升过；退避分档只看它，不看会被
+	// SetCapBPS(0) 清掉或 peer 下调改写的 CapBPS。
+	starvedRamped bool
 	// flapStreak 是"进 Brutal 后不到 autoRecoverFlapWindow 就被 link_clear 打回"的连续次数，
 	// 只用来抬高下一次入场的确认时长，不参与任何继续/退出的判定。
 	flapStreak uint8
@@ -326,6 +333,7 @@ func (a *autoSender) OnCongestionEventEx(priorInFlight quiccongestion.ByteCount,
 }
 
 func (a *autoSender) evaluate(now monotime.Time) {
+	a.dropHoldsAfterIdle(now)
 	a.noteRTT(now)
 	w := a.brutal.windowStats(now)
 	lossRate, samples := w.lossRate(), w.samples()
@@ -439,6 +447,35 @@ func (a *autoSender) evaluate(now monotime.Time) {
 	}
 }
 
+// eventIdleGap 是判定“仍在持续观测”的相邻事件上限：2×srtt 给高 RTT 链路的 ACK 时钟
+// 留余量，下限取 autoEventIdleMin；达到它的间隔说明这段 hold 被静默打断。
+func (a *autoSender) eventIdleGap() time.Duration {
+	gap := autoEventIdleMin
+	if a.rttStats != nil {
+		if rtt := 2 * a.rttStats.SmoothedRTT(); rtt > gap {
+			gap = rtt
+		}
+	}
+	return gap
+}
+
+// dropHoldsAfterIdle 让所有“连续满足 hold”的计时器在静默后失效：quic-go 只在 ACK/丢包
+// 时回调，事件间隔达到 eventIdleGap 说明发送方向空闲（或整窗丢失），静默不能算进确认期。
+func (a *autoSender) dropHoldsAfterIdle(now monotime.Time) {
+	if !a.lastEvent.IsZero() && now.Sub(a.lastEvent) >= a.eventIdleGap() {
+		a.upgradeSince = 0
+		a.congestionSince = 0
+		a.recoverSince = 0
+		a.lowTargetSince = 0
+		a.starvedSince = 0
+		a.starvedCapSince = 0
+		a.starvedLossSince = 0
+		a.capRaiseSince = 0
+		a.bbrStallSince = 0
+	}
+	a.lastEvent = now
+}
+
 // startStarvedEscalation 让固定速率接管一个"无丢包但投递远低于目标"的连接：有效目标从
 // 投递的 autoStarvedCapRatio 倍起步，之后由 growStarvedCap 逐级抬到配置目标。
 func (a *autoSender) startStarvedEscalation(now monotime.Time, lossRate float64, samples uint64) {
@@ -448,6 +485,7 @@ func (a *autoSender) startStarvedEscalation(now monotime.Time, lossRate float64,
 	a.starvedStart = startCap
 	a.starvedCapSince = now
 	a.starvedEntry = true
+	a.starvedRamped = false
 }
 
 // evaluateStarvedFailure 在饥饿接管期间检查是否该提前交回 BBR：接管期持续丢包说明
@@ -496,7 +534,7 @@ func (a *autoSender) starvedRetryAllowed(now monotime.Time) bool {
 // starvedRetryBackoff 区分失败成因：上限还停在起点就失败，说明探针本身超发（链路远低于
 // 起点），退避要长；上限已翻倍过，说明链路能到一个中间值，可以早一点重试。
 func (a *autoSender) starvedRetryBackoff() time.Duration {
-	if a.handle.CapBPS() <= a.starvedStart {
+	if !a.starvedRamped {
 		return autoStarvedRetryBackoffProbe
 	}
 	return autoStarvedRetryBackoffRamp
@@ -527,6 +565,9 @@ func (a *autoSender) growStarvedCap(now monotime.Time, lossRate float64, samples
 		next = cur * 2
 	}
 	a.handle.SetCapBPS(next)
+	if next > cur {
+		a.starvedRamped = true
+	}
 	a.starvedCapSince = now
 }
 
@@ -649,11 +690,6 @@ func (a *autoSender) rttBloated(factor float64, margin time.Duration) bool {
 func (a *autoSender) reseedStalledBBR(now monotime.Time) {
 	stalled := a.bbrWindowStalled()
 	a.sentSinceEvent = false
-	// 事件间隔超过保持时长说明这段停滞被空闲打断（例如长时间没有流量），重新计时。
-	if !a.lastEval.IsZero() && now.Sub(a.lastEval) >= autoBBRStallHold {
-		a.bbrStallSince = 0
-	}
-	a.lastEval = now
 	if !stalled {
 		a.bbrStallSince = 0
 		return
@@ -670,9 +706,10 @@ func (a *autoSender) reseedStalledBBR(now monotime.Time) {
 }
 
 // bbrWindowStalled 表示 BBR 处于 recovery、窗口被恢复窗口钉在远低于估计 BDP 的水平，且上一次
-// 事件之后发过包。只看 recovery：STARTUP 下恢复窗口不生效，那里的窗口本来就低于 BDP。
+// 事件之后发过包。STARTUP 的窗口本来就低、ProbeRTT 的最小窗口是主动排空，都不算停滞。
 func (a *autoSender) bbrWindowStalled() bool {
-	if a.rttStats == nil || !a.bbr.InRecovery() || !a.sentSinceEvent {
+	// ProbeRTT 的最小窗口是主动排空，不是 recovery 钉住；误判会在 2s 后强行退出 ProbeRTT。
+	if a.rttStats == nil || !a.bbr.InRecovery() || a.bbr.InProbeRtt() || !a.sentSinceEvent {
 		return false
 	}
 	estimate, minRTT := a.estimateBPS(), a.rttStats.MinRTT()
@@ -692,13 +729,13 @@ func (a *autoSender) switchMode(now monotime.Time, to autoMode, reason string, l
 	if a.starvedEntry && from == autoModeBrutal && (reason == autoReasonCongestion || reason == autoReasonStarvedLoss) {
 		a.starvedRetryAt = now.Add(a.starvedRetryBackoff())
 	}
-	// 接管后 autoRecoverFlapWindow 内发生 link_clear 视为边缘抖动，抬高下一次入场
-	// 确认成本；接管活过这个窗口说明有效，计数复位。
-	if from == autoModeBrutal && reason == autoReasonLinkClear && !a.starvedEntry {
-		if now.Sub(a.lastSwitch) < autoRecoverFlapWindow {
-			a.flapStreak = min(a.flapStreak+1, autoFlapStreakMax)
-		} else {
+	// 接管活过 autoRecoverFlapWindow 说明入场有效，任何退出路径都复位抖动计数；
+	// 窗口内的 link_clear 视为边缘抖动，抬高下一次入场确认成本。
+	if from == autoModeBrutal && to == autoModeBBR {
+		if now.Sub(a.lastSwitch) >= autoRecoverFlapWindow {
 			a.flapStreak = 0
+		} else if reason == autoReasonLinkClear && !a.starvedEntry {
+			a.flapStreak = min(a.flapStreak+1, autoFlapStreakMax)
 		}
 	}
 	a.mode = to
@@ -725,6 +762,7 @@ func (a *autoSender) switchMode(now monotime.Time, to autoMode, reason string, l
 	a.starvedLossSince = 0
 	a.capRaiseSince = 0
 	a.starvedEntry = false
+	a.starvedRamped = false
 	if to == autoModeBBR {
 		// 回到 BBR 必须撤掉探索上限，否则 BBR 的估算会被自己设的上限压住。
 		a.handle.SetCapBPS(0)

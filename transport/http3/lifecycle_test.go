@@ -1,0 +1,316 @@
+package http3
+
+import (
+	"context"
+	"crypto/tls"
+	"io"
+	"net"
+	"net/http"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/apernet/quic-go"
+	qhttp3 "github.com/apernet/quic-go/http3"
+	"github.com/stretchr/testify/require"
+
+	"github.com/nange/easyss/v3/config"
+	"github.com/nange/easyss/v3/transport"
+	"github.com/nange/easyss/v3/transport/connpool"
+)
+
+// GOAWAY 后旧连接仍可能在排空活动流；重试拨出的新连接不能关闭旧连接的 transport/socket。
+func TestGoAwayRedialKeepsOldStreamAlive(t *testing.T) {
+	releaseA := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseA) }) }
+	t.Cleanup(release)
+
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		buf := make([]byte, 4)
+		if _, err := io.ReadFull(r.Body, buf); err != nil {
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.WriteHeader(http.StatusOK)
+		if r.Header.Get("x-es") == "A" {
+			_, _ = w.Write([]byte("pong"))
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			select {
+			case <-releaseA:
+			case <-r.Context().Done():
+				return
+			}
+			_, _ = w.Write([]byte("tail"))
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			return
+		}
+		_, _ = w.Write([]byte("pong"))
+	})
+
+	cert := selfSignedCert(t)
+	ln, err := quic.ListenAddr("127.0.0.1:0", &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		NextProtos:   []string{"h3"},
+	}, &quic.Config{})
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(func() {
+		cancel()
+		_ = ln.Close()
+	})
+
+	srvOld := &qhttp3.Server{Handler: handler}
+	srvNew := &qhttp3.Server{Handler: handler}
+	var useNew atomic.Bool
+	var accepted atomic.Int32
+	go func() {
+		for {
+			conn, err := ln.Accept(ctx)
+			if err != nil {
+				return
+			}
+			accepted.Add(1)
+			srv := srvOld
+			if useNew.Load() {
+				srv = srvNew
+			}
+			go func() { _ = srv.ServeQUICConn(conn) }()
+		}
+	}()
+
+	tr, err := New(Config{
+		ServerURL: "https://" + ln.Addr().String(),
+		TLSConfig: &tls.Config{
+			InsecureSkipVerify: true, //nolint:gosec // 测试服务器自签证书
+			NextProtos:         []string{"h3"},
+		},
+		Timeouts: config.Timeouts{Base: 2 * time.Second},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = tr.Close() })
+
+	open := func(salt string) transport.Stream {
+		t.Helper()
+		stream, err := tr.Open(context.Background(), transport.OpenRequest{
+			Endpoint:     config.EndpointTCP,
+			Salt:         salt,
+			HighPriority: true,
+		})
+		require.NoError(t, err)
+		_, err = stream.Write([]byte("ping"))
+		require.NoError(t, err)
+		waitCtx, waitCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer waitCancel()
+		require.NoError(t, stream.(transport.ResponseAwaiter).AwaitResponse(waitCtx))
+		return stream
+	}
+	openBestEffort := func(salt string) (transport.Stream, error) {
+		stream, err := tr.Open(context.Background(), transport.OpenRequest{
+			Endpoint:     config.EndpointTCP,
+			Salt:         salt,
+			HighPriority: true,
+		})
+		if err != nil {
+			return nil, err
+		}
+		if _, err := stream.Write([]byte("ping")); err != nil {
+			_ = stream.Close()
+			return nil, err
+		}
+		waitCtx, waitCancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+		defer waitCancel()
+		if err := stream.(transport.ResponseAwaiter).AwaitResponse(waitCtx); err != nil {
+			_ = stream.Close()
+			return nil, err
+		}
+		return stream, nil
+	}
+
+	streamA := open("A")
+	t.Cleanup(func() { _ = streamA.Close() })
+	require.Equal(t, []byte("pong"), readWithinTimeout(t, streamA, 4))
+
+	go func() { _ = srvOld.Shutdown(context.Background()) }()
+	useNew.Store(true)
+
+	var streamB transport.Stream
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		time.Sleep(100 * time.Millisecond)
+		stream, err := openBestEffort("B")
+		if err == nil && accepted.Load() >= 2 {
+			streamB = stream
+			break
+		}
+		if stream != nil {
+			_ = stream.Close()
+		}
+	}
+	require.NotNil(t, streamB, "client did not redial a second connection after GOAWAY")
+	t.Cleanup(func() { _ = streamB.Close() })
+
+	release()
+	require.Equal(t, []byte("tail"), readWithinTimeout(t, streamA, 4))
+}
+
+type lifecycleRecordingGen struct {
+	mu         sync.Mutex
+	current    *connpool.Conn
+	registered []*connpool.Conn
+	retired    []*connpool.Conn
+	advances   int
+}
+
+func (g *lifecycleRecordingGen) RegisterConn(c io.Closer) *connpool.Conn {
+	tok := connpool.NewConn(c)
+	g.mu.Lock()
+	g.current = tok
+	g.registered = append(g.registered, tok)
+	g.mu.Unlock()
+	return tok
+}
+
+// Retire 复刻 slotTransport.retireGeneration 的 CAS：只有仍是当前身份才换代。
+func (g *lifecycleRecordingGen) Retire(expect *connpool.Conn) {
+	g.mu.Lock()
+	g.retired = append(g.retired, expect)
+	if g.current == expect {
+		g.current = nil
+		g.advances++
+	}
+	g.mu.Unlock()
+}
+
+func (g *lifecycleRecordingGen) Pool() connpool.Pool { return nil }
+
+func (g *lifecycleRecordingGen) snapshot() (current *connpool.Conn, registered, retired []*connpool.Conn, advances int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.current, append([]*connpool.Conn(nil), g.registered...),
+		append([]*connpool.Conn(nil), g.retired...), g.advances
+}
+
+type lifecycleTrackedPacketConn struct {
+	net.PacketConn
+	closed atomic.Int32
+}
+
+func (c *lifecycleTrackedPacketConn) Close() error {
+	c.closed.Add(1)
+	return c.PacketConn.Close()
+}
+
+func startLifecycleQUICServer(t *testing.T) *net.UDPAddr {
+	t.Helper()
+	cert := selfSignedCert(t)
+	ln, err := quic.ListenAddr("127.0.0.1:0", &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		NextProtos:   []string{"h3"},
+	}, &quic.Config{})
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(func() {
+		cancel()
+		_ = ln.Close()
+	})
+	go func() {
+		for {
+			conn, err := ln.Accept(ctx)
+			if err != nil {
+				return
+			}
+			go func() { <-conn.Context().Done() }()
+		}
+	}()
+	return ln.Addr().(*net.UDPAddr)
+}
+
+func dialLifecycleQUIC(t *testing.T, addr *net.UDPAddr) (*quic.Transport, *lifecycleTrackedPacketConn, *quic.Conn) {
+	t.Helper()
+	raw, err := net.ListenPacket("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	pc := &lifecycleTrackedPacketConn{PacketConn: raw}
+	qt := &quic.Transport{Conn: pc}
+	t.Cleanup(func() { _ = pc.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, err := qt.Dial(ctx, addr, &tls.Config{
+		InsecureSkipVerify: true, //nolint:gosec // 测试服务器自签证书
+		NextProtos:         []string{"h3"},
+	}, &quic.Config{})
+	if err != nil {
+		_ = qt.Close()
+		t.Fatalf("dial QUIC: %v", err)
+	}
+	return qt, pc, conn
+}
+
+// 同代先换上新连接、旧连接随后才关闭时，旧身份不得把新连接所在代退役。
+func TestLateOldConnCloseDoesNotRetireNewConn(t *testing.T) {
+	addr := startLifecycleQUICServer(t)
+	g := &lifecycleRecordingGen{}
+	p := &quicPool{g: g, tr: &qhttp3.Transport{}}
+	t.Cleanup(func() { _ = p.Close() })
+
+	qt1, pc1, conn1 := dialLifecycleQUIC(t, addr)
+	require.True(t, p.install(qt1, pc1, conn1, nil))
+	qt2, pc2, conn2 := dialLifecycleQUIC(t, addr)
+	require.True(t, p.install(qt2, pc2, conn2, nil))
+	require.Equal(t, int32(0), pc1.closed.Load(), "installing a replacement closed the old socket")
+	require.NoError(t, conn1.Context().Err())
+
+	_, registered, _, _ := g.snapshot()
+	require.Len(t, registered, 2)
+	tok1, tok2 := registered[0], registered[1]
+
+	require.NoError(t, tok1.Close())
+	require.Eventually(t, func() bool {
+		_, _, retired, _ := g.snapshot()
+		return len(retired) >= 1
+	}, 2*time.Second, 10*time.Millisecond)
+
+	current, _, retired, advances := g.snapshot()
+	require.Equal(t, tok1, retired[0])
+	require.Equal(t, tok2, current)
+	require.Zero(t, advances, "late close of the old connection retired the replacement generation")
+	require.NoError(t, conn2.Context().Err())
+	require.Greater(t, pc1.closed.Load(), int32(0), "old connection resources were not reclaimed")
+
+	_ = conn2.CloseWithError(0, "")
+	require.Eventually(t, func() bool {
+		_, _, _, a := g.snapshot()
+		return a == 1
+	}, 2*time.Second, 10*time.Millisecond)
+}
+
+// 同代可并存旧连接与新连接；Close 必须收走全部 connection/socket，而不是只关最后一个。
+func TestCloseReclaimsAllConnectionsAndSockets(t *testing.T) {
+	addr := startLifecycleQUICServer(t)
+	g := &lifecycleRecordingGen{}
+	p := &quicPool{g: g, tr: &qhttp3.Transport{}}
+
+	qt1, pc1, conn1 := dialLifecycleQUIC(t, addr)
+	require.True(t, p.install(qt1, pc1, conn1, nil))
+	qt2, pc2, conn2 := dialLifecycleQUIC(t, addr)
+	require.True(t, p.install(qt2, pc2, conn2, nil))
+	require.Zero(t, pc1.closed.Load())
+	require.Zero(t, pc2.closed.Load())
+
+	require.NoError(t, p.Close())
+	require.Greater(t, pc1.closed.Load(), int32(0), "old connection socket escaped Close")
+	require.Greater(t, pc2.closed.Load(), int32(0), "current connection socket escaped Close")
+	require.Eventually(t, func() bool {
+		return conn1.Context().Err() != nil && conn2.Context().Err() != nil
+	}, 2*time.Second, 10*time.Millisecond)
+
+	_, registered, retired, advances := g.snapshot()
+	require.Len(t, registered, 2)
+	require.Len(t, retired, 2, "every closed connection must retire its own token")
+	require.Equal(t, 1, advances)
+}

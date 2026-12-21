@@ -7,6 +7,7 @@ import (
 
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/stats"
+	"github.com/nange/easyss/v3/transport/internal/probeutil"
 )
 
 // probeVerdict 归类单次探测的结果。
@@ -23,35 +24,6 @@ const (
 	// probeUnsupported：服务端返回 200 但不是探测载荷类型，即不提供 /v3/probe。
 	probeUnsupported
 )
-
-// maxProbeSpeed 是单次探测回报速度的上限：首块与流结束几乎同时时，微秒级 elapsed 会算出
-// 荒谬的大数。
-const maxProbeSpeed = 1 << 30 // 1GB/s
-
-const (
-	// 载荷长度由服务端决定，客户端只校验范围而不锁定具体值，调整 ProbePayloadSize 因此
-	// 不需要客户端同步发版。下界取两倍读缓冲：更短的载荷会被单次投递间隔主导，算出的
-	// 速率与带宽无关。
-	probeMinBodySize = 64 << 10 // 64KB，2×读取块
-	probeMaxBodySize = 1 << 20  // 1MB
-)
-
-// probeSpeed 只用首块之后到达的字节折算速率：首块在计时起点之前就已到达，留在分子里会
-// 把速率抬高到 载荷/(载荷-首块)，128KB 载荷、32KB 首块时最多高估 4/3。载荷被一次读完时
-// 没有可计时的窗口，退回总量估计。
-func probeSpeed(total, first int64, elapsed time.Duration) float64 {
-	if total <= 0 {
-		return 0
-	}
-	if elapsed <= 0 {
-		return maxProbeSpeed
-	}
-	measured := total - first
-	if measured <= 0 {
-		measured = total
-	}
-	return min(float64(measured)/elapsed.Seconds(), maxProbeSpeed)
-}
 
 // slotProber 下载服务端预生成的随机载荷测量吞吐量。MaxConnsPerHost=1 把池固定在那一条
 // 连接上，因此探测字节恰好经过被测连接。
@@ -134,14 +106,14 @@ func (p *slotProber) probe(ctx context.Context, slot *transportSlot) (float64, p
 	if resp.StatusCode != http.StatusOK {
 		return 0, probeInconclusive
 	}
-	if !isProbePayloadResponse(resp) {
+	if !probeutil.IsPayloadContentType(resp.Header.Get("Content-Type")) {
 		// 200 但不是探测载荷类型（例如回落到 fallback HTML 页面）：端点不存在。
 		return 0, probeUnsupported
 	}
 	// 长度不可用或越界只说明这次拿不到可测载荷（流式响应、服务端换过尺寸），不足以断定
 	// 端点不存在：unsupported 是永久的，会把尺寸变化重新变成静默退回被动检测。
 	want := resp.ContentLength
-	if want < probeMinBodySize || want > probeMaxBodySize {
+	if want < probeutil.MinBodySize || want > probeutil.MaxBodySize {
 		return 0, probeInconclusive
 	}
 
@@ -182,7 +154,7 @@ func (p *slotProber) probe(ctx context.Context, slot *transportSlot) (float64, p
 		return 0, probeSlow
 	}
 
-	speed := probeSpeed(total, first, time.Since(start))
+	speed := probeutil.Goodput(total, first, time.Since(start))
 	if speed < float64(config.DegradedThroughputThreshold) {
 		return speed, probeSlow
 	}

@@ -334,16 +334,15 @@ func (s *poolStream) noteConn(info httptrace.GotConnInfo) {
 // 身份来自 GotConn，是本流最后一次尝试落到的连接：本流自己重试换到的连接会被关（那正是
 // 实际承载它的那条），其他流拨出的替代者不受影响。没有身份说明这条流从未拿到连接，或者
 // 适配器观测不到身份——那时整个池就是那一条连接，按代失效。
-func (s *poolStream) InvalidateConn() {
+func (s *poolStream) InvalidateConn() bool {
 	gen := s.gen.Load()
 	if s.slot == nil || gen == nil {
-		return
+		return false
 	}
 	if conn := s.conn.Load(); conn != nil {
-		s.slot.invalidateConnIf(gen, conn, "stream dead")
-		return
+		return s.slot.invalidateConnIf(gen, conn, "stream dead")
 	}
-	s.slot.invalidatePool(gen, "stream dead")
+	return s.slot.invalidatePool(gen, "stream dead")
 }
 
 func (s *poolStream) CloseWrite() error {

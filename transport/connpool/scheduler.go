@@ -15,6 +15,9 @@ type Scheduler interface {
 	// Acquire 选槽位并把 active 加一：选择与计数必须在实现内部的临界区完成，
 	// 否则并发的收缩会把流放到正在被移除的槽位上。
 	Acquire(highPriority bool) *transportSlot
+	// AcquireProbe 选槽位并只占探针位：探针不是业务流，不计入 active 或调度统计，
+	// 也不触发 Grow，但在释放前同样阻止槽位被回收或退役。
+	AcquireProbe(highPriority bool) *transportSlot
 	// Grow 判定饱和后扩容一个槽位，返回池名与扩容后的存活槽位数；未扩容返回 ""、0。
 	Grow(highPriority bool) (pool string, live int32)
 	// CloseIdle 回收空闲连接、收缩空闲槽位；返回被换下的代，调用方必须在锁外关闭它们。
