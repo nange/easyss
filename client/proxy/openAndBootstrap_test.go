@@ -484,50 +484,31 @@ func TestOpenAndBootstrap_ResponseReadyNoRetry(t *testing.T) {
 	}
 }
 
-// TestOpenAndBootstrap_PostWriteRejectionFailsWithoutRetire 固定服务端明确拒绝的快速失败：
-// 配置类拒绝不会因为换连接而改变，重试只会白费三次握手并把健康连接判死；两类拒绝都直接
-// 返回，不退役也不失效连接。
-func TestOpenAndBootstrap_PostWriteRejectionFailsWithoutRetire(t *testing.T) {
-	tests := []struct {
-		name  string
-		err   error
-		match func(error) bool
-	}{
-		{
-			name:  "200 answered with page",
-			err:   &transport.ServerAnsweredWithPageError{ContentType: "text/html"},
-			match: transport.IsServerAnsweredWithPage,
-		},
-		{
-			name:  "non-200 handshake rejected",
-			err:   &transport.HandshakeRejectedError{StatusCode: http.StatusForbidden, Status: "403 Forbidden"},
-			match: transport.IsHandshakeRejected,
-		},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			first := &awaitableStream{await: func(context.Context) error { return tc.err }}
-			tr := &mockTransport{streams: []transport.Stream{first}}
-			h := newTestStreamHandler(tr)
+// TestOpenAndBootstrap_ServerPageFailsWithoutRetire 固定 200 返回网页的快速失败：非 200
+// 拒绝按 AwaitResponse 契约返回 nil、留给首读分类；这里只覆盖假页面的路径。
+func TestOpenAndBootstrap_ServerPageFailsWithoutRetire(t *testing.T) {
+	first := &awaitableStream{await: func(context.Context) error {
+		return &transport.ServerAnsweredWithPageError{ContentType: "text/html"}
+	}}
+	tr := &mockTransport{streams: []transport.Stream{first}}
+	h := newTestStreamHandler(tr)
 
-			_, err := h.openAndBootstrap(context.Background(), testTCPRequest("example.com:443"))
-			if !tc.match(err) {
-				t.Fatalf("error = %v, want the server rejection preserved", err)
-			}
-			if got := tr.openCalls(); got != 1 {
-				t.Errorf("Open calls = %d, want 1 (a server rejection is not a network failure)", got)
-			}
-			if _, _, invalidates, closes := first.counters(); invalidates != 0 || closes != 1 {
-				t.Errorf("first stream: invalidates=%d closes=%d, want 0/1", invalidates, closes)
-			}
-			if got := first.retireCount(); got != 0 {
-				t.Errorf("first stream retires = %d, want 0 for a server rejection", got)
-			}
-			assertPathEvents(t, first, 0, 0)
-			if got := tr.closeIdleCalls(); got != 0 {
-				t.Errorf("CloseIdle calls = %d, want 0 (a rejection must not discard the pool)", got)
-			}
-		})
+	_, err := h.openAndBootstrap(context.Background(), testTCPRequest("example.com:443"))
+	if !transport.IsServerAnsweredWithPage(err) {
+		t.Fatalf("error = %v, want ServerAnsweredWithPageError preserved", err)
+	}
+	if got := tr.openCalls(); got != 1 {
+		t.Errorf("Open calls = %d, want 1 (a server rejection is not a network failure)", got)
+	}
+	if _, _, invalidates, closes := first.counters(); invalidates != 0 || closes != 1 {
+		t.Errorf("first stream: invalidates=%d closes=%d, want 0/1", invalidates, closes)
+	}
+	if got := first.retireCount(); got != 0 {
+		t.Errorf("first stream retires = %d, want 0 for a server rejection", got)
+	}
+	assertPathEvents(t, first, 0, 0)
+	if got := tr.closeIdleCalls(); got != 0 {
+		t.Errorf("CloseIdle calls = %d, want 0 (a rejection must not discard the pool)", got)
 	}
 }
 

@@ -228,8 +228,8 @@ func (h *StreamHandler) openAndBootstrap(ctx context.Context, req streamRequest)
 				}
 				return nil, lastErr
 			}
-			// 写失败没有同连接判活结论，其余情况都是 DeliverySentUnknown：下面的重试路径只
-			// 软退役本代，不硬关仍承载其他在飞流的旧连接。
+			// 写失败没有同连接判活结论，其余情况都是 DeliverySentUnknown；记录尚未写成功，
+			// 下面沿用既有本机发送错误的重试策略，只软退役本代，不硬关仍承载其他在飞流的旧连接。
 
 			// 本机发不出去（10055/ENOBUFS）只是流级写失败，不是连接已死的证据：只退役本流
 			// 所在的连接代让重试换新连接，旧连接上其他在飞流继续；整池 CloseIdle 会把同一
@@ -287,8 +287,8 @@ func (h *StreamHandler) openAndBootstrap(ctx context.Context, req streamRequest)
 		lastErr = err
 		outcome := transport.ClassifyDelivery(err, connDead)
 
-		// 服务端已明确拒绝（非 200，或 200 但返回网页而非隧道流）：换连接与重试都不会改变
-		// 结论，还会把健康连接判死并放大成连接池抖动；直接返回，不退役连接。
+		// 服务端以 200 返回网页而非隧道流（非 200 已在 AwaitResponse 就绪、留给首读分类）：
+		// 换连接与重试都不会改变结论，还会把健康连接判死；直接返回，不退役连接。
 		if outcome == transport.DeliveryRejected {
 			_ = stream.Close()
 			return nil, err
@@ -348,7 +348,7 @@ func (h *StreamHandler) awaitBootstrapResponse(ctx context.Context, stream trans
 	cancel()
 
 	if err == nil {
-		// 响应已就绪：成功，或服务端拒绝（非 200 已被传输层转成 HandshakeRejectedError）。
+		// 响应已就绪：成功，或非 200 拒绝（由后续首读给出 HandshakeRejectedError）。
 		return nil, false
 	}
 	if ctx.Err() != nil {
