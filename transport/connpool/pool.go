@@ -16,15 +16,17 @@ import (
 type Pool interface {
 	http.RoundTripper
 	// RetireNewDials 在槽位换到新一代后调用：这一代不得再接收尚未完成的新拨号，
-	// 已经滑入的连接也必须在空闲后回收。不能与 slot 的换代锁一起持有（实现可能等待安装）。
+	// 已经滑入的连接也必须在空闲后回收。不能与 slot 的换代锁一起持有（实现可能等待安装）；
+	// 槽位所有者保证每代最多调用一次，且可能与 Close 并发，实现必须可安全重入。
 	RetireNewDials()
 	// SameGenerationRedial 报告同代拨出替代连接是否属于正常生命周期（h3 的 GOAWAY/重试），
 	// 用于决定是否计入 second_conn_in_generation 异常指标。
 	SameGenerationRedial() bool
 	// CloseIdleConnections 关掉池中的空闲连接，不打断承载活跃流的连接。
 	CloseIdleConnections()
-	// Close 关掉池持有的底层连接：net/http 无法按连接关闭承载活跃流的连接，
-	// 判死需要它立刻生效，所以单独要求这一能力。
+	// Close 关闭本代全部底层连接（含仍承载流的连接）并释放适配器持有的资源。
+	// 槽位所有者在一代租约归零或强制封存时通过唯一关闭入口调用；实现必须幂等且可安全
+	// 并发调用，并保证返回时资源已经关闭。
 	Close() error
 	// ConnAlive 报告这一代当前是否还有可用连接；它是没有精确流连接身份时的池粒度兜底。
 	// 连接身份由适配器经 IdentityConn 或 ConnResolver 回报给流。

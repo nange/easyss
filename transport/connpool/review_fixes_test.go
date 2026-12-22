@@ -143,9 +143,7 @@ func TestTransportCloseCoversConcurrentAdvanceAndIsTerminal(t *testing.T) {
 					if gen == nil {
 						continue
 					}
-					if slot.advanceGeneration(gen) {
-						_ = gen.pool.Close()
-					}
+					slot.advanceGeneration(gen)
 				}
 			})
 		}
@@ -190,9 +188,7 @@ func TestTransportCloseCoversGenerationInstalledDuringClose(t *testing.T) {
 	advanceDone := make(chan struct{})
 	go func() {
 		defer close(advanceDone)
-		if slot.advanceGeneration(oldGen) {
-			_ = oldGen.pool.Close()
-		}
+		slot.advanceGeneration(oldGen)
 	}()
 	select {
 	case <-entered:
@@ -429,7 +425,9 @@ func TestH2RetireRemovesAndAdvancesUnderSchedulerLock(t *testing.T) {
 	if next.generation() == oldGen {
 		t.Fatal("concurrent Grow/Acquire landed on the retired generation")
 	}
-	if got := oldGen.pool.(*reviewPool).closed.Load(); got != 1 {
+	oldPool := oldGen.pool.(*reviewPool)
+	waitFor(t, "retired pool closed", func() bool { return oldPool.closed.Load() == 1 })
+	if got := oldPool.closed.Load(); got != 1 {
 		t.Fatalf("retired generation pool closed %d times, want 1", got)
 	}
 	next.releaseStream()
@@ -537,19 +535,24 @@ func TestH3LateOldConnRetireKeepsNewGeneration(t *testing.T) {
 	oldGen := s.generation()
 	oldTok := oldGen.RegisterConn(&countingConn{})
 
-	// 唯一槽位到期后原地换代。
+	// 唯一槽位到期后原地换代；旧池由槽位所有者异步关闭。
+	oldPool := f.pool(0)
+	closedBefore := f.closed()
 	s.expiring.Store(true)
 	sched.mu.Lock()
-	retired := sched.drainLocked()
+	sched.drainLocked()
 	sched.mu.Unlock()
 	if s.generation() == oldGen {
 		t.Fatal("draining the only slot must rotate it in place")
 	}
-	closePools(retired)
+	waitFor(t, "old generation pool closed", func() bool { return f.closed()-closedBefore == 1 })
+	if got := oldPool.closes.Load(); got != 1 {
+		t.Fatalf("old generation pool closed %d times, want 1", got)
+	}
 
 	newGen := s.generation()
 	newTok := newGen.RegisterConn(&countingConn{})
-	closedBefore := f.closed()
+	closedBefore = f.closed()
 	oldGen.Retire(oldTok)
 
 	if s.generation() != newGen {
@@ -824,6 +827,7 @@ func TestProbeOccupancyProtectsH2SlotFromReclaimAndRetire(t *testing.T) {
 	if slot.generation() == oldGen {
 		t.Fatal("retire after probe release must advance the generation")
 	}
+	waitFor(t, "degraded slot pool closed", func() bool { return oldPool.closed.Load() == 1 })
 	if got := oldPool.closed.Load(); got != 1 {
 		t.Fatalf("old pool closed %d times after retire, want 1", got)
 	}
@@ -863,9 +867,8 @@ func TestH3ProbeIsolatedAndProtectsSlot(t *testing.T) {
 	oldPool := f.pool(0)
 	sched.mu.Lock()
 	first.expiring.Store(true)
-	retired := sched.drainLocked()
+	sched.drainLocked()
 	sched.mu.Unlock()
-	closePools(retired)
 	if first.generation() != oldGen || !first.expiring.Load() {
 		t.Fatal("drainLocked rotated a probe-held expiring slot")
 	}
@@ -875,12 +878,12 @@ func TestH3ProbeIsolatedAndProtectsSlot(t *testing.T) {
 	first.releaseProbe()
 	// 释放后下一次 drain 完成原地轮换。
 	sched.mu.Lock()
-	retired = sched.drainLocked()
+	sched.drainLocked()
 	sched.mu.Unlock()
-	closePools(retired)
 	if first.generation() == oldGen {
 		t.Fatal("expiring slot must rotate in place once the probe released it")
 	}
+	waitFor(t, "rotated pool closed", func() bool { return oldPool.closes.Load() == 1 })
 	if got := oldPool.closes.Load(); got != 1 {
 		t.Fatalf("expiring pool closed %d times after probe release, want 1", got)
 	}
@@ -901,7 +904,7 @@ func TestH3ProbeIsolatedAndProtectsSlot(t *testing.T) {
 	if held != sched2.slots[0] {
 		t.Fatalf("probe landed on slot %p, want slot0 %p", held, sched2.slots[0])
 	}
-	closePools(sched2.CloseIdle())
+	sched2.CloseIdle()
 	if sched2.live != 1 || sched2.slots[0] != held {
 		t.Fatalf("CloseIdle dropped a probe-held slot: live=%d, slot0=%p", sched2.live, sched2.slots[0])
 	}

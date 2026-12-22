@@ -43,6 +43,12 @@ type poolStream struct {
 
 	// gen 是本流提交请求时所用的那一代连接，由发起 RoundTrip 的 goroutine 在提交前写入。
 	gen atomic.Pointer[slotTransport]
+	// leaseMu 保护 heldGen/attemptActive/ended：租约覆盖 RoundTrip 与整条流的生命周期，
+	// 最后一步必须在 RoundTrip 返回且流结束后释放，旧池才不会在仍被引用时关闭。
+	leaseMu       sync.Mutex
+	heldGen       *slotTransport
+	attemptActive bool
+	ended         bool
 
 	// trace 由本流独占。适配器在写出请求之前回报身份（h2 经 IdentityConn，h3 经池按
 	// GotConn 的 LocalAddr 解析），因此这条流实际落在哪条连接上不靠猜。
@@ -361,6 +367,47 @@ func (s *poolStream) noteConn(info httptrace.GotConnInfo) {
 	}
 	if tok := resolver.ResolveConn(info.Conn); tok != nil {
 		s.conn.Store(tok)
+	}
+}
+
+// beginAttempt 记录本次 RoundTrip 使用的租约。租约由槽位的 acquireGeneration 原子
+// 登记，这里只接管本流对它的释放责任。
+func (s *poolStream) beginAttempt(gen *slotTransport) {
+	s.leaseMu.Lock()
+	s.heldGen = gen
+	s.attemptActive = true
+	s.leaseMu.Unlock()
+}
+
+// endAttempt 在 RoundTrip 返回后结束本次尝试。入口拒绝（release=true）时立即归还
+// 租约给下一次尝试；否则保留到流结束，或若流已结束则在这里补释放。
+func (s *poolStream) endAttempt(release bool) {
+	var gen *slotTransport
+	s.leaseMu.Lock()
+	s.attemptActive = false
+	if s.heldGen != nil && (release || s.ended) {
+		gen = s.heldGen
+		s.heldGen = nil
+	}
+	s.leaseMu.Unlock()
+	if gen != nil {
+		gen.slot.releaseLease(gen)
+	}
+}
+
+// finish 标记流已结束并归还仍由本流持有的租约；RoundTrip 仍在进行时，释放延迟到
+// endAttempt，确保 HTTP 栈完成收尾前旧池不会被关闭。
+func (s *poolStream) finish() {
+	var gen *slotTransport
+	s.leaseMu.Lock()
+	s.ended = true
+	if !s.attemptActive && s.heldGen != nil {
+		gen = s.heldGen
+		s.heldGen = nil
+	}
+	s.leaseMu.Unlock()
+	if gen != nil {
+		gen.slot.releaseLease(gen)
 	}
 }
 

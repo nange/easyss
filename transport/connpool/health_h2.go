@@ -309,18 +309,10 @@ func (lc *h2Health) retire(idx int, s *transportSlot) {
 	if p := s.pool(); p != nil {
 		p.CloseIdleConnections()
 	}
-	gen, removed := lc.sched.retireSlot(s)
-	if !removed {
+	if !lc.sched.retireSlot(s) {
 		return
 	}
-	// 退役的槽位留在预分配数组里等下次扩容，它这一代的池必须就地关掉：h3 的池带着
-	// UDP socket 与 quic.Transport 的收发 goroutine，等重新扩容或整体 Close 才回收
-	// 等于把它们挂在没人用的槽位上。
-	if gen != nil {
-		if err := gen.pool.Close(); err != nil {
-			log.Debug("[TRANSPORT] pool close failed", "slot", idx, "err", err)
-		}
-	}
+	// 退役的槽位留在预分配数组里等下次扩容；旧代由槽位所有者关闭。
 	stats.RecordSlotRetiredDegraded()
 	log.Info("[TRANSPORT] slot retired (degraded)", "slot", idx)
 }

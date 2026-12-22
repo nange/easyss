@@ -263,6 +263,11 @@ func TestHTTP2StreamWrapRetired(t *testing.T) {
 	if !slot.advanceGeneration(gen) {
 		t.Fatal("advanceGeneration must replace the generation")
 	}
+	waitFor(t, "old generation pool closed", func() bool {
+		slot.genMu.Lock()
+		defer slot.genMu.Unlock()
+		return gen.state == genClosed
+	})
 	got := s.wrapRetired(raw)
 	if !errors.Is(got, transport.ErrConnRetired) {
 		t.Fatalf("retired-generation error = %v, want ErrConnRetired", got)

@@ -225,6 +225,7 @@ func TestH3DrainedSlotIsRemovedAndPoolClosed(t *testing.T) {
 	if sched.live != 1 {
 		t.Fatalf("live slots = %d after the drain, want 1", sched.live)
 	}
+	waitFor(t, "drained pool closed", func() bool { return f.closed()-before == 1 })
 	if got := f.closed() - before; got != 1 {
 		t.Errorf("closed pools = %d, want exactly the retired generation", got)
 	}
@@ -242,7 +243,7 @@ func TestH3CloseIdleDropsIdleCapacitySlot(t *testing.T) {
 	busy.releaseStream()
 	extra.releaseStream()
 
-	closePools(sched.CloseIdle())
+	sched.CloseIdle()
 
 	if sched.live != 1 {
 		t.Fatalf("live slots = %d after close idle, want 1", sched.live)
@@ -255,7 +256,7 @@ func TestH3CloseIdleSkipsActiveSlot(t *testing.T) {
 	slot := sched.Acquire(true)
 	defer slot.releaseStream()
 
-	closePools(sched.CloseIdle())
+	sched.CloseIdle()
 
 	if sched.live != 1 {
 		t.Fatalf("live slots = %d, want 1", sched.live)
@@ -397,7 +398,7 @@ func TestH3CloseIdleKeepsSuccessorWhileDraining(t *testing.T) {
 		t.Fatalf("live slots = %d, want 2", sched.live)
 	}
 
-	closePools(sched.CloseIdle())
+	sched.CloseIdle()
 
 	if sched.live != 2 {
 		t.Fatalf("live slots = %d, want the successor kept during the drain", sched.live)
@@ -412,7 +413,7 @@ func TestH3OnlySlotRotatesInPlace(t *testing.T) {
 	first.expiring.Store(true)
 
 	before := f.closed()
-	closePools(sched.drainLocked())
+	sched.drainLocked()
 
 	if sched.live != 1 {
 		t.Fatalf("live slots = %d after draining the only slot, want 1", sched.live)
@@ -420,6 +421,7 @@ func TestH3OnlySlotRotatesInPlace(t *testing.T) {
 	if first.expiring.Load() {
 		t.Error("the slot must leave expiring once rotated in place")
 	}
+	waitFor(t, "in-place rotated pool closed", func() bool { return f.closed()-before == 1 })
 	if got := f.closed() - before; got != 1 {
 		t.Errorf("closed pools = %d, want 1", got)
 	}

@@ -396,14 +396,20 @@ func (s *h2Scheduler) grow(highPriority bool) (*slotPool, int32) {
 	return target, live + 1
 }
 
-// resetRevivedSlot 只在槽位没有登记连接或存活池时清掉上一代留下的连接作用域状态；
-// 探针可能已在尚未 Grow 的槽位上拨出连接，其轮换与健康状态不能被顺手抹掉。
+// resetRevivedSlot 清掉未登记连接或存活池的复活槽位状态；探针已拨出的连接必须保留。
+// Pool.ConnAlive 不能在持有 genMu 时调用：h3 的 install 持有池锁时经 RegisterConn
+// 获取 genMu，反向取锁会形成环。
 func resetRevivedSlot(sl *transportSlot) {
+	gen := sl.generation()
+	if (gen != nil && gen.conn.Load() != nil) || sl.poolAlive() {
+		return
+	}
 	sl.genMu.Lock()
 	defer sl.genMu.Unlock()
-	if sl.connIdentity() == nil && !sl.poolAlive() {
-		sl.resetRotation()
+	if sl.sealed || (gen != nil && sl.generation() != gen) || sl.connIdentity() != nil {
+		return
 	}
+	sl.resetRotation()
 }
 
 // 所属池未满且分层饱和才扩它，满了才考虑兄弟池，且兄弟池也必须分层饱和，
@@ -428,21 +434,19 @@ func (s *h2Scheduler) growTarget(pool *slotPool) (*slotPool, int32) {
 	return nil, 0
 }
 
-// 退役两个池的所有空闲槽位并换掉它们的代，返回被换下的连接池；调用方必须持有 s.mu，
-// 且必须在释放锁之后再关闭返回的池（Pool.Close 会等 socket 关闭）。
-func (s *h2Scheduler) shrinkIdleLocked() (retired []*slotTransport) {
+// 退役两个池的所有空闲槽位并换掉它们的代；换下的代由槽位所有者关闭。调用方必须持有 s.mu。
+func (s *h2Scheduler) shrinkIdleLocked() {
 	for _, pool := range []*slotPool{s.priority, s.bulk} {
 		for {
 			sl, ok := pool.removeIdleLocked()
 			if !ok {
 				break
 			}
-			if gen := sl.generation(); gen != nil && sl.advanceGeneration(gen) {
-				retired = append(retired, gen)
+			if gen := sl.generation(); gen != nil {
+				sl.advanceGeneration(gen)
 			}
 		}
 	}
-	return retired
 }
 
 func (p *slotPool) removeIdleLocked() (*transportSlot, bool) {
@@ -491,20 +495,18 @@ func (s *h2Scheduler) removeLocked(sl *transportSlot) bool {
 	return false
 }
 
-// retireSlot 在同一个写锁临界区内移除空闲槽位并换掉这一代，返回被换下的代与是否移除成功；
-// 调用方必须在锁外关闭返回的池。移除与换代之间若释放锁，并发的 Grow 会把同一个槽位重新
-// 激活，新流就会落到随后被淘汰的旧代上。
-func (s *h2Scheduler) retireSlot(sl *transportSlot) (gen *slotTransport, removed bool) {
+// retireSlot 在同一个写锁临界区内移除空闲槽位并换掉这一代，返回是否移除成功。
+// 移除与换代之间若释放锁，并发的 Grow 会把同一个槽位重新激活，新流就会落到随后被淘汰的旧代上。
+func (s *h2Scheduler) retireSlot(sl *transportSlot) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if sl.inUse() || !s.removeLocked(sl) {
-		return nil, false
+		return false
 	}
-	cur := sl.generation()
-	if cur == nil || !sl.advanceGenerationReset(cur) {
-		return nil, true
+	if cur := sl.generation(); cur != nil {
+		sl.advanceGenerationReset(cur)
 	}
-	return cur, true
+	return true
 }
 
 // Acquire 实现 Scheduler：选择与计数在同一读锁临界区内完成，否则并发收缩会把流放到
@@ -543,8 +545,8 @@ func (s *h2Scheduler) Grow(highPriority bool) (string, int32) {
 	return "bulk", live
 }
 
-// CloseIdle 实现 Scheduler：关闭空闲连接并收缩空闲槽位；返回的代由调用方在锁外关闭。
-func (s *h2Scheduler) CloseIdle() []*slotTransport {
+// CloseIdle 实现 Scheduler：关闭空闲连接并收缩空闲槽位。
+func (s *h2Scheduler) CloseIdle() {
 	// 槽位数组由 shrink/retire 在写锁下交换修改，必须持读锁遍历。
 	s.mu.RLock()
 	for _, pool := range []*slotPool{s.priority, s.bulk} {
@@ -563,9 +565,8 @@ func (s *h2Scheduler) CloseIdle() []*slotTransport {
 	s.mu.RUnlock()
 
 	s.mu.Lock()
-	retired := s.shrinkIdleLocked()
+	s.shrinkIdleLocked()
 	s.mu.Unlock()
-	return retired
 }
 
 // Tick 实现 Scheduler。
