@@ -10,6 +10,7 @@ import (
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/stats"
 	"github.com/nange/easyss/v3/transport"
+	"github.com/stretchr/testify/require"
 )
 
 // TestSuspendSamplerDetectsSleep 守住判据：挂起只体现为墙钟推进减单调钟推进的离差，
@@ -20,40 +21,36 @@ func TestSuspendSamplerDetectsSleep(t *testing.T) {
 	// 单调读数），零值留给"还没采样过"。
 	const base = int64(100 * time.Second)
 
-	if _, ok := s.sampleOffset(base); ok {
-		t.Fatal("the first sample has no predecessor: ok must be false")
+	{
+		_, ok := s.sampleOffset(base)
+		require.False(t, ok, "the first sample has no predecessor: ok must be false")
 	}
 
 	// 正常的一跳：墙钟与单调钟同步前进 ⇒ offset 不变，离差为 0。
 	div, ok := s.sampleOffset(base)
-	if !ok {
-		t.Fatal("the second sample must produce a divergence")
-	}
-	if div != 0 {
-		t.Fatalf("divergence = %v on a normal tick, want 0", div)
-	}
+	require.True(t, ok, "the second sample must produce a divergence")
+	require.Zero(t, div, "divergence = %v on a normal tick, want 0", div)
 
 	// 挂起 17 分钟：墙钟照走、单调钟冻结 ⇒ offset 恰好跳过睡眠时长。
 	div, ok = s.sampleOffset(base + int64(17*time.Minute))
-	if !ok {
-		t.Fatal("the third sample must produce a divergence")
+	require.True(t, ok, "the third sample must produce a divergence")
+	{
+		want := 17 * time.Minute
+		require.Equal(t, want, div, "divergence = %v, want %v (the invisible sleep)", div, want)
 	}
-	if want := 17 * time.Minute; div != want {
-		t.Fatalf("divergence = %v, want %v (the invisible sleep)", div, want)
-	}
-	if div < config.SuspendDivergenceThreshold {
-		t.Fatalf("divergence %v below the threshold %v", div, config.SuspendDivergenceThreshold)
-	}
+	require.GreaterOrEqual(t, div, config.SuspendDivergenceThreshold, "divergence %v below the threshold %v", div, config.SuspendDivergenceThreshold)
 
 	// sample 要把当前时刻换算成这个标量。跑着的时钟上相邻两次采样的离差只有读数
 	// 抖动的量级（墙钟与单调读数分别取自运行时，可能相差亚微秒，因此允许轻微为负），
 	// 远低于挂起阈值。
 	var s2 suspendSampler
-	if _, ok := s2.sample(time.Now()); ok {
-		t.Fatal("the first sample must only establish the baseline")
+	{
+		_, ok := s2.sample(time.Now())
+		require.False(t, ok, "the first sample must only establish the baseline")
 	}
-	if div, ok := s2.sample(time.Now()); !ok || div > time.Millisecond || div < -time.Millisecond {
-		t.Fatalf("sample on a running clock = (%v, %v), want a sub-millisecond divergence", div, ok)
+	{
+		div, ok := s2.sample(time.Now())
+		require.False(t, !ok || div > time.Millisecond || div < -time.Millisecond, "sample on a running clock = (%v, %v), want a sub-millisecond divergence", div, ok)
 	}
 }
 
@@ -62,9 +59,10 @@ func TestSuspendSamplerDetectsSleep(t *testing.T) {
 // 挂起判定（它把基线往回拨，离差是负的）。
 func suspendIn(t *testing.T, s *suspendSampler, d time.Duration) {
 	t.Helper()
-	if div, ok := s.sampleOffset(suspendOffset(time.Now()) - int64(d)); ok &&
-		div >= config.SuspendDivergenceThreshold {
-		t.Fatalf("priming the baseline reported a suspension: %v", div)
+	{
+		div, ok := s.sampleOffset(suspendOffset(time.Now()) - int64(d))
+		require.False(t, ok &&
+			div >= config.SuspendDivergenceThreshold, "priming the baseline reported a suspension: %v", div)
 	}
 }
 
@@ -87,12 +85,14 @@ func TestObserveSuspendCountsOncePerSuspension(t *testing.T) {
 		suspendIn(t, &pt.suspend, 20*time.Minute)
 		pt.observeSuspend(time.Now()) // 醒来后第一个开流
 
-		if got := stats.Collect().SuspendDetected; got != 1 {
-			t.Fatalf("suspend_detected = %d, want 1", got)
+		{
+			got := stats.Collect().SuspendDetected
+			require.Equal(t, int64(1), got, "suspend_detected = %d, want 1", got)
 		}
 		for i, c := range conns {
-			if got := c.closes.Load(); got != 0 {
-				t.Fatalf("connection %d closed %d times on a suspicion, want 0", i, got)
+			{
+				got := c.closes.Load()
+				require.Zero(t, got, "connection %d closed %d times on a suspicion, want 0", i, got)
 			}
 		}
 		// 复核完成：标记被清掉——这正是旧实现被重复武装的前提。
@@ -103,13 +103,12 @@ func TestObserveSuspendCountsOncePerSuspension(t *testing.T) {
 		// 健康循环的第一个 tick（≤5s 后）观测同一次挂起。
 		pt.observeSuspend(time.Now().Add(3 * time.Second))
 
-		if got := stats.Collect().SuspendDetected; got != 1 {
-			t.Fatalf("suspend_detected = %d after a late observation, want 1", got)
+		{
+			got := stats.Collect().SuspendDetected
+			require.Equal(t, int64(1), got, "suspend_detected = %d after a late observation, want 1", got)
 		}
 		for i, s := range lc.sched.priority.slots {
-			if s.reverify.Load() {
-				t.Fatalf("slot %d re-armed by a late observation of the same suspension", i)
-			}
+			require.False(t, s.reverify.Load(), "slot %d re-armed by a late observation of the same suspension", i)
 		}
 	})
 
@@ -125,8 +124,9 @@ func TestObserveSuspendCountsOncePerSuspension(t *testing.T) {
 		}
 		wg.Wait()
 
-		if got := stats.Collect().SuspendDetected; got != 1 {
-			t.Fatalf("suspend_detected = %d, want exactly 1 per suspension", got)
+		{
+			got := stats.Collect().SuspendDetected
+			require.Equal(t, int64(1), got, "suspend_detected = %d, want exactly 1 per suspension", got)
 		}
 	})
 
@@ -142,8 +142,9 @@ func TestObserveSuspendCountsOncePerSuspension(t *testing.T) {
 		suspendIn(t, &pt.suspend, 20*time.Minute) // 又睡了一觉
 		pt.observeSuspend(time.Now())
 
-		if got := stats.Collect().SuspendDetected; got != 2 {
-			t.Fatalf("suspend_detected = %d, want 2 (one per suspension)", got)
+		{
+			got := stats.Collect().SuspendDetected
+			require.Equal(t, int64(2), got, "suspend_detected = %d, want 2 (one per suspension)", got)
 		}
 	})
 }
@@ -171,18 +172,13 @@ func TestSuspendRetiresIdleConnPastH2Timeout(t *testing.T) {
 
 		lc.onSuspend(time.Now())
 
-		if s.generation() == gen {
-			t.Fatal("an idle connection past the h2 idle timeout must be retired")
+		require.NotSame(t, gen, s.generation(), "an idle connection past the h2 idle timeout must be retired")
+		require.Nil(t, gen.conn.Load(), "the retired generation must not keep a connection identity")
+		{
+			got := conn.closes.Load()
+			require.Zero(t, got, "connection hard-closed %d times, want 0: a racing stream must not be broken", got)
 		}
-		if gen.conn.Load() != nil {
-			t.Fatal("the retired generation must not keep a connection identity")
-		}
-		if got := conn.closes.Load(); got != 0 {
-			t.Fatalf("connection hard-closed %d times, want 0: a racing stream must not be broken", got)
-		}
-		if s.reverify.Load() {
-			t.Fatal("a retired slot must not be armed for reverify")
-		}
+		require.False(t, s.reverify.Load(), "a retired slot must not be armed for reverify")
 	})
 
 	t.Run("stream that just started is not retired", func(t *testing.T) {
@@ -191,12 +187,8 @@ func TestSuspendRetiresIdleConnPastH2Timeout(t *testing.T) {
 
 		lc.onSuspend(time.Now())
 
-		if s.generation() != gen || conn.closes.Load() != 0 {
-			t.Fatal("a connection with an active stream must not be retired")
-		}
-		if !s.reverify.Load() {
-			t.Fatal("the suspect slot must be armed for reverify")
-		}
+		require.False(t, s.generation() != gen || conn.closes.Load() != 0, "a connection with an active stream must not be retired")
+		require.True(t, s.reverify.Load(), "the suspect slot must be armed for reverify")
 	})
 
 	t.Run("recently idle connection stays for reverify", func(t *testing.T) {
@@ -204,12 +196,8 @@ func TestSuspendRetiresIdleConnPastH2Timeout(t *testing.T) {
 
 		lc.onSuspend(time.Now())
 
-		if s.generation() != gen || conn.closes.Load() != 0 {
-			t.Fatal("a recently idle connection must not be retired")
-		}
-		if !s.reverify.Load() {
-			t.Fatal("the suspect slot must be armed for reverify")
-		}
+		require.False(t, s.generation() != gen || conn.closes.Load() != 0, "a recently idle connection must not be retired")
+		require.True(t, s.reverify.Load(), "the suspect slot must be armed for reverify")
 	})
 
 	t.Run("retires without a probe token", func(t *testing.T) {
@@ -218,9 +206,7 @@ func TestSuspendRetiresIdleConnPastH2Timeout(t *testing.T) {
 
 		lc.onSuspend(time.Now())
 
-		if s.generation() == gen {
-			t.Fatal("the idle sweep must not depend on a probe token")
-		}
+		require.NotSame(t, gen, s.generation(), "the idle sweep must not depend on a probe token")
 	})
 }
 
@@ -229,9 +215,7 @@ func TestSlotIdleSinceTracksStreams(t *testing.T) {
 	srv, _ := newH2Server(t)
 	tr := newRecoveryTransport(t, srv.URL, "")
 	htr, ok := tr.(*poolTransport)
-	if !ok {
-		t.Fatalf("transport type = %T, want *poolTransport", tr)
-	}
+	require.True(t, ok, "transport type = %T, want *poolTransport", tr)
 	slot := h2Sched(t, htr).priority.slots[0]
 
 	stream, err := tr.Open(context.Background(), transport.OpenRequest{
@@ -239,25 +223,25 @@ func TestSlotIdleSinceTracksStreams(t *testing.T) {
 		Salt:         "dGVzdHNhbHR0ZXN0c2FsdA",
 		HighPriority: true,
 	})
-	if err != nil {
-		t.Fatal(err)
+	require.NoError(t, err)
+	{
+		got := slot.idleSince.Load()
+		require.Zero(t, got, "idleSince = %d while a stream is active, want 0", got)
 	}
-	if got := slot.idleSince.Load(); got != 0 {
-		t.Fatalf("idleSince = %d while a stream is active, want 0", got)
-	}
-	if _, err := stream.Write([]byte("abcd")); err != nil {
-		t.Fatalf("write bootstrap record: %v", err)
+	{
+		_, err := stream.Write([]byte("abcd"))
+		require.NoError(t, err, "write bootstrap record")
 	}
 	awaitResponse(t, stream, 2*time.Second)
-	if err := stream.Close(); err != nil {
-		t.Fatalf("close stream: %v", err)
+	{
+		err := stream.Close()
+		require.NoError(t, err, "close stream")
 	}
-	if got := slot.active.Load(); got != 0 {
-		t.Fatalf("active streams = %d after close, want 0", got)
+	{
+		got := slot.active.Load()
+		require.Zero(t, got, "active streams = %d after close, want 0", got)
 	}
-	if slot.idleSince.Load() == 0 {
-		t.Fatal("the connection must record when it became idle")
-	}
+	require.NotZero(t, slot.idleSince.Load(), "the connection must record when it became idle")
 }
 
 // suspectLifecycle 构建一个带连接的槽位集合：priority 池 n 个、bulk 池 1 个，
@@ -296,17 +280,14 @@ func TestSuspendMarksSuspectsWithoutClosing(t *testing.T) {
 	pt.observeSuspend(time.Now())
 
 	for i, s := range append([]*transportSlot{lc.sched.priority.slots[0], lc.sched.priority.slots[1]}, lc.sched.bulk.slots[0]) {
-		if !s.reverify.Load() {
-			t.Fatalf("slot %d: expected a reverify mark", i)
-		}
+		require.True(t, s.reverify.Load(), "slot %d: expected a reverify mark", i)
 		// 同一次处理里重置采样基线：挂起期间的"零吞吐"不会被喂给降级检测。
-		if s.lastHeavy != 0 {
-			t.Fatalf("slot %d: lastHeavy = %d, want the sampling baseline reset", i, s.lastHeavy)
-		}
+		require.Equal(t, 0, s.lastHeavy, "slot %d: lastHeavy = %d, want the sampling baseline reset", i, s.lastHeavy)
 	}
 	for i, c := range conns {
-		if got := c.closes.Load(); got != 0 {
-			t.Fatalf("connection %d closed %d times on a suspicion, want 0", i, got)
+		{
+			got := c.closes.Load()
+			require.Zero(t, got, "connection %d closed %d times on a suspicion, want 0", i, got)
 		}
 	}
 }
@@ -322,17 +303,14 @@ func TestSuspendWithoutProbeTokenDoesNotMark(t *testing.T) {
 	pt.observeSuspend(time.Now())
 
 	for i, s := range lc.sched.priority.slots {
-		if s.reverify.Load() {
-			t.Fatalf("slot %d: marked without any way to reverify", i)
-		}
+		require.False(t, s.reverify.Load(), "slot %d: marked without any way to reverify", i)
 		// 采样基线仍然要重置：挂起记账与是否有判活手段无关。
-		if s.lastHeavy != 0 {
-			t.Fatalf("slot %d: lastHeavy = %d, want the sampling baseline reset", i, s.lastHeavy)
-		}
+		require.Equal(t, 0, s.lastHeavy, "slot %d: lastHeavy = %d, want the sampling baseline reset", i, s.lastHeavy)
 	}
 	for i, c := range conns {
-		if got := c.closes.Load(); got != 0 {
-			t.Fatalf("connection %d closed %d times, want 0", i, got)
+		{
+			got := c.closes.Load()
+			require.Zero(t, got, "connection %d closed %d times, want 0", i, got)
 		}
 	}
 }
@@ -347,23 +325,17 @@ func TestSlotInvalidateConnIdentity(t *testing.T) {
 		gen := slot.generation()
 		slot.expiring.Store(true)
 
-		if !slot.invalidateConnIf(gen, sc, "test") {
-			t.Fatal("expected this call to be the closer")
+		require.True(t, slot.invalidateConnIf(gen, sc, "test"), "expected this call to be the closer")
+		{
+			got := conn.closes.Load()
+			require.Equal(t, int32(1), got, "closes = %d, want 1", got)
 		}
-		if got := conn.closes.Load(); got != 1 {
-			t.Fatalf("closes = %d, want 1", got)
-		}
-		if slot.connIdentity() != nil {
-			t.Fatal("the generation's conn pointer must be cleared")
-		}
-		if slot.expiring.Load() {
-			t.Fatal("connection-scoped marks must be cleared with the connection")
-		}
-		if slot.invalidateConnIf(gen, sc, "test") {
-			t.Fatal("a second invalidation of the same identity must be a no-op")
-		}
-		if got := conn.closes.Load(); got != 1 {
-			t.Fatalf("closes = %d after a repeated invalidation, want 1", got)
+		require.Nil(t, slot.connIdentity(), "the generation's conn pointer must be cleared")
+		require.False(t, slot.expiring.Load(), "connection-scoped marks must be cleared with the connection")
+		require.False(t, slot.invalidateConnIf(gen, sc, "test"), "a second invalidation of the same identity must be a no-op")
+		{
+			got := conn.closes.Load()
+			require.Equal(t, int32(1), got, "closes = %d after a repeated invalidation, want 1", got)
 		}
 	})
 
@@ -375,28 +347,22 @@ func TestSlotInvalidateConnIdentity(t *testing.T) {
 		oldGen := slot.generation()
 		oldID := attachConn(slot, oldConn)
 		// 另一条流判死：旧连接被关掉，槽位换到新一代，新一代拨出了自己的连接。
-		if !slot.invalidateConnIf(oldGen, oldID, "test") {
-			t.Fatal("the first invalidation must win")
-		}
+		require.True(t, slot.invalidateConnIf(oldGen, oldID, "test"), "the first invalidation must win")
 		newGen := slot.generation()
 		newSC := attachConn(slot, newConn)
 
 		// 复核/判死慢了一步：手里拿的还是旧一代（已换代）的身份。
-		if slot.invalidateConnIf(oldGen, oldID, "test") {
-			t.Fatal("a retired identity must not win its CAS twice")
+		require.False(t, slot.invalidateConnIf(oldGen, oldID, "test"), "a retired identity must not win its CAS twice")
+		{
+			got := oldConn.closes.Load()
+			require.Equal(t, int32(1), got, "old connection closed %d times, want 1 (the first invalidation only)", got)
 		}
-		if got := oldConn.closes.Load(); got != 1 {
-			t.Fatalf("old connection closed %d times, want 1 (the first invalidation only)", got)
+		{
+			got := newConn.closes.Load()
+			require.Zero(t, got, "new connection closed %d times, want 0", got)
 		}
-		if got := newConn.closes.Load(); got != 0 {
-			t.Fatalf("new connection closed %d times, want 0", got)
-		}
-		if slot.generation() != newGen {
-			t.Fatal("a retired generation must not replace the current pool")
-		}
-		if newGen.conn.Load() != newSC {
-			t.Fatal("the current generation must keep its own connection")
-		}
+		require.Same(t, newGen, slot.generation(), "a retired generation must not replace the current pool")
+		require.Same(t, newSC, newGen.conn.Load(), "the current generation must keep its own connection")
 	})
 
 	t.Run("a stale expected identity closes only itself and keeps the replacement", func(t *testing.T) {
@@ -408,21 +374,17 @@ func TestSlotInvalidateConnIdentity(t *testing.T) {
 		replacementConn := &countingConn{}
 		replacementID := attachConn(slot, replacementConn)
 
-		if !slot.invalidateConnIf(gen, oldID, "test") {
-			t.Fatal("a stale expected identity must still close its own connection")
+		require.True(t, slot.invalidateConnIf(gen, oldID, "test"), "a stale expected identity must still close its own connection")
+		{
+			got := oldConn.closes.Load()
+			require.Equal(t, int32(1), got, "old connection closed %d times, want 1", got)
 		}
-		if got := oldConn.closes.Load(); got != 1 {
-			t.Fatalf("old connection closed %d times, want 1", got)
+		{
+			got := replacementConn.closes.Load()
+			require.Zero(t, got, "replacement connection closed %d times, want 0", got)
 		}
-		if got := replacementConn.closes.Load(); got != 0 {
-			t.Fatalf("replacement connection closed %d times, want 0", got)
-		}
-		if slot.generation() != gen {
-			t.Fatal("closing a replaced identity must keep the generation")
-		}
-		if gen.conn.Load() != replacementID {
-			t.Fatal("the replacement must stay the generation's connection identity")
-		}
+		require.Same(t, gen, slot.generation(), "closing a replaced identity must keep the generation")
+		require.Same(t, replacementID, gen.conn.Load(), "the replacement must stay the generation's connection identity")
 	})
 
 	t.Run("nil identity never claims the current one", func(t *testing.T) {
@@ -430,18 +392,13 @@ func TestSlotInvalidateConnIdentity(t *testing.T) {
 		slot, sc := newCountingSlot(conn)
 		gen := slot.generation()
 
-		if slot.invalidateConnIf(gen, nil, "test") {
-			t.Fatal("nil identity must not be reported as closed")
+		require.False(t, slot.invalidateConnIf(gen, nil, "test"), "nil identity must not be reported as closed")
+		{
+			got := conn.closes.Load()
+			require.Zero(t, got, "the current connection was closed %d times, want 0", got)
 		}
-		if got := conn.closes.Load(); got != 0 {
-			t.Fatalf("the current connection was closed %d times, want 0", got)
-		}
-		if slot.generation() != gen || slot.connIdentity() != sc {
-			t.Fatal("a nil identity must leave the generation and its connection untouched")
-		}
-		if slot.invalidateConnIf(nil, nil, "test") {
-			t.Fatal("a nil generation must not be reported as closed")
-		}
+		require.False(t, slot.generation() != gen || slot.connIdentity() != sc, "a nil identity must leave the generation and its connection untouched")
+		require.False(t, slot.invalidateConnIf(nil, nil, "test"), "a nil generation must not be reported as closed")
 	})
 }
 
@@ -497,15 +454,15 @@ func TestReverifySlotDecisions(t *testing.T) {
 
 			tr.reverifySlot(context.Background(), slot)
 
-			if got := calls.Load(); got != tt.wantCalls {
-				t.Fatalf("liveness calls = %d, want %d", got, tt.wantCalls)
+			{
+				got := calls.Load()
+				require.Equal(t, tt.wantCalls, got, "liveness calls = %d, want %d", got, tt.wantCalls)
 			}
-			if got := conn.closes.Load(); got != tt.wantClosed {
-				t.Fatalf("closes = %d, want %d", got, tt.wantClosed)
+			{
+				got := conn.closes.Load()
+				require.Equal(t, tt.wantClosed, got, "closes = %d, want %d", got, tt.wantClosed)
 			}
-			if slot.reverify.Load() {
-				t.Fatal("the suspicion must be cleared once the verdict is in")
-			}
+			require.False(t, slot.reverify.Load(), "the suspicion must be cleared once the verdict is in")
 		})
 	}
 }
@@ -522,9 +479,7 @@ func TestReverifySlotKeepsConnectionReplacedDuringProbe(t *testing.T) {
 	replacement := &countingConn{}
 	var replacementID *Conn
 	tr := &poolTransport{liveness: func(_ context.Context, g *slotTransport) (bool, bool) {
-		if g != gen {
-			t.Fatalf("liveness probed %p, want the generation reverifySlot captured", g)
-		}
+		require.Same(t, gen, g, "liveness probed %p, want the generation reverifySlot captured", g)
 		// 模拟 DialTLSContext 的 Swap：旧连接被判不可复用，新连接顶替了身份。
 		replacementID = attachConn(slot, replacement)
 		return false, true
@@ -532,21 +487,17 @@ func TestReverifySlotKeepsConnectionReplacedDuringProbe(t *testing.T) {
 
 	tr.reverifySlot(context.Background(), slot)
 
-	if got := oldConn.closes.Load(); got != 0 {
-		t.Fatalf("old connection closed %d times, want 0: the probe verdict cannot be attributed after replacement", got)
+	{
+		got := oldConn.closes.Load()
+		require.Zero(t, got, "old connection closed %d times, want 0: the probe verdict cannot be attributed after replacement", got)
 	}
-	if got := replacement.closes.Load(); got != 0 {
-		t.Fatalf("replacement connection closed %d times, want 0", got)
+	{
+		got := replacement.closes.Load()
+		require.Zero(t, got, "replacement connection closed %d times, want 0", got)
 	}
-	if slot.generation() != gen {
-		t.Fatal("the slot must keep its generation: the replacement already made it usable")
-	}
-	if gen.conn.Load() != replacementID {
-		t.Fatal("the replacement must stay the generation's connection identity")
-	}
-	if slot.reverify.Load() {
-		t.Fatal("the suspicion must be cleared")
-	}
+	require.Same(t, gen, slot.generation(), "the slot must keep its generation: the replacement already made it usable")
+	require.Same(t, replacementID, gen.conn.Load(), "the replacement must stay the generation's connection identity")
+	require.False(t, slot.reverify.Load(), "the suspicion must be cleared")
 }
 
 // TestReverifySlotProbeTimeoutKeepsConnection 固定"探测自己的预算到期不是连接已死的证据"：
@@ -565,15 +516,12 @@ func TestReverifySlotProbeTimeoutKeepsConnection(t *testing.T) {
 
 	tr.reverifySlot(context.Background(), slot)
 
-	if got := conn.closes.Load(); got != 0 {
-		t.Fatalf("closes = %d, want 0 when the probe budget expired", got)
+	{
+		got := conn.closes.Load()
+		require.Zero(t, got, "closes = %d, want 0 when the probe budget expired", got)
 	}
-	if slot.connIdentity() == nil {
-		t.Fatal("an inconclusive probe must keep the connection identity")
-	}
-	if slot.reverify.Load() {
-		t.Fatal("the suspicion must be cleared after this round")
-	}
+	require.NotNil(t, slot.connIdentity(), "an inconclusive probe must keep the connection identity")
+	require.False(t, slot.reverify.Load(), "the suspicion must be cleared after this round")
 }
 
 // TestReverifySlotCanceledCallerKeepsSuspicion 固定"调用方取消不是连接的结论"：
@@ -596,15 +544,15 @@ func TestReverifySlotCanceledCallerKeepsSuspicion(t *testing.T) {
 	cancel()
 	tr.reverifySlot(ctx, slot)
 
-	if got := calls.Load(); got != 0 {
-		t.Fatalf("liveness calls = %d on a canceled caller, want 0", got)
+	{
+		got := calls.Load()
+		require.Zero(t, got, "liveness calls = %d on a canceled caller, want 0", got)
 	}
-	if got := conn.closes.Load(); got != 0 {
-		t.Fatalf("closes = %d on a canceled caller, want 0", got)
+	{
+		got := conn.closes.Load()
+		require.Zero(t, got, "closes = %d on a canceled caller, want 0", got)
 	}
-	if !slot.reverify.Load() {
-		t.Fatal("the suspicion must survive for the next open")
-	}
+	require.True(t, slot.reverify.Load(), "the suspicion must survive for the next open")
 }
 
 // TestReverifySlotDetachesProbeFromCallerCancellation 固定判活跑在剥掉调用方
@@ -633,15 +581,12 @@ func TestReverifySlotDetachesProbeFromCallerCancellation(t *testing.T) {
 	tr.reverifySlot(ctx, slot)
 	cancel()
 
-	if !<-verdict {
-		t.Fatal("the probe context must not inherit the caller's cancellation")
+	require.True(t, <-verdict, "the probe context must not inherit the caller's cancellation")
+	{
+		got := conn.closes.Load()
+		require.Zero(t, got, "closes = %d, want 0 (the connection answered)", got)
 	}
-	if got := conn.closes.Load(); got != 0 {
-		t.Fatalf("closes = %d, want 0 (the connection answered)", got)
-	}
-	if slot.reverify.Load() {
-		t.Fatal("a completed verdict must clear the suspicion")
-	}
+	require.False(t, slot.reverify.Load(), "a completed verdict must clear the suspicion")
 }
 
 // TestMaybeSuspendArmsFromTheOpenPath 守住开流路径自己的挂起检测：待机回来的第一个
@@ -659,22 +604,19 @@ func TestMaybeSuspendArmsFromTheOpenPath(t *testing.T) {
 			Salt:         "dGVzdHNhbHR0ZXN0c2FsdA",
 			HighPriority: true,
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		return stream
 	}
 
 	// 挂起发生时槽位上仍有常驻流：先建立一条真实连接。
 	first := open()
-	if _, err := first.Write([]byte("abcd")); err != nil {
-		t.Fatalf("write on the first stream: %v", err)
+	{
+		_, err := first.Write([]byte("abcd"))
+		require.NoError(t, err, "write on the first stream")
 	}
 	awaitResponse(t, first, 2*time.Second)
 	established := slot.connIdentity()
-	if established == nil {
-		t.Fatal("the first stream must have established a connection")
-	}
+	require.NotNil(t, established, "the first stream must have established a connection")
 	stats.ResetCounters()
 
 	// 伪造挂起：把共享基线放到"墙钟比单调钟早 20 分钟"的位置——这正是挂起在采样器
@@ -682,42 +624,39 @@ func TestMaybeSuspendArmsFromTheOpenPath(t *testing.T) {
 	suspendIn(t, &htr.suspend, 20*time.Minute)
 
 	htr.observeSuspend(time.Now())
-	if !slot.reverify.Load() {
-		t.Fatal("the open path must arm the suspect slot by itself")
-	}
-	if got := stats.Collect().SuspendDetected; got != 1 {
-		t.Fatalf("suspend_detected = %d, want 1", got)
+	require.True(t, slot.reverify.Load(), "the open path must arm the suspect slot by itself")
+	{
+		got := stats.Collect().SuspendDetected
+		require.Equal(t, int64(1), got, "suspend_detected = %d, want 1", got)
 	}
 
 	// 采样基线已被推进：紧接着的第二次采样（健康循环的第一个 tick 也是这样）
 	// 量到的是"两次采样之间"，不再重复记账。
 	htr.observeSuspend(time.Now().Add(3 * time.Second))
-	if got := stats.Collect().SuspendDetected; got != 1 {
-		t.Fatalf("suspend_detected = %d after a late observation, want 1", got)
+	{
+		got := stats.Collect().SuspendDetected
+		require.Equal(t, int64(1), got, "suspend_detected = %d after a late observation, want 1", got)
 	}
-	if !slot.reverify.Load() {
-		t.Fatal("the late observation must not touch the armed slot")
-	}
+	require.True(t, slot.reverify.Load(), "the late observation must not touch the armed slot")
 
 	// 标记接到了闸门上：下一条流先做一次往返复核，活连接被原样保留。
 	second := open()
 	defer second.Close() //nolint:errcheck
-	if _, err := second.Write([]byte("abcd")); err != nil {
-		t.Fatalf("write on the second stream: %v", err)
+	{
+		_, err := second.Write([]byte("abcd"))
+		require.NoError(t, err, "write on the second stream")
 	}
 	awaitResponse(t, second, 2*time.Second)
 
-	if slot.reverify.Load() {
-		t.Fatal("the verdict must clear the mark")
+	require.False(t, slot.reverify.Load(), "the verdict must clear the mark")
+	{
+		got := stats.Collect().SuspendReverifyAlive
+		require.Equal(t, int64(1), got, "suspend_reverify_alive = %d, want 1", got)
 	}
-	if got := stats.Collect().SuspendReverifyAlive; got != 1 {
-		t.Fatalf("suspend_reverify_alive = %d, want 1", got)
-	}
-	if slot.connIdentity() != established {
-		t.Fatal("the live connection must be kept")
-	}
-	if got := conns.Load(); got != 1 {
-		t.Fatalf("server saw %d connections, want 1 (no extra dial)", got)
+	require.Same(t, established, slot.connIdentity(), "the live connection must be kept")
+	{
+		got := conns.Load()
+		require.Equal(t, int32(1), got, "server saw %d connections, want 1 (no extra dial)", got)
 	}
 	_ = first.Close()
 }
@@ -729,12 +668,8 @@ func TestHTTP2Transport_ReverifyKeepsLiveConnection(t *testing.T) {
 	srv, conns := newH2Server(t)
 	tr := newRecoveryTransport(t, srv.URL, "dGVzdHRva2Vu")
 	htr, ok := tr.(*poolTransport)
-	if !ok {
-		t.Fatalf("transport type = %T, want *poolTransport", tr)
-	}
-	if htr.liveness == nil {
-		t.Fatal("a probe token must wire the liveness probe")
-	}
+	require.True(t, ok, "transport type = %T, want *poolTransport", tr)
+	require.NotNil(t, htr.liveness, "a probe token must wire the liveness probe")
 
 	slot := h2Sched(t, htr).priority.slots[0]
 
@@ -745,44 +680,40 @@ func TestHTTP2Transport_ReverifyKeepsLiveConnection(t *testing.T) {
 			Salt:         "dGVzdHNhbHR0ZXN0c2FsdA",
 			HighPriority: true,
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		return stream
 	}
 
 	first := open()
-	if _, err := first.Write([]byte("abcd")); err != nil {
-		t.Fatalf("write on the first stream: %v", err)
+	{
+		_, err := first.Write([]byte("abcd"))
+		require.NoError(t, err, "write on the first stream")
 	}
 	awaitResponse(t, first, 2*time.Second)
 	_ = first.Close()
 
 	established := slot.connIdentity()
-	if established == nil {
-		t.Fatal("the first stream must have established a connection")
-	}
-	if got := conns.Load(); got != 1 {
-		t.Fatalf("server saw %d connections, want 1 before the suspicion", got)
+	require.NotNil(t, established, "the first stream must have established a connection")
+	{
+		got := conns.Load()
+		require.Equal(t, int32(1), got, "server saw %d connections, want 1 before the suspicion", got)
 	}
 
 	slot.reverify.Store(true)
 
 	second := open()
 	defer second.Close() //nolint:errcheck
-	if _, err := second.Write([]byte("abcd")); err != nil {
-		t.Fatalf("write on the reverified stream: %v", err)
+	{
+		_, err := second.Write([]byte("abcd"))
+		require.NoError(t, err, "write on the reverified stream")
 	}
 	awaitResponse(t, second, 2*time.Second)
 
-	if slot.reverify.Load() {
-		t.Fatal("the reverify mark must be cleared after the verdict")
-	}
-	if slot.connIdentity() != established {
-		t.Fatal("a healthy connection must be kept, not replaced")
-	}
-	if got := conns.Load(); got != 1 {
-		t.Fatalf("server saw %d connections, want 1 (no new dial on a false alarm)", got)
+	require.False(t, slot.reverify.Load(), "the reverify mark must be cleared after the verdict")
+	require.Same(t, established, slot.connIdentity(), "a healthy connection must be kept, not replaced")
+	{
+		got := conns.Load()
+		require.Equal(t, int32(1), got, "server saw %d connections, want 1 (no new dial on a false alarm)", got)
 	}
 }
 
@@ -808,36 +739,30 @@ func TestHTTP2Transport_ReverifyReplacesUnreachableConnection(t *testing.T) {
 			Salt:         "dGVzdHNhbHR0ZXN0c2FsdA",
 			HighPriority: true,
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		return stream
 	}
 
 	first := open()
-	if _, err := first.Write([]byte("abcd")); err != nil {
-		t.Fatalf("write on the first stream: %v", err)
+	{
+		_, err := first.Write([]byte("abcd"))
+		require.NoError(t, err, "write on the first stream")
 	}
 	awaitResponse(t, first, 2*time.Second)
 
 	stale := slot.connIdentity()
-	if stale == nil {
-		t.Fatal("the first stream must have established a connection")
-	}
+	require.NotNil(t, stale, "the first stream must have established a connection")
 	slot.reverify.Store(true)
 
 	second := open()
 	defer second.Close() //nolint:errcheck
 
-	if got := probes.Load(); got != 1 {
-		t.Fatalf("liveness probes = %d, want exactly 1 per suspicion", got)
+	{
+		got := probes.Load()
+		require.Equal(t, int32(1), got, "liveness probes = %d, want exactly 1 per suspicion", got)
 	}
-	if slot.reverify.Load() {
-		t.Fatal("the reverify mark must be cleared after the verdict")
-	}
-	if slot.connIdentity() == stale {
-		t.Fatal("the unreachable connection must be dropped")
-	}
+	require.False(t, slot.reverify.Load(), "the reverify mark must be cleared after the verdict")
+	require.NotSame(t, stale, slot.connIdentity(), "the unreachable connection must be dropped")
 
 	// 失效之后由读循环异步回收：新连接在随后的流上建立（生产路径等这一步，
 	// 见 client/proxy.settleDeadStream）。这里只要求最终有一条新连接可用。
@@ -848,8 +773,9 @@ func TestHTTP2Transport_ReverifyReplacesUnreachableConnection(t *testing.T) {
 		awaitResponse(t, s, 500*time.Millisecond)
 		_ = s.Close()
 	}
-	if got := conns.Load(); got < 2 {
-		t.Fatalf("server saw %d connections, want a fresh one after the invalidation", got)
+	{
+		got := conns.Load()
+		require.GreaterOrEqual(t, got, int32(2), "server saw %d connections, want a fresh one after the invalidation", got)
 	}
 	_ = first.Close()
 }

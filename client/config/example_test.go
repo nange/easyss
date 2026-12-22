@@ -2,8 +2,10 @@ package config
 
 import (
 	"encoding/json"
-	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // TestExampleConfigUsesHost 固定 -show-config-example 的完整模式示例输出
@@ -12,16 +14,10 @@ func TestExampleConfigUsesHost(t *testing.T) {
 	t.Parallel()
 
 	b, err := json.Marshal(ExampleConfig())
-	if err != nil {
-		t.Fatalf("marshal example config: %v", err)
-	}
+	require.NoError(t, err, "marshal example config")
 	out := string(b)
-	if !strings.Contains(out, `"host"`) {
-		t.Errorf("full config example should contain host: %s", out)
-	}
-	if strings.Contains(out, `"address"`) {
-		t.Errorf("full config example must not contain address: %s", out)
-	}
+	assert.Contains(t, out, `"host"`, "full config example should contain host: %s", out)
+	assert.NotContains(t, out, `"address"`, "full config example must not contain address: %s", out)
 }
 
 // TestExampleConfigRoundTrips 固定示例本身能被正式解析路径接受，字段漂移会让这里失败；
@@ -31,30 +27,25 @@ func TestExampleConfigRoundTrips(t *testing.T) {
 
 	example := ExampleConfig()
 	b, err := json.Marshal(example)
-	if err != nil {
-		t.Fatalf("marshal example config: %v", err)
-	}
+	require.NoError(t, err, "marshal example config")
 	cfg, err := ParseConfigJSON(string(b))
-	if err != nil {
-		t.Fatalf("example config must parse: %v", err)
+	require.NoError(t, err, "example config must parse")
+	{
+		got, want := cfg.DefaultServerAddr(), example.DefaultServerAddr()
+		assert.Equal(t, want, got, "default server = %q, want %q", got, want)
 	}
-	if got, want := cfg.DefaultServerAddr(), example.DefaultServerAddr(); got != want {
-		t.Errorf("default server = %q, want %q", got, want)
-	}
-	if got, want := cfg.Local.HTTPPort, example.Local.HTTPPort; got != want {
-		t.Errorf("http port = %d, want %d", got, want)
+	{
+		got, want := cfg.Local.HTTPPort, example.Local.HTTPPort
+		assert.Equal(t, want, got, "http port = %d, want %d", got, want)
 	}
 
 	// 示例故意不填口令：照抄公开示例等于把部署口令公开，而口令是客户端与服务端
 	// 唯一的共享凭据，只能由用户自己生成后两边都填。
-	if example.Servers[0].Password != "" {
-		t.Errorf("full example must not carry a password, got %q", example.Servers[0].Password)
-	}
+	assert.Empty(t, example.Servers[0].Password, "full example must not carry a password, got %q", example.Servers[0].Password)
 	simple := ExampleSimpleConfig()
-	if simple.Password != "" {
-		t.Errorf("simple example must not carry a password, got %q", simple.Password)
-	}
-	if _, err := BuildSimpleConfig(&simple); err == nil {
-		t.Fatal("simple example must not build before the password is filled in")
+	assert.Empty(t, simple.Password, "simple example must not carry a password, got %q", simple.Password)
+	{
+		_, err := BuildSimpleConfig(&simple)
+		require.Error(t, err, "simple example must not build before the password is filled in")
 	}
 }

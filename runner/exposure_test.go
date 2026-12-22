@@ -1,12 +1,12 @@
 package runner
 
 import (
-	"errors"
 	"net"
-	"strings"
 	"testing"
 
 	clientconfig "github.com/nange/easyss/v3/client/config"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // TestLocalProxyExposureWarning 固定"bind_all + 无鉴权"的判定：鉴权只在用户名与密码
@@ -83,18 +83,12 @@ func TestLocalProxyExposureWarning(t *testing.T) {
 
 			err := localProxyExposureWarning(cfg)
 			if tt.wantNoWarn {
-				if err != nil {
-					t.Fatalf("localProxyExposureWarning = %v, want nil", err)
-				}
+				require.NoError(t, err, "localProxyExposureWarning = %v, want nil", err)
 				return
 			}
-			if !errors.Is(err, ErrProxyExposedWithoutAuth) {
-				t.Fatalf("localProxyExposureWarning = %v, want ErrProxyExposedWithoutAuth", err)
-			}
+			require.ErrorIs(t, err, ErrProxyExposedWithoutAuth, "localProxyExposureWarning = %v, want ErrProxyExposedWithoutAuth", err)
 			for _, addr := range tt.wantAddrs {
-				if !strings.Contains(err.Error(), addr) {
-					t.Errorf("warning %q is missing listener %q", err, addr)
-				}
+				assert.Contains(t, err.Error(), addr, "warning %q is missing listener %q", err, addr)
 			}
 		})
 	}
@@ -122,7 +116,5 @@ func TestRunWarnsWhenBindAllWithoutAuth(t *testing.T) {
 	})
 	defer core.Stop()
 
-	if !errors.Is(core.StartupWarn, ErrProxyExposedWithoutAuth) {
-		t.Fatalf("StartupWarn = %v, want ErrProxyExposedWithoutAuth", core.StartupWarn)
-	}
+	require.ErrorIs(t, core.StartupWarn, ErrProxyExposedWithoutAuth, "StartupWarn = %v, want ErrProxyExposedWithoutAuth", core.StartupWarn)
 }

@@ -13,6 +13,9 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestServeFallback_DifferentPathsDifferentContent(t *testing.T) {
@@ -26,12 +29,9 @@ func TestServeFallback_DifferentPathsDifferentContent(t *testing.T) {
 		fb.Serve(rec, req)
 
 		body := rec.Body.String()
-		if body == "" {
-			t.Errorf("empty body for path %q", path)
-		}
-		if prev, ok := seen[body]; ok {
-			t.Errorf("path %q returned same content as %q", path, prev)
-		}
+		assert.NotEmpty(t, body, "empty body for path %q", path)
+		prev := seen[body]
+		assert.NotContains(t, seen, body, "path %q returned same content as %q", path, prev)
 		seen[body] = path
 	}
 }
@@ -46,9 +46,7 @@ func TestServeFallback_SamePathSameContent(t *testing.T) {
 	rec2 := httptest.NewRecorder()
 	fb.Serve(rec2, req2)
 
-	if rec1.Body.String() != rec2.Body.String() {
-		t.Error("same path returned different content")
-	}
+	assert.Equal(t, rec1.Body.String(), rec2.Body.String(), "same path returned different content")
 }
 
 // 未认证客户端可以用任意唯一路径填充生成页缓存：路径不设上限时，320 条请求行上限（32KB）
@@ -63,13 +61,9 @@ func TestServeFallback_LongPathDoesNotAmplifyCache(t *testing.T) {
 
 	fb.cacheMu.Lock()
 	defer fb.cacheMu.Unlock()
-	if len(fb.cache) != maxCachedFallbackPages {
-		t.Fatalf("cache entries = %d, want %d", len(fb.cache), maxCachedFallbackPages)
-	}
+	require.Len(t, fb.cache, maxCachedFallbackPages, "cache entries = %d, want %d", len(fb.cache), maxCachedFallbackPages)
 	for path := range fb.cache {
-		if len(path) > maxFallbackPathLen {
-			t.Fatalf("cache key len = %d, want <= %d", len(path), maxFallbackPathLen)
-		}
+		require.LessOrEqual(t, len(path), maxFallbackPathLen, "cache key len = %d, want <= %d", len(path), maxFallbackPathLen)
 	}
 }
 
@@ -78,12 +72,9 @@ func TestCleanPathTruncationDoesNotAlias(t *testing.T) {
 	long := "/" + strings.Repeat("z", 4096)
 	path := cleanPath(long)
 
-	if len(path) != maxFallbackPathLen || !strings.HasPrefix(long, path) {
-		t.Fatalf("cleanPath 长度 = %d，want %d 且为原路径前缀", len(path), maxFallbackPathLen)
-	}
-	if reflect.ValueOf(path).Pointer() == reflect.ValueOf(long).Pointer() {
-		t.Fatal("截断后仍与原路径共享底层数组")
-	}
+	require.Len(t, path, maxFallbackPathLen, "cleanPath 长度 = %d，want %d 且为原路径前缀", len(path), maxFallbackPathLen)
+	require.True(t, strings.HasPrefix(long, path), "cleanPath 长度 = %d，want %d 且为原路径前缀", len(path), maxFallbackPathLen)
+	require.NotEqual(t, reflect.ValueOf(long).Pointer(), reflect.ValueOf(path).Pointer(), "截断后仍与原路径共享底层数组")
 }
 
 func TestServeFallback_CustomHTML(t *testing.T) {
@@ -95,21 +86,13 @@ func TestServeFallback_CustomHTML(t *testing.T) {
 	rec := httptest.NewRecorder()
 	fb.Serve(rec, req)
 
-	if rec.Body.String() != string(custom) {
-		t.Errorf("expected custom HTML, got %q", rec.Body.String())
-	}
+	assert.Equal(t, string(custom), rec.Body.String(), "expected custom HTML, got %q", rec.Body.String())
 }
 
 func TestResolveTitle(t *testing.T) {
-	if resolveTitle("Hello", "Site") != "Hello" {
-		t.Error("expected Hello")
-	}
-	if resolveTitle(" ", "Site") != "Site" {
-		t.Error("expected Site for whitespace")
-	}
-	if resolveTitle("", "Site") != "Site" {
-		t.Error("expected Site for empty")
-	}
+	assert.Equal(t, "Hello", resolveTitle("Hello", "Site"), "expected Hello")
+	assert.Equal(t, "Site", resolveTitle(" ", "Site"), "expected Site for whitespace")
+	assert.Equal(t, "Site", resolveTitle("", "Site"), "expected Site for empty")
 }
 
 func TestDetectPageType(t *testing.T) {
@@ -132,9 +115,7 @@ func TestDetectPageType(t *testing.T) {
 
 	for _, tt := range tests {
 		got := detectPageType(tt.path)
-		if got != tt.want {
-			t.Errorf("detectPageType(%q) = %q, want %q", tt.path, got, tt.want)
-		}
+		assert.Equal(t, tt.want, got, "detectPageType(%q) = %q, want %q", tt.path, got, tt.want)
 	}
 }
 
@@ -143,11 +124,13 @@ func makeFallbackDir(t *testing.T, files map[string]string) string {
 	dir := t.TempDir()
 	for name, content := range files {
 		full := filepath.Join(dir, name)
-		if err := os.MkdirAll(filepath.Dir(full), 0700); err != nil {
-			t.Fatalf("mkdir: %v", err)
+		{
+			err := os.MkdirAll(filepath.Dir(full), 0700)
+			require.NoError(t, err, "mkdir")
 		}
-		if err := os.WriteFile(full, []byte(content), 0600); err != nil {
-			t.Fatalf("write %s: %v", name, err)
+		{
+			err := os.WriteFile(full, []byte(content), 0600)
+			require.NoError(t, err, "write %s", name)
 		}
 	}
 	return dir
@@ -160,8 +143,9 @@ func TestSetFallbackDir_ExactPathMatch(t *testing.T) {
 		"about.html":   "<h1>About</h1>",
 		"contact.html": "<h1>Contact</h1>",
 	})
-	if err := fb.setDir(dir); err != nil {
-		t.Fatal(err)
+	{
+		err := fb.setDir(dir)
+		require.NoError(t, err)
 	}
 
 	for _, tt := range []struct{ path, want string }{
@@ -173,9 +157,7 @@ func TestSetFallbackDir_ExactPathMatch(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, tt.path, nil)
 		rec := httptest.NewRecorder()
 		fb.Serve(rec, req)
-		if rec.Body.String() != tt.want {
-			t.Errorf("path %q: got %q, want %q", tt.path, rec.Body.String(), tt.want)
-		}
+		assert.Equal(t, tt.want, rec.Body.String(), "path %q: got %q, want %q", tt.path, rec.Body.String(), tt.want)
 	}
 }
 
@@ -184,16 +166,15 @@ func TestSetFallbackDir_IndexMapping(t *testing.T) {
 	dir := makeFallbackDir(t, map[string]string{
 		"index.html": "<h1>Root</h1>",
 	})
-	if err := fb.setDir(dir); err != nil {
-		t.Fatal(err)
+	{
+		err := fb.setDir(dir)
+		require.NoError(t, err)
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	rec := httptest.NewRecorder()
 	fb.Serve(rec, req)
-	if rec.Body.String() != "<h1>Root</h1>" {
-		t.Errorf("got %q, want %q", rec.Body.String(), "<h1>Root</h1>")
-	}
+	assert.Equal(t, "<h1>Root</h1>", rec.Body.String(), "got %q, want %q", rec.Body.String(), "<h1>Root</h1>")
 }
 
 func TestSetFallbackDir_404Fallback(t *testing.T) {
@@ -202,16 +183,15 @@ func TestSetFallbackDir_404Fallback(t *testing.T) {
 		"index.html": "<h1>Home</h1>",
 		"404.html":   "<h1>Not Found</h1>",
 	})
-	if err := fb.setDir(dir); err != nil {
-		t.Fatal(err)
+	{
+		err := fb.setDir(dir)
+		require.NoError(t, err)
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/nonexistent", nil)
 	rec := httptest.NewRecorder()
 	fb.Serve(rec, req)
-	if rec.Body.String() != "<h1>Not Found</h1>" {
-		t.Errorf("got %q, want %q", rec.Body.String(), "<h1>Not Found</h1>")
-	}
+	assert.Equal(t, "<h1>Not Found</h1>", rec.Body.String(), "got %q, want %q", rec.Body.String(), "<h1>Not Found</h1>")
 }
 
 func TestSetFallbackDir_No404FallbackToIndex(t *testing.T) {
@@ -219,16 +199,15 @@ func TestSetFallbackDir_No404FallbackToIndex(t *testing.T) {
 	dir := makeFallbackDir(t, map[string]string{
 		"index.html": "<h1>Home</h1>",
 	})
-	if err := fb.setDir(dir); err != nil {
-		t.Fatal(err)
+	{
+		err := fb.setDir(dir)
+		require.NoError(t, err)
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/nonexistent", nil)
 	rec := httptest.NewRecorder()
 	fb.Serve(rec, req)
-	if rec.Body.String() != "<h1>Home</h1>" {
-		t.Errorf("got %q, want %q", rec.Body.String(), "<h1>Home</h1>")
-	}
+	assert.Equal(t, "<h1>Home</h1>", rec.Body.String(), "got %q, want %q", rec.Body.String(), "<h1>Home</h1>")
 }
 
 func TestSetFallbackDir_NestedSubdirs(t *testing.T) {
@@ -238,8 +217,9 @@ func TestSetFallbackDir_NestedSubdirs(t *testing.T) {
 		"blog/post1.html": "<h1>Post 1</h1>",
 		"blog/post2.html": "<h1>Post 2</h1>",
 	})
-	if err := fb.setDir(dir); err != nil {
-		t.Fatal(err)
+	{
+		err := fb.setDir(dir)
+		require.NoError(t, err)
 	}
 
 	for _, tt := range []struct{ path, want string }{
@@ -250,9 +230,7 @@ func TestSetFallbackDir_NestedSubdirs(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, tt.path, nil)
 		rec := httptest.NewRecorder()
 		fb.Serve(rec, req)
-		if rec.Body.String() != tt.want {
-			t.Errorf("path %q: got %q, want %q", tt.path, rec.Body.String(), tt.want)
-		}
+		assert.Equal(t, tt.want, rec.Body.String(), "path %q: got %q, want %q", tt.path, rec.Body.String(), tt.want)
 	}
 }
 
@@ -263,23 +241,20 @@ func TestSetFallbackDir_ImplicitIndex(t *testing.T) {
 		"blog/index.html": "<h1>Blog Home</h1>",
 		"blog/post1.html": "<h1>Post 1</h1>",
 	})
-	if err := fb.setDir(dir); err != nil {
-		t.Fatal(err)
+	{
+		err := fb.setDir(dir)
+		require.NoError(t, err)
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/blog", nil)
 	rec := httptest.NewRecorder()
 	fb.Serve(rec, req)
-	if rec.Body.String() != "<h1>Blog Home</h1>" {
-		t.Errorf("got %q, want %q", rec.Body.String(), "<h1>Blog Home</h1>")
-	}
+	assert.Equal(t, "<h1>Blog Home</h1>", rec.Body.String(), "got %q, want %q", rec.Body.String(), "<h1>Blog Home</h1>")
 
 	req2 := httptest.NewRequest(http.MethodGet, "/blog/", nil)
 	rec2 := httptest.NewRecorder()
 	fb.Serve(rec2, req2)
-	if rec2.Body.String() != "<h1>Blog Home</h1>" {
-		t.Errorf("got %q, want %q", rec2.Body.String(), "<h1>Blog Home</h1>")
-	}
+	assert.Equal(t, "<h1>Blog Home</h1>", rec2.Body.String(), "got %q, want %q", rec2.Body.String(), "<h1>Blog Home</h1>")
 }
 
 func TestSetFallbackDir_IgnoresNonHTML(t *testing.T) {
@@ -289,32 +264,30 @@ func TestSetFallbackDir_IgnoresNonHTML(t *testing.T) {
 		"style.css":  "body { color: red; }",
 		"readme.txt": "hello",
 	})
-	if err := fb.setDir(dir); err != nil {
-		t.Fatal(err)
+	{
+		err := fb.setDir(dir)
+		require.NoError(t, err)
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/style", nil)
 	rec := httptest.NewRecorder()
 	fb.Serve(rec, req)
-	if rec.Body.String() != "<h1>Home</h1>" {
-		t.Errorf("got %q, want index fallback %q", rec.Body.String(), "<h1>Home</h1>")
-	}
+	assert.Equal(t, "<h1>Home</h1>", rec.Body.String(), "got %q, want index fallback %q", rec.Body.String(), "<h1>Home</h1>")
 }
 
 func TestSetFallbackDir_EmptyDir(t *testing.T) {
 	fb := newTestFallback(t)
 	dir := makeFallbackDir(t, map[string]string{})
-	if err := fb.setDir(dir); err != nil {
-		t.Fatal(err)
+	{
+		err := fb.setDir(dir)
+		require.NoError(t, err)
 	}
 
 	// 空目录回落到自动生成的页面。
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	rec := httptest.NewRecorder()
 	fb.Serve(rec, req)
-	if rec.Body.Len() == 0 {
-		t.Error("expected non-empty body from auto-generated fallback")
-	}
+	assert.Positive(t, rec.Body.Len(), "expected non-empty body from auto-generated fallback")
 }
 
 func TestServeFallback_DirPriorityOverCustomHTML(t *testing.T) {
@@ -322,33 +295,32 @@ func TestServeFallback_DirPriorityOverCustomHTML(t *testing.T) {
 	dir := makeFallbackDir(t, map[string]string{
 		"index.html": "<h1>Dir Home</h1>",
 	})
-	if err := fb.setDir(dir); err != nil {
-		t.Fatal(err)
+	{
+		err := fb.setDir(dir)
+		require.NoError(t, err)
 	}
 	fb.setHTML([]byte("<h1>Custom</h1>"))
 
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	rec := httptest.NewRecorder()
 	fb.Serve(rec, req)
-	if rec.Body.String() != "<h1>Dir Home</h1>" {
-		t.Errorf("got %q, want dir mode %q", rec.Body.String(), "<h1>Dir Home</h1>")
-	}
+	assert.Equal(t, "<h1>Dir Home</h1>", rec.Body.String(), "got %q, want dir mode %q", rec.Body.String(), "<h1>Dir Home</h1>")
 }
 
 func TestSetFallbackProxy_EmptyURL(t *testing.T) {
 	fb := newTestFallback(t)
-	if err := fb.setProxy("", false, nil); err != nil {
-		t.Fatalf("unexpected error for empty URL: %v", err)
+	{
+		err := fb.setProxy("", false, nil)
+		require.NoError(t, err, "unexpected error for empty URL")
 	}
-	if fb.proxy != nil {
-		t.Error("expected fb.proxy to be nil after empty URL")
-	}
+	assert.Nil(t, fb.proxy, "expected fb.proxy to be nil after empty URL")
 }
 
 func TestSetFallbackProxy_InvalidURL(t *testing.T) {
 	fb := newTestFallback(t)
-	if err := fb.setProxy("://invalid", false, nil); err == nil {
-		t.Error("expected error for invalid URL")
+	{
+		err := fb.setProxy("://invalid", false, nil)
+		require.Error(t, err, "expected error for invalid URL")
 	}
 }
 
@@ -360,20 +332,17 @@ func TestServeFallback_ProxyForwardsRequest(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	if err := fb.setProxy(upstream.URL, false, nil); err != nil {
-		t.Fatal(err)
+	{
+		err := fb.setProxy(upstream.URL, false, nil)
+		require.NoError(t, err)
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/some/path", nil)
 	rec := httptest.NewRecorder()
 	fb.Serve(rec, req)
 
-	if rec.Body.String() != "from-upstream:/some/path" {
-		t.Errorf("got %q, want %q", rec.Body.String(), "from-upstream:/some/path")
-	}
-	if rec.Header().Get("X-Upstream") != "true" {
-		t.Error("expected X-Upstream header from upstream server")
-	}
+	assert.Equal(t, "from-upstream:/some/path", rec.Body.String(), "got %q, want %q", rec.Body.String(), "from-upstream:/some/path")
+	assert.Equal(t, "true", rec.Header().Get("X-Upstream"), "expected X-Upstream header from upstream server")
 }
 
 func TestServeFallback_ProxyHighestPriority(t *testing.T) {
@@ -383,15 +352,17 @@ func TestServeFallback_ProxyHighestPriority(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	if err := fb.setProxy(upstream.URL, false, nil); err != nil {
-		t.Fatal(err)
+	{
+		err := fb.setProxy(upstream.URL, false, nil)
+		require.NoError(t, err)
 	}
 
 	dir := makeFallbackDir(t, map[string]string{
 		"index.html": "<h1>Dir Home</h1>",
 	})
-	if err := fb.setDir(dir); err != nil {
-		t.Fatal(err)
+	{
+		err := fb.setDir(dir)
+		require.NoError(t, err)
 	}
 	fb.setHTML([]byte("<h1>Custom</h1>"))
 
@@ -399,69 +370,53 @@ func TestServeFallback_ProxyHighestPriority(t *testing.T) {
 	rec := httptest.NewRecorder()
 	fb.Serve(rec, req)
 
-	if rec.Body.String() != "proxy-response" {
-		t.Errorf("got %q, want %q", rec.Body.String(), "proxy-response")
-	}
+	assert.Equal(t, "proxy-response", rec.Body.String(), "got %q, want %q", rec.Body.String(), "proxy-response")
 }
 
 func TestSetFallbackTarget_Empty(t *testing.T) {
 	fb := newTestFallback(t)
-	if err := fb.SetTarget("http://127.0.0.1:8080", true, []string{"cdn.example.com"}); err != nil {
-		t.Fatal(err)
+	{
+		err := fb.SetTarget("http://127.0.0.1:8080", true, []string{"cdn.example.com"})
+		require.NoError(t, err)
 	}
 
-	if err := fb.SetTarget("", false, nil); err != nil {
-		t.Fatal(err)
+	{
+		err := fb.SetTarget("", false, nil)
+		require.NoError(t, err)
 	}
 
-	if fb.proxy != nil {
-		t.Error("fb.proxy should be nil after reset")
-	}
-	if fb.cdnHosts != nil {
-		t.Error("fb.cdnHosts should be nil after reset")
-	}
-	if fb.pages != nil {
-		t.Error("fb.pages should be nil after reset")
-	}
-	if fb.page404 != nil {
-		t.Error("fb.page404 should be nil after reset")
-	}
-	if fb.custom != nil {
-		t.Error("fb.custom should be nil after reset")
-	}
+	assert.Nil(t, fb.proxy, "fb.proxy should be nil after reset")
+	assert.Nil(t, fb.cdnHosts, "fb.cdnHosts should be nil after reset")
+	assert.Nil(t, fb.pages, "fb.pages should be nil after reset")
+	assert.Nil(t, fb.page404, "fb.page404 should be nil after reset")
+	assert.Nil(t, fb.custom, "fb.custom should be nil after reset")
 
 	// 重置后必须回到内置生成页（带 ETag 等真实性头）。
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	rec := httptest.NewRecorder()
 	fb.Serve(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Errorf("status = %d, want 200", rec.Code)
-	}
-	if rec.Header().Get("ETag") == "" {
-		t.Error("reset target should serve the generated page with its HTTP realism headers")
-	}
+	assert.Equal(t, http.StatusOK, rec.Code, "status = %d, want 200", rec.Code)
+	assert.NotEmpty(t, rec.Header().Get("ETag"), "reset target should serve the generated page with its HTTP realism headers")
 }
 
 func TestSetFallbackTarget_HTTPURL(t *testing.T) {
 	fb := newTestFallback(t)
 
-	if err := fb.SetTarget("http://127.0.0.1:8080", false, nil); err != nil {
-		t.Fatal(err)
+	{
+		err := fb.SetTarget("http://127.0.0.1:8080", false, nil)
+		require.NoError(t, err)
 	}
-	if fb.proxy == nil {
-		t.Error("expected fb.proxy to be set for HTTP URL")
-	}
+	assert.NotNil(t, fb.proxy, "expected fb.proxy to be set for HTTP URL")
 }
 
 func TestSetFallbackTarget_HTTPSURL(t *testing.T) {
 	fb := newTestFallback(t)
 
-	if err := fb.SetTarget("https://example.com", false, nil); err != nil {
-		t.Fatal(err)
+	{
+		err := fb.SetTarget("https://example.com", false, nil)
+		require.NoError(t, err)
 	}
-	if fb.proxy == nil {
-		t.Error("expected fb.proxy to be set for HTTPS URL")
-	}
+	assert.NotNil(t, fb.proxy, "expected fb.proxy to be set for HTTPS URL")
 }
 
 func TestSetFallbackTarget_Directory(t *testing.T) {
@@ -470,12 +425,11 @@ func TestSetFallbackTarget_Directory(t *testing.T) {
 		"index.html": "<h1>Home</h1>",
 	})
 
-	if err := fb.SetTarget(dir, false, nil); err != nil {
-		t.Fatal(err)
+	{
+		err := fb.SetTarget(dir, false, nil)
+		require.NoError(t, err)
 	}
-	if len(fb.pages) == 0 {
-		t.Error("expected fb.pages to be populated for directory")
-	}
+	assert.NotEmpty(t, fb.pages, "expected fb.pages to be populated for directory")
 }
 
 func TestSetFallbackTarget_File(t *testing.T) {
@@ -485,18 +439,18 @@ func TestSetFallbackTarget_File(t *testing.T) {
 	})
 	filePath := filepath.Join(dir, "custom.html")
 
-	if err := fb.SetTarget(filePath, false, nil); err != nil {
-		t.Fatal(err)
+	{
+		err := fb.SetTarget(filePath, false, nil)
+		require.NoError(t, err)
 	}
-	if string(fb.custom) != "<h1>Custom</h1>" {
-		t.Errorf("got %q, want %q", string(fb.custom), "<h1>Custom</h1>")
-	}
+	assert.Equal(t, "<h1>Custom</h1>", string(fb.custom), "got %q, want %q", string(fb.custom), "<h1>Custom</h1>")
 }
 
 func TestSetFallbackTarget_InvalidPath(t *testing.T) {
 	fb := newTestFallback(t)
-	if err := fb.SetTarget("/nonexistent/path", false, nil); err == nil {
-		t.Error("expected error for nonexistent path")
+	{
+		err := fb.SetTarget("/nonexistent/path", false, nil)
+		require.Error(t, err, "expected error for nonexistent path")
 	}
 }
 
@@ -507,17 +461,16 @@ func TestSetFallbackTarget_ProxyEndToEnd(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	if err := fb.SetTarget(upstream.URL, false, nil); err != nil {
-		t.Fatal(err)
+	{
+		err := fb.SetTarget(upstream.URL, false, nil)
+		require.NoError(t, err)
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/hello", nil)
 	rec := httptest.NewRecorder()
 	fb.Serve(rec, req)
 
-	if rec.Body.String() != "upstream:/hello" {
-		t.Errorf("got %q, want %q", rec.Body.String(), "upstream:/hello")
-	}
+	assert.Equal(t, "upstream:/hello", rec.Body.String(), "got %q, want %q", rec.Body.String(), "upstream:/hello")
 }
 
 // 转发给上游的 Host 必须是上游自己的：否则 GitHub 这类上游会 301 到它的规范域名。
@@ -530,8 +483,9 @@ func TestSetFallbackProxy_HostHeader(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	if err := fb.setProxy(upstream.URL, false, nil); err != nil {
-		t.Fatal(err)
+	{
+		err := fb.setProxy(upstream.URL, false, nil)
+		require.NoError(t, err)
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
@@ -540,9 +494,7 @@ func TestSetFallbackProxy_HostHeader(t *testing.T) {
 	fb.Serve(rec, req)
 
 	want := upstream.Listener.Addr().String()
-	if gotHost != want {
-		t.Errorf("upstream received Host %q, want %q", gotHost, want)
-	}
+	assert.Equal(t, want, gotHost, "upstream received Host %q, want %q", gotHost, want)
 }
 
 // 指向上游 host 的 3xx Location 要重写回客户端的 host。
@@ -556,8 +508,9 @@ func TestSetFallbackProxy_RewriteLocation(t *testing.T) {
 	defer upstream.Close()
 	upstreamHost = upstream.Listener.Addr().String()
 
-	if err := fb.setProxy(upstream.URL, false, nil); err != nil {
-		t.Fatal(err)
+	{
+		err := fb.setProxy(upstream.URL, false, nil)
+		require.NoError(t, err)
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
@@ -566,8 +519,9 @@ func TestSetFallbackProxy_RewriteLocation(t *testing.T) {
 	fb.Serve(rec, req)
 
 	// httptest.NewRequest 的 TLS 为 nil，因此面向客户端的 scheme 是 "http"。
-	if got := rec.Header().Get("Location"); got != "http://my-site.com/some/path" {
-		t.Errorf("Location = %q, want %q", got, "http://my-site.com/some/path")
+	{
+		got := rec.Header().Get("Location")
+		assert.Equal(t, "http://my-site.com/some/path", got, "Location = %q, want %q", got, "http://my-site.com/some/path")
 	}
 }
 
@@ -579,8 +533,9 @@ func TestSetFallbackProxy_RelativeLocationUnchanged(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	if err := fb.setProxy(upstream.URL, false, nil); err != nil {
-		t.Fatal(err)
+	{
+		err := fb.setProxy(upstream.URL, false, nil)
+		require.NoError(t, err)
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
@@ -588,8 +543,9 @@ func TestSetFallbackProxy_RelativeLocationUnchanged(t *testing.T) {
 	rec := httptest.NewRecorder()
 	fb.Serve(rec, req)
 
-	if got := rec.Header().Get("Location"); got != "/login" {
-		t.Errorf("Location = %q, want %q", got, "/login")
+	{
+		got := rec.Header().Get("Location")
+		assert.Equal(t, "/login", got, "Location = %q, want %q", got, "/login")
 	}
 }
 
@@ -601,8 +557,9 @@ func TestSetFallbackProxy_OtherHostLocationUnchanged(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	if err := fb.setProxy(upstream.URL, false, nil); err != nil {
-		t.Fatal(err)
+	{
+		err := fb.setProxy(upstream.URL, false, nil)
+		require.NoError(t, err)
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
@@ -610,8 +567,9 @@ func TestSetFallbackProxy_OtherHostLocationUnchanged(t *testing.T) {
 	rec := httptest.NewRecorder()
 	fb.Serve(rec, req)
 
-	if got := rec.Header().Get("Location"); got != "https://other.example.com/x" {
-		t.Errorf("Location = %q, want %q", got, "https://other.example.com/x")
+	{
+		got := rec.Header().Get("Location")
+		assert.Equal(t, "https://other.example.com/x", got, "Location = %q, want %q", got, "https://other.example.com/x")
 	}
 }
 
@@ -625,8 +583,9 @@ func TestSetFallbackProxy_PreserveHost(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	if err := fb.setProxy(upstream.URL, true, nil); err != nil {
-		t.Fatal(err)
+	{
+		err := fb.setProxy(upstream.URL, true, nil)
+		require.NoError(t, err)
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
@@ -634,9 +593,7 @@ func TestSetFallbackProxy_PreserveHost(t *testing.T) {
 	rec := httptest.NewRecorder()
 	fb.Serve(rec, req)
 
-	if gotHost != "my-site.com" {
-		t.Errorf("upstream received Host %q, want %q (preserveHost=true)", gotHost, "my-site.com")
-	}
+	assert.Equal(t, "my-site.com", gotHost, "upstream received Host %q, want %q (preserveHost=true)", gotHost, "my-site.com")
 }
 
 // preserveHost 下上游按 $host 重定向到自身监听地址时，Location 仍要改写成客户端 host。
@@ -650,8 +607,9 @@ func TestSetFallbackProxy_PreserveHostLocationRewrite(t *testing.T) {
 	defer upstream.Close()
 	upstreamHost = upstream.Listener.Addr().String()
 
-	if err := fb.setProxy(upstream.URL, true, nil); err != nil {
-		t.Fatal(err)
+	{
+		err := fb.setProxy(upstream.URL, true, nil)
+		require.NoError(t, err)
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
@@ -659,8 +617,9 @@ func TestSetFallbackProxy_PreserveHostLocationRewrite(t *testing.T) {
 	rec := httptest.NewRecorder()
 	fb.Serve(rec, req)
 
-	if got := rec.Header().Get("Location"); got != "http://my-site.com/login" {
-		t.Errorf("Location = %q, want %q", got, "http://my-site.com/login")
+	{
+		got := rec.Header().Get("Location")
+		assert.Equal(t, "http://my-site.com/login", got, "Location = %q, want %q", got, "http://my-site.com/login")
 	}
 }
 
@@ -678,8 +637,9 @@ func TestSetFallbackProxy_RewriteSetCookieDomain(t *testing.T) {
 	defer upstream.Close()
 	upstreamHost = upstream.Listener.Addr().String()
 
-	if err := fb.setProxy(upstream.URL, false, nil); err != nil {
-		t.Fatal(err)
+	{
+		err := fb.setProxy(upstream.URL, false, nil)
+		require.NoError(t, err)
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
@@ -688,25 +648,14 @@ func TestSetFallbackProxy_RewriteSetCookieDomain(t *testing.T) {
 	fb.Serve(rec, req)
 
 	rawCookies := rec.Result().Header["Set-Cookie"]
-	if len(rawCookies) != 1 {
-		t.Fatalf("expected 1 Set-Cookie header, got %d", len(rawCookies))
-	}
-	if strings.Contains(rawCookies[0], "Domain=") {
-		t.Errorf("Set-Cookie should not contain Domain attribute\nraw: %s", rawCookies[0])
-	}
+	require.Len(t, rawCookies, 1, "expected 1 Set-Cookie header, got %d", len(rawCookies))
+	assert.NotContains(t, rawCookies[0], "Domain=", "Set-Cookie should not contain Domain attribute\nraw: %s", rawCookies[0])
 	cookies := rec.Result().Cookies()
-	if len(cookies) != 1 {
-		t.Fatalf("expected 1 parsed cookie, got %d", len(cookies))
-	}
-	if cookies[0].Name != "_gh_sess" || cookies[0].Value != "abc123" {
-		t.Errorf("cookie = %q=%q, want %q=%q", cookies[0].Name, cookies[0].Value, "_gh_sess", "abc123")
-	}
-	if !cookies[0].HttpOnly {
-		t.Error("cookie HttpOnly should be preserved")
-	}
-	if !cookies[0].Secure {
-		t.Error("cookie Secure should be preserved")
-	}
+	require.Len(t, cookies, 1, "expected 1 parsed cookie, got %d", len(cookies))
+	assert.Equal(t, "_gh_sess", cookies[0].Name, "cookie = %q=%q, want %q=%q", cookies[0].Name, cookies[0].Value, "_gh_sess", "abc123")
+	assert.Equal(t, "abc123", cookies[0].Value, "cookie = %q=%q, want %q=%q", cookies[0].Name, cookies[0].Value, "_gh_sess", "abc123")
+	assert.True(t, cookies[0].HttpOnly, "cookie HttpOnly should be preserved")
+	assert.True(t, cookies[0].Secure, "cookie Secure should be preserved")
 }
 
 func TestSetFallbackProxy_RewriteSetCookieDomainWithDot(t *testing.T) {
@@ -720,8 +669,9 @@ func TestSetFallbackProxy_RewriteSetCookieDomainWithDot(t *testing.T) {
 	defer upstream.Close()
 	upstreamHost = upstream.Listener.Addr().String()
 
-	if err := fb.setProxy(upstream.URL, false, nil); err != nil {
-		t.Fatal(err)
+	{
+		err := fb.setProxy(upstream.URL, false, nil)
+		require.NoError(t, err)
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
@@ -730,12 +680,8 @@ func TestSetFallbackProxy_RewriteSetCookieDomainWithDot(t *testing.T) {
 	fb.Serve(rec, req)
 
 	cookies := rec.Result().Cookies()
-	if len(cookies) != 1 {
-		t.Fatalf("expected 1 cookie, got %d", len(cookies))
-	}
-	if cookies[0].Domain != "" {
-		t.Errorf("cookie Domain = %q, want empty (removed)", cookies[0].Domain)
-	}
+	require.Len(t, cookies, 1, "expected 1 cookie, got %d", len(cookies))
+	assert.Empty(t, cookies[0].Domain, "cookie Domain = %q, want empty (removed)", cookies[0].Domain)
 }
 
 func TestSetFallbackProxy_SetCookieOtherDomainUnchanged(t *testing.T) {
@@ -747,8 +693,9 @@ func TestSetFallbackProxy_SetCookieOtherDomainUnchanged(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	if err := fb.setProxy(upstream.URL, false, nil); err != nil {
-		t.Fatal(err)
+	{
+		err := fb.setProxy(upstream.URL, false, nil)
+		require.NoError(t, err)
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
@@ -757,12 +704,8 @@ func TestSetFallbackProxy_SetCookieOtherDomainUnchanged(t *testing.T) {
 	fb.Serve(rec, req)
 
 	cookies := rec.Result().Cookies()
-	if len(cookies) != 1 {
-		t.Fatalf("expected 1 cookie, got %d", len(cookies))
-	}
-	if cookies[0].Domain != "other.example.com" {
-		t.Errorf("cookie Domain = %q, want %q (unchanged)", cookies[0].Domain, "other.example.com")
-	}
+	require.Len(t, cookies, 1, "expected 1 cookie, got %d", len(cookies))
+	assert.Equal(t, "other.example.com", cookies[0].Domain, "cookie Domain = %q, want %q (unchanged)", cookies[0].Domain, "other.example.com")
 }
 
 func TestSetFallbackProxy_SetCookieNoDomainUnchanged(t *testing.T) {
@@ -778,8 +721,9 @@ func TestSetFallbackProxy_SetCookieNoDomainUnchanged(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	if err := fb.setProxy(upstream.URL, false, nil); err != nil {
-		t.Fatal(err)
+	{
+		err := fb.setProxy(upstream.URL, false, nil)
+		require.NoError(t, err)
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
@@ -788,15 +732,9 @@ func TestSetFallbackProxy_SetCookieNoDomainUnchanged(t *testing.T) {
 	fb.Serve(rec, req)
 
 	cookies := rec.Result().Cookies()
-	if len(cookies) != 1 {
-		t.Fatalf("expected 1 cookie, got %d", len(cookies))
-	}
-	if cookies[0].Domain != "" {
-		t.Errorf("cookie Domain = %q, want empty (already empty)", cookies[0].Domain)
-	}
-	if cookies[0].Value != "val" {
-		t.Errorf("cookie Value = %q, want %q", cookies[0].Value, "val")
-	}
+	require.Len(t, cookies, 1, "expected 1 cookie, got %d", len(cookies))
+	assert.Empty(t, cookies[0].Domain, "cookie Domain = %q, want empty (already empty)", cookies[0].Domain)
+	assert.Equal(t, "val", cookies[0].Value, "cookie Value = %q, want %q", cookies[0].Value, "val")
 }
 
 // HTML 里指向上游 host 的绝对 URL 要改写成客户端 origin，否则子资源越过回退代理直连上游。
@@ -812,8 +750,9 @@ func TestSetFallbackProxy_RewriteContent(t *testing.T) {
 	defer upstream.Close()
 	upstreamHost = upstream.Listener.Addr().String()
 
-	if err := fb.setProxy(upstream.URL, false, nil); err != nil {
-		t.Fatal(err)
+	{
+		err := fb.setProxy(upstream.URL, false, nil)
+		require.NoError(t, err)
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/repo/releases", nil)
@@ -824,12 +763,8 @@ func TestSetFallbackProxy_RewriteContent(t *testing.T) {
 	// httptest.NewRequest 的 TLS 为 nil，因此 origScheme 默认为 "http"。
 	body := rec.Body.String()
 	want := "http://my-site.com/repo"
-	if !bytes.Contains([]byte(body), []byte(want)) {
-		t.Errorf("body does not contain %q\nbody: %s", want, body)
-	}
-	if bytes.Contains([]byte(body), []byte(upstreamHost)) {
-		t.Errorf("body should not contain upstream host %q\nbody: %s", upstreamHost, body)
-	}
+	assert.Contains(t, body, want, "body does not contain %q\nbody: %s", want, body)
+	assert.NotContains(t, body, upstreamHost, "body should not contain upstream host %q\nbody: %s", upstreamHost, body)
 }
 
 func TestSetFallbackProxy_RewriteContentCSP(t *testing.T) {
@@ -844,8 +779,9 @@ func TestSetFallbackProxy_RewriteContentCSP(t *testing.T) {
 	defer upstream.Close()
 	upstreamHost = upstream.Listener.Addr().String()
 
-	if err := fb.setProxy(upstream.URL, false, nil); err != nil {
-		t.Fatal(err)
+	{
+		err := fb.setProxy(upstream.URL, false, nil)
+		require.NoError(t, err)
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
@@ -854,16 +790,10 @@ func TestSetFallbackProxy_RewriteContentCSP(t *testing.T) {
 	fb.Serve(rec, req)
 
 	csp := rec.Header().Get("Content-Security-Policy")
-	if bytes.Contains([]byte(csp), []byte("https://"+upstreamHost)) {
-		t.Errorf("CSP should not contain https://%s\ncsp: %s", upstreamHost, csp)
-	}
+	assert.NotContains(t, csp, "https://"+upstreamHost, "CSP should not contain https://%s\ncsp: %s", upstreamHost, csp)
 	// httptest.NewRequest 的 TLS 为 nil → origScheme = "http"。
-	if !bytes.Contains([]byte(csp), []byte("http://my-site.com")) {
-		t.Errorf("CSP should contain http://my-site.com\ncsp: %s", csp)
-	}
-	if !bytes.Contains([]byte(csp), []byte("api."+upstreamHost)) {
-		t.Errorf("CSP should still contain api.%s\ncsp: %s", upstreamHost, csp)
-	}
+	assert.Contains(t, csp, "http://my-site.com", "CSP should contain http://my-site.com\ncsp: %s", csp)
+	assert.Contains(t, csp, "api."+upstreamHost, "CSP should still contain api.%s\ncsp: %s", upstreamHost, csp)
 }
 
 // CSP 里不带 scheme 的裸主机源（GitHub 的 worker-src 就是这种）同样要重写。
@@ -879,8 +809,9 @@ func TestSetFallbackProxy_RewriteCSPBareHost(t *testing.T) {
 	defer upstream.Close()
 	upstreamHost = upstream.Listener.Addr().String()
 
-	if err := fb.setProxy(upstream.URL, false, nil); err != nil {
-		t.Fatal(err)
+	{
+		err := fb.setProxy(upstream.URL, false, nil)
+		require.NoError(t, err)
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
@@ -890,18 +821,10 @@ func TestSetFallbackProxy_RewriteCSPBareHost(t *testing.T) {
 
 	csp := rec.Header().Get("Content-Security-Policy")
 	// 用空格前缀限定独立 token，避免命中 gist.<host> 的子串。
-	if strings.Contains(csp, " "+upstreamHost+"/assets-cdn/worker/") {
-		t.Errorf("CSP should not contain bare %q/assets-cdn/worker/\ncsp: %s", upstreamHost, csp)
-	}
-	if !strings.Contains(csp, "my-site.com/assets-cdn/worker/") {
-		t.Errorf("CSP should contain my-site.com/assets-cdn/worker/\ncsp: %s", csp)
-	}
-	if !strings.Contains(csp, "my-site.com/assets/") {
-		t.Errorf("CSP should contain my-site.com/assets/\ncsp: %s", csp)
-	}
-	if !strings.Contains(csp, "gist."+upstreamHost) {
-		t.Errorf("CSP should still contain gist.%s\ncsp: %s", upstreamHost, csp)
-	}
+	assert.NotContains(t, csp, " "+upstreamHost+"/assets-cdn/worker/", "CSP should not contain bare %q/assets-cdn/worker/\ncsp: %s", upstreamHost, csp)
+	assert.Contains(t, csp, "my-site.com/assets-cdn/worker/", "CSP should contain my-site.com/assets-cdn/worker/\ncsp: %s", csp)
+	assert.Contains(t, csp, "my-site.com/assets/", "CSP should contain my-site.com/assets/\ncsp: %s", csp)
+	assert.Contains(t, csp, "gist."+upstreamHost, "CSP should still contain gist.%s\ncsp: %s", upstreamHost, csp)
 }
 
 func TestSetFallbackProxy_RewriteCSPMixed(t *testing.T) {
@@ -917,8 +840,9 @@ func TestSetFallbackProxy_RewriteCSPMixed(t *testing.T) {
 	defer upstream.Close()
 	upstreamHost = upstream.Listener.Addr().String()
 
-	if err := fb.setProxy(upstream.URL, false, nil); err != nil {
-		t.Fatal(err)
+	{
+		err := fb.setProxy(upstream.URL, false, nil)
+		require.NoError(t, err)
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
@@ -927,21 +851,11 @@ func TestSetFallbackProxy_RewriteCSPMixed(t *testing.T) {
 	fb.Serve(rec, req)
 
 	csp := rec.Header().Get("Content-Security-Policy")
-	if bytes.Contains([]byte(csp), []byte("https://"+upstreamHost)) {
-		t.Errorf("CSP should not contain https://%s\ncsp: %s", upstreamHost, csp)
-	}
-	if bytes.Contains([]byte(csp), []byte(" "+upstreamHost+"/")) {
-		t.Errorf("CSP should not contain bare %q/\ncsp: %s", upstreamHost, csp)
-	}
-	if !bytes.Contains([]byte(csp), []byte("my-site.com")) {
-		t.Errorf("CSP should contain my-site.com\ncsp: %s", csp)
-	}
-	if !bytes.Contains([]byte(csp), []byte("api."+upstreamHost)) {
-		t.Errorf("CSP should still contain api.%s\ncsp: %s", upstreamHost, csp)
-	}
-	if !bytes.Contains([]byte(csp), []byte("other.example.com")) {
-		t.Errorf("CSP should still contain other.example.com\ncsp: %s", csp)
-	}
+	assert.NotContains(t, csp, "https://"+upstreamHost, "CSP should not contain https://%s\ncsp: %s", upstreamHost, csp)
+	assert.NotContains(t, csp, " "+upstreamHost+"/", "CSP should not contain bare %q/\ncsp: %s", upstreamHost, csp)
+	assert.Contains(t, csp, "my-site.com", "CSP should contain my-site.com\ncsp: %s", csp)
+	assert.Contains(t, csp, "api."+upstreamHost, "CSP should still contain api.%s\ncsp: %s", upstreamHost, csp)
+	assert.Contains(t, csp, "other.example.com", "CSP should still contain other.example.com\ncsp: %s", csp)
 }
 
 func TestSetFallbackProxy_RewriteContentGzip(t *testing.T) {
@@ -958,8 +872,9 @@ func TestSetFallbackProxy_RewriteContentGzip(t *testing.T) {
 	defer upstream.Close()
 	upstreamHost = upstream.Listener.Addr().String()
 
-	if err := fb.setProxy(upstream.URL, false, nil); err != nil {
-		t.Fatal(err)
+	{
+		err := fb.setProxy(upstream.URL, false, nil)
+		require.NoError(t, err)
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
@@ -967,17 +882,14 @@ func TestSetFallbackProxy_RewriteContentGzip(t *testing.T) {
 	rec := httptest.NewRecorder()
 	fb.Serve(rec, req)
 
-	if ce := rec.Header().Get("Content-Encoding"); ce != "" {
-		t.Errorf("Content-Encoding = %q, want empty", ce)
+	{
+		ce := rec.Header().Get("Content-Encoding")
+		assert.Empty(t, ce, "Content-Encoding = %q, want empty", ce)
 	}
 	body := rec.Body.String()
 	// httptest.NewRequest 的 TLS 为 nil → origScheme = "http"。
-	if !bytes.Contains([]byte(body), []byte("http://my-site.com/test")) {
-		t.Errorf("body should contain rewritten URL\nbody: %s", body)
-	}
-	if bytes.Contains([]byte(body), []byte(upstreamHost)) {
-		t.Errorf("body should not contain upstream host %q\nbody: %s", upstreamHost, body)
-	}
+	assert.Contains(t, body, "http://my-site.com/test", "body should contain rewritten URL\nbody: %s", body)
+	assert.NotContains(t, body, upstreamHost, "body should not contain upstream host %q\nbody: %s", upstreamHost, body)
 }
 
 func TestSetFallbackProxy_RewriteContentNonHTML(t *testing.T) {
@@ -990,8 +902,9 @@ func TestSetFallbackProxy_RewriteContentNonHTML(t *testing.T) {
 	defer upstream.Close()
 	upstreamHost = upstream.Listener.Addr().String()
 
-	if err := fb.setProxy(upstream.URL, false, nil); err != nil {
-		t.Fatal(err)
+	{
+		err := fb.setProxy(upstream.URL, false, nil)
+		require.NoError(t, err)
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/api", nil)
@@ -999,12 +912,8 @@ func TestSetFallbackProxy_RewriteContentNonHTML(t *testing.T) {
 	rec := httptest.NewRecorder()
 	fb.Serve(rec, req)
 
-	if bytes.Contains(rec.Body.Bytes(), []byte("my-site.com")) {
-		t.Errorf("non-HTML body should not be rewritten\nbody: %s", rec.Body.String())
-	}
-	if !bytes.Contains(rec.Body.Bytes(), []byte(upstreamHost)) {
-		t.Errorf("non-HTML body should contain upstream host\nbody: %s", rec.Body.String())
-	}
+	assert.NotContains(t, rec.Body.String(), "my-site.com", "non-HTML body should not be rewritten\nbody: %s", rec.Body.String())
+	assert.Contains(t, rec.Body.String(), upstreamHost, "non-HTML body should contain upstream host\nbody: %s", rec.Body.String())
 }
 
 func TestSetFallbackProxy_RewriteContentAcceptEncoding_ClientGzip(t *testing.T) {
@@ -1017,8 +926,9 @@ func TestSetFallbackProxy_RewriteContentAcceptEncoding_ClientGzip(t *testing.T) 
 	}))
 	defer upstream.Close()
 
-	if err := fb.setProxy(upstream.URL, false, nil); err != nil {
-		t.Fatal(err)
+	{
+		err := fb.setProxy(upstream.URL, false, nil)
+		require.NoError(t, err)
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
@@ -1027,9 +937,7 @@ func TestSetFallbackProxy_RewriteContentAcceptEncoding_ClientGzip(t *testing.T) 
 	rec := httptest.NewRecorder()
 	fb.Serve(rec, req)
 
-	if gotAE != "identity, gzip" {
-		t.Errorf("upstream received Accept-Encoding %q, want %q", gotAE, "identity, gzip")
-	}
+	assert.Equal(t, "identity, gzip", gotAE, "upstream received Accept-Encoding %q, want %q", gotAE, "identity, gzip")
 }
 
 func TestSetFallbackProxy_RewriteContentAcceptEncoding_ClientNoGzip(t *testing.T) {
@@ -1042,8 +950,9 @@ func TestSetFallbackProxy_RewriteContentAcceptEncoding_ClientNoGzip(t *testing.T
 	}))
 	defer upstream.Close()
 
-	if err := fb.setProxy(upstream.URL, false, nil); err != nil {
-		t.Fatal(err)
+	{
+		err := fb.setProxy(upstream.URL, false, nil)
+		require.NoError(t, err)
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
@@ -1051,9 +960,7 @@ func TestSetFallbackProxy_RewriteContentAcceptEncoding_ClientNoGzip(t *testing.T
 	rec := httptest.NewRecorder()
 	fb.Serve(rec, req)
 
-	if gotAE != "identity" {
-		t.Errorf("upstream received Accept-Encoding %q, want %q", gotAE, "identity")
-	}
+	assert.Equal(t, "identity", gotAE, "upstream received Accept-Encoding %q, want %q", gotAE, "identity")
 }
 
 // 重写后按客户端的 Accept-Encoding 决定是否重新压缩。
@@ -1067,8 +974,9 @@ func TestSetFallbackProxy_RewriteContent_RecompressGzip(t *testing.T) {
 	defer upstream.Close()
 	upstreamHost = upstream.Listener.Addr().String()
 
-	if err := fb.setProxy(upstream.URL, false, nil); err != nil {
-		t.Fatal(err)
+	{
+		err := fb.setProxy(upstream.URL, false, nil)
+		require.NoError(t, err)
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
@@ -1077,22 +985,17 @@ func TestSetFallbackProxy_RewriteContent_RecompressGzip(t *testing.T) {
 	rec := httptest.NewRecorder()
 	fb.Serve(rec, req)
 
-	if ce := rec.Header().Get("Content-Encoding"); ce != "gzip" {
-		t.Errorf("Content-Encoding = %q, want %q", ce, "gzip")
+	{
+		ce := rec.Header().Get("Content-Encoding")
+		assert.Equal(t, "gzip", ce, "Content-Encoding = %q, want %q", ce, "gzip")
 	}
 
 	gr, err := gzip.NewReader(rec.Body)
-	if err != nil {
-		t.Fatalf("gzip reader: %v", err)
-	}
+	require.NoError(t, err, "gzip reader")
 	body, _ := io.ReadAll(gr)
 	gr.Close() //nolint:errcheck
-	if !bytes.Contains(body, []byte("http://my-site.com/test")) {
-		t.Errorf("decompressed body should contain rewritten URL\nbody: %s", body)
-	}
-	if bytes.Contains(body, []byte(upstreamHost)) {
-		t.Errorf("body should not contain upstream host %q\nbody: %s", upstreamHost, body)
-	}
+	assert.Contains(t, string(body), "http://my-site.com/test", "decompressed body should contain rewritten URL\nbody: %s", body)
+	assert.NotContains(t, string(body), upstreamHost, "body should not contain upstream host %q\nbody: %s", upstreamHost, body)
 }
 
 // 客户端没要 gzip 就不能回 gzip，否则浏览器解不开。
@@ -1109,8 +1012,9 @@ func TestSetFallbackProxy_RewriteContent_NoRecompressWhenClientNoGzip(t *testing
 	defer upstream.Close()
 	upstreamHost = upstream.Listener.Addr().String()
 
-	if err := fb.setProxy(upstream.URL, false, nil); err != nil {
-		t.Fatal(err)
+	{
+		err := fb.setProxy(upstream.URL, false, nil)
+		require.NoError(t, err)
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
@@ -1118,13 +1022,12 @@ func TestSetFallbackProxy_RewriteContent_NoRecompressWhenClientNoGzip(t *testing
 	rec := httptest.NewRecorder()
 	fb.Serve(rec, req)
 
-	if ce := rec.Header().Get("Content-Encoding"); ce != "" {
-		t.Errorf("Content-Encoding = %q, want empty (client does not accept gzip)", ce)
+	{
+		ce := rec.Header().Get("Content-Encoding")
+		assert.Empty(t, ce, "Content-Encoding = %q, want empty (client does not accept gzip)", ce)
 	}
 	body := rec.Body.String()
-	if !bytes.Contains([]byte(body), []byte("http://my-site.com/test")) {
-		t.Errorf("body should contain rewritten URL\nbody: %s", body)
-	}
+	assert.Contains(t, body, "http://my-site.com/test", "body should contain rewritten URL\nbody: %s", body)
 }
 
 func TestClientAcceptsGzip(t *testing.T) {
@@ -1149,8 +1052,9 @@ func TestClientAcceptsGzip(t *testing.T) {
 		{"  gzip  ", true},
 	}
 	for _, tt := range tests {
-		if got := clientAcceptsGzip(tt.ae); got != tt.want {
-			t.Errorf("clientAcceptsGzip(%q) = %v, want %v", tt.ae, got, tt.want)
+		{
+			got := clientAcceptsGzip(tt.ae)
+			assert.Equal(t, tt.want, got, "clientAcceptsGzip(%q) = %v, want %v", tt.ae, got, tt.want)
 		}
 	}
 }
@@ -1167,8 +1071,9 @@ func TestSetFallbackProxy_RewriteOrigin(t *testing.T) {
 	defer upstream.Close()
 	upstreamHost := upstream.Listener.Addr().String()
 
-	if err := fb.setProxy(upstream.URL, false, nil); err != nil {
-		t.Fatal(err)
+	{
+		err := fb.setProxy(upstream.URL, false, nil)
+		require.NoError(t, err)
 	}
 
 	req := httptest.NewRequest(http.MethodPost, "/session", nil)
@@ -1178,9 +1083,7 @@ func TestSetFallbackProxy_RewriteOrigin(t *testing.T) {
 	fb.Serve(rec, req)
 
 	want := "http://" + upstreamHost
-	if gotOrigin != want {
-		t.Errorf("upstream received Origin %q, want %q", gotOrigin, want)
-	}
+	assert.Equal(t, want, gotOrigin, "upstream received Origin %q, want %q", gotOrigin, want)
 }
 
 func TestSetFallbackProxy_RewriteReferer(t *testing.T) {
@@ -1194,8 +1097,9 @@ func TestSetFallbackProxy_RewriteReferer(t *testing.T) {
 	defer upstream.Close()
 	upstreamHost := upstream.Listener.Addr().String()
 
-	if err := fb.setProxy(upstream.URL, false, nil); err != nil {
-		t.Fatal(err)
+	{
+		err := fb.setProxy(upstream.URL, false, nil)
+		require.NoError(t, err)
 	}
 
 	req := httptest.NewRequest(http.MethodPost, "/session", nil)
@@ -1205,9 +1109,7 @@ func TestSetFallbackProxy_RewriteReferer(t *testing.T) {
 	fb.Serve(rec, req)
 
 	want := "http://" + upstreamHost + "/login"
-	if gotReferer != want {
-		t.Errorf("upstream received Referer %q, want %q", gotReferer, want)
-	}
+	assert.Equal(t, want, gotReferer, "upstream received Referer %q, want %q", gotReferer, want)
 }
 
 func TestSetFallbackProxy_OtherHostOriginUnchanged(t *testing.T) {
@@ -1220,8 +1122,9 @@ func TestSetFallbackProxy_OtherHostOriginUnchanged(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	if err := fb.setProxy(upstream.URL, false, nil); err != nil {
-		t.Fatal(err)
+	{
+		err := fb.setProxy(upstream.URL, false, nil)
+		require.NoError(t, err)
 	}
 
 	req := httptest.NewRequest(http.MethodPost, "/session", nil)
@@ -1230,9 +1133,7 @@ func TestSetFallbackProxy_OtherHostOriginUnchanged(t *testing.T) {
 	rec := httptest.NewRecorder()
 	fb.Serve(rec, req)
 
-	if gotOrigin != "http://other.example.com" {
-		t.Errorf("upstream received Origin %q, want %q (unchanged)", gotOrigin, "http://other.example.com")
-	}
+	assert.Equal(t, "http://other.example.com", gotOrigin, "upstream received Origin %q, want %q (unchanged)", gotOrigin, "http://other.example.com")
 }
 
 func TestSetFallbackProxy_NoOriginNoError(t *testing.T) {
@@ -1243,8 +1144,9 @@ func TestSetFallbackProxy_NoOriginNoError(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	if err := fb.setProxy(upstream.URL, false, nil); err != nil {
-		t.Fatal(err)
+	{
+		err := fb.setProxy(upstream.URL, false, nil)
+		require.NoError(t, err)
 	}
 
 	req := httptest.NewRequest(http.MethodPost, "/session", nil)
@@ -1252,9 +1154,7 @@ func TestSetFallbackProxy_NoOriginNoError(t *testing.T) {
 	rec := httptest.NewRecorder()
 	fb.Serve(rec, req)
 
-	if rec.Code != http.StatusOK {
-		t.Errorf("status = %d, want %d", rec.Code, http.StatusOK)
-	}
+	assert.Equal(t, http.StatusOK, rec.Code, "status = %d, want %d", rec.Code, http.StatusOK)
 }
 
 // /__cdn__/<host>/<path> 的请求以路径里的 host 为目标，而不是主上游。
@@ -1274,8 +1174,9 @@ func TestSetFallbackProxy_CDNRoute(t *testing.T) {
 	defer cdnServer.Close()
 	cdnHost := cdnServer.Listener.Addr().String()
 
-	if err := fb.setProxy(upstream.URL, false, []string{cdnHost}); err != nil {
-		t.Fatal(err)
+	{
+		err := fb.setProxy(upstream.URL, false, []string{cdnHost})
+		require.NoError(t, err)
 	}
 
 	// 实例是测试私有的，跳过自签名证书校验无需还原。
@@ -1288,12 +1189,8 @@ func TestSetFallbackProxy_CDNRoute(t *testing.T) {
 	rec := httptest.NewRecorder()
 	fb.Serve(rec, req)
 
-	if gotHost != cdnHost {
-		t.Errorf("CDN received Host %q, want %q", gotHost, cdnHost)
-	}
-	if gotPath != "/assets/foo.css" {
-		t.Errorf("CDN received Path %q, want %q", gotPath, "/assets/foo.css")
-	}
+	assert.Equal(t, cdnHost, gotHost, "CDN received Host %q, want %q", gotHost, cdnHost)
+	assert.Equal(t, "/assets/foo.css", gotPath, "CDN received Path %q, want %q", gotPath, "/assets/foo.css")
 }
 
 // 不在允许列表的 host 必须落回主上游，否则 /__cdn__/ 就成了开放代理。
@@ -1306,8 +1203,9 @@ func TestSetFallbackProxy_CDNRouteDisallowedHost(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	if err := fb.setProxy(upstream.URL, false, []string{"allowed.cdn.com"}); err != nil {
-		t.Fatal(err)
+	{
+		err := fb.setProxy(upstream.URL, false, []string{"allowed.cdn.com"})
+		require.NoError(t, err)
 	}
 
 	req := httptest.NewRequest(http.MethodGet, cdnPathPrefix+"evil.cdn.com/assets/foo.css", nil)
@@ -1315,9 +1213,7 @@ func TestSetFallbackProxy_CDNRouteDisallowedHost(t *testing.T) {
 	rec := httptest.NewRecorder()
 	fb.Serve(rec, req)
 
-	if gotPath != cdnPathPrefix+"evil.cdn.com/assets/foo.css" {
-		t.Errorf("upstream received Path %q, want %q (passed through)", gotPath, cdnPathPrefix+"evil.cdn.com/assets/foo.css")
-	}
+	assert.Equal(t, cdnPathPrefix+"evil.cdn.com/assets/foo.css", gotPath, "upstream received Path %q, want %q (passed through)", gotPath, cdnPathPrefix+"evil.cdn.com/assets/foo.css")
 }
 
 func TestSetFallbackProxy_CDNHTMLRewrite(t *testing.T) {
@@ -1333,8 +1229,9 @@ func TestSetFallbackProxy_CDNHTMLRewrite(t *testing.T) {
 	upstreamHost = upstream.Listener.Addr().String()
 	_ = upstreamHost
 
-	if err := fb.setProxy(upstream.URL, false, []string{cdnHost}); err != nil {
-		t.Fatal(err)
+	{
+		err := fb.setProxy(upstream.URL, false, []string{cdnHost})
+		require.NoError(t, err)
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
@@ -1344,15 +1241,9 @@ func TestSetFallbackProxy_CDNHTMLRewrite(t *testing.T) {
 
 	body := rec.Body.String()
 	wantPrefix := "http://my-site.com" + cdnPathPrefix + cdnHost
-	if !strings.Contains(body, wantPrefix+"/assets/foo.css") {
-		t.Errorf("body should contain %q/assets/foo.css\nbody: %s", wantPrefix, body)
-	}
-	if !strings.Contains(body, wantPrefix+"/assets/bar.js") {
-		t.Errorf("body should contain %q/assets/bar.js\nbody: %s", wantPrefix, body)
-	}
-	if strings.Contains(body, "https://"+cdnHost) {
-		t.Errorf("body should not contain https://%s\nbody: %s", cdnHost, body)
-	}
+	assert.Contains(t, body, wantPrefix+"/assets/foo.css", "body should contain %q/assets/foo.css\nbody: %s", wantPrefix, body)
+	assert.Contains(t, body, wantPrefix+"/assets/bar.js", "body should contain %q/assets/bar.js\nbody: %s", wantPrefix, body)
+	assert.NotContains(t, body, "https://"+cdnHost, "body should not contain https://%s\nbody: %s", cdnHost, body)
 }
 
 func TestSetFallbackProxy_CDNCSPRewrite(t *testing.T) {
@@ -1366,8 +1257,9 @@ func TestSetFallbackProxy_CDNCSPRewrite(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	if err := fb.setProxy(upstream.URL, false, []string{cdnHost}); err != nil {
-		t.Fatal(err)
+	{
+		err := fb.setProxy(upstream.URL, false, []string{cdnHost})
+		require.NoError(t, err)
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
@@ -1377,9 +1269,7 @@ func TestSetFallbackProxy_CDNCSPRewrite(t *testing.T) {
 
 	csp := rec.Header().Get("Content-Security-Policy")
 	wantCSPHost := "my-site.com" + cdnPathPrefix + cdnHost
-	if !strings.Contains(csp, "http://"+wantCSPHost) {
-		t.Errorf("CSP should contain http://%s\ncsp: %s", wantCSPHost, csp)
-	}
+	assert.Contains(t, csp, "http://"+wantCSPHost, "CSP should contain http://%s\ncsp: %s", wantCSPHost, csp)
 	// 原始 CDN 主机与重写形式并存，JS 动态构造的 CDN URL 才不会被 CSP 拦下。
 }
 
@@ -1393,8 +1283,9 @@ func TestSetFallbackProxy_CDNNotConfigured(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	if err := fb.setProxy(upstream.URL, false, nil); err != nil {
-		t.Fatal(err)
+	{
+		err := fb.setProxy(upstream.URL, false, nil)
+		require.NoError(t, err)
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
@@ -1403,9 +1294,7 @@ func TestSetFallbackProxy_CDNNotConfigured(t *testing.T) {
 	fb.Serve(rec, req)
 
 	body := rec.Body.String()
-	if !strings.Contains(body, "https://"+cdnHost+"/foo.css") {
-		t.Errorf("body should contain unchanged CDN URL\nbody: %s", body)
-	}
+	assert.Contains(t, body, "https://"+cdnHost+"/foo.css", "body should contain unchanged CDN URL\nbody: %s", body)
 }
 
 // 子域的 /__cdn__/ 请求以子域主机为目标，不折叠到父域。
@@ -1418,8 +1307,9 @@ func TestSetFallbackProxy_CDNSubdomainRoute(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	if err := fb.setProxy(upstream.URL, false, []string{cdnParent}); err != nil {
-		t.Fatal(err)
+	{
+		err := fb.setProxy(upstream.URL, false, []string{cdnParent})
+		require.NoError(t, err)
 	}
 
 	// 子域在测试环境解析不了，用自定义 Transport 只捕获目标主机。
@@ -1441,9 +1331,7 @@ func TestSetFallbackProxy_CDNSubdomainRoute(t *testing.T) {
 	rec := httptest.NewRecorder()
 	fb.Serve(rec, req)
 
-	if capturedHost != cdnSub {
-		t.Errorf("upstream host = %q, want %q (subdomain)", capturedHost, cdnSub)
-	}
+	assert.Equal(t, cdnSub, capturedHost, "upstream host = %q, want %q (subdomain)", capturedHost, cdnSub)
 }
 
 // x-es 头必须在转发前剥掉，否则代理协议痕迹会漏给回退站点。
@@ -1454,8 +1342,9 @@ func TestServeFallbackProxyStripsXESHeader(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	if err := fb.setProxy(upstream.URL, false, nil); err != nil {
-		t.Fatal(err)
+	{
+		err := fb.setProxy(upstream.URL, false, nil)
+		require.NoError(t, err)
 	}
 
 	var captured *http.Request
@@ -1478,14 +1367,14 @@ func TestServeFallbackProxyStripsXESHeader(t *testing.T) {
 	rec := httptest.NewRecorder()
 	fb.Serve(rec, req)
 
-	if captured == nil {
-		t.Fatal("expected upstream request to be captured")
+	require.NotNil(t, captured, "expected upstream request to be captured")
+	{
+		got := captured.Header.Get("x-es")
+		assert.Empty(t, got, "x-es header leaked to upstream: %q", got)
 	}
-	if got := captured.Header.Get("x-es"); got != "" {
-		t.Errorf("x-es header leaked to upstream: %q", got)
-	}
-	if got := captured.Header.Get("User-Agent"); got == "" {
-		t.Error("non-proxy headers should be preserved")
+	{
+		got := captured.Header.Get("User-Agent")
+		assert.NotEmpty(t, got, "non-proxy headers should be preserved")
 	}
 }
 
@@ -1509,8 +1398,9 @@ func TestSetFallbackProxy_CDNSubdomainHTMLRewrite(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	if err := fb.setProxy(upstream.URL, false, []string{cdnParent}); err != nil {
-		t.Fatal(err)
+	{
+		err := fb.setProxy(upstream.URL, false, []string{cdnParent})
+		require.NoError(t, err)
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
@@ -1520,19 +1410,11 @@ func TestSetFallbackProxy_CDNSubdomainHTMLRewrite(t *testing.T) {
 
 	body := rec.Body.String()
 	wantSub := "http://my-site.com" + cdnPathPrefix + cdnSub + "/assets/foo.css"
-	if !strings.Contains(body, wantSub) {
-		t.Errorf("body should contain %q\nbody: %s", wantSub, body)
-	}
+	assert.Contains(t, body, wantSub, "body should contain %q\nbody: %s", wantSub, body)
 	wantParent := "http://my-site.com" + cdnPathPrefix + cdnParent + "/assets/bar.css"
-	if !strings.Contains(body, wantParent) {
-		t.Errorf("body should contain %q\nbody: %s", wantParent, body)
-	}
-	if strings.Contains(body, "https://"+cdnSub) {
-		t.Errorf("body should not contain https://%s\nbody: %s", cdnSub, body)
-	}
-	if strings.Contains(body, "https://"+cdnParent) {
-		t.Errorf("body should not contain https://%s\nbody: %s", cdnParent, body)
-	}
+	assert.Contains(t, body, wantParent, "body should contain %q\nbody: %s", wantParent, body)
+	assert.NotContains(t, body, "https://"+cdnSub, "body should not contain https://%s\nbody: %s", cdnSub, body)
+	assert.NotContains(t, body, "https://"+cdnParent, "body should not contain https://%s\nbody: %s", cdnParent, body)
 }
 
 // 只按字符串后缀判断子域，会把 notgithubassets.com 误判成 githubassets.com 的子域。
@@ -1546,8 +1428,9 @@ func TestSetFallbackProxy_CDNNonMatchingSubdomain(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	if err := fb.setProxy(upstream.URL, false, []string{cdnParent}); err != nil {
-		t.Fatal(err)
+	{
+		err := fb.setProxy(upstream.URL, false, []string{cdnParent})
+		require.NoError(t, err)
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
@@ -1556,12 +1439,8 @@ func TestSetFallbackProxy_CDNNonMatchingSubdomain(t *testing.T) {
 	fb.Serve(rec, req)
 
 	body := rec.Body.String()
-	if !strings.Contains(body, "https://"+fakeHost+"/foo.css") {
-		t.Errorf("body should contain unchanged %q URL\nbody: %s", fakeHost, body)
-	}
-	if strings.Contains(body, cdnPathPrefix+fakeHost) {
-		t.Errorf("body should not contain /__cdn__/%s\nbody: %s", fakeHost, body)
-	}
+	assert.Contains(t, body, "https://"+fakeHost+"/foo.css", "body should contain unchanged %q URL\nbody: %s", fakeHost, body)
+	assert.NotContains(t, body, cdnPathPrefix+fakeHost, "body should not contain /__cdn__/%s\nbody: %s", fakeHost, body)
 }
 
 func TestSetFallbackProxy_CDNCSPSubdomainRewrite(t *testing.T) {
@@ -1577,8 +1456,9 @@ func TestSetFallbackProxy_CDNCSPSubdomainRewrite(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	if err := fb.setProxy(upstream.URL, false, []string{cdnParent}); err != nil {
-		t.Fatal(err)
+	{
+		err := fb.setProxy(upstream.URL, false, []string{cdnParent})
+		require.NoError(t, err)
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
@@ -1588,17 +1468,11 @@ func TestSetFallbackProxy_CDNCSPSubdomainRewrite(t *testing.T) {
 
 	csp := rec.Header().Get("Content-Security-Policy")
 	wantSubScheme := "http://my-site.com" + cdnPathPrefix + cdnSub
-	if !strings.Contains(csp, wantSubScheme) {
-		t.Errorf("CSP should contain %q\ncsp: %s", wantSubScheme, csp)
-	}
+	assert.Contains(t, csp, wantSubScheme, "CSP should contain %q\ncsp: %s", wantSubScheme, csp)
 	wantSubBare := "my-site.com" + cdnPathPrefix + cdnSub
-	if !strings.Contains(csp, wantSubBare+"/assets/") {
-		t.Errorf("CSP should contain %q/assets/\ncsp: %s", wantSubBare, csp)
-	}
+	assert.Contains(t, csp, wantSubBare+"/assets/", "CSP should contain %q/assets/\ncsp: %s", wantSubBare, csp)
 	wantParentScheme := "http://my-site.com" + cdnPathPrefix + cdnParent
-	if !strings.Contains(csp, wantParentScheme) {
-		t.Errorf("CSP should contain %q\ncsp: %s", wantParentScheme, csp)
-	}
+	assert.Contains(t, csp, wantParentScheme, "CSP should contain %q\ncsp: %s", wantParentScheme, csp)
 }
 
 // 响应体读不出来（不支持的 br 编码）时 CSP 仍必须重写，否则 /__cdn__/ 路径被 CSP 拦掉。
@@ -1617,8 +1491,9 @@ func TestSetFallbackProxy_CSPRewrittenEvenWhenBodyUnreadable(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	if err := fb.setProxy(upstream.URL, false, []string{cdnParent}); err != nil {
-		t.Fatal(err)
+	{
+		err := fb.setProxy(upstream.URL, false, []string{cdnParent})
+		require.NoError(t, err)
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
@@ -1627,9 +1502,7 @@ func TestSetFallbackProxy_CSPRewrittenEvenWhenBodyUnreadable(t *testing.T) {
 	fb.Serve(rec, req)
 
 	csp := rec.Header().Get("Content-Security-Policy")
-	if !strings.Contains(csp, "my-site.com"+cdnPathPrefix+cdnSub) {
-		t.Errorf("CSP should contain my-site.com%s%s\ncsp: %s", cdnPathPrefix, cdnSub, csp)
-	}
+	assert.Contains(t, csp, "my-site.com"+cdnPathPrefix+cdnSub, "CSP should contain my-site.com%s%s\ncsp: %s", cdnPathPrefix, cdnSub, csp)
 }
 
 // 裸主机的 CSP 源重写后必须带末尾 /，否则只精确匹配该路径、子资源被拦。
@@ -1645,8 +1518,9 @@ func TestSetFallbackProxy_CDNCSPTrailingSlash(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	if err := fb.setProxy(upstream.URL, false, []string{cdnParent}); err != nil {
-		t.Fatal(err)
+	{
+		err := fb.setProxy(upstream.URL, false, []string{cdnParent})
+		require.NoError(t, err)
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
@@ -1656,13 +1530,9 @@ func TestSetFallbackProxy_CDNCSPTrailingSlash(t *testing.T) {
 
 	csp := rec.Header().Get("Content-Security-Policy")
 	wantBare := "my-site.com" + cdnPathPrefix + cdnSub + "/"
-	if !strings.Contains(csp, wantBare) {
-		t.Errorf("CSP should contain %q (with trailing /)\ncsp: %s", wantBare, csp)
-	}
+	assert.Contains(t, csp, wantBare, "CSP should contain %q (with trailing /)\ncsp: %s", wantBare, csp)
 	wantScheme := "http://my-site.com" + cdnPathPrefix + cdnSub + "/"
-	if !strings.Contains(csp, wantScheme) {
-		t.Errorf("CSP should contain %q (with trailing /)\ncsp: %s", wantScheme, csp)
-	}
+	assert.Contains(t, csp, wantScheme, "CSP should contain %q (with trailing /)\ncsp: %s", wantScheme, csp)
 }
 
 // 只扫 HTML：JS 的 URL 是动态拼的，扫不可靠还白费 CPU。
@@ -1675,8 +1545,9 @@ func TestSetFallbackProxy_NonRewritableContentType(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	if err := fb.setProxy(upstream.URL, false, []string{"githubassets.com"}); err != nil {
-		t.Fatal(err)
+	{
+		err := fb.setProxy(upstream.URL, false, []string{"githubassets.com"})
+		require.NoError(t, err)
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/assets/app.js", nil)
@@ -1685,9 +1556,7 @@ func TestSetFallbackProxy_NonRewritableContentType(t *testing.T) {
 	fb.Serve(rec, req)
 
 	body := rec.Body.String()
-	if !strings.Contains(body, "https://"+cdnHost) {
-		t.Errorf("JS body should preserve original URL (not rewritten)\nbody: %s", body)
-	}
+	assert.Contains(t, body, "https://"+cdnHost, "JS body should preserve original URL (not rewritten)\nbody: %s", body)
 }
 
 // 指向 CDN 域名的 3xx 要改写成 /__cdn__/，浏览器才能通过回退代理跟随。
@@ -1700,8 +1569,9 @@ func TestSetFallbackProxy_CDNLocationRewrite(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	if err := fb.setProxy(upstream.URL, false, []string{"githubusercontent.com"}); err != nil {
-		t.Fatal(err)
+	{
+		err := fb.setProxy(upstream.URL, false, []string{"githubusercontent.com"})
+		require.NoError(t, err)
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/nange/easyss/raw/master/assets/img/tray2.png", nil)
@@ -1710,8 +1580,9 @@ func TestSetFallbackProxy_CDNLocationRewrite(t *testing.T) {
 	fb.Serve(rec, req)
 
 	want := "http://my-site.com" + cdnPathPrefix + cdnHost + "/nange/easyss/master/assets/img/tray2.png"
-	if got := rec.Header().Get("Location"); got != want {
-		t.Errorf("Location = %q, want %q", got, want)
+	{
+		got := rec.Header().Get("Location")
+		assert.Equal(t, want, got, "Location = %q, want %q", got, want)
 	}
 }
 
@@ -1724,8 +1595,9 @@ func TestSetFallbackProxy_CDNLocationNotRewrittenWhenNotConfigured(t *testing.T)
 	}))
 	defer upstream.Close()
 
-	if err := fb.setProxy(upstream.URL, false, []string{"githubassets.com"}); err != nil {
-		t.Fatal(err)
+	{
+		err := fb.setProxy(upstream.URL, false, []string{"githubassets.com"})
+		require.NoError(t, err)
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
@@ -1734,7 +1606,8 @@ func TestSetFallbackProxy_CDNLocationNotRewrittenWhenNotConfigured(t *testing.T)
 	fb.Serve(rec, req)
 
 	want := "https://" + cdnHost + "/some/path"
-	if got := rec.Header().Get("Location"); got != want {
-		t.Errorf("Location = %q, want %q (unchanged)", got, want)
+	{
+		got := rec.Header().Get("Location")
+		assert.Equal(t, want, got, "Location = %q, want %q (unchanged)", got, want)
 	}
 }

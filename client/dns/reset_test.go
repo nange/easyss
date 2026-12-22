@@ -6,6 +6,8 @@ package dns
 import (
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 // TestResetResolveState 验证开机降级恢复所需的复位：内置 DNS 熔断状态、可达记录与
@@ -21,21 +23,15 @@ func TestResetResolveState(t *testing.T) {
 
 	ResetResolveState()
 
-	if !BuiltinDNSAvailable() {
-		t.Fatal("builtin dns servers must be retried after ResetResolveState")
-	}
+	require.True(t, BuiltinDNSAvailable(), "builtin dns servers must be retried after ResetResolveState")
 
 	defaultSystemDNS.mu.Lock()
 	cached, at := defaultSystemDNS.cached, defaultSystemDNS.at
 	defaultSystemDNS.mu.Unlock()
-	if cached != nil || !at.IsZero() {
-		t.Fatalf("system dns discovery cache must be cleared, got %v / %v", cached, at)
-	}
+	require.False(t, cached != nil || !at.IsZero(), "system dns discovery cache must be cleared, got %v / %v", cached, at)
 
 	reachableDNSMu.Lock()
 	builtin, system := len(reachableBuiltinDNS), len(reachableSystemDNS)
 	reachableDNSMu.Unlock()
-	if builtin != 0 || system != 0 {
-		t.Fatalf("reachable records must be cleared, got %d builtin / %d system", builtin, system)
-	}
+	require.False(t, builtin != 0 || system != 0, "reachable records must be cleared, got %d builtin / %d system", builtin, system)
 }

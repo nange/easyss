@@ -11,6 +11,8 @@ import (
 
 	"github.com/nange/easyss/v3/client/router"
 	"github.com/nange/easyss/v3/config"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // TestSocks5UDPAssociateRelaysDatagram 固定端到端 UDP ASSOCIATE：BND 地址必须真实可中继、
@@ -20,9 +22,7 @@ func TestSocks5UDPAssociateRelaysDatagram(t *testing.T) {
 	defer stopEcho()
 
 	rt, err := router.New(router.Config{ProxyRule: router.ProxyRuleDirect, IPV6Rule: router.IPV6RuleDisable})
-	if err != nil {
-		t.Fatalf("router.New: %v", err)
-	}
+	require.NoError(t, err, "router.New")
 
 	srv := newTestSocks5ServerWithRouter(t, freeLoopbackAddr(t), rt)
 	startDone := make(chan struct{}, 1)
@@ -35,71 +35,54 @@ func TestSocks5UDPAssociateRelaysDatagram(t *testing.T) {
 		select {
 		case <-startDone:
 		case <-time.After(5 * time.Second):
-			t.Error("Socks5Server.Start did not return after Close")
+			assert.Fail(t, "Socks5Server.Start did not return after Close")
 		}
 	})
-	if err := waitListenerUp(srv.listenAddr, 5*time.Second); err != nil {
-		t.Fatal(err)
-	}
+	waitListenerUp(t, srv.listenAddr, 5*time.Second)
 
 	ctrl, relayAddr := socks5Associate(t, srv.listenAddr)
 	defer ctrl.Close() //nolint:errcheck
 
 	client, err := net.DialUDP("udp", nil, relayAddr)
-	if err != nil {
-		t.Fatalf("dial relay udp: %v", err)
-	}
+	require.NoError(t, err, "dial relay udp")
 	defer client.Close() //nolint:errcheck
 
 	frame, raw := buildUDPFrame(t, echoAddr, []byte("ping"))
 	_ = frame // 帧头仅用于构造目标地址，载荷是 raw
-	if _, err := client.Write(raw); err != nil {
-		t.Fatalf("write datagram: %v", err)
+	{
+		_, err := client.Write(raw)
+		require.NoError(t, err, "write datagram")
 	}
 
 	// 回声必须按客户端请求时的目标地址组帧送回。
-	if err := client.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
-		t.Fatalf("set read deadline: %v", err)
+	{
+		err := client.SetReadDeadline(time.Now().Add(5 * time.Second))
+		require.NoError(t, err, "set read deadline")
 	}
 	buf := make([]byte, 2048)
 	n, err := client.Read(buf)
-	if err != nil {
-		t.Fatalf("read relayed reply: %v", err)
-	}
+	require.NoError(t, err, "read relayed reply")
 	gotTarget, gotData := parseUDPFrame(t, buf[:n])
-	if gotTarget != echoAddr {
-		t.Errorf("reply target = %s, want %s (must be framed with the client's own target)", gotTarget, echoAddr)
-	}
-	if string(gotData) != "ping" {
-		t.Errorf("reply payload = %q, want %q", gotData, "ping")
-	}
+	assert.Equal(t, echoAddr, gotTarget, "reply target = %s, want %s (must be framed with the client's own target)", gotTarget, echoAddr)
+	assert.Equal(t, "ping", string(gotData), "reply payload = %q, want %q", gotData, "ping")
 
 	// 控制连接断开后中继 socket 必须被释放：向它发数据报不应再得到回声。
-	if err := ctrl.Close(); err != nil {
-		t.Fatalf("close control conn: %v", err)
+	{
+		err := ctrl.Close()
+		require.NoError(t, err, "close control conn")
 	}
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.Zero(c, srv.udpRelayCount(), "UDP relay sockets were not released after the control connection closed (%d left)", srv.udpRelayCount())
 		exchanges, direct := udpPoolCounts(srv)
-		if srv.udpRelayCount() == 0 && exchanges == 0 && direct == 0 {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	if n := srv.udpRelayCount(); n != 0 {
-		t.Errorf("UDP relay sockets were not released after the control connection closed (%d left)", n)
-	}
-	if exchanges, direct := udpPoolCounts(srv); exchanges != 0 || direct != 0 {
-		t.Errorf("UDP pool entries were not released after the control connection closed (exchanges=%d direct=%d)", exchanges, direct)
-	}
+		assert.Zero(c, exchanges, "UDP pool exchanges were not released after the control connection closed (exchanges=%d direct=%d)", exchanges, direct)
+		assert.Zero(c, direct, "UDP pool direct sessions were not released after the control connection closed (exchanges=%d direct=%d)", exchanges, direct)
+	}, 5*time.Second, 20*time.Millisecond, "UDP relay sockets or pool entries were not released after the control connection closed")
 }
 
 func startUDPEcho(t *testing.T) (string, func()) {
 	t.Helper()
 	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatalf("listen udp echo: %v", err)
-	}
+	require.NoError(t, err, "listen udp echo")
 	done := make(chan struct{})
 	go func() {
 		buf := make([]byte, 2048)
@@ -127,9 +110,7 @@ func newTestSocks5ServerWithRouter(t *testing.T, addr string, rt *router.Router)
 		Router:     rt,
 		Timeouts:   config.Timeouts{Dial: 2 * time.Second, UDPIdle: 5 * time.Second, StreamIdle: 2 * time.Second},
 	})
-	if err != nil {
-		t.Fatalf("NewSocks5Server: %v", err)
-	}
+	require.NoError(t, err, "NewSocks5Server")
 	return srv
 }
 
@@ -138,35 +119,33 @@ func socks5Associate(t *testing.T, socksAddr string) (net.Conn, *net.UDPAddr) {
 	t.Helper()
 
 	ctrl, err := net.Dial("tcp", socksAddr)
-	if err != nil {
-		t.Fatalf("dial socks5: %v", err)
-	}
+	require.NoError(t, err, "dial socks5")
 	t.Cleanup(func() { ctrl.Close() }) //nolint:errcheck
 	_ = ctrl.SetDeadline(time.Now().Add(10 * time.Second))
 
 	// 握手：只提供"无认证"。
-	if _, err := ctrl.Write([]byte{0x05, 0x01, 0x00}); err != nil {
-		t.Fatalf("write greeting: %v", err)
+	{
+		_, err := ctrl.Write([]byte{0x05, 0x01, 0x00})
+		require.NoError(t, err, "write greeting")
 	}
 	greeting := make([]byte, 2)
-	if _, err := io.ReadFull(ctrl, greeting); err != nil {
-		t.Fatalf("read greeting reply: %v", err)
+	{
+		_, err := io.ReadFull(ctrl, greeting)
+		require.NoError(t, err, "read greeting reply")
 	}
-	if greeting[0] != 0x05 || greeting[1] != 0x00 {
-		t.Fatalf("greeting reply = %v, want [5 0]", greeting)
-	}
+	require.False(t, greeting[0] != 0x05 || greeting[1] != 0x00, "greeting reply = %v, want [5 0]", greeting)
 
 	// ASSOCIATE，目标 0.0.0.0:0（客户端不预告自己的 UDP 端点）。
-	if _, err := ctrl.Write([]byte{0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0}); err != nil {
-		t.Fatalf("write associate: %v", err)
+	{
+		_, err := ctrl.Write([]byte{0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+		require.NoError(t, err, "write associate")
 	}
 	hdr := make([]byte, 4)
-	if _, err := io.ReadFull(ctrl, hdr); err != nil {
-		t.Fatalf("read associate reply header: %v", err)
+	{
+		_, err := io.ReadFull(ctrl, hdr)
+		require.NoError(t, err, "read associate reply header")
 	}
-	if hdr[0] != 0x05 || hdr[1] != 0x00 {
-		t.Fatalf("associate reply = %v, want success (0x00)", hdr)
-	}
+	require.False(t, hdr[0] != 0x05 || hdr[1] != 0x00, "associate reply = %v, want success (0x00)", hdr)
 
 	var relayIP net.IP
 	var addrLen int
@@ -176,19 +155,19 @@ func socks5Associate(t *testing.T, socksAddr string) (net.Conn, *net.UDPAddr) {
 	case 0x04:
 		relayIP, addrLen = make(net.IP, 16), 16
 	default:
-		t.Fatalf("unexpected bind atyp %d", hdr[3])
+		require.Failf(t, "unexpected bind atyp", "atyp=%d", hdr[3])
 	}
-	if _, err := io.ReadFull(ctrl, relayIP); err != nil {
-		t.Fatalf("read bind address (%d bytes): %v", addrLen, err)
+	{
+		_, err := io.ReadFull(ctrl, relayIP)
+		require.NoError(t, err, "read bind address (%d bytes)", addrLen)
 	}
 	var portBuf [2]byte
-	if _, err := io.ReadFull(ctrl, portBuf[:]); err != nil {
-		t.Fatalf("read bind port: %v", err)
+	{
+		_, err := io.ReadFull(ctrl, portBuf[:])
+		require.NoError(t, err, "read bind port")
 	}
 	relayAddr := &net.UDPAddr{IP: relayIP, Port: int(binary.BigEndian.Uint16(portBuf[:]))}
-	if relayAddr.Port == 0 {
-		t.Fatal("associate reply advertised port 0")
-	}
+	require.NotEqual(t, 0, relayAddr.Port, "associate reply advertised port 0")
 	return ctrl, relayAddr
 }
 
@@ -199,9 +178,7 @@ func TestSocks5UDPAssociateDropsFragmentedDatagram(t *testing.T) {
 	defer stopEcho()
 
 	rt, err := router.New(router.Config{ProxyRule: router.ProxyRuleDirect, IPV6Rule: router.IPV6RuleDisable})
-	if err != nil {
-		t.Fatalf("router.New: %v", err)
-	}
+	require.NoError(t, err, "router.New")
 	srv := newTestSocks5ServerWithRouter(t, freeLoopbackAddr(t), rt)
 	startDone := make(chan struct{}, 1)
 	go func() {
@@ -213,35 +190,34 @@ func TestSocks5UDPAssociateDropsFragmentedDatagram(t *testing.T) {
 		select {
 		case <-startDone:
 		case <-time.After(5 * time.Second):
-			t.Error("Socks5Server.Start did not return after Close")
+			assert.Fail(t, "Socks5Server.Start did not return after Close")
 		}
 	})
-	if err := waitListenerUp(srv.listenAddr, 5*time.Second); err != nil {
-		t.Fatal(err)
-	}
+	waitListenerUp(t, srv.listenAddr, 5*time.Second)
 
 	ctrl, relayAddr := socks5Associate(t, srv.listenAddr)
 	defer ctrl.Close() //nolint:errcheck
 
 	client, err := net.DialUDP("udp", nil, relayAddr)
-	if err != nil {
-		t.Fatalf("dial relay udp: %v", err)
-	}
+	require.NoError(t, err, "dial relay udp")
 	defer client.Close() //nolint:errcheck
 
 	// 与正常帧完全相同的组帧，只把 FRAG（第 3 字节）改成非零。
 	_, raw := buildUDPFrame(t, echoAddr, []byte("ping"))
 	raw[2] = 0x01
-	if _, err := client.Write(raw); err != nil {
-		t.Fatalf("write fragmented datagram: %v", err)
+	{
+		_, err := client.Write(raw)
+		require.NoError(t, err, "write fragmented datagram")
 	}
 
-	if err := client.SetReadDeadline(time.Now().Add(1500 * time.Millisecond)); err != nil {
-		t.Fatalf("set read deadline: %v", err)
+	{
+		err := client.SetReadDeadline(time.Now().Add(1500 * time.Millisecond))
+		require.NoError(t, err, "set read deadline")
 	}
 	buf := make([]byte, 2048)
-	if n, err := client.Read(buf); err == nil {
-		t.Fatalf("fragmented datagram was relayed (%d bytes); it must be dropped", n)
+	{
+		n, err := client.Read(buf)
+		require.Error(t, err, "fragmented datagram was relayed (%d bytes); it must be dropped", n)
 	}
 }
 
@@ -253,9 +229,7 @@ func TestSocks5UDPAssociateConcurrent(t *testing.T) {
 	defer stopEcho()
 
 	rt, err := router.New(router.Config{ProxyRule: router.ProxyRuleDirect, IPV6Rule: router.IPV6RuleDisable})
-	if err != nil {
-		t.Fatalf("router.New: %v", err)
-	}
+	require.NoError(t, err, "router.New")
 	srv := newTestSocks5ServerWithRouter(t, freeLoopbackAddr(t), rt)
 	startDone := make(chan struct{}, 1)
 	go func() {
@@ -267,12 +241,10 @@ func TestSocks5UDPAssociateConcurrent(t *testing.T) {
 		select {
 		case <-startDone:
 		case <-time.After(5 * time.Second):
-			t.Error("Socks5Server.Start did not return after Close")
+			assert.Fail(t, "Socks5Server.Start did not return after Close")
 		}
 	})
-	if err := waitListenerUp(srv.listenAddr, 5*time.Second); err != nil {
-		t.Fatal(err)
-	}
+	waitListenerUp(t, srv.listenAddr, 5*time.Second)
 
 	const n = 3
 	relays := make([]*net.UDPAddr, 0, n)
@@ -283,28 +255,24 @@ func TestSocks5UDPAssociateConcurrent(t *testing.T) {
 
 		// 每个关联都必须真正能中继。
 		client, err := net.DialUDP("udp", nil, relayAddr)
-		if err != nil {
-			t.Fatalf("association #%d: dial relay udp: %v", i, err)
-		}
+		require.NoError(t, err, "association #%d: dial relay udp", i)
 		_, raw := buildUDPFrame(t, echoAddr, []byte("ping"))
 		if _, err := client.Write(raw); err != nil {
 			client.Close() //nolint:errcheck
-			t.Fatalf("association #%d: write datagram: %v", i, err)
+			require.Failf(t, "association write datagram failed", "association #%d: %v", i, err)
 		}
 		_ = client.SetReadDeadline(time.Now().Add(5 * time.Second))
 		buf := make([]byte, 2048)
 		if _, err := client.Read(buf); err != nil {
 			client.Close() //nolint:errcheck
-			t.Fatalf("association #%d (relay %s): no relayed reply: %v", i, relayAddr, err)
+			require.Failf(t, "association has no relayed reply", "association #%d (relay %s): %v", i, relayAddr, err)
 		}
 		client.Close() //nolint:errcheck
 	}
 
 	for i := range relays {
 		for j := i + 1; j < len(relays); j++ {
-			if relays[i].Port == relays[j].Port {
-				t.Errorf("associations #%d and #%d share relay port %d", i, j, relays[i].Port)
-			}
+			assert.NotEqual(t, relays[j].Port, relays[i].Port, "associations #%d and #%d share relay port %d", i, j, relays[i].Port)
 		}
 	}
 }
@@ -312,9 +280,7 @@ func TestSocks5UDPAssociateConcurrent(t *testing.T) {
 func startTCPEcho(t *testing.T) (string, func()) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen tcp echo: %v", err)
-	}
+	require.NoError(t, err, "listen tcp echo")
 	go func() {
 		for {
 			conn, err := ln.Accept()
@@ -339,9 +305,7 @@ func TestSocks5PipelinedConnectPayload(t *testing.T) {
 	defer stopEcho()
 
 	rt, err := router.New(router.Config{ProxyRule: router.ProxyRuleDirect, IPV6Rule: router.IPV6RuleDisable})
-	if err != nil {
-		t.Fatalf("router.New: %v", err)
-	}
+	require.NoError(t, err, "router.New")
 	srv := newTestSocks5ServerWithRouter(t, freeLoopbackAddr(t), rt)
 	startDone := make(chan struct{}, 1)
 	go func() {
@@ -353,21 +317,15 @@ func TestSocks5PipelinedConnectPayload(t *testing.T) {
 		select {
 		case <-startDone:
 		case <-time.After(5 * time.Second):
-			t.Error("Socks5Server.Start did not return after Close")
+			assert.Fail(t, "Socks5Server.Start did not return after Close")
 		}
 	})
-	if err := waitListenerUp(srv.listenAddr, 5*time.Second); err != nil {
-		t.Fatal(err)
-	}
+	waitListenerUp(t, srv.listenAddr, 5*time.Second)
 
 	host, portStr, err := net.SplitHostPort(echoAddr)
-	if err != nil {
-		t.Fatalf("split echo addr: %v", err)
-	}
+	require.NoError(t, err, "split echo addr")
 	port, err := strconv.Atoi(portStr)
-	if err != nil {
-		t.Fatalf("parse echo port: %v", err)
-	}
+	require.NoError(t, err, "parse echo port")
 
 	payload := []byte("early-data")
 	greeting := []byte{0x05, 0x01, 0x00}
@@ -377,41 +335,37 @@ func TestSocks5PipelinedConnectPayload(t *testing.T) {
 	buf := append(append(append([]byte{}, greeting...), connect...), payload...)
 
 	conn, err := net.Dial("tcp", srv.listenAddr)
-	if err != nil {
-		t.Fatalf("dial socks5: %v", err)
-	}
+	require.NoError(t, err, "dial socks5")
 	defer conn.Close() //nolint:errcheck
 	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
 
-	if _, err := conn.Write(buf); err != nil {
-		t.Fatalf("single-shot write: %v", err)
+	{
+		_, err := conn.Write(buf)
+		require.NoError(t, err, "single-shot write")
 	}
 
 	// 先读握手应答（VER + METHOD），再读 CONNECT 应答
 	// （VER + REP + RSV + ATYP=IPv4 + 0.0.0.0:0），最后才是被回送的载荷。
 	greetingReply := make([]byte, 2)
-	if _, err := io.ReadFull(conn, greetingReply); err != nil {
-		t.Fatalf("read greeting reply: %v", err)
+	{
+		_, err := io.ReadFull(conn, greetingReply)
+		require.NoError(t, err, "read greeting reply")
 	}
-	if greetingReply[0] != 0x05 || greetingReply[1] != 0x00 {
-		t.Fatalf("greeting reply = %v, want [5 0]", greetingReply)
-	}
+	require.False(t, greetingReply[0] != 0x05 || greetingReply[1] != 0x00, "greeting reply = %v, want [5 0]", greetingReply)
 
 	reply := make([]byte, 10)
-	if _, err := io.ReadFull(conn, reply); err != nil {
-		t.Fatalf("read connect reply: %v", err)
+	{
+		_, err := io.ReadFull(conn, reply)
+		require.NoError(t, err, "read connect reply")
 	}
-	if reply[1] != 0x00 {
-		t.Fatalf("connect reply = %v, want success", reply[:2])
-	}
+	require.Equal(t, byte(0x00), reply[1], "connect reply = %v, want success", reply[:2])
 
 	echoed := make([]byte, len(payload))
-	if _, err := io.ReadFull(conn, echoed); err != nil {
-		t.Fatalf("read echoed early data: %v (the pipelined payload was dropped)", err)
+	{
+		_, err := io.ReadFull(conn, echoed)
+		require.NoError(t, err, "read echoed early data: %v (the pipelined payload was dropped)", err)
 	}
-	if !bytes.Equal(echoed, payload) {
-		t.Errorf("echoed = %q, want %q", echoed, payload)
-	}
+	assert.Equal(t, payload, echoed, "echoed = %q, want %q", echoed, payload)
 }
 
 // TestSocks5FailureReplyUsesIPv4 固定失败应答一律用 IPv4 零地址：RFC 1928 要求客户端忽略
@@ -421,33 +375,25 @@ func TestSocks5FailureReplyUsesIPv4(t *testing.T) {
 
 	for _, reply := range []uint8{repNotAllowed, repHostUnreachable, repServerFailure} {
 		buf.Reset()
-		if err := writeSocksReply(&buf, reply, &net.TCPAddr{IP: net.ParseIP("2001:db8::1"), Port: 443}); err != nil {
-			t.Fatalf("writeSocksReply(%#x): %v", reply, err)
+		{
+			err := writeSocksReply(&buf, reply, &net.TCPAddr{IP: net.ParseIP("2001:db8::1"), Port: 443})
+			require.NoError(t, err, "writeSocksReply(%#x)", reply)
 		}
 		got := buf.Bytes()
-		if len(got) != 10 {
-			t.Fatalf("reply %#x length = %d, want 10 (IPv4 zero address)", reply, len(got))
-		}
-		if got[0] != 0x05 || got[1] != reply || got[3] != 0x01 {
-			t.Errorf("reply %#x = %v, want VER=5 REP=%#x ATYP=0x01", reply, got[:4], reply)
-		}
-		if !bytes.Equal(got[4:8], []byte{0, 0, 0, 0}) {
-			t.Errorf("reply %#x bind addr = %v, want 0.0.0.0", reply, got[4:8])
-		}
+		require.Len(t, got, 10, "reply %#x length = %d, want 10 (IPv4 zero address)", reply, len(got))
+		assert.False(t, got[0] != 0x05 || got[1] != reply || got[3] != 0x01, "reply %#x = %v, want VER=5 REP=%#x ATYP=0x01", reply, got[:4], reply)
+		assert.Equal(t, []byte{0, 0, 0, 0}, got[4:8], "reply %#x bind addr = %v, want 0.0.0.0", reply, got[4:8])
 	}
 
 	// 成功应答仍然自适应地址族：IPv6 绑定地址必须以 ATYP=0x04 通告。
 	buf.Reset()
-	if err := writeSocksReply(&buf, repSuccess, &net.TCPAddr{IP: net.ParseIP("2001:db8::1"), Port: 443}); err != nil {
-		t.Fatalf("writeSocksReply(success): %v", err)
+	{
+		err := writeSocksReply(&buf, repSuccess, &net.TCPAddr{IP: net.ParseIP("2001:db8::1"), Port: 443})
+		require.NoError(t, err, "writeSocksReply(success)")
 	}
 	got := buf.Bytes()
-	if got[3] != 0x04 {
-		t.Errorf("success reply ATYP = %#x, want 0x04 for an IPv6 bind address", got[3])
-	}
-	if len(got) != 22 {
-		t.Errorf("success reply length = %d, want 22", len(got))
-	}
+	assert.Equal(t, byte(0x04), got[3], "success reply ATYP = %#x, want 0x04 for an IPv6 bind address", got[3])
+	assert.Len(t, got, 22, "success reply length = %d, want 22", len(got))
 }
 
 // TestSocks5UDPAssociateSurvivesOtherAssociations 固定多个关联长期共存：新关联建立后更早的
@@ -457,9 +403,7 @@ func TestSocks5UDPAssociateSurvivesOtherAssociations(t *testing.T) {
 	defer stopEcho()
 
 	rt, err := router.New(router.Config{ProxyRule: router.ProxyRuleDirect, IPV6Rule: router.IPV6RuleDisable})
-	if err != nil {
-		t.Fatalf("router.New: %v", err)
-	}
+	require.NoError(t, err, "router.New")
 	srv := newTestSocks5ServerWithRouter(t, freeLoopbackAddr(t), rt)
 	startDone := make(chan struct{}, 1)
 	go func() {
@@ -471,51 +415,41 @@ func TestSocks5UDPAssociateSurvivesOtherAssociations(t *testing.T) {
 		select {
 		case <-startDone:
 		case <-time.After(5 * time.Second):
-			t.Error("Socks5Server.Start did not return after Close")
+			assert.Fail(t, "Socks5Server.Start did not return after Close")
 		}
 	})
-	if err := waitListenerUp(srv.listenAddr, 5*time.Second); err != nil {
-		t.Fatal(err)
-	}
+	waitListenerUp(t, srv.listenAddr, 5*time.Second)
 
 	ctrlA, relayA := socks5Associate(t, srv.listenAddr)
 	defer ctrlA.Close() //nolint:errcheck
 	clientA, err := net.DialUDP("udp", nil, relayA)
-	if err != nil {
-		t.Fatalf("dial relay A: %v", err)
-	}
+	require.NoError(t, err, "dial relay A")
 	defer clientA.Close() //nolint:errcheck
 
 	ctrlB, relayB := socks5Associate(t, srv.listenAddr)
 	defer ctrlB.Close() //nolint:errcheck
 	clientB, err := net.DialUDP("udp", nil, relayB)
-	if err != nil {
-		t.Fatalf("dial relay B: %v", err)
-	}
+	require.NoError(t, err, "dial relay B")
 	defer clientB.Close() //nolint:errcheck
 
-	if relayA.Port == relayB.Port {
-		t.Fatalf("associations share relay port %d", relayA.Port)
-	}
+	require.NotEqual(t, relayB.Port, relayA.Port, "associations share relay port %d", relayA.Port)
 
 	relayThrough := func(name string, client *net.UDPConn, payload string) {
 		t.Helper()
 		_, raw := buildUDPFrame(t, echoAddr, []byte(payload))
-		if _, err := client.Write(raw); err != nil {
-			t.Fatalf("%s: write through relay: %v", name, err)
+		{
+			_, err := client.Write(raw)
+			require.NoError(t, err, "%s: write through relay", name)
 		}
-		if err := client.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
-			t.Fatalf("%s: set read deadline: %v", name, err)
+		{
+			err := client.SetReadDeadline(time.Now().Add(5 * time.Second))
+			require.NoError(t, err, "%s: set read deadline", name)
 		}
 		buf := make([]byte, 2048)
 		n, err := client.Read(buf)
-		if err != nil {
-			t.Fatalf("%s: no relayed reply (relay was killed by a later association?): %v", name, err)
-		}
+		require.NoError(t, err, "%s: no relayed reply (relay was killed by a later association?)", name)
 		_, data := parseUDPFrame(t, buf[:n])
-		if string(data) != payload {
-			t.Errorf("%s: payload = %q, want %q", name, data, payload)
-		}
+		assert.Equal(t, payload, string(data), "%s: payload = %q, want %q", name, data, payload)
 	}
 
 	// B 建立之后再回测 A：这才是"新关联不得杀死旧关联"的断言点。
@@ -524,20 +458,18 @@ func TestSocks5UDPAssociateSurvivesOtherAssociations(t *testing.T) {
 	// 再建一个 C，A 仍须存活（持续可用，而不是只扛住一次替换）。
 	ctrlC, relayC := socks5Associate(t, srv.listenAddr)
 	defer ctrlC.Close() //nolint:errcheck
-	if relayC.Port == relayA.Port || relayC.Port == relayB.Port {
-		t.Fatalf("association C reused relay port %d", relayC.Port)
-	}
+	require.False(t, relayC.Port == relayA.Port || relayC.Port == relayB.Port, "association C reused relay port %d", relayC.Port)
 	relayThrough("A after C was created", clientA, "ping-a2")
 	relayThrough("B after C was created", clientB, "ping-b2")
 
 	// 一个关联的控制连接断开，只应回收它自己的中继，不得影响其他关联。
-	if err := ctrlB.Close(); err != nil {
-		t.Fatalf("close control B: %v", err)
+	{
+		err := ctrlB.Close()
+		require.NoError(t, err, "close control B")
 	}
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) && srv.udpRelayCount() > 2 {
-		time.Sleep(20 * time.Millisecond)
-	}
+	require.Eventually(t, func() bool {
+		return srv.udpRelayCount() == 2
+	}, 5*time.Second, 20*time.Millisecond, "closing control connection B did not release only its UDP relay")
 	relayThrough("A after B's control connection closed", clientA, "ping-a3")
 }
 
@@ -546,9 +478,7 @@ func TestSocks5UDPAssociateSurvivesOtherAssociations(t *testing.T) {
 func TestTCPHalfClosePropagatesToClient(t *testing.T) {
 	// 只回送一条消息就关闭写侧的远端：它的 FIN 必须被传播给客户端。
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
+	require.NoError(t, err, "listen")
 	t.Cleanup(func() { ln.Close() }) //nolint:errcheck
 	go func() {
 		conn, err := ln.Accept()
@@ -564,17 +494,15 @@ func TestTCPHalfClosePropagatesToClient(t *testing.T) {
 		if _, err := conn.Write([]byte("remote-reply")); err != nil {
 			return
 		}
-		// 优雅半关闭写侧；连接保持打开。
+		// 优雅半关闭写侧；连接保持到客户端关闭，避免服务端 close 冒充 FIN。
 		if tc, ok := conn.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
 		}
-		time.Sleep(2 * time.Second)
+		_, _ = io.Copy(io.Discard, conn)
 	}()
 
 	rt, err := router.New(router.Config{ProxyRule: router.ProxyRuleDirect, IPV6Rule: router.IPV6RuleDisable})
-	if err != nil {
-		t.Fatalf("router.New: %v", err)
-	}
+	require.NoError(t, err, "router.New")
 	srv := newTestSocks5ServerWithRouter(t, freeLoopbackAddr(t), rt)
 	startDone := make(chan struct{}, 1)
 	go func() {
@@ -586,42 +514,37 @@ func TestTCPHalfClosePropagatesToClient(t *testing.T) {
 		select {
 		case <-startDone:
 		case <-time.After(5 * time.Second):
-			t.Error("Socks5Server.Start did not return after Close")
+			assert.Fail(t, "Socks5Server.Start did not return after Close")
 		}
 	})
-	if err := waitListenerUp(srv.listenAddr, 5*time.Second); err != nil {
-		t.Fatal(err)
-	}
+	waitListenerUp(t, srv.listenAddr, 5*time.Second)
 
 	conn := socks5HandshakeConnectRaw(t, srv.listenAddr, ln.Addr().String())
 	defer conn.Close() //nolint:errcheck
 	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
 
-	if _, err := conn.Write([]byte("hello")); err != nil {
-		t.Fatalf("write: %v", err)
+	{
+		_, err := conn.Write([]byte("hello"))
+		require.NoError(t, err, "write")
 	}
 
 	reply := make([]byte, len("remote-reply"))
-	if _, err := io.ReadFull(conn, reply); err != nil {
-		t.Fatalf("read reply: %v", err)
+	{
+		_, err := io.ReadFull(conn, reply)
+		require.NoError(t, err, "read reply")
 	}
-	if string(reply) != "remote-reply" {
-		t.Fatalf("reply = %q", reply)
-	}
+	require.Equal(t, "remote-reply", string(reply), "reply = %q", reply)
 
 	// 远端的 FIN 必须立即传到这里：给一个远小于空闲超时的预算。
 	start := time.Now()
-	if err := conn.SetReadDeadline(time.Now().Add(1 * time.Second)); err != nil {
-		t.Fatalf("set read deadline: %v", err)
+	{
+		err := conn.SetReadDeadline(time.Now().Add(1 * time.Second))
+		require.NoError(t, err, "set read deadline")
 	}
 	_, err = conn.Read(make([]byte, 16))
 	elapsed := time.Since(start)
-	if err == nil {
-		t.Fatal("expected EOF after the remote half-closed")
-	}
-	if elapsed >= time.Second {
-		t.Fatalf("EOF took %v: the remote FIN was not propagated (client waited for the idle timeout)", elapsed)
-	}
+	require.Error(t, err, "expected EOF after the remote half-closed")
+	require.Less(t, elapsed, time.Second, "EOF took %v: the remote FIN was not propagated (client waited for the idle timeout)", elapsed)
 }
 
 // socks5HandshakeConnectRaw 完成握手与 CONNECT，返回底层 *net.TCPConn 以便调用方 CloseWrite。
@@ -629,45 +552,39 @@ func socks5HandshakeConnectRaw(t *testing.T, socksAddr, target string) *net.TCPC
 	t.Helper()
 
 	conn, err := net.Dial("tcp", socksAddr)
-	if err != nil {
-		t.Fatalf("dial socks5: %v", err)
-	}
+	require.NoError(t, err, "dial socks5")
 	t.Cleanup(func() { conn.Close() }) //nolint:errcheck
 	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
 
-	if _, err := conn.Write([]byte{0x05, 0x01, 0x00}); err != nil {
-		t.Fatalf("write greeting: %v", err)
+	{
+		_, err := conn.Write([]byte{0x05, 0x01, 0x00})
+		require.NoError(t, err, "write greeting")
 	}
 	greeting := make([]byte, 2)
-	if _, err := io.ReadFull(conn, greeting); err != nil {
-		t.Fatalf("read greeting reply: %v", err)
+	{
+		_, err := io.ReadFull(conn, greeting)
+		require.NoError(t, err, "read greeting reply")
 	}
-	if greeting[0] != 0x05 || greeting[1] != 0x00 {
-		t.Fatalf("greeting reply = %v, want [5 0]", greeting)
-	}
+	require.False(t, greeting[0] != 0x05 || greeting[1] != 0x00, "greeting reply = %v, want [5 0]", greeting)
 
 	host, portStr, err := net.SplitHostPort(target)
-	if err != nil {
-		t.Fatalf("split target: %v", err)
-	}
+	require.NoError(t, err, "split target")
 	port, err := strconv.Atoi(portStr)
-	if err != nil {
-		t.Fatalf("parse port: %v", err)
-	}
+	require.NoError(t, err, "parse port")
 	req := []byte{0x05, 0x01, 0x00, 0x03, byte(len(host))}
 	req = append(req, host...)
 	req = append(req, byte(port>>8), byte(port))
-	if _, err := conn.Write(req); err != nil {
-		t.Fatalf("write connect: %v", err)
+	{
+		_, err := conn.Write(req)
+		require.NoError(t, err, "write connect")
 	}
 
 	hdr := make([]byte, 4)
-	if _, err := io.ReadFull(conn, hdr); err != nil {
-		t.Fatalf("read connect reply: %v", err)
+	{
+		_, err := io.ReadFull(conn, hdr)
+		require.NoError(t, err, "read connect reply")
 	}
-	if hdr[1] != 0x00 {
-		t.Fatalf("connect reply = %v, want success", hdr)
-	}
+	require.Equal(t, byte(0x00), hdr[1], "connect reply = %v, want success", hdr)
 	switch hdr[3] {
 	case 0x01:
 		_, err = io.ReadFull(conn, make([]byte, 6))
@@ -675,21 +592,18 @@ func socks5HandshakeConnectRaw(t *testing.T, socksAddr, target string) *net.TCPC
 		_, err = io.ReadFull(conn, make([]byte, 18))
 	case 0x03:
 		var ln [1]byte
-		if _, err = io.ReadFull(conn, ln[:]); err != nil {
-			t.Fatalf("read bind domain length: %v", err)
+		{
+			_, err = io.ReadFull(conn, ln[:])
+			require.NoError(t, err, "read bind domain length")
 		}
 		_, err = io.ReadFull(conn, make([]byte, int(ln[0])+2))
 	default:
-		t.Fatalf("unexpected bind atyp %d", hdr[3])
+		require.Failf(t, "unexpected bind atyp", "atyp=%d", hdr[3])
 	}
-	if err != nil {
-		t.Fatalf("read bind address: %v", err)
-	}
+	require.NoError(t, err, "read bind address")
 
 	_ = conn.SetDeadline(time.Time{})
 	tcp, ok := conn.(*net.TCPConn)
-	if !ok {
-		t.Fatalf("expected *net.TCPConn, got %T", conn)
-	}
+	require.True(t, ok, "expected *net.TCPConn, got %T", conn)
 	return tcp
 }

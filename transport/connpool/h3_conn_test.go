@@ -6,6 +6,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 type testByteCarrier struct {
@@ -49,24 +51,23 @@ func TestPoolStreamTracksBytesPerBoundConn(t *testing.T) {
 	oldStream.trackWrite(100)
 	oldStream.trackRead(20)
 	newStream.trackWrite(7)
-	if got := oldCarrier.BytesUsed(); got != 120 {
-		t.Fatalf("old connection bytes = %d, want 120", got)
+	{
+		got := oldCarrier.BytesUsed()
+		require.Equal(t, int64(120), got, "old connection bytes = %d, want 120", got)
 	}
-	if got := newCarrier.BytesUsed(); got != 7 {
-		t.Fatalf("new connection bytes = %d, want 7", got)
+	{
+		got := newCarrier.BytesUsed()
+		require.Equal(t, int64(7), got, "new connection bytes = %d, want 7", got)
 	}
-	if got := slot.connBytes.Load(); got != 0 {
-		t.Fatalf("slot connBytes = %d, want 0 when both tokens support ByteUsage", got)
+	{
+		got := slot.connBytes.Load()
+		require.Zero(t, got, "slot connBytes = %d, want 0 when both tokens support ByteUsage", got)
 	}
 
 	rot := rotator{connMaxBytes: 100}
-	if rot.due(slot, time.Now()) {
-		t.Fatal("bytes on the old connection must not trigger rotation of the current connection")
-	}
+	require.False(t, rot.due(slot, time.Now()), "bytes on the old connection must not trigger rotation of the current connection")
 	newStream.trackWrite(93)
-	if !rot.due(slot, time.Now()) {
-		t.Fatal("current connection reaching its own byte budget must trigger rotation")
-	}
+	require.True(t, rot.due(slot, time.Now()), "current connection reaching its own byte budget must trigger rotation")
 }
 
 // 不支持 ByteUsage 的载体（h2）以及尚未绑定 token 的流仍回退到槽位字节预算。
@@ -81,21 +82,22 @@ func TestPoolStreamFallsBackToSlotByteBudget(t *testing.T) {
 	bound := &poolStream{slot: slot}
 	bound.conn.Store(tok)
 	bound.trackWrite(40)
-	if got := slot.connBytes.Load(); got != 40 {
-		t.Fatalf("slot connBytes after bound fallback = %d, want 40", got)
+	{
+		got := slot.connBytes.Load()
+		require.Equal(t, int64(40), got, "slot connBytes after bound fallback = %d, want 40", got)
 	}
-	if _, ok := tok.BytesUsed(); ok {
-		t.Fatal("plain carrier must report ByteUsage unsupported")
+	{
+		_, ok := tok.BytesUsed()
+		require.False(t, ok, "plain carrier must report ByteUsage unsupported")
 	}
 	rot := rotator{connMaxBytes: 40}
-	if !rot.due(slot, time.Now()) {
-		t.Fatal("slot fallback bytes reaching budget must trigger rotation")
-	}
+	require.True(t, rot.due(slot, time.Now()), "slot fallback bytes reaching budget must trigger rotation")
 
 	unbound := &poolStream{slot: slot}
 	unbound.trackRead(5)
-	if got := slot.connBytes.Load(); got != 45 {
-		t.Fatalf("slot connBytes after unbound fallback = %d, want 45", got)
+	{
+		got := slot.connBytes.Load()
+		require.Equal(t, int64(45), got, "slot connBytes after unbound fallback = %d, want 45", got)
 	}
 }
 
@@ -115,7 +117,8 @@ func TestPoolStreamNoteConnResolvesAdapterIdentity(t *testing.T) {
 	stream.gen.Store(gen)
 
 	stream.noteConn(httptrace.GotConnInfo{Conn: &countingConn{}})
-	if got := stream.conn.Load(); got != tok {
-		t.Fatalf("stream conn token = %p, want resolved token %p", got, tok)
+	{
+		got := stream.conn.Load()
+		require.Same(t, tok, got, "stream conn token = %p, want resolved token %p", got, tok)
 	}
 }

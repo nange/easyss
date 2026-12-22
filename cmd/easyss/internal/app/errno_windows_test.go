@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/windows"
 )
 
@@ -15,7 +16,5 @@ func addrInUseTestErr() error { return fmt.Errorf("bind: %w", windows.WSAEADDRIN
 
 // TestIsAddrInUseWindowsWSA 固定 Windows 的 net 错误形态。
 func TestIsAddrInUseWindowsWSA(t *testing.T) {
-	if !isAddrInUse(addrInUseTestErr()) {
-		t.Fatal("WSAEADDRINUSE must be classified as an in-use bind failure")
-	}
+	require.True(t, isAddrInUse(addrInUseTestErr()), "WSAEADDRINUSE must be classified as an in-use bind failure")
 }

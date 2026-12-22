@@ -109,12 +109,8 @@ func TestNormalizeEDNS0Answer(t *testing.T) {
 	corrupt.Answer = []dns.RR{opt()}
 	corrupt.Extra = []dns.RR{a}
 	NormalizeEDNS0Answer(corrupt)
-	if len(corrupt.Answer) != 1 || corrupt.Answer[0].Header().Rrtype != dns.TypeA {
-		t.Fatalf("salvaged answer = %v, want the A record", corrupt.Answer)
-	}
-	if len(corrupt.Extra) != 0 {
-		t.Fatalf("extra = %v, want empty", corrupt.Extra)
-	}
+	require.False(t, len(corrupt.Answer) != 1 || corrupt.Answer[0].Header().Rrtype != dns.TypeA, "salvaged answer = %v, want the A record", corrupt.Answer)
+	require.Empty(t, corrupt.Extra, "extra = %v, want empty", corrupt.Extra)
 
 	// 正常：OPT 在 ADDITIONAL 段，答案保持不动（OPT 仍应被丢弃：本包的查询不带
 	// EDNS0，缓存/回放时不需要它）。
@@ -122,12 +118,8 @@ func TestNormalizeEDNS0Answer(t *testing.T) {
 	normal.Answer = []dns.RR{a}
 	normal.Extra = []dns.RR{opt()}
 	NormalizeEDNS0Answer(normal)
-	if len(normal.Answer) != 1 || normal.Answer[0].Header().Rrtype != dns.TypeA {
-		t.Fatalf("answer = %v, want the A record untouched", normal.Answer)
-	}
-	if len(normal.Extra) != 0 {
-		t.Fatalf("extra = %v, want the OPT dropped", normal.Extra)
-	}
+	require.False(t, len(normal.Answer) != 1 || normal.Answer[0].Header().Rrtype != dns.TypeA, "answer = %v, want the A record untouched", normal.Answer)
+	require.Empty(t, normal.Extra, "extra = %v, want the OPT dropped", normal.Extra)
 }
 
 // TestLookupIPV6FromContextBounded 验证受 context 约束的变体在 context 截止

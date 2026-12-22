@@ -5,6 +5,8 @@ import (
 
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/protocol"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestNewStreamRequestDerivesEndpointFromProto(t *testing.T) {
@@ -23,14 +25,13 @@ func TestNewStreamRequestDerivesEndpointFromProto(t *testing.T) {
 			t.Parallel()
 
 			req := newStreamRequest(tc.proto, "example.com:443", protocol.MethodAES256GCM)
-			if req.endpoint != tc.endpoint {
-				t.Fatalf("endpoint = %q, want %q", req.endpoint, tc.endpoint)
-			}
+			require.Equal(t, tc.endpoint, req.endpoint, "endpoint = %q, want %q", req.endpoint, tc.endpoint)
 		})
 	}
 
-	if req := newStreamRequest(protocol.Proto(0), "example.com:443", protocol.MethodAES256GCM); req.endpoint != "" {
-		t.Errorf("unknown proto endpoint = %q, want empty", req.endpoint)
+	{
+		req := newStreamRequest(protocol.Proto(0), "example.com:443", protocol.MethodAES256GCM)
+		assert.Empty(t, req.endpoint, "unknown proto endpoint = %q, want empty", req.endpoint)
 	}
 }
 
@@ -50,9 +51,7 @@ func TestStreamRequestConstructorsKeepEndpointAndProtoPaired(t *testing.T) {
 			t.Parallel()
 
 			h := protocol.Handshake{Proto: tc.req.proto}
-			if !h.MatchesEndpoint(tc.req.endpoint) {
-				t.Fatalf("endpoint %q does not match proto %d", tc.req.endpoint, tc.req.proto)
-			}
+			require.True(t, h.MatchesEndpoint(tc.req.endpoint), "endpoint %q does not match proto %d", tc.req.endpoint, tc.req.proto)
 		})
 	}
 }
@@ -63,19 +62,15 @@ func TestStreamRequestBuilders(t *testing.T) {
 	base := tcpStreamRequest("example.com:443", protocol.MethodAES256GCM)
 	req := base.withFrames(protocol.NewFrameDATA([]byte("hello"))).withBatchWindow(1)
 
-	if len(base.frames) != 0 || base.batchWindowMS != 0 {
-		t.Fatalf("builders must not mutate the receiver: frames=%d batch=%d", len(base.frames), base.batchWindowMS)
+	require.False(t, len(base.frames) != 0 || base.batchWindowMS != 0, "builders must not mutate the receiver: frames=%d batch=%d", len(base.frames), base.batchWindowMS)
+	{
+		got, want := req.firstPayloadBytes(), len("hello")
+		assert.Equal(t, want, got, "firstPayloadBytes = %d, want %d", got, want)
 	}
-	if got, want := req.firstPayloadBytes(), len("hello"); got != want {
-		t.Errorf("firstPayloadBytes = %d, want %d", got, want)
-	}
-	if len(req.frames) != 1 || string(req.frames[0].Payload) != "hello" {
-		t.Errorf("frames = %v, want one DATA frame with payload %q", req.frames, "hello")
-	}
-	if req.batchWindowMS != 1 {
-		t.Errorf("batchWindowMS = %d, want 1", req.batchWindowMS)
-	}
-	if got := (streamRequest{}).firstPayloadBytes(); got != 0 {
-		t.Errorf("empty request firstPayloadBytes = %d, want 0", got)
+	assert.False(t, len(req.frames) != 1 || string(req.frames[0].Payload) != "hello", "frames = %v, want one DATA frame with payload %q", req.frames, "hello")
+	assert.Equal(t, 1, req.batchWindowMS, "batchWindowMS = %d, want 1", req.batchWindowMS)
+	{
+		got := (streamRequest{}).firstPayloadBytes()
+		assert.Equal(t, 0, got, "empty request firstPayloadBytes = %d, want 0", got)
 	}
 }

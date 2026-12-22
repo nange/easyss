@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"unicode/utf8"
+
+	"github.com/stretchr/testify/assert"
 )
 
 // invalidTildeModifier 匹配 cmd.exe 不接受的批处理参数修饰符（%~ 后不是数字）：
@@ -22,14 +24,10 @@ func TestCreateTunDevBatTakesDNSFromCaller(t *testing.T) {
 		"set server_ip_v6=%~7",
 		"set dns name=%tun_device% static %tun_dns%",
 	} {
-		if !strings.Contains(script, want) {
-			t.Errorf("create_tun_dev_windows.bat must contain %q", want)
-		}
+		assert.Contains(t, script, want, "create_tun_dev_windows.bat must contain %q", want)
 	}
 
-	if strings.Contains(script, "8.8.8.8") {
-		t.Error("create_tun_dev_windows.bat must not hardcode a public DNS address; it is passed in by the caller")
-	}
+	assert.NotContains(t, script, "8.8.8.8", "create_tun_dev_windows.bat must not hardcode a public DNS address; it is passed in by the caller")
 }
 
 // TestCreateTunDevBatTakesMTUFromCaller 固定 Windows 创建脚本的 MTU 参数契约：
@@ -43,15 +41,11 @@ func TestCreateTunDevBatTakesMTUFromCaller(t *testing.T) {
 		`netsh interface ipv4 set subinterface "%tun_device%" mtu=%tun_mtu%`,
 		`netsh interface ipv6 set subinterface "%tun_device%" mtu=%tun_mtu%`,
 	} {
-		if !strings.Contains(script, want) {
-			t.Errorf("create_tun_dev_windows.bat must contain %q", want)
-		}
+		assert.Contains(t, script, want, "create_tun_dev_windows.bat must contain %q", want)
 	}
 
 	// MTU 是会话级接口设置，写进注册表会在换回默认值后留下持久残留。
-	if strings.Contains(script, "store=persistent") {
-		t.Error("create_tun_dev_windows.bat must apply the MTU with store=active, not persistently")
-	}
+	assert.NotContains(t, script, "store=persistent", "create_tun_dev_windows.bat must apply the MTU with store=active, not persistently")
 }
 
 // TestTunDevBatTildeModifiersAreValid 用文本级检查兜住非法修饰符——它会让
@@ -66,7 +60,7 @@ func TestTunDevBatTildeModifiersAreValid(t *testing.T) {
 			continue
 		}
 		end := min(loc[0]+40, len(content))
-		t.Errorf("%s: %q is not a valid batch-parameter modifier: cmd.exe aborts the whole script",
+		assert.Failf(t, "invalid batch-parameter modifier", "%s: %q is not a valid batch-parameter modifier: cmd.exe aborts the whole script",
 			name, content[loc[0]:end])
 	}
 }
@@ -83,15 +77,11 @@ func TestCloseTunDevBatHasItsOwnExitCode(t *testing.T) {
 		`if "%%c"=="%tun_gw%" for %%p in (1.0.0.0 2.0.0.0 4.0.0.0 8.0.0.0 16.0.0.0 32.0.0.0 64.0.0.0 128.0.0.0) do (`,
 		"residual split routes via %tun_gw%",
 	} {
-		if !strings.Contains(script, want) {
-			t.Errorf("close_tun_dev_windows.bat must contain %q", want)
-		}
+		assert.Contains(t, script, want, "close_tun_dev_windows.bat must contain %q", want)
 	}
 
 	// 末尾必须显式成功退出：否则 cmd.exe 会沿用最后一条 netsh 的退出码（对象不存在时也是 1）。
-	if !strings.HasSuffix(strings.TrimSpace(script), "exit /b 0") {
-		t.Error(`close_tun_dev_windows.bat must end with an explicit "exit /b 0"`)
-	}
+	assert.True(t, strings.HasSuffix(strings.TrimSpace(script), "exit /b 0"), `close_tun_dev_windows.bat must end with an explicit "exit /b 0"`)
 }
 
 // TestTunDevBatsStayCrlfAndBomFree 守住 .bat 的 CRLF 与无 BOM：cmd.exe 按 OEM 代码页逐行读，
@@ -101,19 +91,12 @@ func TestTunDevBatsStayCrlfAndBomFree(t *testing.T) {
 		"create_tun_dev_windows.bat": CreateTunDevBat,
 		"close_tun_dev_windows.bat":  CloseTunDevBat,
 	} {
-		if bytes.HasPrefix(content, []byte{0xEF, 0xBB, 0xBF}) {
-			t.Errorf("%s must not carry a UTF-8 BOM", name)
-		}
-		if !utf8.Valid(content) {
-			t.Errorf("%s must stay valid UTF-8", name)
-		}
+		assert.False(t, bytes.HasPrefix(content, []byte{0xEF, 0xBB, 0xBF}), "%s must not carry a UTF-8 BOM", name)
+		assert.True(t, utf8.Valid(content), "%s must stay valid UTF-8", name)
 
 		lf := bytes.Count(content, []byte("\n"))
 		crlf := bytes.Count(content, []byte("\r\n"))
-		if lf != crlf {
-			t.Errorf("%s must use CRLF line endings (%d LF, %d CRLF): .gitattributes declares eol=crlf for *.bat; normalizeScriptEOL in client/tun covers LF at runtime",
-				name, lf, crlf)
-		}
+		assert.Equal(t, crlf, lf, "%s must use CRLF line endings (%d LF, %d CRLF): .gitattributes declares eol=crlf for *.bat; normalizeScriptEOL in client/tun covers LF at runtime", name, lf, crlf)
 	}
 }
 
@@ -138,16 +121,10 @@ func TestCreateScriptsApplyMTU(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// 必须 ${9:-}：darwin 脚本带 set -u，$9 在只给 8 个实参时以 "unbound variable" 中止。
-			if !strings.Contains(tc.script, "tun_mtu=${9:-}") {
-				t.Errorf("%s must take the MTU as its optional 9th positional parameter", tc.name)
-			}
-			if !strings.Contains(tc.script, tc.want) {
-				t.Errorf("%s must apply the MTU with %q", tc.name, tc.want)
-			}
+			assert.Contains(t, tc.script, "tun_mtu=${9:-}", "%s must take the MTU as its optional 9th positional parameter", tc.name)
+			assert.Contains(t, tc.script, tc.want, "%s must apply the MTU with %q", tc.name, tc.want)
 			// 空 MTU 必须跳过：保留设备默认值不是失败，与 Windows 脚本对第 9 个参数一致。
-			if !strings.Contains(tc.script, `if [ -n "$tun_mtu" ]; then`) {
-				t.Errorf("%s must skip the MTU when the caller did not pass one", tc.name)
-			}
+			assert.Contains(t, tc.script, `if [ -n "$tun_mtu" ]; then`, "%s must skip the MTU when the caller did not pass one", tc.name)
 		})
 	}
 }

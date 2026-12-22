@@ -4,6 +4,8 @@ import (
 	"testing"
 
 	"github.com/nange/easyss/v3/client/config"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // TestPreferredSystemDNSFallbackToDefault 验证内置与系统 DNS 都没有可达记录时，
@@ -13,8 +15,9 @@ func TestPreferredSystemDNSFallbackToDefault(t *testing.T) {
 	clearReachableDNSServers()
 	t.Cleanup(clearReachableDNSServers)
 
-	if got := PreferredSystemDNS(); got != config.DefaultSystemDNS {
-		t.Fatalf("PreferredSystemDNS = %q, want %q", got, config.DefaultSystemDNS)
+	{
+		got := PreferredSystemDNS()
+		require.Equal(t, config.DefaultSystemDNS, got, "PreferredSystemDNS = %q, want %q", got, config.DefaultSystemDNS)
 	}
 }
 
@@ -25,13 +28,15 @@ func TestPreferredSystemDNSUsesReachableBuiltin(t *testing.T) {
 	t.Cleanup(clearReachableDNSServers)
 
 	MarkBuiltinServerReachable("127.0.0.1:1")
-	if got := PreferredSystemDNS(); got != config.DefaultSystemDNS {
-		t.Fatalf("a non-pool server must not be recorded: PreferredSystemDNS = %q", got)
+	{
+		got := PreferredSystemDNS()
+		require.Equal(t, config.DefaultSystemDNS, got, "a non-pool server must not be recorded: PreferredSystemDNS = %q", got)
 	}
 
 	MarkBuiltinServerReachable("119.29.29.29:53")
-	if got := PreferredSystemDNS(); got != "119.29.29.29" {
-		t.Fatalf("PreferredSystemDNS = %q, want the reachable builtin 119.29.29.29", got)
+	{
+		got := PreferredSystemDNS()
+		require.Equal(t, "119.29.29.29", got, "PreferredSystemDNS = %q, want the reachable builtin 119.29.29.29", got)
 	}
 }
 
@@ -43,14 +48,16 @@ func TestPreferredSystemDNSUsesReachableSystemDNS(t *testing.T) {
 	t.Cleanup(clearReachableDNSServers)
 
 	MarkSystemServerReachable("192.168.1.1:53")
-	if got := PreferredSystemDNS(); got != "192.168.1.1" {
-		t.Fatalf("PreferredSystemDNS = %q, want the reachable system dns 192.168.1.1", got)
+	{
+		got := PreferredSystemDNS()
+		require.Equal(t, "192.168.1.1", got, "PreferredSystemDNS = %q, want the reachable system dns 192.168.1.1", got)
 	}
 
 	// 内置可达优先于系统可达：内置可用时不需要退回 DHCP/内网解析器。
 	MarkBuiltinServerReachable("114.114.114.114:53")
-	if got := PreferredSystemDNS(); got != "114.114.114.114" {
-		t.Fatalf("PreferredSystemDNS = %q, want the reachable builtin 114.114.114.114", got)
+	{
+		got := PreferredSystemDNS()
+		require.Equal(t, "114.114.114.114", got, "PreferredSystemDNS = %q, want the reachable builtin 114.114.114.114", got)
 	}
 }
 
@@ -71,9 +78,9 @@ func TestPreferredSystemDNSIgnoresUnusableSystemDNS(t *testing.T) {
 		"[fe80::1]:53",
 	} {
 		MarkSystemServerReachable(server)
-		if got := PreferredSystemDNS(); got != config.DefaultSystemDNS {
-			t.Errorf("PreferredSystemDNS = %q after marking unusable system dns %q, want %q",
-				got, server, config.DefaultSystemDNS)
+		{
+			got := PreferredSystemDNS()
+			assert.Equal(t, config.DefaultSystemDNS, got, "PreferredSystemDNS = %q after marking unusable system dns %q, want %q", got, server, config.DefaultSystemDNS)
 		}
 	}
 }
@@ -84,8 +91,9 @@ func TestPreferredSystemDNSIgnoresIPv6Builtin(t *testing.T) {
 	t.Cleanup(clearReachableDNSServers)
 
 	MarkBuiltinServerReachable("[2400:3200::1]:53")
-	if got := PreferredSystemDNS(); got != config.DefaultSystemDNS {
-		t.Fatalf("PreferredSystemDNS = %q, want the IPv4 fallback %q", got, config.DefaultSystemDNS)
+	{
+		got := PreferredSystemDNS()
+		require.Equal(t, config.DefaultSystemDNS, got, "PreferredSystemDNS = %q, want the IPv4 fallback %q", got, config.DefaultSystemDNS)
 	}
 }
 
@@ -96,13 +104,15 @@ func TestResetResolveStateClearsPreferredDNS(t *testing.T) {
 	t.Cleanup(clearReachableDNSServers)
 
 	MarkSystemServerReachable("192.168.1.1:53")
-	if got := PreferredSystemDNS(); got != "192.168.1.1" {
-		t.Fatalf("PreferredSystemDNS = %q, want 192.168.1.1", got)
+	{
+		got := PreferredSystemDNS()
+		require.Equal(t, "192.168.1.1", got, "PreferredSystemDNS = %q, want 192.168.1.1", got)
 	}
 
 	ResetResolveState()
-	if got := PreferredSystemDNS(); got != config.DefaultSystemDNS {
-		t.Fatalf("after ResetResolveState: PreferredSystemDNS = %q, want %q", got, config.DefaultSystemDNS)
+	{
+		got := PreferredSystemDNS()
+		require.Equal(t, config.DefaultSystemDNS, got, "after ResetResolveState: PreferredSystemDNS = %q, want %q", got, config.DefaultSystemDNS)
 	}
 }
 
@@ -117,7 +127,8 @@ func TestPreferredSystemDNSEmptyPool(t *testing.T) {
 	})
 	clearReachableDNSServers()
 
-	if got := PreferredSystemDNS(); got != config.DefaultSystemDNS {
-		t.Fatalf("PreferredSystemDNS = %q, want %q", got, config.DefaultSystemDNS)
+	{
+		got := PreferredSystemDNS()
+		require.Equal(t, config.DefaultSystemDNS, got, "PreferredSystemDNS = %q, want %q", got, config.DefaultSystemDNS)
 	}
 }

@@ -3,13 +3,14 @@ package proxy
 import (
 	"bytes"
 	"encoding/base64"
-	"errors"
 	"io"
 	"net"
 	"net/http/httptest"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/things-go/go-socks5/statute"
 
 	"github.com/nange/easyss/v3/config"
@@ -36,8 +37,9 @@ func TestIsLoopbackAddr(t *testing.T) {
 	}
 
 	for _, tt := range tests {
-		if got := isLoopbackAddr(tt.addr); got != tt.want {
-			t.Errorf("isLoopbackAddr(%q) = %v, want %v", tt.addr, got, tt.want)
+		{
+			got := isLoopbackAddr(tt.addr)
+			assert.Equal(t, tt.want, got, "isLoopbackAddr(%q) = %v, want %v", tt.addr, got, tt.want)
 		}
 	}
 }
@@ -62,12 +64,11 @@ func TestSocks5AuthMethodsOrder(t *testing.T) {
 			t.Parallel()
 
 			methods := socks5AuthMethods(tc.username, tc.password)
-			if len(methods) != len(tc.wantCode) {
-				t.Fatalf("auth methods = %d, want %d", len(methods), len(tc.wantCode))
-			}
+			require.Len(t, methods, len(tc.wantCode), "auth methods = %d, want %d", len(methods), len(tc.wantCode))
 			for i, want := range tc.wantCode {
-				if got := methods[i].GetCode(); got != want {
-					t.Errorf("method[%d] = %d, want %d", i, got, want)
+				{
+					got := methods[i].GetCode()
+					assert.Equal(t, want, got, "method[%d] = %d, want %d", i, got, want)
 				}
 			}
 		})
@@ -83,28 +84,28 @@ func TestLoopbackNoAuthAuthenticator(t *testing.T) {
 
 	var buf bytes.Buffer
 	ctx, err := auth.Authenticate(nil, &buf, "127.0.0.1:5555")
-	if err != nil {
-		t.Fatalf("loopback Authenticate: %v", err)
-	}
-	if ctx.Method != statute.MethodNoAuth {
-		t.Errorf("loopback method = %d, want %d", ctx.Method, statute.MethodNoAuth)
-	}
-	if want := []byte{statute.VersionSocks5, statute.MethodNoAuth}; !bytes.Equal(buf.Bytes(), want) {
-		t.Errorf("loopback reply = %v, want %v", buf.Bytes(), want)
+	require.NoError(t, err, "loopback Authenticate")
+	assert.Equal(t, statute.MethodNoAuth, ctx.Method, "loopback method = %d, want %d", ctx.Method, statute.MethodNoAuth)
+	{
+		want := []byte{statute.VersionSocks5, statute.MethodNoAuth}
+		assert.Equal(t, want, buf.Bytes(), "loopback reply = %v, want %v", buf.Bytes(), want)
 	}
 
 	buf.Reset()
-	if _, err := auth.Authenticate(nil, &buf, "192.168.1.10:5555"); !errors.Is(err, errRemoteNoAuthRejected) {
-		t.Fatalf("remote Authenticate error = %v, want errRemoteNoAuthRejected", err)
+	{
+		_, err := auth.Authenticate(nil, &buf, "192.168.1.10:5555")
+		require.ErrorIs(t, err, errRemoteNoAuthRejected, "remote Authenticate error = %v, want errRemoteNoAuthRejected", err)
 	}
-	if want := []byte{statute.VersionSocks5, statute.MethodNoAcceptable}; !bytes.Equal(buf.Bytes(), want) {
-		t.Errorf("remote reply = %v, want %v", buf.Bytes(), want)
+	{
+		want := []byte{statute.VersionSocks5, statute.MethodNoAcceptable}
+		assert.Equal(t, want, buf.Bytes(), "remote reply = %v, want %v", buf.Bytes(), want)
 	}
 
 	for _, addr := range []string{"", "garbage"} {
 		buf.Reset()
-		if _, err := auth.Authenticate(nil, &buf, addr); err == nil {
-			t.Errorf("Authenticate(%q) succeeded, want rejection", addr)
+		{
+			_, err := auth.Authenticate(nil, &buf, addr)
+			require.Error(t, err, "Authenticate(%q) succeeded, want rejection", addr)
 		}
 	}
 }
@@ -140,9 +141,9 @@ func TestHTTPProxyAuthOK(t *testing.T) {
 			if tt.withCreds {
 				req.Header.Set("Proxy-Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte("user:pass")))
 			}
-			if got := s.authOK(req); got != tt.want {
-				t.Errorf("authOK(user=%q, pass=%q, remote=%s, creds=%v) = %v, want %v",
-					tt.username, tt.password, tt.remote, tt.withCreds, got, tt.want)
+			{
+				got := s.authOK(req)
+				assert.Equal(t, tt.want, got, "authOK(user=%q, pass=%q, remote=%s, creds=%v) = %v, want %v", tt.username, tt.password, tt.remote, tt.withCreds, got, tt.want)
 			}
 		})
 	}
@@ -173,12 +174,10 @@ func TestHTTPProxySocksURLFollowsAuthPredicate(t *testing.T) {
 				Username:   tc.username,
 				Password:   tc.password,
 			})
-			if err != nil {
-				t.Fatalf("NewHTTPProxyServer: %v", err)
-			}
-			if got := s.socksURL.User != nil; got != tc.wantUser {
-				t.Errorf("socksURL.User set = %v, want %v (user=%q pass=%q)",
-					got, tc.wantUser, tc.username, tc.password)
+			require.NoError(t, err, "NewHTTPProxyServer")
+			{
+				got := s.socksURL.User != nil
+				assert.Equal(t, tc.wantUser, got, "socksURL.User set = %v, want %v (user=%q pass=%q)", got, tc.wantUser, tc.username, tc.password)
 			}
 		})
 	}
@@ -202,39 +201,37 @@ func TestSocks5LoopbackSkipsAuth(t *testing.T) {
 			StreamIdle: 30 * time.Second,
 		},
 	})
-	if err != nil {
-		t.Fatalf("NewSocks5Server: %v", err)
-	}
+	require.NoError(t, err, "NewSocks5Server")
 	go func() { _ = srv.Start() }()
 	t.Cleanup(func() { _ = srv.Close() })
-	if err := waitListenerUp(addr, 5*time.Second); err != nil {
-		t.Fatal(err)
-	}
+	waitListenerUp(t, addr, 5*time.Second)
 
 	negotiate := func(methods ...byte) [2]byte {
 		t.Helper()
 
 		conn, err := net.Dial("tcp", addr)
-		if err != nil {
-			t.Fatalf("dial: %v", err)
-		}
+		require.NoError(t, err, "dial")
 		defer func() { _ = conn.Close() }()
 
-		if _, err := conn.Write(append([]byte{statute.VersionSocks5, byte(len(methods))}, methods...)); err != nil {
-			t.Fatalf("write method request: %v", err)
+		{
+			_, err := conn.Write(append([]byte{statute.VersionSocks5, byte(len(methods))}, methods...))
+			require.NoError(t, err, "write method request")
 		}
 		reply := make([]byte, 2)
-		if _, err := io.ReadFull(conn, reply); err != nil {
-			t.Fatalf("read method reply: %v", err)
+		{
+			_, err := io.ReadFull(conn, reply)
+			require.NoError(t, err, "read method reply")
 		}
 		return [2]byte{reply[0], reply[1]}
 	}
 
-	if got, want := negotiate(statute.MethodNoAuth), [2]byte{statute.VersionSocks5, statute.MethodNoAuth}; got != want {
-		t.Errorf("loopback no-auth negotiation = %v, want %v", got, want)
+	{
+		got, want := negotiate(statute.MethodNoAuth), [2]byte{statute.VersionSocks5, statute.MethodNoAuth}
+		assert.Equal(t, want, got, "loopback no-auth negotiation = %v, want %v", got, want)
 	}
-	if got, want := negotiate(statute.MethodNoAuth, statute.MethodUserPassAuth),
-		[2]byte{statute.VersionSocks5, statute.MethodUserPassAuth}; got != want {
-		t.Errorf("loopback dual-method negotiation = %v, want %v (UserPass must win)", got, want)
+	{
+		got, want := negotiate(statute.MethodNoAuth, statute.MethodUserPassAuth),
+			[2]byte{statute.VersionSocks5, statute.MethodUserPassAuth}
+		assert.Equal(t, want, got, "loopback dual-method negotiation = %v, want %v (UserPass must win)", got, want)
 	}
 }

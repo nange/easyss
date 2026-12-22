@@ -9,6 +9,9 @@ import (
 
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/transport"
+	"github.com/nange/easyss/v3/transport/diag"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 type upgradeHarness struct {
@@ -90,17 +93,14 @@ func (h *upgradeHarness) injectProbeFrom(at time.Time, h2, h3 probeOutcome, laun
 
 func (h *upgradeHarness) waitProbeCalls(t *testing.T, calls *atomic.Int32, want int32) {
 	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		h.tr.stateMu.Lock()
 		inFlight := h.tr.probeInFlight
 		h.tr.stateMu.Unlock()
-		if !inFlight && calls.Load() == want {
-			return
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	t.Fatalf("probe calls = %d, want %d", calls.Load(), want)
+		got := calls.Load()
+		assert.False(c, inFlight, "probe still in flight")
+		assert.Equal(c, want, got, "probe calls = %d, want %d", got, want)
+	}, 3*time.Second, 5*time.Millisecond)
 }
 
 // prime 在未宣告 Alt-Svc 前调用一次，让被动采样建立零基线。
@@ -115,9 +115,7 @@ func (h *upgradeHarness) startRepairTrial(t *testing.T, base time.Time) time.Tim
 	h.advertise()
 	start := base.Add(time.Second)
 	h.injectProbe(start, outcomeOK(20<<10, 60*time.Millisecond), outcomeOK(400<<10, 80*time.Millisecond))
-	if phaseOf(h.tr) != upgradeTrial {
-		t.Fatalf("phase = %v, want trial after a low h2 probe", phaseOf(h.tr))
-	}
+	require.Equal(t, upgradeTrial, phaseOf(h.tr), "phase = %v, want trial after a low h2 probe", phaseOf(h.tr))
 	h.tr.upgradeTick(start.Add(time.Millisecond)) // 初始化 h3 被动基线
 	return start
 }
@@ -129,9 +127,7 @@ func (h *upgradeHarness) startOpportunityTrial(t *testing.T, base time.Time) tim
 	h.advertise()
 	start := base.Add(time.Second)
 	h.injectProbe(start, outcomeOK(1<<20, 60*time.Millisecond), outcomeOK(2<<20, 60*time.Millisecond))
-	if phaseOf(h.tr) != upgradeTrial {
-		t.Fatalf("phase = %v, want opportunity trial", phaseOf(h.tr))
-	}
+	require.Equal(t, upgradeTrial, phaseOf(h.tr), "phase = %v, want opportunity trial", phaseOf(h.tr))
 	h.tr.upgradeTick(start.Add(time.Millisecond))
 	return start
 }
@@ -142,8 +138,9 @@ func (h *upgradeHarness) startUpgraded(t *testing.T, base time.Time) time.Time {
 	start := h.startRepairTrial(t, base)
 	at := start.Add(15 * time.Second)
 	h.injectProbe(at, outcomeOK(20<<10, 60*time.Millisecond), outcomeOK(400<<10, 80*time.Millisecond))
-	if phase := phaseOf(h.tr); phase != upgradeUpgraded {
-		t.Fatalf("phase = %v, want upgraded", phase)
+	{
+		phase := phaseOf(h.tr)
+		require.Equal(t, upgradeUpgraded, phase, "phase = %v, want upgraded", phase)
 	}
 	return start
 }
@@ -154,29 +151,24 @@ func TestUpgradeRequiresAltSvcAndHealthyH3Probe(t *testing.T) {
 	base := time.Now()
 	noAdvert.prime(base)
 	noAdvert.injectProbe(base.Add(time.Second), outcomeOK(20<<10, 60*time.Millisecond), outcomeOK(400<<10, 80*time.Millisecond))
-	if phaseOf(noAdvert.tr) != upgradeOff {
-		t.Fatalf("phase = %v, want off without Alt-Svc", phaseOf(noAdvert.tr))
-	}
+	require.Equal(t, upgradeOff, phaseOf(noAdvert.tr), "phase = %v, want off without Alt-Svc", phaseOf(noAdvert.tr))
 
 	// 有 Alt-Svc 与 h2 劣化，但 h3 探针失败：不把新流交给未知路径。
 	h := newUpgradeHarness(t)
 	h.prime(base)
 	h.advertise()
 	h.injectProbe(base.Add(time.Second), outcomeOK(20<<10, 60*time.Millisecond), outcomeFailed())
-	if phaseOf(h.tr) != upgradeOff {
-		t.Fatalf("phase = %v, want off while the h3 probe is failing", phaseOf(h.tr))
-	}
+	require.Equal(t, upgradeOff, phaseOf(h.tr), "phase = %v, want off while the h3 probe is failing", phaseOf(h.tr))
 
 	// 有 Alt-Svc、h2 探针劣化、h3 探针健康：进入 trial。
 	h2 := newUpgradeHarness(t)
 	h2.prime(base)
 	h2.advertise()
 	h2.injectProbe(base.Add(time.Second), outcomeOK(20<<10, 60*time.Millisecond), outcomeOK(400<<10, 80*time.Millisecond))
-	if phaseOf(h2.tr) != upgradeTrial {
-		t.Fatalf("phase = %v, want trial", phaseOf(h2.tr))
-	}
-	if state := h2.tr.Stats().H3State; state != "trial" {
-		t.Fatalf("H3State = %q, want trial", state)
+	require.Equal(t, upgradeTrial, phaseOf(h2.tr), "phase = %v, want trial", phaseOf(h2.tr))
+	{
+		state := h2.tr.Stats().H3State
+		require.Equal(t, diag.H3StateTrial, state, "H3State = %q, want trial", state)
 	}
 }
 
@@ -189,9 +181,7 @@ func TestHealthyH2StaysWhenH3RTTWorse(t *testing.T) {
 		h.prime(base)
 		h.advertise()
 		h.injectProbe(base.Add(time.Second), outcomeOK(20<<20, 60*time.Millisecond), outcomeOK(h3bps, 100*time.Millisecond))
-		if phaseOf(h.tr) != upgradeOff {
-			t.Fatalf("h3 %.0fMB/s @100ms triggered %v on healthy h2 @60ms", h3bps/(1<<20), phaseOf(h.tr))
-		}
+		require.Equal(t, upgradeOff, phaseOf(h.tr), "h3 %.0fMB/s @100ms triggered %v on healthy h2 @60ms", h3bps/(1<<20), phaseOf(h.tr))
 	}
 }
 
@@ -201,16 +191,16 @@ func TestOpportunityTrialUsesCanary(t *testing.T) {
 	h.startOpportunityTrial(t, time.Now())
 	for range 4 {
 		stream, err := h.tr.Open(context.Background(), transport.OpenRequest{})
-		if err != nil {
-			t.Fatalf("Open: %v", err)
-		}
+		require.NoError(t, err, "Open")
 		_ = stream.Close()
 	}
-	if got := h.secondary.opened.Load(); got != 1 {
-		t.Fatalf("h3 opened %d times, want 1 canary out of 4", got)
+	{
+		got := h.secondary.opened.Load()
+		require.EqualValues(t, 1, got, "h3 opened %d times, want 1 canary out of 4", got)
 	}
-	if got := h.primary.opened.Load(); got != 3 {
-		t.Fatalf("h2 opened %d times, want 3", got)
+	{
+		got := h.primary.opened.Load()
+		require.EqualValues(t, 3, got, "h2 opened %d times, want 3", got)
 	}
 }
 
@@ -218,15 +208,15 @@ func TestRepairTrialRoutesAllNewStreamsToH3(t *testing.T) {
 	h := newUpgradeHarness(t)
 	h.startRepairTrial(t, time.Now())
 	stream, err := h.tr.Open(context.Background(), transport.OpenRequest{})
-	if err != nil {
-		t.Fatalf("Open during trial: %v", err)
-	}
+	require.NoError(t, err, "Open during trial")
 	_ = stream.Close()
-	if got := h.secondary.opened.Load(); got != 1 {
-		t.Fatalf("h3 opened %d times, want 1", got)
+	{
+		got := h.secondary.opened.Load()
+		require.EqualValues(t, 1, got, "h3 opened %d times, want 1", got)
 	}
-	if got := h.primary.opened.Load(); got != 0 {
-		t.Fatalf("h2 opened %d times, want 0", got)
+	{
+		got := h.primary.opened.Load()
+		require.EqualValues(t, 0, got, "h2 opened %d times, want 0", got)
 	}
 }
 
@@ -237,27 +227,26 @@ func TestRepairTrialConfirmsByProbes(t *testing.T) {
 	base := time.Now()
 	start := h.startRepairTrial(t, base)
 	h.tr.upgradeTick(start.Add(10 * time.Second))
-	if phase := phaseOf(h.tr); phase != upgradeTrial {
-		t.Fatalf("phase = %v, want trial before a new probe round", phase)
+	{
+		phase := phaseOf(h.tr)
+		require.Equal(t, upgradeTrial, phase, "phase = %v, want trial before a new probe round", phase)
 	}
 
 	at := start.Add(15 * time.Second)
 	h.injectProbe(at, outcomeOK(20<<10, 60*time.Millisecond), outcomeOK(400<<10, 80*time.Millisecond))
-	if phase := phaseOf(h.tr); phase != upgradeUpgraded {
-		t.Fatalf("phase = %v, want upgraded after the first probe confirmation", phase)
+	{
+		phase := phaseOf(h.tr)
+		require.Equal(t, upgradeUpgraded, phase, "phase = %v, want upgraded after the first probe confirmation", phase)
 	}
-	if state := h.tr.Stats().H3State; state != "upgraded" {
-		t.Fatalf("H3State = %q, want upgraded", state)
+	{
+		state := h.tr.Stats().H3State
+		require.Equal(t, diag.H3StateUpgraded, state, "H3State = %q, want upgraded", state)
 	}
 	before := h.secondary.opened.Load()
 	stream, err := h.tr.Open(context.Background(), transport.OpenRequest{})
-	if err != nil {
-		t.Fatalf("Open after upgrade: %v", err)
-	}
+	require.NoError(t, err, "Open after upgrade")
 	_ = stream.Close()
-	if h.secondary.opened.Load() != before+1 {
-		t.Fatal("new streams must use h3 after the upgrade is confirmed")
-	}
+	require.Equal(t, before+1, h.secondary.opened.Load(), "new streams must use h3 after the upgrade is confirmed")
 }
 
 // h3 探针 RTT 超过修复型允许范围：连续两个样本拒绝后退回 h2 并冷却；冷却后新证据可再次试用。
@@ -269,8 +258,9 @@ func TestRepairTrialRejectsSlowH3AndCoolsDown(t *testing.T) {
 	start := base.Add(time.Second)
 	// h2 探针慢（低于 80KB/s）触发修复型；h3 达到下限且 RTT 合理。
 	h.injectProbe(start, outcomeOK(20<<10, 60*time.Millisecond), outcomeOK(400<<10, 80*time.Millisecond))
-	if phase := phaseOf(h.tr); phase != upgradeTrial {
-		t.Fatalf("phase = %v, want repair trial after a slow h2 probe", phase)
+	{
+		phase := phaseOf(h.tr)
+		require.Equal(t, upgradeTrial, phase, "phase = %v, want repair trial after a slow h2 probe", phase)
 	}
 
 	revertAt := start
@@ -279,22 +269,26 @@ func TestRepairTrialRejectsSlowH3AndCoolsDown(t *testing.T) {
 		// h3 400KB/s 达到下限，但 RTT 650ms 超过 600ms 上限 → 连续两次探针拒绝。
 		h.injectProbe(revertAt, outcomeOK(20<<10, 60*time.Millisecond), outcomeOK(400<<10, 650*time.Millisecond))
 	}
-	if phase := phaseOf(h.tr); phase != upgradeOff {
-		t.Fatalf("phase = %v, want off when h3 probe RTT stays out of range", phase)
+	{
+		phase := phaseOf(h.tr)
+		require.Equal(t, upgradeOff, phase, "phase = %v, want off when h3 probe RTT stays out of range", phase)
 	}
-	if state := h.tr.Stats().H3State; state != "standby" {
-		t.Fatalf("H3State = %q, want standby", state)
+	{
+		state := h.tr.Stats().H3State
+		require.Equal(t, diag.H3StateStandby, state, "H3State = %q, want standby", state)
 	}
 
 	cooldownAt := revertAt.Add(time.Minute)
 	h.injectProbe(cooldownAt, outcomeOK(20<<10, 60*time.Millisecond), outcomeOK(400<<10, 80*time.Millisecond))
-	if phase := phaseOf(h.tr); phase != upgradeOff {
-		t.Fatalf("trial started during cooldown: %v", phase)
+	{
+		phase := phaseOf(h.tr)
+		require.Equal(t, upgradeOff, phase, "trial started during cooldown: %v", phase)
 	}
 	after := revertAt.Add(config.H3UpgradeCooldown + time.Second)
 	h.injectProbe(after, outcomeOK(20<<10, 60*time.Millisecond), outcomeOK(400<<10, 80*time.Millisecond))
-	if phase := phaseOf(h.tr); phase != upgradeTrial {
-		t.Fatalf("phase = %v, want trial after cooldown with fresh evidence", phase)
+	{
+		phase := phaseOf(h.tr)
+		require.Equal(t, upgradeTrial, phase, "phase = %v, want trial after cooldown with fresh evidence", phase)
 	}
 }
 
@@ -303,8 +297,9 @@ func TestTrialTimesOutWithoutEvidence(t *testing.T) {
 	base := time.Now()
 	start := h.startRepairTrial(t, base)
 	h.tr.upgradeTick(start.Add(config.H3UpgradeTrialTimeout + time.Second))
-	if phase := phaseOf(h.tr); phase != upgradeOff {
-		t.Fatalf("phase = %v, want off after trial timeout", phase)
+	{
+		phase := phaseOf(h.tr)
+		require.Equal(t, upgradeOff, phase, "phase = %v, want off after trial timeout", phase)
 	}
 }
 
@@ -316,8 +311,9 @@ func TestOpportunityConfirmsByPairedProbes(t *testing.T) {
 
 	at := start.Add(15 * time.Second)
 	h.injectProbe(at, outcomeOK(1<<20, 60*time.Millisecond), outcomeOK(2<<20, 60*time.Millisecond))
-	if phase := phaseOf(h.tr); phase != upgradeUpgraded {
-		t.Fatalf("phase = %v, want upgraded after one better probe round", phase)
+	{
+		phase := phaseOf(h.tr)
+		require.Equal(t, upgradeUpgraded, phase, "phase = %v, want upgraded after one better probe round", phase)
 	}
 }
 
@@ -329,19 +325,23 @@ func TestTrialConfirmsOnSecondAttemptAfterReject(t *testing.T) {
 
 	at := start.Add(15 * time.Second)
 	h.injectProbe(at, outcomeOK(1<<20, 60*time.Millisecond), outcomeOK(1<<20, 100*time.Millisecond))
-	if phase := phaseOf(h.tr); phase != upgradeTrial {
-		t.Fatalf("phase = %v, want trial after the first reject", phase)
+	{
+		phase := phaseOf(h.tr)
+		require.Equal(t, upgradeTrial, phase, "phase = %v, want trial after the first reject", phase)
 	}
-	if up := h.tr.Stats().H3Upgrade; up == nil || up.TrialConfirm != 0 || up.TrialReject != 1 {
-		t.Fatalf("upgrade stats after one reject = %+v, want confirm=0 reject=1", up)
+	{
+		up := h.tr.Stats().H3Upgrade
+		require.False(t, up == nil || up.TrialConfirm != 0 || up.TrialReject != 1, "upgrade stats after one reject = %+v, want confirm=0 reject=1", up)
 	}
 
 	h.injectProbe(at.Add(15*time.Second), outcomeOK(1<<20, 60*time.Millisecond), outcomeOK(2<<20, 60*time.Millisecond))
-	if phase := phaseOf(h.tr); phase != upgradeUpgraded {
-		t.Fatalf("phase = %v, want upgraded after the second-round confirmation", phase)
+	{
+		phase := phaseOf(h.tr)
+		require.Equal(t, upgradeUpgraded, phase, "phase = %v, want upgraded after the second-round confirmation", phase)
 	}
-	if up := h.tr.Stats().H3Upgrade; up == nil || up.TrialConfirm != 1 || up.TrialReject != 1 {
-		t.Fatalf("upgrade stats after second-round confirmation = %+v, want confirm=1 reject=1", up)
+	{
+		up := h.tr.Stats().H3Upgrade
+		require.False(t, up == nil || up.TrialConfirm != 1 || up.TrialReject != 1, "upgrade stats after second-round confirmation = %+v, want confirm=1 reject=1", up)
 	}
 }
 
@@ -354,20 +354,23 @@ func TestRepairTrialConfirmsWithFailedH2Probe(t *testing.T) {
 	h.advertise()
 	start := base.Add(time.Second)
 	h.injectProbe(start, outcomeFailed(), outcomeOK(400<<10, 80*time.Millisecond))
-	if phase := phaseOf(h.tr); phase != upgradeTrial {
-		t.Fatalf("phase = %v, want repair trial after a failed h2 probe", phase)
+	{
+		phase := phaseOf(h.tr)
+		require.Equal(t, upgradeTrial, phase, "phase = %v, want repair trial after a failed h2 probe", phase)
 	}
 
 	// 触发试用的 h3 探针已消费，不能立即算第一次确认。
 	h.tr.upgradeTick(start.Add(10 * time.Second))
-	if phase := phaseOf(h.tr); phase != upgradeTrial {
-		t.Fatalf("phase = %v, want trial before a new probe round", phase)
+	{
+		phase := phaseOf(h.tr)
+		require.Equal(t, upgradeTrial, phase, "phase = %v, want trial before a new probe round", phase)
 	}
 
 	at := start.Add(15 * time.Second)
 	h.injectProbe(at, outcomeFailed(), outcomeOK(400<<10, 80*time.Millisecond))
-	if phase := phaseOf(h.tr); phase != upgradeUpgraded {
-		t.Fatalf("phase = %v, want upgraded after one healthy h3-only probe round", phase)
+	{
+		phase := phaseOf(h.tr)
+		require.Equal(t, upgradeUpgraded, phase, "phase = %v, want upgraded after one healthy h3-only probe round", phase)
 	}
 }
 
@@ -380,27 +383,23 @@ func TestRepairTrialStopsWhenH2ProbeRecovers(t *testing.T) {
 	h.advertise()
 	start := base.Add(time.Second)
 	h.injectProbe(start, outcomeFailed(), outcomeOK(400<<10, 80*time.Millisecond))
-	if phase := phaseOf(h.tr); phase != upgradeTrial {
-		t.Fatalf("phase = %v, want repair trial after a failed h2 probe", phase)
+	{
+		phase := phaseOf(h.tr)
+		require.Equal(t, upgradeTrial, phase, "phase = %v, want repair trial after a failed h2 probe", phase)
 	}
 
 	at := start.Add(15 * time.Second)
 	h.injectProbe(at, outcomeOK(1<<20, 60*time.Millisecond), outcomeOK(400<<10, 80*time.Millisecond))
-	if phase := phaseOf(h.tr); phase != upgradeOff {
-		t.Fatalf("phase = %v, want off after the h2 probe recovered healthy", phase)
+	{
+		phase := phaseOf(h.tr)
+		require.Equal(t, upgradeOff, phase, "phase = %v, want off after the h2 probe recovered healthy", phase)
 	}
-	if h.tr.h3CoolingDown() {
-		t.Fatal("h2 recovery must end the trial without cooling down h3")
-	}
+	require.False(t, h.tr.h3CoolingDown(), "h2 recovery must end the trial without cooling down h3")
 	before := h.primary.opened.Load()
 	stream, err := h.tr.Open(context.Background(), transport.OpenRequest{})
-	if err != nil {
-		t.Fatalf("Open after h2 recovery: %v", err)
-	}
+	require.NoError(t, err, "Open after h2 recovery")
 	_ = stream.Close()
-	if h.primary.opened.Load() != before+1 {
-		t.Fatal("new streams must stay on h2 after the repair trial is aborted")
-	}
+	require.Equal(t, before+1, h.primary.opened.Load(), "new streams must stay on h2 after the repair trial is aborted")
 }
 
 // 修复型确认以当前 h2 探针的 RTT 为基线：h2 劣化时 RTT 很高，h3 的 RTT 上限随基线放大；
@@ -412,15 +411,17 @@ func TestRepairTrialUsesCurrentH2ProbeAsBaseline(t *testing.T) {
 	h.advertise()
 	start := base.Add(time.Second)
 	h.injectProbe(start, outcomeFailed(), outcomeOK(400<<10, 80*time.Millisecond))
-	if phase := phaseOf(h.tr); phase != upgradeTrial {
-		t.Fatalf("phase = %v, want repair trial after a failed h2 probe", phase)
+	{
+		phase := phaseOf(h.tr)
+		require.Equal(t, upgradeTrial, phase, "phase = %v, want repair trial after a failed h2 probe", phase)
 	}
 
 	at := start.Add(15 * time.Second)
 	// h2 探针慢且 RTT 400ms，h3 RTT 700ms 在 2× 基线上限（800ms）内 → 确认。
 	h.injectProbe(at, outcomeOK(20<<10, 400*time.Millisecond), outcomeOK(400<<10, 700*time.Millisecond))
-	if phase := phaseOf(h.tr); phase != upgradeUpgraded {
-		t.Fatalf("phase = %v, want upgraded using the current h2 probe RTT as baseline", phase)
+	{
+		phase := phaseOf(h.tr)
+		require.Equal(t, upgradeUpgraded, phase, "phase = %v, want upgraded using the current h2 probe RTT as baseline", phase)
 	}
 }
 
@@ -434,8 +435,9 @@ func TestRepairTrialStaleProbeIsNotRecovery(t *testing.T) {
 	start := base.Add(time.Second)
 	// h2 探针慢（低于 80KB/s）触发修复型；h3 达到下限且 RTT 合理。
 	h.injectProbe(start, outcomeOK(20<<10, 60*time.Millisecond), outcomeOK(400<<10, 80*time.Millisecond))
-	if phase := phaseOf(h.tr); phase != upgradeTrial {
-		t.Fatalf("phase = %v, want repair trial", phase)
+	{
+		phase := phaseOf(h.tr)
+		require.Equal(t, upgradeTrial, phase, "phase = %v, want repair trial", phase)
 	}
 	h.tr.stateMu.Lock()
 	h.tr.trial.until = start.Add(time.Hour)
@@ -443,17 +445,17 @@ func TestRepairTrialStaleProbeIsNotRecovery(t *testing.T) {
 
 	late := start.Add(config.H3UpgradeProbeTTL + time.Second)
 	h.tr.upgradeTick(late)
-	if phase := phaseOf(h.tr); phase != upgradeTrial {
-		t.Fatalf("phase = %v, want trial while probe evidence is stale", phase)
+	{
+		phase := phaseOf(h.tr)
+		require.Equal(t, upgradeTrial, phase, "phase = %v, want trial while probe evidence is stale", phase)
 	}
 
 	h.injectProbe(late.Add(time.Second), outcomeOK(1<<20, 60*time.Millisecond), outcomeOK(400<<10, 80*time.Millisecond))
-	if phase := phaseOf(h.tr); phase != upgradeOff {
-		t.Fatalf("phase = %v, want off after a fresh healthy h2 probe", phase)
+	{
+		phase := phaseOf(h.tr)
+		require.Equal(t, upgradeOff, phase, "phase = %v, want off after a fresh healthy h2 probe", phase)
 	}
-	if h.tr.h3CoolingDown() {
-		t.Fatal("h2 probe recovery must end the trial without cooling down h3")
-	}
+	require.False(t, h.tr.h3CoolingDown(), "h2 probe recovery must end the trial without cooling down h3")
 }
 
 // 保留 h3 后不再强制定时切回 h2；只有 h2 探针恢复且 h3 不再明显更优（连续两轮）才回退。
@@ -463,32 +465,32 @@ func TestUpgradedRevertsWhenH2Recovers(t *testing.T) {
 	start := h.startRepairTrial(t, base)
 	at := start.Add(time.Second)
 	h.injectProbe(at, outcomeOK(20<<10, 60*time.Millisecond), outcomeOK(400<<10, 80*time.Millisecond))
-	if phase := phaseOf(h.tr); phase != upgradeUpgraded {
-		t.Fatalf("phase = %v, want upgraded", phase)
+	{
+		phase := phaseOf(h.tr)
+		require.Equal(t, upgradeUpgraded, phase, "phase = %v, want upgraded", phase)
 	}
 
 	at = at.Add(10 * time.Second)
 	h.injectProbe(at, outcomeOK(1<<20, 60*time.Millisecond), outcomeOK(1<<20, 100*time.Millisecond))
-	if phase := phaseOf(h.tr); phase != upgradeUpgraded {
-		t.Fatalf("phase = %v, want upgraded after one healthy h2 round", phase)
+	{
+		phase := phaseOf(h.tr)
+		require.Equal(t, upgradeUpgraded, phase, "phase = %v, want upgraded after one healthy h2 round", phase)
 	}
 	at = at.Add(10 * time.Second)
 	h.injectProbe(at, outcomeOK(1<<20, 60*time.Millisecond), outcomeOK(1<<20, 100*time.Millisecond))
-	if phase := phaseOf(h.tr); phase != upgradeOff {
-		t.Fatalf("phase = %v, want off after h2 recovered and h3 is not better", phase)
+	{
+		phase := phaseOf(h.tr)
+		require.Equal(t, upgradeOff, phase, "phase = %v, want off after h2 recovered and h3 is not better", phase)
 	}
-	if state := h.tr.Stats().H3State; state != "standby" {
-		t.Fatalf("H3State = %q, want standby", state)
+	{
+		state := h.tr.Stats().H3State
+		require.Equal(t, diag.H3StateStandby, state, "H3State = %q, want standby", state)
 	}
 	before := h.primary.opened.Load()
 	stream, err := h.tr.Open(context.Background(), transport.OpenRequest{})
-	if err != nil {
-		t.Fatalf("Open after revert: %v", err)
-	}
+	require.NoError(t, err, "Open after revert")
 	_ = stream.Close()
-	if h.primary.opened.Load() != before+1 {
-		t.Fatal("new streams must return to h2 after the revert")
-	}
+	require.Equal(t, before+1, h.primary.opened.Load(), "new streams must return to h2 after the revert")
 }
 
 // 若 h2 恢复后 h3 仍明显更快（吞吐与 RTT 都满足条件），不应回退。
@@ -502,8 +504,9 @@ func TestUpgradedStaysWhenH3StillBetter(t *testing.T) {
 		at = at.Add(10 * time.Second)
 		h.injectProbe(at, outcomeOK(1<<20, 60*time.Millisecond), outcomeOK(2<<20, 60*time.Millisecond))
 	}
-	if phase := phaseOf(h.tr); phase != upgradeUpgraded {
-		t.Fatalf("phase = %v, want upgraded while h3 is still clearly better", phase)
+	{
+		phase := phaseOf(h.tr)
+		require.Equal(t, upgradeUpgraded, phase, "phase = %v, want upgraded while h3 is still clearly better", phase)
 	}
 }
 
@@ -515,26 +518,25 @@ func TestUpgradeOpenFailureFallsBackToH2(t *testing.T) {
 
 	for i := 1; i <= config.H3UpgradeStreamFailThreshold; i++ {
 		stream, err := h.tr.Open(context.Background(), transport.OpenRequest{})
-		if err != nil {
-			t.Fatalf("Open must fall back to h2: %v", err)
-		}
+		require.NoError(t, err, "Open must fall back to h2")
 		_ = stream.Close()
-		if phase := phaseOf(h.tr); phase != upgradeTrial {
-			t.Fatalf("phase = %v after %d h3 open failure(s), want trial", phase, i)
+		{
+			phase := phaseOf(h.tr)
+			require.Equal(t, upgradeTrial, phase, "phase = %v after %d h3 open failure(s), want trial", phase, i)
 		}
-		if got := h.primary.opened.Load(); got != int32(i) {
-			t.Fatalf("h2 opened %d times after %d h3 open failures, want %d", got, i, i)
+		{
+			got := h.primary.opened.Load()
+			require.Equal(t, int32(i), got, "h2 opened %d times after %d h3 open failures, want %d", got, i, i)
 		}
-		if got := h.secondary.opened.Load(); got != int32(i) {
-			t.Fatalf("h3 opened %d times after %d failures, want %d", got, i, i)
+		{
+			got := h.secondary.opened.Load()
+			require.Equal(t, int32(i), got, "h3 opened %d times after %d failures, want %d", got, i, i)
 		}
 	}
 	h.tr.stateMu.Lock()
 	streak, next := h.tr.upgradeFailStreak, h.tr.nextProbeAt
 	h.tr.stateMu.Unlock()
-	if streak != 0 || !next.IsZero() {
-		t.Fatalf("streak = %d nextProbeAt = %v, want threshold to request an immediate probe", streak, next)
-	}
+	require.False(t, streak != 0 || !next.IsZero(), "streak = %d nextProbeAt = %v, want threshold to request an immediate probe", streak, next)
 }
 
 // 升级流的首个真实响应只触发探测：取消不算失败、成功清零连续失败；连续失败不改变相位或冷却。
@@ -546,9 +548,7 @@ func TestUpgradeStreamLivenessFeedback(t *testing.T) {
 		t.Helper()
 		h.secondary.stream = &fakeStream{awaitErr: awaitErr}
 		stream, err := h.tr.Open(context.Background(), transport.OpenRequest{})
-		if err != nil {
-			t.Fatalf("Open during trial: %v", err)
-		}
+		require.NoError(t, err, "Open during trial")
 		_ = stream.AwaitResponse(context.Background())
 		_ = stream.Close()
 	}
@@ -561,49 +561,44 @@ func TestUpgradeStreamLivenessFeedback(t *testing.T) {
 	for range config.H3UpgradeStreamFailThreshold {
 		awaitH3(context.Canceled)
 	}
-	if phase := phaseOf(h.tr); phase != upgradeTrial || streak() != 0 {
-		t.Fatalf("phase = %v streak = %d, want trial with no failure for canceled streams", phase, streak())
+	{
+		phase := phaseOf(h.tr)
+		require.False(t, phase != upgradeTrial || streak() != 0, "phase = %v streak = %d, want trial with no failure for canceled streams", phase, streak())
 	}
 
 	awaitH3(context.DeadlineExceeded)
-	if phase := phaseOf(h.tr); phase != upgradeTrial || streak() != 1 {
-		t.Fatalf("phase = %v streak = %d, want trial with one failure", phase, streak())
+	{
+		phase := phaseOf(h.tr)
+		require.False(t, phase != upgradeTrial || streak() != 1, "phase = %v streak = %d, want trial with one failure", phase, streak())
 	}
 	awaitH3(nil)
-	if streak() != 0 {
-		t.Fatalf("successful response must reset the failure streak, got %d", streak())
-	}
+	require.Equal(t, 0, streak(), "successful response must reset the failure streak, got %d", streak())
 
 	awaitH3(context.DeadlineExceeded)
 	awaitH3(context.DeadlineExceeded)
-	if phase := phaseOf(h.tr); phase != upgradeTrial {
-		t.Fatalf("phase = %v, want trial after consecutive h3 first-response failures", phase)
+	{
+		phase := phaseOf(h.tr)
+		require.Equal(t, upgradeTrial, phase, "phase = %v, want trial after consecutive h3 first-response failures", phase)
 	}
-	if got := h.tr.h3Failures.Load(); got != 0 {
-		t.Fatalf("h3Failures = %d, want 0; liveness failures are not rescue failures", got)
+	{
+		got := h.tr.h3Failures.Load()
+		require.EqualValues(t, 0, got, "h3Failures = %d, want 0; liveness failures are not rescue failures", got)
 	}
-	if h.tr.h3CoolingDown() || h.tr.h3ProbeCoolingDown(time.Now()) {
-		t.Fatal("upgrade stream failures must not trigger rescue or quality-probe cooldown")
-	}
+	require.False(t, h.tr.h3CoolingDown() || h.tr.h3ProbeCoolingDown(time.Now()), "upgrade stream failures must not trigger rescue or quality-probe cooldown")
 	h.tr.stateMu.Lock()
 	cool, next := h.tr.cooldownUntil, h.tr.nextProbeAt
 	h.tr.stateMu.Unlock()
-	if !cool.IsZero() || !next.IsZero() {
-		t.Fatalf("cooldown = %v nextProbeAt = %v, want immediate probe without upgrade cooldown", cool, next)
-	}
-	if up := h.tr.Stats().H3Upgrade; up == nil || up.LastExitReason != "" {
-		t.Fatalf("H3Upgrade stats = %+v, want no exit reason", up)
+	require.False(t, !cool.IsZero() || !next.IsZero(), "cooldown = %v nextProbeAt = %v, want immediate probe without upgrade cooldown", cool, next)
+	{
+		up := h.tr.Stats().H3Upgrade
+		require.False(t, up == nil || up.LastExitReason != "", "H3Upgrade stats = %+v, want no exit reason", up)
 	}
 
 	before := h.secondary.opened.Load()
 	stream, err := h.tr.Open(context.Background(), transport.OpenRequest{})
-	if err != nil {
-		t.Fatalf("Open after probe request: %v", err)
-	}
+	require.NoError(t, err, "Open after probe request")
 	_ = stream.Close()
-	if h.secondary.opened.Load() != before+1 {
-		t.Fatal("new streams must stay on h3 until the paired probe decides")
-	}
+	require.Equal(t, before+1, h.secondary.opened.Load(), "new streams must stay on h3 until the paired probe decides")
 }
 
 // 已升级相位同样只请求即时探针，不因连续真实流失败直接退回 h2。
@@ -619,35 +614,24 @@ func TestUpgradedStreamFailureRequestsProbe(t *testing.T) {
 	for i := 1; i <= config.H3UpgradeStreamFailThreshold; i++ {
 		h.secondary.stream = &fakeStream{awaitErr: context.DeadlineExceeded}
 		stream, err := h.tr.Open(context.Background(), transport.OpenRequest{})
-		if err != nil {
-			t.Fatalf("Open during upgraded phase: %v", err)
-		}
+		require.NoError(t, err, "Open during upgraded phase")
 		_ = stream.AwaitResponse(context.Background())
 		_ = stream.Close()
-		if phase := phaseOf(h.tr); phase != upgradeUpgraded {
-			t.Fatalf("phase = %v after %d failure(s), want upgraded until the probe decides", phase, i)
+		{
+			phase := phaseOf(h.tr)
+			require.Equal(t, upgradeUpgraded, phase, "phase = %v after %d failure(s), want upgraded until the probe decides", phase, i)
 		}
 	}
 	h.tr.stateMu.Lock()
 	cool, next := h.tr.cooldownUntil, h.tr.nextProbeAt
 	h.tr.stateMu.Unlock()
-	if !cool.IsZero() || !next.IsZero() {
-		t.Fatalf("cooldown = %v nextProbeAt = %v, want immediate probe without upgrade cooldown", cool, next)
-	}
-	if h.tr.h3CoolingDown() {
-		t.Fatal("stream failures must not trigger the rescue cooldown")
-	}
+	require.False(t, !cool.IsZero() || !next.IsZero(), "cooldown = %v nextProbeAt = %v, want immediate probe without upgrade cooldown", cool, next)
+	require.False(t, h.tr.h3CoolingDown(), "stream failures must not trigger the rescue cooldown")
 	h.tr.upgradeTick(time.Now())
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if calls.Load() == 2 {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	if got := calls.Load(); got != 2 {
-		t.Fatalf("probe calls = %d, want one h2/h3 pair after stream failures", got)
-	}
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		got := calls.Load()
+		assert.EqualValues(c, 2, got, "probe calls = %d, want one h2/h3 pair after stream failures", got)
+	}, 3*time.Second, 5*time.Millisecond)
 }
 
 // 旧 epoch/已 off 相位的升级流结果不能触发当前相位的探针；当前 epoch 的失败才累计。
@@ -662,29 +646,30 @@ func TestUpgradeStreamFailureRequiresCurrentEpoch(t *testing.T) {
 	for range config.H3UpgradeStreamFailThreshold {
 		h.tr.observeUpgradeResult(epoch-1, false)
 	}
-	if phase := phaseOf(h.tr); phase != upgradeUpgraded {
-		t.Fatalf("phase = %v, want upgraded after stale stream failures", phase)
+	{
+		phase := phaseOf(h.tr)
+		require.Equal(t, upgradeUpgraded, phase, "phase = %v, want upgraded after stale stream failures", phase)
 	}
 	h.tr.stateMu.Lock()
 	streak, next := h.tr.upgradeFailStreak, h.tr.nextProbeAt
 	h.tr.stateMu.Unlock()
-	if streak != 0 || !next.Equal(initialNext) {
-		t.Fatalf("stale stream failures must not accumulate or schedule probes: streak=%d next=%v", streak, next)
-	}
+	require.False(t, streak != 0 || !next.Equal(initialNext), "stale stream failures must not accumulate or schedule probes: streak=%d next=%v", streak, next)
 
 	h.tr.observeUpgradeResult(epoch, false)
 	h.tr.stateMu.Lock()
 	streak = h.tr.upgradeFailStreak
 	h.tr.stateMu.Unlock()
-	if phase := phaseOf(h.tr); phase != upgradeUpgraded || streak != 1 {
-		t.Fatalf("current stream failure phase = %v streak = %d, want upgraded with 1 failure", phase, streak)
+	{
+		phase := phaseOf(h.tr)
+		require.False(t, phase != upgradeUpgraded || streak != 1, "current stream failure phase = %v streak = %d, want upgraded with 1 failure", phase, streak)
 	}
 	h.tr.observeUpgradeResult(epoch, false)
 	h.tr.stateMu.Lock()
 	streak, next = h.tr.upgradeFailStreak, h.tr.nextProbeAt
 	h.tr.stateMu.Unlock()
-	if phase := phaseOf(h.tr); phase != upgradeUpgraded || streak != 0 || !next.IsZero() {
-		t.Fatalf("threshold phase = %v streak = %d next = %v, want upgraded with an immediate probe", phase, streak, next)
+	{
+		phase := phaseOf(h.tr)
+		require.False(t, phase != upgradeUpgraded || streak != 0 || !next.IsZero(), "threshold phase = %v streak = %d next = %v, want upgraded with an immediate probe", phase, streak, next)
 	}
 
 	h.tr.stateMu.Lock()
@@ -697,9 +682,7 @@ func TestUpgradeStreamFailureRequiresCurrentEpoch(t *testing.T) {
 	h.tr.stateMu.Lock()
 	next = h.tr.nextProbeAt
 	h.tr.stateMu.Unlock()
-	if !next.After(time.Now()) {
-		t.Fatalf("stream failures in off phase must not schedule probes, next=%v", next)
-	}
+	require.True(t, next.After(time.Now()), "stream failures in off phase must not schedule probes, next=%v", next)
 }
 
 // 真实流失败触发的即时探针受最小间隔节流：间隔内保留证据并把 urgent 排到最早可发起
@@ -721,12 +704,8 @@ func TestUpgradeStreamProbeTriggerThrottled(t *testing.T) {
 	streak, next, pending := h.tr.upgradeFailStreak, h.tr.nextProbeAt, h.tr.probeUrgentPending
 	backoff := h.tr.probeUrgentBackoffUntil
 	h.tr.stateMu.Unlock()
-	if !next.Equal(now.Add(time.Hour)) || streak != config.H3UpgradeStreamFailThreshold || !pending {
-		t.Fatalf("next=%v streak=%d pending=%v, want evidence retained and urgent probe scheduled", next, streak, pending)
-	}
-	if !backoff.After(time.Now()) || backoff.Sub(now) > config.H3UpgradeStreamProbeMinInterval+time.Second {
-		t.Fatalf("probeUrgentBackoffUntil = %v (from %v), want the min interval", backoff, now)
-	}
+	require.False(t, !next.Equal(now.Add(time.Hour)) || streak != config.H3UpgradeStreamFailThreshold || !pending, "next=%v streak=%d pending=%v, want evidence retained and urgent probe scheduled", next, streak, pending)
+	require.False(t, !backoff.After(time.Now()) || backoff.Sub(now) > config.H3UpgradeStreamProbeMinInterval+time.Second, "probeUrgentBackoffUntil = %v (from %v), want the min interval", backoff, now)
 
 	var calls atomic.Int32
 	h.tr.probeFn = func(_ context.Context, tr transport.Transport) probeOutcome {
@@ -738,8 +717,9 @@ func TestUpgradeStreamProbeTriggerThrottled(t *testing.T) {
 	}
 	// 最小间隔内判定周期不发起。
 	h.tr.upgradeTick(now.Add(time.Second))
-	if got := calls.Load(); got != 0 {
-		t.Fatalf("urgent probe launched inside the min interval: calls=%d", got)
+	{
+		got := calls.Load()
+		require.EqualValues(t, 0, got, "urgent probe launched inside the min interval: calls=%d", got)
 	}
 	// 间隔到期后无需新的失败或周期探针即可自动发起。
 	h.tr.upgradeTick(now.Add(config.H3UpgradeStreamProbeMinInterval + time.Second))
@@ -747,9 +727,7 @@ func TestUpgradeStreamProbeTriggerThrottled(t *testing.T) {
 	h.tr.stateMu.Lock()
 	streak, pending = h.tr.upgradeFailStreak, h.tr.probeUrgentPending
 	h.tr.stateMu.Unlock()
-	if streak != 0 || pending {
-		t.Fatalf("after urgent probe launch: streak=%d pending=%v, want 0/false", streak, pending)
-	}
+	require.False(t, streak != 0 || pending, "after urgent probe launch: streak=%d pending=%v, want 0/false", streak, pending)
 }
 
 // 故障归因探针绕过空闲门控且不写质量样本；持续繁忙时也能凭 h2 成功、h3 失败退出升级。
@@ -783,50 +761,38 @@ func TestUrgentProbeRunsWhileBusyAndReverts(t *testing.T) {
 				h.secondary.stream = &fakeStream{awaitErr: context.DeadlineExceeded}
 				for range config.H3UpgradeStreamFailThreshold {
 					stream, err := h.tr.Open(context.Background(), transport.OpenRequest{})
-					if err != nil {
-						t.Fatalf("Open during %v: %v", wantPhase, err)
-					}
+					require.NoError(t, err, "Open during %v", wantPhase)
 					_ = stream.AwaitResponse(context.Background())
 					_ = stream.Close()
 				}
 			}
 			waitProbe := func(wantCalls int32, want upgradePhase) {
 				t.Helper()
-				deadline := time.Now().Add(3 * time.Second)
-				for time.Now().Before(deadline) {
+				require.EventuallyWithT(t, func(c *assert.CollectT) {
 					h.tr.stateMu.Lock()
-					done := !h.tr.probeInFlight && calls.Load() == wantCalls && phaseOf(h.tr) == want
+					inFlight := h.tr.probeInFlight
+					gotCalls := calls.Load()
+					gotPhase := phaseOf(h.tr)
 					h.tr.stateMu.Unlock()
-					if done {
-						return
-					}
-					time.Sleep(5 * time.Millisecond)
-				}
-				h.tr.stateMu.Lock()
-				gotCalls, inFlight, gotPhase := calls.Load(), h.tr.probeInFlight, phaseOf(h.tr)
-				h.tr.stateMu.Unlock()
-				t.Fatalf("probe calls=%d inFlight=%v phase=%v, want calls=%d phase=%v", gotCalls, inFlight, gotPhase, wantCalls, want)
+					assert.False(c, inFlight, "probe still in flight")
+					assert.Equal(c, wantCalls, gotCalls, "probe calls = %d, want %d", gotCalls, wantCalls)
+					assert.Equal(c, want, gotPhase, "phase = %v, want %v", gotPhase, want)
+				}, 3*time.Second, 5*time.Millisecond, "probe wait: calls/phase did not converge (want calls=%d phase=%v)", wantCalls, want)
 			}
 
 			failStreams()
 			h.tr.stateMu.Lock()
 			pending := h.tr.probeUrgentPending
 			h.tr.stateMu.Unlock()
-			if !pending {
-				t.Fatal("stream failures must request an urgent probe")
-			}
+			require.True(t, pending, "stream failures must request an urgent probe")
 			h.tr.upgradeTick(time.Now())
 			waitProbe(2, wantPhase)
 			h.tr.stateMu.Lock()
 			h3Streak := h.tr.h3ProbeFailStreak
 			qualityFailed := h.tr.quality.h2.probeFailed || h.tr.quality.h3.probeFailed
 			h.tr.stateMu.Unlock()
-			if h3Streak != 1 {
-				t.Fatalf("h3ProbeFailStreak = %d, want 1 after the first h2-ok/h3-fail urgent probe", h3Streak)
-			}
-			if qualityFailed {
-				t.Fatal("urgent probe must not update quality samples")
-			}
+			require.Equal(t, 1, h3Streak, "h3ProbeFailStreak = %d, want 1 after the first h2-ok/h3-fail urgent probe", h3Streak)
+			require.False(t, qualityFailed, "urgent probe must not update quality samples")
 
 			h.tr.stateMu.Lock()
 			h.tr.lastProbeAt = time.Now().Add(-config.H3UpgradeStreamProbeMinInterval - time.Second)
@@ -834,12 +800,8 @@ func TestUrgentProbeRunsWhileBusyAndReverts(t *testing.T) {
 			failStreams()
 			h.tr.upgradeTick(time.Now())
 			waitProbe(4, upgradeOff)
-			if !h.tr.h3ProbeCoolingDown(time.Now()) {
-				t.Fatal("consecutive h3-only probe failures must pause quality probes")
-			}
-			if h.tr.h3CoolingDown() {
-				t.Fatal("h3-only probe failures must not pause h3 rescue")
-			}
+			require.True(t, h.tr.h3ProbeCoolingDown(time.Now()), "consecutive h3-only probe failures must pause quality probes")
+			require.False(t, h.tr.h3CoolingDown(), "h3-only probe failures must not pause h3 rescue")
 		})
 	}
 }
@@ -860,9 +822,7 @@ func TestUpgradeStreamFailureEvidenceRetainedWhileProbeInFlight(t *testing.T) {
 	h.tr.stateMu.Lock()
 	streak, next, pending := h.tr.upgradeFailStreak, h.tr.nextProbeAt, h.tr.probeUrgentPending
 	h.tr.stateMu.Unlock()
-	if streak != config.H3UpgradeStreamFailThreshold || !next.Equal(now.Add(time.Hour)) || pending {
-		t.Fatalf("streak=%d next=%v pending=%v, want rejected evidence retained", streak, next, pending)
-	}
+	require.False(t, streak != config.H3UpgradeStreamFailThreshold || !next.Equal(now.Add(time.Hour)) || pending, "streak=%d next=%v pending=%v, want rejected evidence retained", streak, next, pending)
 	h.tr.stateMu.Lock()
 	h.tr.probeInFlight = false
 	h.tr.stateMu.Unlock()
@@ -870,9 +830,7 @@ func TestUpgradeStreamFailureEvidenceRetainedWhileProbeInFlight(t *testing.T) {
 	h.tr.stateMu.Lock()
 	streak, next, pending = h.tr.upgradeFailStreak, h.tr.nextProbeAt, h.tr.probeUrgentPending
 	h.tr.stateMu.Unlock()
-	if streak != 0 || !next.IsZero() || !pending {
-		t.Fatalf("streak=%d next=%v pending=%v, want retained evidence to trigger once the probe finishes", streak, next, pending)
-	}
+	require.False(t, streak != 0 || !next.IsZero() || !pending, "streak=%d next=%v pending=%v, want retained evidence to trigger once the probe finishes", streak, next, pending)
 }
 
 // 周期复核的 429 退避不能挡住真实流故障的 urgent 归因；urgent 只受独立的短退避约束。
@@ -886,12 +844,8 @@ func TestPeriodicRateLimitBackoffDoesNotBlockUrgentAttribution(t *testing.T) {
 	backoffUntil := at.Add(h.tr.reviewInterval)
 	urgentBackoffUntil := at.Add(min(h.tr.reviewInterval, config.H3UpgradeProbeUrgentMaxBackoff))
 	h.tr.stateMu.Lock()
-	if !h.tr.probeBackoffUntil.Equal(backoffUntil) {
-		t.Fatalf("probeBackoffUntil = %v, want %v", h.tr.probeBackoffUntil, backoffUntil)
-	}
-	if !h.tr.probeUrgentBackoffUntil.Equal(urgentBackoffUntil) {
-		t.Fatalf("probeUrgentBackoffUntil = %v, want %v", h.tr.probeUrgentBackoffUntil, urgentBackoffUntil)
-	}
+	require.True(t, h.tr.probeBackoffUntil.Equal(backoffUntil), "probeBackoffUntil = %v, want %v", h.tr.probeBackoffUntil, backoffUntil)
+	require.True(t, h.tr.probeUrgentBackoffUntil.Equal(urgentBackoffUntil), "probeUrgentBackoffUntil = %v, want %v", h.tr.probeUrgentBackoffUntil, urgentBackoffUntil)
 	h.tr.lastProbeAt = at.Add(-config.H3UpgradeStreamProbeMinInterval - time.Second)
 	h.tr.stateMu.Unlock()
 
@@ -910,10 +864,7 @@ func TestPeriodicRateLimitBackoffDoesNotBlockUrgentAttribution(t *testing.T) {
 	streak, next, pending := h.tr.upgradeFailStreak, h.tr.nextProbeAt, h.tr.probeUrgentPending
 	urgentBackoff := h.tr.probeUrgentBackoffUntil
 	h.tr.stateMu.Unlock()
-	if streak != config.H3UpgradeStreamFailThreshold || !next.Equal(backoffUntil) || !pending || !urgentBackoff.Equal(urgentBackoffUntil) {
-		t.Fatalf("streak=%d next=%v pending=%v urgentBackoff=%v, want evidence pending until the urgent backoff expires",
-			streak, next, pending, urgentBackoff)
-	}
+	require.False(t, streak != config.H3UpgradeStreamFailThreshold || !next.Equal(backoffUntil) || !pending || !urgentBackoff.Equal(urgentBackoffUntil), "streak=%d next=%v pending=%v urgentBackoff=%v, want evidence pending until the urgent backoff expires", streak, next, pending, urgentBackoff)
 
 	now := time.Now()
 	h.tr.stateMu.Lock()
@@ -924,29 +875,20 @@ func TestPeriodicRateLimitBackoffDoesNotBlockUrgentAttribution(t *testing.T) {
 	h.tr.stateMu.Lock()
 	streak, next, pending = h.tr.upgradeFailStreak, h.tr.nextProbeAt, h.tr.probeUrgentPending
 	h.tr.stateMu.Unlock()
-	if streak != 0 || !pending {
-		t.Fatalf("streak=%d next=%v pending=%v, want retained failures to stay pending after urgent backoff expires", streak, next, pending)
-	}
+	require.False(t, streak != 0 || !pending, "streak=%d next=%v pending=%v, want retained failures to stay pending after urgent backoff expires", streak, next, pending)
 	h.tr.upgradeTick(now)
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		h.tr.stateMu.Lock()
-		done := !h.tr.probeInFlight && calls.Load() == 2
+		inFlight := h.tr.probeInFlight
 		h.tr.stateMu.Unlock()
-		if done {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	if got := calls.Load(); got != 2 {
-		t.Fatalf("probe calls = %d, want urgent probe to run while periodic backoff is still active", got)
-	}
+		got := calls.Load()
+		assert.False(c, inFlight, "probe still in flight")
+		assert.EqualValues(c, 2, got, "probe calls = %d, want urgent probe to run while periodic backoff is still active", got)
+	}, 3*time.Second, 5*time.Millisecond)
 	h.tr.stateMu.Lock()
 	phase, periodicBackoff := phaseOf(h.tr), h.tr.probeBackoffUntil
 	h.tr.stateMu.Unlock()
-	if phase != upgradeUpgraded || !periodicBackoff.Equal(backoffUntil) {
-		t.Fatalf("phase=%v periodic backoff=%v, want upgraded with periodic backoff %v preserved", phase, periodicBackoff, backoffUntil)
-	}
+	require.False(t, phase != upgradeUpgraded || !periodicBackoff.Equal(backoffUntil), "phase=%v periodic backoff=%v, want upgraded with periodic backoff %v preserved", phase, periodicBackoff, backoffUntil)
 }
 
 // urgent 探针命中 429 时不能丢掉待办：退避期间不重试，到期后无需新的真实流失败也能自动发起。
@@ -966,20 +908,16 @@ func TestUrgentProbeRateLimitedRetriesAfterBackoff(t *testing.T) {
 	}
 	waitProbe := func(wantCalls int32, wantPending bool) {
 		t.Helper()
-		deadline := time.Now().Add(3 * time.Second)
-		for time.Now().Before(deadline) {
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
 			h.tr.stateMu.Lock()
-			done := !h.tr.probeInFlight && calls.Load() == wantCalls && h.tr.probeUrgentPending == wantPending
+			inFlight := h.tr.probeInFlight
+			gotCalls := calls.Load()
+			pending := h.tr.probeUrgentPending
 			h.tr.stateMu.Unlock()
-			if done {
-				return
-			}
-			time.Sleep(5 * time.Millisecond)
-		}
-		h.tr.stateMu.Lock()
-		gotCalls, inFlight, pending := calls.Load(), h.tr.probeInFlight, h.tr.probeUrgentPending
-		h.tr.stateMu.Unlock()
-		t.Fatalf("probe calls=%d inFlight=%v pending=%v, want calls=%d pending=%v", gotCalls, inFlight, pending, wantCalls, wantPending)
+			assert.False(c, inFlight, "probe still in flight")
+			assert.Equal(c, wantCalls, gotCalls, "probe calls = %d, want %d", gotCalls, wantCalls)
+			assert.Equal(c, wantPending, pending, "probe urgent pending = %v, want %v", pending, wantPending)
+		}, 3*time.Second, 5*time.Millisecond, "probe wait: calls/pending did not converge (want calls=%d pending=%v)", wantCalls, wantPending)
 	}
 
 	h.tr.upgradeTick(time.Now())
@@ -987,16 +925,13 @@ func TestUrgentProbeRateLimitedRetriesAfterBackoff(t *testing.T) {
 	h.tr.stateMu.Lock()
 	phase, backoffUntil, urgentBackoffUntil := phaseOf(h.tr), h.tr.probeBackoffUntil, h.tr.probeUrgentBackoffUntil
 	h.tr.stateMu.Unlock()
-	if phase != upgradeUpgraded || !backoffUntil.After(time.Now()) {
-		t.Fatalf("phase=%v backoffUntil=%v, want upgraded with future rate-limit backoff", phase, backoffUntil)
-	}
-	if !urgentBackoffUntil.After(time.Now()) || urgentBackoffUntil.After(time.Now().Add(config.H3UpgradeProbeUrgentMaxBackoff)) {
-		t.Fatalf("probeUrgentBackoffUntil=%v, want a future short urgent backoff", urgentBackoffUntil)
-	}
+	require.False(t, phase != upgradeUpgraded || !backoffUntil.After(time.Now()), "phase=%v backoffUntil=%v, want upgraded with future rate-limit backoff", phase, backoffUntil)
+	require.False(t, !urgentBackoffUntil.After(time.Now()) || urgentBackoffUntil.After(time.Now().Add(config.H3UpgradeProbeUrgentMaxBackoff)), "probeUrgentBackoffUntil=%v, want a future short urgent backoff", urgentBackoffUntil)
 
 	h.tr.upgradeTick(time.Now())
-	if got := calls.Load(); got != 2 {
-		t.Fatalf("probe calls=%d during rate-limit backoff, want 2", got)
+	{
+		got := calls.Load()
+		require.EqualValues(t, 2, got, "probe calls=%d during rate-limit backoff, want 2", got)
 	}
 
 	now := time.Now()
@@ -1017,9 +952,7 @@ func TestUrgentProbeRateLimitedRetriesAfterBackoff(t *testing.T) {
 	h.tr.stateMu.Lock()
 	phase, h3Streak := phaseOf(h.tr), h.tr.h3ProbeFailStreak
 	h.tr.stateMu.Unlock()
-	if phase != upgradeUpgraded || h3Streak != 1 {
-		t.Fatalf("phase=%v h3ProbeFailStreak=%d, want upgraded with one h3-only failure", phase, h3Streak)
-	}
+	require.False(t, phase != upgradeUpgraded || h3Streak != 1, "phase=%v h3ProbeFailStreak=%d, want upgraded with one h3-only failure", phase, h3Streak)
 }
 
 // 旧 h2Down 阶段的救援流结果在 trial 中必须被忽略：observeRescue 与 trial 的相位切换
@@ -1030,14 +963,14 @@ func TestRescueResultsDoNotPolluteTrial(t *testing.T) {
 	gen := h.tr.h2DownGen.Load()
 	h.tr.observeRescue(gen, false)
 	h.tr.observeRescue(gen, false)
-	if phase := phaseOf(h.tr); phase != upgradeTrial {
-		t.Fatalf("phase = %v, want trial; old rescue failures must be ignored", phase)
+	{
+		phase := phaseOf(h.tr)
+		require.Equal(t, upgradeTrial, phase, "phase = %v, want trial; old rescue failures must be ignored", phase)
 	}
-	if h.tr.h3CoolingDown() {
-		t.Fatal("old rescue failures must not trigger an h3 cooldown during trial")
-	}
-	if got := h.tr.h3Failures.Load(); got != 0 {
-		t.Fatalf("h3Failures = %d, want 0; rescue results must not pollute trial", got)
+	require.False(t, h.tr.h3CoolingDown(), "old rescue failures must not trigger an h3 cooldown during trial")
+	{
+		got := h.tr.h3Failures.Load()
+		require.EqualValues(t, 0, got, "h3Failures = %d, want 0; rescue results must not pollute trial", got)
 	}
 }
 
@@ -1052,19 +985,22 @@ func TestStaleRescueResultIgnoredAcrossRecovery(t *testing.T) {
 	h.tr.h2Down.Store(false)
 	h.tr.h2DownMu.Unlock()
 	h.tr.observeRescue(oldGen, false)
-	if got := h.tr.h3Failures.Load(); got != 0 || h.tr.h3CoolingDown() {
-		t.Fatalf("old rescue result leaked after recovery: failures=%d cooling=%v", got, h.tr.h3CoolingDown())
+	{
+		got := h.tr.h3Failures.Load()
+		require.False(t, got != 0 || h.tr.h3CoolingDown(), "old rescue result leaked after recovery: failures=%d cooling=%v", got, h.tr.h3CoolingDown())
 	}
 
 	h.tr.markH2Down(errors.New("tcp blocked again"))
 	h.tr.observeRescue(oldGen, false)
-	if got := h.tr.h3Failures.Load(); got != 0 || h.tr.h3CoolingDown() {
-		t.Fatalf("old-generation rescue result leaked into new h2Down: failures=%d cooling=%v", got, h.tr.h3CoolingDown())
+	{
+		got := h.tr.h3Failures.Load()
+		require.False(t, got != 0 || h.tr.h3CoolingDown(), "old-generation rescue result leaked into new h2Down: failures=%d cooling=%v", got, h.tr.h3CoolingDown())
 	}
 
 	h.tr.observeRescue(h.tr.h2DownGen.Load(), false)
-	if got := h.tr.h3Failures.Load(); got != 1 {
-		t.Fatalf("current-generation rescue failure count = %d, want 1", got)
+	{
+		got := h.tr.h3Failures.Load()
+		require.EqualValues(t, 1, got, "current-generation rescue failure count = %d, want 1", got)
 	}
 }
 
@@ -1075,20 +1011,18 @@ func TestUpgradeTrialRevertsOnFailingH3Probes(t *testing.T) {
 	start := h.startRepairTrial(t, base)
 	at := start.Add(time.Second)
 	h.injectProbe(at, outcomeOK(20<<10, 60*time.Millisecond), outcomeFailed())
-	if phase := phaseOf(h.tr); phase != upgradeTrial {
-		t.Fatalf("phase = %v, want trial after the first probe failure", phase)
+	{
+		phase := phaseOf(h.tr)
+		require.Equal(t, upgradeTrial, phase, "phase = %v, want trial after the first probe failure", phase)
 	}
 	at = at.Add(15 * time.Second)
 	h.injectProbe(at, outcomeOK(20<<10, 60*time.Millisecond), outcomeFailed())
-	if phase := phaseOf(h.tr); phase != upgradeOff {
-		t.Fatalf("phase = %v, want off after two failing h3 probes", phase)
+	{
+		phase := phaseOf(h.tr)
+		require.Equal(t, upgradeOff, phase, "phase = %v, want off after two failing h3 probes", phase)
 	}
-	if !h.tr.h3ProbeCoolingDown(time.Now()) {
-		t.Fatal("failing h3 probes must pause quality probes")
-	}
-	if h.tr.h3CoolingDown() {
-		t.Fatal("failing h3 probes must not pause h3 rescue")
-	}
+	require.True(t, h.tr.h3ProbeCoolingDown(time.Now()), "failing h3 probes must pause quality probes")
+	require.False(t, h.tr.h3CoolingDown(), "failing h3 probes must not pause h3 rescue")
 }
 
 // 只有同轮 h2 探针成功、h3 探针失败的连续证据才撤销升级；双失败是共享故障，不能归因到 h3。
@@ -1110,37 +1044,35 @@ func TestSharedProbeFailureDoesNotRevertUpgrade(t *testing.T) {
 			for range 2 {
 				at = at.Add(15 * time.Second)
 				h.injectProbe(at, outcomeFailed(), outcomeFailed())
-				if phase := phaseOf(h.tr); phase != wantPhase {
-					t.Fatalf("phase = %v after shared h2/h3 probe failure, want %v", phase, wantPhase)
+				{
+					phase := phaseOf(h.tr)
+					require.Equal(t, wantPhase, phase, "phase = %v after shared h2/h3 probe failure, want %v", phase, wantPhase)
 				}
-				if h.tr.h3ProbeCoolingDown(at) {
-					t.Fatal("shared probe failure must not set the h3-only probe cooldown")
-				}
+				require.False(t, h.tr.h3ProbeCoolingDown(at), "shared probe failure must not set the h3-only probe cooldown")
 			}
 
 			at = at.Add(15 * time.Second)
 			h.injectProbe(at, outcomeOK(20<<10, 60*time.Millisecond), outcomeFailed())
-			if phase := phaseOf(h.tr); phase != wantPhase {
-				t.Fatalf("phase = %v after one h3-only probe failure, want %v", phase, wantPhase)
+			{
+				phase := phaseOf(h.tr)
+				require.Equal(t, wantPhase, phase, "phase = %v after one h3-only probe failure, want %v", phase, wantPhase)
 			}
 			at = at.Add(15 * time.Second)
 			h.injectProbe(at, outcomeFailed(), outcomeFailed())
 			at = at.Add(15 * time.Second)
 			h.injectProbe(at, outcomeOK(20<<10, 60*time.Millisecond), outcomeFailed())
-			if phase := phaseOf(h.tr); phase != wantPhase {
-				t.Fatalf("phase = %v after shared failure broke the h3-only streak, want %v", phase, wantPhase)
+			{
+				phase := phaseOf(h.tr)
+				require.Equal(t, wantPhase, phase, "phase = %v after shared failure broke the h3-only streak, want %v", phase, wantPhase)
 			}
 			at = at.Add(15 * time.Second)
 			h.injectProbe(at, outcomeOK(20<<10, 60*time.Millisecond), outcomeFailed())
-			if phase := phaseOf(h.tr); phase != upgradeOff {
-				t.Fatalf("phase = %v, want off after consecutive h3-only probe failures", phase)
+			{
+				phase := phaseOf(h.tr)
+				require.Equal(t, upgradeOff, phase, "phase = %v, want off after consecutive h3-only probe failures", phase)
 			}
-			if !h.tr.h3ProbeCoolingDown(at) {
-				t.Fatal("h3-only probe failures must pause quality probes")
-			}
-			if h.tr.h3CoolingDown() {
-				t.Fatal("h3-only probe failures must not pause h3 rescue")
-			}
+			require.True(t, h.tr.h3ProbeCoolingDown(at), "h3-only probe failures must pause quality probes")
+			require.False(t, h.tr.h3CoolingDown(), "h3-only probe failures must not pause h3 rescue")
 		})
 	}
 }
@@ -1152,21 +1084,22 @@ func TestProbeUnsupportedDisablesUpgrade(t *testing.T) {
 	h.prime(base)
 	h.advertise()
 	h.injectProbe(base.Add(time.Second), probeOutcome{status: probeUnsupported}, probeOutcome{status: probeUnsupported})
-	if !h.tr.probeEndpointUnsupported(time.Now()) {
-		t.Fatal("unsupported probe endpoint must enter retry cooldown")
-	}
-	if up := h.tr.Stats().H3Upgrade; up == nil || !up.ProbeUnsupported {
-		t.Fatalf("stats probe_unsupported = %+v, want true", up)
+	require.True(t, h.tr.probeEndpointUnsupported(time.Now()), "unsupported probe endpoint must enter retry cooldown")
+	{
+		up := h.tr.Stats().H3Upgrade
+		require.False(t, up == nil || !up.ProbeUnsupported, "stats probe_unsupported = %+v, want true", up)
 	}
 	for i := 1; i <= 4; i++ {
 		at := base.Add(time.Duration(i*5) * time.Second)
 		h.tr.upgradeTick(at)
 	}
-	if phase := phaseOf(h.tr); phase != upgradeOff {
-		t.Fatalf("phase = %v, want off when the probe endpoint is unavailable", phase)
+	{
+		phase := phaseOf(h.tr)
+		require.Equal(t, upgradeOff, phase, "phase = %v, want off when the probe endpoint is unavailable", phase)
 	}
-	if state := h.tr.Stats().H3State; state != "standby" {
-		t.Fatalf("H3State = %q, want standby", state)
+	{
+		state := h.tr.Stats().H3State
+		require.Equal(t, diag.H3StateStandby, state, "H3State = %q, want standby", state)
 	}
 }
 
@@ -1176,12 +1109,11 @@ func TestProbeUnsupportedAbortsTrial(t *testing.T) {
 	base := time.Now()
 	start := h.startRepairTrial(t, base)
 	h.injectProbe(start.Add(time.Second), probeOutcome{status: probeUnsupported}, probeOutcome{status: probeUnsupported})
-	if phase := phaseOf(h.tr); phase != upgradeOff {
-		t.Fatalf("phase = %v, want off after the probe endpoint becomes unavailable", phase)
+	{
+		phase := phaseOf(h.tr)
+		require.Equal(t, upgradeOff, phase, "phase = %v, want off after the probe endpoint becomes unavailable", phase)
 	}
-	if !h.tr.probeEndpointUnsupported(time.Now()) {
-		t.Fatal("probe endpoint must stay in retry cooldown")
-	}
+	require.True(t, h.tr.probeEndpointUnsupported(time.Now()), "probe endpoint must stay in retry cooldown")
 }
 
 // 429 限速不记路径失败，只拉长探针间隔；探针不会把限速误判成 h3 不可用。
@@ -1193,19 +1125,16 @@ func TestProbeRateLimitBacksOff(t *testing.T) {
 	h.advertise()
 	at := base.Add(time.Second)
 	h.injectProbe(at, probeOutcome{status: probeRateLimited}, probeOutcome{status: probeRateLimited})
-	if phase := phaseOf(h.tr); phase != upgradeOff {
-		t.Fatalf("phase = %v, want off on 429", phase)
+	{
+		phase := phaseOf(h.tr)
+		require.Equal(t, upgradeOff, phase, "phase = %v, want off on 429", phase)
 	}
-	if h.tr.probeEndpointUnsupported(time.Now()) {
-		t.Fatal("429 must not be treated as an unsupported probe endpoint")
-	}
+	require.False(t, h.tr.probeEndpointUnsupported(time.Now()), "429 must not be treated as an unsupported probe endpoint")
 	h.tr.stateMu.Lock()
 	backoff := h.tr.probeBackoff
 	next := h.tr.nextProbeAt
 	h.tr.stateMu.Unlock()
-	if backoff != config.H3UpgradeProbeInterval || !next.Equal(at.Add(backoff)) {
-		t.Fatalf("rate limit backoff = %v next=%v, want first backoff at the probe interval", backoff, next)
-	}
+	require.False(t, backoff != config.H3UpgradeProbeInterval || !next.Equal(at.Add(backoff)), "rate limit backoff = %v next=%v, want first backoff at the probe interval", backoff, next)
 
 	// 常态相位 probeInterval 为 30 分钟：连续 429 翻倍到上限 60 分钟，之后不再增长。
 	secondAt := at.Add(2 * time.Hour)
@@ -1213,17 +1142,13 @@ func TestProbeRateLimitBacksOff(t *testing.T) {
 	h.tr.stateMu.Lock()
 	secondBackoff := h.tr.probeBackoff
 	h.tr.stateMu.Unlock()
-	if secondBackoff != config.H3UpgradeProbeMaxBackoff {
-		t.Fatalf("second rate limit backoff = %v, want %v", secondBackoff, config.H3UpgradeProbeMaxBackoff)
-	}
+	require.Equal(t, config.H3UpgradeProbeMaxBackoff, secondBackoff, "second rate limit backoff = %v, want %v", secondBackoff, config.H3UpgradeProbeMaxBackoff)
 	thirdAt := secondAt.Add(3 * time.Hour)
 	h.injectProbe(thirdAt, probeOutcome{status: probeRateLimited}, probeOutcome{status: probeRateLimited})
 	h.tr.stateMu.Lock()
 	thirdBackoff := h.tr.probeBackoff
 	h.tr.stateMu.Unlock()
-	if thirdBackoff != config.H3UpgradeProbeMaxBackoff {
-		t.Fatalf("capped rate limit backoff = %v, want %v", thirdBackoff, config.H3UpgradeProbeMaxBackoff)
-	}
+	require.Equal(t, config.H3UpgradeProbeMaxBackoff, thirdBackoff, "capped rate limit backoff = %v, want %v", thirdBackoff, config.H3UpgradeProbeMaxBackoff)
 }
 
 // trial 内的 429 按 trial 探针间隔退避并翻倍，不能被常态的 30 分钟间隔拖成 60 分钟。
@@ -1234,27 +1159,25 @@ func TestProbeRateLimitBackoffUsesTrialInterval(t *testing.T) {
 	start := h.startRepairTrial(t, base)
 	at := start.Add(time.Second)
 	h.injectProbe(at, probeOutcome{status: probeRateLimited}, probeOutcome{status: probeRateLimited})
-	if phase := phaseOf(h.tr); phase != upgradeTrial {
-		t.Fatalf("phase = %v, want trial after a 429 during trial", phase)
+	{
+		phase := phaseOf(h.tr)
+		require.Equal(t, upgradeTrial, phase, "phase = %v, want trial after a 429 during trial", phase)
 	}
 	h.tr.stateMu.Lock()
 	first := h.tr.probeBackoff
 	next := h.tr.nextProbeAt
 	h.tr.stateMu.Unlock()
-	if first != config.H3UpgradeTrialProbeInterval || !next.Equal(at.Add(first)) {
-		t.Fatalf("trial rate limit backoff = %v next=%v, want %v", first, next, config.H3UpgradeTrialProbeInterval)
-	}
+	require.False(t, first != config.H3UpgradeTrialProbeInterval || !next.Equal(at.Add(first)), "trial rate limit backoff = %v next=%v, want %v", first, next, config.H3UpgradeTrialProbeInterval)
 
 	secondAt := at.Add(config.H3UpgradeTrialProbeInterval)
 	h.injectProbe(secondAt, probeOutcome{status: probeRateLimited}, probeOutcome{status: probeRateLimited})
 	h.tr.stateMu.Lock()
 	second := h.tr.probeBackoff
 	h.tr.stateMu.Unlock()
-	if second != 2*config.H3UpgradeTrialProbeInterval {
-		t.Fatalf("trial rate limit backoff = %v, want %v", second, 2*config.H3UpgradeTrialProbeInterval)
-	}
-	if phase := phaseOf(h.tr); phase != upgradeTrial {
-		t.Fatalf("phase = %v, want trial after rate-limited probes", phase)
+	require.Equal(t, 2*config.H3UpgradeTrialProbeInterval, second, "trial rate limit backoff = %v, want %v", second, 2*config.H3UpgradeTrialProbeInterval)
+	{
+		phase := phaseOf(h.tr)
+		require.Equal(t, upgradeTrial, phase, "phase = %v, want trial after rate-limited probes", phase)
 	}
 }
 
@@ -1269,14 +1192,16 @@ func TestUpgradedReviewIntervalIsIndependentOfOffCadence(t *testing.T) {
 	start := h.startRepairTrial(t, base)
 	at := start.Add(15 * time.Second)
 	h.injectProbe(at, outcomeOK(20<<10, 60*time.Millisecond), outcomeOK(400<<10, 80*time.Millisecond))
-	if phase := phaseOf(h.tr); phase != upgradeUpgraded {
-		t.Fatalf("phase = %v, want upgraded", phase)
+	{
+		phase := phaseOf(h.tr)
+		require.Equal(t, upgradeUpgraded, phase, "phase = %v, want upgraded", phase)
 	}
 	h.tr.stateMu.Lock()
 	next := h.tr.nextProbeAt
 	h.tr.stateMu.Unlock()
-	if want := at.Add(2 * time.Hour); !next.Equal(want) {
-		t.Fatalf("next review after promotion = %v, want %v", next, want)
+	{
+		want := at.Add(2 * time.Hour)
+		require.True(t, next.Equal(want), "next review after promotion = %v, want %v", next, want)
 	}
 
 	var calls atomic.Int32
@@ -1296,8 +1221,9 @@ func TestUpgradedReviewIntervalIsIndependentOfOffCadence(t *testing.T) {
 	h.tr.stateMu.Lock()
 	next = h.tr.nextProbeAt
 	h.tr.stateMu.Unlock()
-	if want := reviewAt.Add(2 * time.Hour); !next.Equal(want) {
-		t.Fatalf("next review after a periodic round = %v, want %v", next, want)
+	{
+		want := reviewAt.Add(2 * time.Hour)
+		require.True(t, next.Equal(want), "next review after a periodic round = %v, want %v", next, want)
 	}
 
 	// 连续两轮 h2 达到下限且 h3 不再更优：回退 off，恢复 probeInterval 的发现节奏。
@@ -1306,14 +1232,16 @@ func TestUpgradedReviewIntervalIsIndependentOfOffCadence(t *testing.T) {
 		at = at.Add(time.Second)
 		h.injectProbe(at, outcomeOK(1<<20, 60*time.Millisecond), outcomeOK(1<<20, 100*time.Millisecond))
 	}
-	if phase := phaseOf(h.tr); phase != upgradeOff {
-		t.Fatalf("phase = %v, want off after two non-better reviews", phase)
+	{
+		phase := phaseOf(h.tr)
+		require.Equal(t, upgradeOff, phase, "phase = %v, want off after two non-better reviews", phase)
 	}
 	h.tr.stateMu.Lock()
 	next = h.tr.nextProbeAt
 	h.tr.stateMu.Unlock()
-	if want := at.Add(30 * time.Minute); !next.Equal(want) {
-		t.Fatalf("next probe after reverting to off = %v, want %v", next, want)
+	{
+		want := at.Add(30 * time.Minute)
+		require.True(t, next.Equal(want), "next probe after reverting to off = %v, want %v", next, want)
 	}
 }
 
@@ -1329,27 +1257,21 @@ func TestProbeRateLimitBackoffUsesReviewInterval(t *testing.T) {
 	h.tr.stateMu.Lock()
 	first, next := h.tr.probeBackoff, h.tr.nextProbeAt
 	h.tr.stateMu.Unlock()
-	if first != 2*time.Hour || !next.Equal(at.Add(first)) {
-		t.Fatalf("upgraded rate limit backoff = %v next=%v, want first backoff at the review interval", first, next)
-	}
+	require.False(t, first != 2*time.Hour || !next.Equal(at.Add(first)), "upgraded rate limit backoff = %v next=%v, want first backoff at the review interval", first, next)
 
 	secondAt := at.Add(2 * time.Hour)
 	h.injectProbe(secondAt, probeOutcome{status: probeRateLimited}, probeOutcome{status: probeRateLimited})
 	h.tr.stateMu.Lock()
 	second, next := h.tr.probeBackoff, h.tr.nextProbeAt
 	h.tr.stateMu.Unlock()
-	if second != 4*time.Hour || !next.Equal(secondAt.Add(second)) {
-		t.Fatalf("second upgraded rate limit backoff = %v next=%v, want 4h from the review interval", second, next)
-	}
+	require.False(t, second != 4*time.Hour || !next.Equal(secondAt.Add(second)), "second upgraded rate limit backoff = %v next=%v, want 4h from the review interval", second, next)
 
 	thirdAt := secondAt.Add(4 * time.Hour)
 	h.injectProbe(thirdAt, probeOutcome{status: probeRateLimited}, probeOutcome{status: probeRateLimited})
 	h.tr.stateMu.Lock()
 	third := h.tr.probeBackoff
 	h.tr.stateMu.Unlock()
-	if third != 4*time.Hour {
-		t.Fatalf("capped upgraded rate limit backoff = %v, want 4h", third)
-	}
+	require.Equal(t, 4*time.Hour, third, "capped upgraded rate limit backoff = %v, want 4h", third)
 }
 
 // 首次收到 Alt-Svc 后升级循环会异步发起 h2/h3 成对探针，并在完成后写入质量样本。
@@ -1364,23 +1286,23 @@ func TestUpgradeLoopLaunchesInitialProbe(t *testing.T) {
 	h.advertise()
 	h.tr.upgradeTick(time.Now())
 
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		h.tr.stateMu.Lock()
 		inFlight := h.tr.probeInFlight
 		h2probe := h.tr.quality.h2.probe.valid
 		h3probe := h.tr.quality.h3.probe.valid
 		h.tr.stateMu.Unlock()
-		if !inFlight && h2probe && h3probe {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
+		assert.False(c, inFlight, "probe still in flight")
+		assert.True(c, h2probe, "h2 probe result missing")
+		assert.True(c, h3probe, "h3 probe result missing")
+	}, 3*time.Second, 5*time.Millisecond, "initial upgrade probe did not finish")
+	{
+		got := calls.Load()
+		require.EqualValues(t, 2, got, "probe calls = %d, want one h2/h3 pair", got)
 	}
-	if got := calls.Load(); got != 2 {
-		t.Fatalf("probe calls = %d, want one h2/h3 pair", got)
-	}
-	if phase := phaseOf(h.tr); phase != upgradeOff {
-		t.Fatalf("phase = %v, want off when h2 and h3 probes are equal", phase)
+	{
+		phase := phaseOf(h.tr)
+		require.Equal(t, upgradeOff, phase, "phase = %v, want off when h2 and h3 probes are equal", phase)
 	}
 }
 
@@ -1395,8 +1317,9 @@ func TestStartupProbeBypassesIdleGateOnce(t *testing.T) {
 	h.tr.nextProbeAt = time.Time{}
 	h.tr.stateMu.Unlock()
 	h.primary.stats.ActiveStreams = config.H3UpgradeIdleMaxStreams + 1
-	if _, err := h.tr.secondaryTransport(); err != nil {
-		t.Fatalf("secondaryTransport: %v", err)
+	{
+		_, err := h.tr.secondaryTransport()
+		require.NoError(t, err, "secondaryTransport")
 	}
 	h.secondary.stats.ActiveStreams = config.H3UpgradeIdleMaxStreams + 1
 	h.tr.probeSpeed = func() (int64, int64) {
@@ -1409,46 +1332,44 @@ func TestStartupProbeBypassesIdleGateOnce(t *testing.T) {
 	}
 
 	h.tr.upgradeTick(base.Add(2 * time.Second))
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		h.tr.stateMu.Lock()
-		done := !h.tr.probeInFlight && h.tr.quality.h2.probe.valid && h.tr.quality.h3.probe.valid
+		inFlight := h.tr.probeInFlight
+		h2probe := h.tr.quality.h2.probe.valid
+		h3probe := h.tr.quality.h3.probe.valid
 		h.tr.stateMu.Unlock()
-		if done {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	if got := calls.Load(); got != 2 {
-		t.Fatalf("startup probe calls = %d, want one h2/h3 pair while busy", got)
+		assert.False(c, inFlight, "probe still in flight")
+		assert.True(c, h2probe, "h2 probe result missing")
+		assert.True(c, h3probe, "h3 probe result missing")
+	}, 3*time.Second, 5*time.Millisecond, "startup probe did not finish while busy")
+	{
+		got := calls.Load()
+		require.EqualValues(t, 2, got, "startup probe calls = %d, want one h2/h3 pair while busy", got)
 	}
 	up := h.tr.Stats().H3Upgrade
-	if up == nil || !up.ProbePaired || up.ProbeIdleSkips != 0 {
-		t.Fatalf("startup probe stats = %+v, want paired samples and no idle skip", up)
-	}
-	if phase := phaseOf(h.tr); phase != upgradeOff {
-		t.Fatalf("phase = %v, want off with equal h2/h3 quality", phase)
+	require.False(t, up == nil || !up.ProbePaired || up.ProbeIdleSkips != 0, "startup probe stats = %+v, want paired samples and no idle skip", up)
+	{
+		phase := phaseOf(h.tr)
+		require.Equal(t, upgradeOff, phase, "phase = %v, want off with equal h2/h3 quality", phase)
 	}
 	h.tr.stateMu.Lock()
 	pending := h.tr.startupProbePending
 	next := h.tr.nextProbeAt
 	h.tr.stateMu.Unlock()
-	if pending {
-		t.Fatal("startup probe must be consumed after its first launch")
-	}
-	if !next.After(time.Now()) {
-		t.Fatalf("next probe = %v, want a scheduled future probe", next)
-	}
+	require.False(t, pending, "startup probe must be consumed after its first launch")
+	require.True(t, next.After(time.Now()), "next probe = %v, want a scheduled future probe", next)
 
 	h.tr.stateMu.Lock()
 	h.tr.nextProbeAt = time.Now().Add(-time.Second)
 	h.tr.stateMu.Unlock()
 	h.tr.upgradeTick(time.Now())
-	if got := calls.Load(); got != 2 {
-		t.Fatalf("probe calls after due while busy = %d, want the idle gate to hold the next round", got)
+	{
+		got := calls.Load()
+		require.EqualValues(t, 2, got, "probe calls after due while busy = %d, want the idle gate to hold the next round", got)
 	}
-	if up = h.tr.Stats().H3Upgrade; up == nil || up.ProbeIdleSkips != 1 {
-		t.Fatalf("stats after the second busy round = %+v, want one idle skip", up)
+	{
+		up = h.tr.Stats().H3Upgrade
+		require.False(t, up == nil || up.ProbeIdleSkips != 1, "stats after the second busy round = %+v, want one idle skip", up)
 	}
 }
 
@@ -1468,36 +1389,38 @@ func TestStartupProbeWaitsForAltSvcAdvertisement(t *testing.T) {
 	}
 
 	h.tr.upgradeTick(base.Add(time.Second))
-	if got := calls.Load(); got != 0 {
-		t.Fatalf("probe calls without Alt-Svc = %d, want 0", got)
+	{
+		got := calls.Load()
+		require.EqualValues(t, 0, got, "probe calls without Alt-Svc = %d, want 0", got)
 	}
-	if up := h.tr.Stats().H3Upgrade; up == nil || up.BlockedReason != "server does not advertise h3" {
-		t.Fatalf("blocked reason before Alt-Svc = %+v", up)
+	{
+		up := h.tr.Stats().H3Upgrade
+		require.False(t, up == nil || up.BlockedReason != "server does not advertise h3", "blocked reason before Alt-Svc = %+v", up)
 	}
 	h.tr.stateMu.Lock()
 	pending := h.tr.startupProbePending
 	h.tr.stateMu.Unlock()
-	if !pending {
-		t.Fatal("startup probe must not be consumed before the server advertises h3")
-	}
+	require.True(t, pending, "startup probe must not be consumed before the server advertises h3")
 
 	h.advertise()
 	h.tr.upgradeTick(base.Add(2 * time.Second))
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		h.tr.stateMu.Lock()
-		done := !h.tr.probeInFlight && h.tr.quality.h2.probe.valid && h.tr.quality.h3.probe.valid
+		inFlight := h.tr.probeInFlight
+		h2probe := h.tr.quality.h2.probe.valid
+		h3probe := h.tr.quality.h3.probe.valid
 		h.tr.stateMu.Unlock()
-		if done {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
+		assert.False(c, inFlight, "probe still in flight")
+		assert.True(c, h2probe, "h2 probe result missing")
+		assert.True(c, h3probe, "h3 probe result missing")
+	}, 3*time.Second, 5*time.Millisecond, "startup probe after Alt-Svc did not finish while busy")
+	{
+		got := calls.Load()
+		require.EqualValues(t, 2, got, "startup probe calls after Alt-Svc = %d, want one h2/h3 pair while busy", got)
 	}
-	if got := calls.Load(); got != 2 {
-		t.Fatalf("startup probe calls after Alt-Svc = %d, want one h2/h3 pair while busy", got)
-	}
-	if up := h.tr.Stats().H3Upgrade; up == nil || !up.ProbePaired {
-		t.Fatalf("startup probe stats after Alt-Svc = %+v, want paired samples", up)
+	{
+		up := h.tr.Stats().H3Upgrade
+		require.False(t, up == nil || !up.ProbePaired, "startup probe stats after Alt-Svc = %+v, want paired samples", up)
 	}
 }
 
@@ -1521,21 +1444,23 @@ func TestStartupProbeFailureSchedulesRetryWithoutBypassingIdleGate(t *testing.T)
 	}
 
 	h.tr.upgradeTick(base.Add(time.Second))
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		h.tr.stateMu.Lock()
-		done := !h.tr.probeInFlight && h.tr.quality.h2.probe.valid && h.tr.quality.h3.probeFailed
+		inFlight := h.tr.probeInFlight
+		h2probe := h.tr.quality.h2.probe.valid
+		h3probeFailed := h.tr.quality.h3.probeFailed
 		h.tr.stateMu.Unlock()
-		if done {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
+		assert.False(c, inFlight, "probe still in flight")
+		assert.True(c, h2probe, "h2 probe result missing")
+		assert.True(c, h3probeFailed, "h3 probe failure missing")
+	}, 3*time.Second, 5*time.Millisecond, "failed startup probe did not finish")
+	{
+		got := calls.Load()
+		require.EqualValues(t, 2, got, "startup probe calls = %d, want one failed h2/h3 pair", got)
 	}
-	if got := calls.Load(); got != 2 {
-		t.Fatalf("startup probe calls = %d, want one failed h2/h3 pair", got)
-	}
-	if phase := phaseOf(h.tr); phase != upgradeOff {
-		t.Fatalf("phase = %v, want off after the failed h3 probe", phase)
+	{
+		phase := phaseOf(h.tr)
+		require.Equal(t, upgradeOff, phase, "phase = %v, want off after the failed h3 probe", phase)
 	}
 	h.tr.stateMu.Lock()
 	pending := h.tr.startupProbePending
@@ -1543,21 +1468,17 @@ func TestStartupProbeFailureSchedulesRetryWithoutBypassingIdleGate(t *testing.T)
 	retryCount := h.tr.probeRetryCount
 	next := h.tr.nextProbeAt
 	h.tr.stateMu.Unlock()
-	if pending {
-		t.Fatal("failed startup probe must still consume its one-time opportunity")
-	}
-	if retryPending {
-		t.Fatal("failed startup probe must not gain the idle-bypassing retry")
-	}
-	if retryCount != 1 {
-		t.Fatalf("retry count = %d, want 1 after the failed h3 probe", retryCount)
-	}
-	if remaining := time.Until(next); remaining <= 0 || remaining > config.H3UpgradeProbeRetryBase {
-		t.Fatalf("next probe in %v, want a future retry within %v", remaining, config.H3UpgradeProbeRetryBase)
+	require.False(t, pending, "failed startup probe must still consume its one-time opportunity")
+	require.False(t, retryPending, "failed startup probe must not gain the idle-bypassing retry")
+	require.Equal(t, 1, retryCount, "retry count = %d, want 1 after the failed h3 probe", retryCount)
+	{
+		remaining := time.Until(next)
+		require.False(t, remaining <= 0 || remaining > config.H3UpgradeProbeRetryBase, "next probe in %v, want a future retry within %v", remaining, config.H3UpgradeProbeRetryBase)
 	}
 	h.tr.upgradeTick(time.Now())
-	if got := calls.Load(); got != 2 {
-		t.Fatalf("probe calls after the failed startup probe = %d, want no immediate retry", got)
+	{
+		got := calls.Load()
+		require.EqualValues(t, 2, got, "probe calls after the failed startup probe = %d, want no immediate retry", got)
 	}
 }
 
@@ -1578,17 +1499,13 @@ func TestOffPhaseH3ProbeFailureRetryBackoff(t *testing.T) {
 		h.tr.stateMu.Lock()
 		count, backoff, next := h.tr.probeRetryCount, retryBackoffFor(h.tr.probeRetryCount), h.tr.nextProbeAt
 		h.tr.stateMu.Unlock()
-		if phase := phaseOf(h.tr); phase != upgradeOff {
-			t.Fatalf("phase = %v, want off after an h3-only failed probe", phase)
+		{
+			phase := phaseOf(h.tr)
+			require.Equal(t, upgradeOff, phase, "phase = %v, want off after an h3-only failed probe", phase)
 		}
-		if count != attempt || backoff != wantBackoff {
-			t.Fatalf("attempt %d: retry count=%d backoff=%v, want count=%d backoff=%v",
-				attempt, count, backoff, attempt, wantBackoff)
-		}
+		require.False(t, count != attempt || backoff != wantBackoff, "attempt %d: retry count=%d backoff=%v, want count=%d backoff=%v", attempt, count, backoff, attempt, wantBackoff)
 		wantNext := at.Add(wantBackoff)
-		if !next.Equal(wantNext) {
-			t.Fatalf("attempt %d: next probe = %v, want %v", attempt, next, wantNext)
-		}
+		require.True(t, next.Equal(wantNext), "attempt %d: next probe = %v, want %v", attempt, next, wantNext)
 		at = wantNext
 		wantBackoff = min(wantBackoff*2, config.H3UpgradeProbeRetryMax)
 	}
@@ -1601,12 +1518,10 @@ func TestOffPhaseH3ProbeFailureRetryBackoff(t *testing.T) {
 	count, backoff, next := h.tr.probeRetryCount, retryBackoffFor(h.tr.probeRetryCount), h.tr.nextProbeAt
 	h.tr.stateMu.Unlock()
 	wantLastBackoff := min(config.H3UpgradeProbeRetryBase<<(config.H3UpgradeProbeRetryLimit-1), config.H3UpgradeProbeRetryMax)
-	if count != config.H3UpgradeProbeRetryLimit || backoff != wantLastBackoff {
-		t.Fatalf("retry budget exhausted: count=%d backoff=%v, want %d/%v",
-			count, backoff, config.H3UpgradeProbeRetryLimit, wantLastBackoff)
-	}
-	if want := at.Add(h.tr.probeInterval); !next.Equal(want) {
-		t.Fatalf("next probe after exhausting retries = %v, want regular cadence %v", next, want)
+	require.False(t, count != config.H3UpgradeProbeRetryLimit || backoff != wantLastBackoff, "retry budget exhausted: count=%d backoff=%v, want %d/%v", count, backoff, config.H3UpgradeProbeRetryLimit, wantLastBackoff)
+	{
+		want := at.Add(h.tr.probeInterval)
+		require.True(t, next.Equal(want), "next probe after exhausting retries = %v, want regular cadence %v", next, want)
 	}
 
 	// 后续常态探针仍失败时不能每个周期重新获得 4 次短重试。
@@ -1618,12 +1533,10 @@ func TestOffPhaseH3ProbeFailureRetryBackoff(t *testing.T) {
 	h.tr.stateMu.Lock()
 	count, backoff, next = h.tr.probeRetryCount, retryBackoffFor(h.tr.probeRetryCount), h.tr.nextProbeAt
 	h.tr.stateMu.Unlock()
-	if count != config.H3UpgradeProbeRetryLimit || backoff != wantLastBackoff {
-		t.Fatalf("after regular cadence failure: count=%d backoff=%v, want exhausted %d/%v",
-			count, backoff, config.H3UpgradeProbeRetryLimit, wantLastBackoff)
-	}
-	if want := nextAt.Add(h.tr.probeInterval); !next.Equal(want) {
-		t.Fatalf("next probe after regular cadence failure = %v, want %v", next, want)
+	require.False(t, count != config.H3UpgradeProbeRetryLimit || backoff != wantLastBackoff, "after regular cadence failure: count=%d backoff=%v, want exhausted %d/%v", count, backoff, config.H3UpgradeProbeRetryLimit, wantLastBackoff)
+	{
+		want := nextAt.Add(h.tr.probeInterval)
+		require.True(t, next.Equal(want), "next probe after regular cadence failure = %v, want %v", next, want)
 	}
 
 	// h3 恢复后清零；之后再次失败重新从 30s 开始短退避。
@@ -1635,9 +1548,7 @@ func TestOffPhaseH3ProbeFailureRetryBackoff(t *testing.T) {
 	h.tr.stateMu.Lock()
 	count, backoff = h.tr.probeRetryCount, retryBackoffFor(h.tr.probeRetryCount)
 	h.tr.stateMu.Unlock()
-	if count != 0 || backoff != 0 {
-		t.Fatalf("retry state after h3 recovery = %d/%v, want 0/0", count, backoff)
-	}
+	require.False(t, count != 0 || backoff != 0, "retry state after h3 recovery = %d/%v, want 0/0", count, backoff)
 	failAt := successAt.Add(h.tr.probeInterval)
 	h.tr.stateMu.Lock()
 	h.tr.nextProbeAt = failAt.Add(h.tr.probeInterval)
@@ -1646,10 +1557,7 @@ func TestOffPhaseH3ProbeFailureRetryBackoff(t *testing.T) {
 	h.tr.stateMu.Lock()
 	count, backoff, next = h.tr.probeRetryCount, retryBackoffFor(h.tr.probeRetryCount), h.tr.nextProbeAt
 	h.tr.stateMu.Unlock()
-	if count != 1 || backoff != config.H3UpgradeProbeRetryBase || !next.Equal(failAt.Add(config.H3UpgradeProbeRetryBase)) {
-		t.Fatalf("retry after h3 recovery: count=%d backoff=%v next=%v, want 1/%v/%v",
-			count, backoff, next, config.H3UpgradeProbeRetryBase, failAt.Add(config.H3UpgradeProbeRetryBase))
-	}
+	require.False(t, count != 1 || backoff != config.H3UpgradeProbeRetryBase || !next.Equal(failAt.Add(config.H3UpgradeProbeRetryBase)), "retry after h3 recovery: count=%d backoff=%v next=%v, want 1/%v/%v", count, backoff, next, config.H3UpgradeProbeRetryBase, failAt.Add(config.H3UpgradeProbeRetryBase))
 }
 
 // 启动首轮 H3 探针成功但质量不达标时，只在这一轮植入短退避序列；后续同序列的配对探针
@@ -1668,12 +1576,10 @@ func TestStartupQualityMissSeedsRetrySequenceOnce(t *testing.T) {
 	h.tr.stateMu.Lock()
 	count, backoff, quality, next := h.tr.probeRetryCount, retryBackoffFor(h.tr.probeRetryCount), h.tr.probeRetryQuality, h.tr.nextProbeAt
 	h.tr.stateMu.Unlock()
-	if count != 1 || backoff != config.H3UpgradeProbeRetryBase || !quality {
-		t.Fatalf("startup quality miss: count=%d backoff=%v quality=%v, want 1/%v/true",
-			count, backoff, quality, config.H3UpgradeProbeRetryBase)
-	}
-	if want := at.Add(config.H3UpgradeProbeRetryBase); !next.Equal(want) {
-		t.Fatalf("startup quality retry next = %v, want %v", next, want)
+	require.False(t, count != 1 || backoff != config.H3UpgradeProbeRetryBase || !quality, "startup quality miss: count=%d backoff=%v quality=%v, want 1/%v/true", count, backoff, quality, config.H3UpgradeProbeRetryBase)
+	{
+		want := at.Add(config.H3UpgradeProbeRetryBase)
+		require.True(t, next.Equal(want), "startup quality retry next = %v, want %v", next, want)
 	}
 
 	nextAt := next
@@ -1685,12 +1591,10 @@ func TestStartupQualityMissSeedsRetrySequenceOnce(t *testing.T) {
 		h.tr.stateMu.Lock()
 		count, backoff, quality, next = h.tr.probeRetryCount, retryBackoffFor(h.tr.probeRetryCount), h.tr.probeRetryQuality, h.tr.nextProbeAt
 		h.tr.stateMu.Unlock()
-		if count != step+2 || backoff != wantBackoff || !quality {
-			t.Fatalf("step %d: count=%d backoff=%v quality=%v, want %d/%v/true",
-				step, count, backoff, quality, step+2, wantBackoff)
-		}
-		if want := nextAt.Add(wantBackoff); !next.Equal(want) {
-			t.Fatalf("step %d: next = %v, want %v", step, next, want)
+		require.False(t, count != step+2 || backoff != wantBackoff || !quality, "step %d: count=%d backoff=%v quality=%v, want %d/%v/true", step, count, backoff, quality, step+2, wantBackoff)
+		{
+			want := nextAt.Add(wantBackoff)
+			require.True(t, next.Equal(want), "step %d: next = %v, want %v", step, next, want)
 		}
 		nextAt = next
 	}
@@ -1704,12 +1608,10 @@ func TestStartupQualityMissSeedsRetrySequenceOnce(t *testing.T) {
 	count, backoff, quality, next = h.tr.probeRetryCount, retryBackoffFor(h.tr.probeRetryCount), h.tr.probeRetryQuality, h.tr.nextProbeAt
 	h.tr.stateMu.Unlock()
 	wantLastBackoff := min(config.H3UpgradeProbeRetryBase<<(config.H3UpgradeProbeRetryLimit-1), config.H3UpgradeProbeRetryMax)
-	if count != config.H3UpgradeProbeRetryLimit || backoff != wantLastBackoff || !quality {
-		t.Fatalf("exhausted quality retry: count=%d backoff=%v quality=%v, want %d/%v/true",
-			count, backoff, quality, config.H3UpgradeProbeRetryLimit, wantLastBackoff)
-	}
-	if want := nextAt.Add(h.tr.probeInterval); !next.Equal(want) {
-		t.Fatalf("next after quality retry exhausted = %v, want %v", next, want)
+	require.False(t, count != config.H3UpgradeProbeRetryLimit || backoff != wantLastBackoff || !quality, "exhausted quality retry: count=%d backoff=%v quality=%v, want %d/%v/true", count, backoff, quality, config.H3UpgradeProbeRetryLimit, wantLastBackoff)
+	{
+		want := nextAt.Add(h.tr.probeInterval)
+		require.True(t, next.Equal(want), "next after quality retry exhausted = %v, want %v", next, want)
 	}
 }
 
@@ -1737,12 +1639,10 @@ func TestStartupQualityMissAfterRealProbeSeedsRetry(t *testing.T) {
 	h.tr.stateMu.Lock()
 	count, backoff, quality, next, startupPending := h.tr.probeRetryCount, retryBackoffFor(h.tr.probeRetryCount), h.tr.probeRetryQuality, h.tr.nextProbeAt, h.tr.startupProbePending
 	h.tr.stateMu.Unlock()
-	if count != 1 || backoff != config.H3UpgradeProbeRetryBase || !quality || startupPending {
-		t.Fatalf("startup probe retry state: count=%d backoff=%v quality=%v startupPending=%v, want 1/%v/true/false",
-			count, backoff, quality, startupPending, config.H3UpgradeProbeRetryBase)
-	}
-	if remaining := time.Until(next); remaining <= 0 || remaining > config.H3UpgradeProbeRetryBase {
-		t.Fatalf("next probe in %v, want a short retry within %v", remaining, config.H3UpgradeProbeRetryBase)
+	require.False(t, count != 1 || backoff != config.H3UpgradeProbeRetryBase || !quality || startupPending, "startup probe retry state: count=%d backoff=%v quality=%v startupPending=%v, want 1/%v/true/false", count, backoff, quality, startupPending, config.H3UpgradeProbeRetryBase)
+	{
+		remaining := time.Until(next)
+		require.False(t, remaining <= 0 || remaining > config.H3UpgradeProbeRetryBase, "next probe in %v, want a short retry within %v", remaining, config.H3UpgradeProbeRetryBase)
 	}
 }
 
@@ -1769,14 +1669,14 @@ func TestNonStartupQualityMissDoesNotSeedRetry(t *testing.T) {
 			h.tr.stateMu.Lock()
 			count, backoff, quality, next := h.tr.probeRetryCount, retryBackoffFor(h.tr.probeRetryCount), h.tr.probeRetryQuality, h.tr.nextProbeAt
 			h.tr.stateMu.Unlock()
-			if phase := phaseOf(h.tr); phase != upgradeOff {
-				t.Fatalf("phase = %v, want off", phase)
+			{
+				phase := phaseOf(h.tr)
+				require.Equal(t, upgradeOff, phase, "phase = %v, want off", phase)
 			}
-			if count != 0 || backoff != 0 || quality {
-				t.Fatalf("non-startup quality miss seeded retry: count=%d backoff=%v quality=%v", count, backoff, quality)
-			}
-			if want := at.Add(h.tr.probeInterval); !next.Equal(want) {
-				t.Fatalf("next probe = %v, want regular schedule %v", next, want)
+			require.False(t, count != 0 || backoff != 0 || quality, "non-startup quality miss seeded retry: count=%d backoff=%v quality=%v", count, backoff, quality)
+			{
+				want := at.Add(h.tr.probeInterval)
+				require.True(t, next.Equal(want), "next probe = %v, want regular schedule %v", next, want)
 			}
 		})
 	}
@@ -1797,11 +1697,10 @@ func TestOffPhaseH3ProbeRetryRespectsIdleGateAndResetsOnSuccess(t *testing.T) {
 	next := h.tr.nextProbeAt
 	retryPending := h.tr.retryProbePending
 	h.tr.stateMu.Unlock()
-	if retryPending {
-		t.Fatal("off-phase probe retry must not bypass the idle gate")
-	}
-	if want := at.Add(config.H3UpgradeProbeRetryBase); !next.Equal(want) {
-		t.Fatalf("retry schedule = %v, want %v", next, want)
+	require.False(t, retryPending, "off-phase probe retry must not bypass the idle gate")
+	{
+		want := at.Add(config.H3UpgradeProbeRetryBase)
+		require.True(t, next.Equal(want), "retry schedule = %v, want %v", next, want)
 	}
 
 	h.primary.stats.ActiveStreams = config.H3UpgradeIdleMaxStreams + 1
@@ -1811,16 +1710,15 @@ func TestOffPhaseH3ProbeRetryRespectsIdleGateAndResetsOnSuccess(t *testing.T) {
 		return outcomeOK(1<<20, 60*time.Millisecond)
 	}
 	h.tr.upgradeTick(next)
-	if got := calls.Load(); got != 0 {
-		t.Fatalf("probe calls while busy = %d, want 0", got)
+	{
+		got := calls.Load()
+		require.EqualValues(t, 0, got, "probe calls while busy = %d, want 0", got)
 	}
 	h.tr.stateMu.Lock()
 	nextUnchanged := h.tr.nextProbeAt.Equal(next)
 	skips := h.tr.probeIdleSkips
 	h.tr.stateMu.Unlock()
-	if !nextUnchanged || skips == 0 {
-		t.Fatalf("busy retry: next unchanged=%v idle skips=%d, want true/>0", nextUnchanged, skips)
-	}
+	require.False(t, !nextUnchanged || skips == 0, "busy retry: next unchanged=%v idle skips=%d, want true/>0", nextUnchanged, skips)
 
 	h.primary.stats.ActiveStreams = 0
 	h.tr.upgradeTick(next.Add(time.Second))
@@ -1828,9 +1726,7 @@ func TestOffPhaseH3ProbeRetryRespectsIdleGateAndResetsOnSuccess(t *testing.T) {
 	h.tr.stateMu.Lock()
 	count, backoff := h.tr.probeRetryCount, retryBackoffFor(h.tr.probeRetryCount)
 	h.tr.stateMu.Unlock()
-	if count != 0 || backoff != 0 {
-		t.Fatalf("retry state after successful pair: count=%d backoff=%v, want 0/0", count, backoff)
-	}
+	require.False(t, count != 0 || backoff != 0, "retry state after successful pair: count=%d backoff=%v, want 0/0", count, backoff)
 }
 
 // h3 探针无结论也不能让 off 相位空等常态间隔。
@@ -1847,9 +1743,7 @@ func TestOffPhaseH3InconclusiveProbeSchedulesRetry(t *testing.T) {
 	h.tr.stateMu.Lock()
 	count, backoff, next := h.tr.probeRetryCount, retryBackoffFor(h.tr.probeRetryCount), h.tr.nextProbeAt
 	h.tr.stateMu.Unlock()
-	if count != 1 || backoff != config.H3UpgradeProbeRetryBase || !next.Equal(at.Add(config.H3UpgradeProbeRetryBase)) {
-		t.Fatalf("inconclusive h3 probe retry: count=%d backoff=%v next=%v", count, backoff, next)
-	}
+	require.False(t, count != 1 || backoff != config.H3UpgradeProbeRetryBase || !next.Equal(at.Add(config.H3UpgradeProbeRetryBase)), "inconclusive h3 probe retry: count=%d backoff=%v next=%v", count, backoff, next)
 }
 
 // 短退避只提前 nextProbeAt，不能越过更晚的 h3 探针冷却截止时间。
@@ -1869,12 +1763,11 @@ func TestOffPhaseH3ProbeRetryHonorsProbeCooldown(t *testing.T) {
 	retryAt := h.tr.nextProbeAt
 	scheduled := h.tr.probeScheduleAtLocked(at)
 	h.tr.stateMu.Unlock()
-	if want := at.Add(config.H3UpgradeProbeRetryBase); !retryAt.Equal(want) {
-		t.Fatalf("retry nextProbeAt = %v, want %v", retryAt, want)
+	{
+		want := at.Add(config.H3UpgradeProbeRetryBase)
+		require.True(t, retryAt.Equal(want), "retry nextProbeAt = %v, want %v", retryAt, want)
 	}
-	if !scheduled.Equal(cooldownUntil) {
-		t.Fatalf("scheduled probe = %v, want cooldown deadline %v", scheduled, cooldownUntil)
-	}
+	require.True(t, scheduled.Equal(cooldownUntil), "scheduled probe = %v, want cooldown deadline %v", scheduled, cooldownUntil)
 }
 
 // 共享失败或 h2 自己失败时没有 h3 单侧归因，不加速下一轮。
@@ -1901,16 +1794,12 @@ func TestOffPhaseH3ProbeRetryRequiresH2Success(t *testing.T) {
 			h.tr.stateMu.Lock()
 			count, backoff, next := h.tr.probeRetryCount, retryBackoffFor(h.tr.probeRetryCount), h.tr.nextProbeAt
 			h.tr.stateMu.Unlock()
-			if count != 0 || backoff != 0 {
-				t.Fatalf("retry state = %d/%v, want 0/0", count, backoff)
-			}
+			require.False(t, count != 0 || backoff != 0, "retry state = %d/%v, want 0/0", count, backoff)
 			wantNext := at.Add(h.tr.probeInterval)
 			if phaseOf(h.tr) == upgradeTrial {
 				wantNext = at.Add(h.tr.trialProbeInterval)
 			}
-			if !next.Equal(wantNext) {
-				t.Fatalf("next probe = %v, want regular schedule %v", next, wantNext)
-			}
+			require.True(t, next.Equal(wantNext), "next probe = %v, want regular schedule %v", next, wantNext)
 		})
 	}
 }
@@ -1933,12 +1822,8 @@ func TestOffPhaseH3ProbeRetryNotUsedForRateLimitOrUnsupported(t *testing.T) {
 		count, retryBackoff := h.tr.probeRetryCount, retryBackoffFor(h.tr.probeRetryCount)
 		backoff, next := h.tr.probeBackoff, h.tr.nextProbeAt
 		h.tr.stateMu.Unlock()
-		if count != 1 || retryBackoff != config.H3UpgradeProbeRetryBase {
-			t.Fatalf("retry state after rate limit = %d/%v, want 1/%v", count, retryBackoff, config.H3UpgradeProbeRetryBase)
-		}
-		if backoff != h.tr.probeInterval || !next.Equal(retryAt.Add(backoff)) {
-			t.Fatalf("rate limit backoff=%v next=%v, want first backoff at probe interval", backoff, next)
-		}
+		require.False(t, count != 1 || retryBackoff != config.H3UpgradeProbeRetryBase, "retry state after rate limit = %d/%v, want 1/%v", count, retryBackoff, config.H3UpgradeProbeRetryBase)
+		require.False(t, backoff != h.tr.probeInterval || !next.Equal(retryAt.Add(backoff)), "rate limit backoff=%v next=%v, want first backoff at probe interval", backoff, next)
 	})
 	t.Run("probe unsupported", func(t *testing.T) {
 		h := newUpgradeHarness(t)
@@ -1954,15 +1839,12 @@ func TestOffPhaseH3ProbeRetryNotUsedForRateLimitOrUnsupported(t *testing.T) {
 		h.tr.stateMu.Lock()
 		count, retryBackoff, next := h.tr.probeRetryCount, retryBackoffFor(h.tr.probeRetryCount), h.tr.nextProbeAt
 		h.tr.stateMu.Unlock()
-		if count != 1 || retryBackoff != config.H3UpgradeProbeRetryBase {
-			t.Fatalf("retry state after unsupported = %d/%v, want 1/%v", count, retryBackoff, config.H3UpgradeProbeRetryBase)
+		require.False(t, count != 1 || retryBackoff != config.H3UpgradeProbeRetryBase, "retry state after unsupported = %d/%v, want 1/%v", count, retryBackoff, config.H3UpgradeProbeRetryBase)
+		{
+			want := retryAt.Add(h.tr.probeInterval)
+			require.True(t, next.Equal(want), "next probe after unsupported = %v, want regular schedule %v", next, want)
 		}
-		if want := retryAt.Add(h.tr.probeInterval); !next.Equal(want) {
-			t.Fatalf("next probe after unsupported = %v, want regular schedule %v", next, want)
-		}
-		if !h.tr.probeEndpointUnsupported(retryAt.Add(time.Second)) {
-			t.Fatal("probe endpoint must stay in its own cooldown")
-		}
+		require.True(t, h.tr.probeEndpointUnsupported(retryAt.Add(time.Second)), "probe endpoint must stay in its own cooldown")
 	})
 }
 
@@ -1978,12 +1860,8 @@ func TestOffPhaseProbeRetryNotUsedOutsideOffPhase(t *testing.T) {
 	h.tr.stateMu.Lock()
 	count, backoff, next := h.tr.probeRetryCount, retryBackoffFor(h.tr.probeRetryCount), h.tr.nextProbeAt
 	h.tr.stateMu.Unlock()
-	if count != 0 || backoff != 0 {
-		t.Fatalf("trial retry state = %d/%v, want 0/0", count, backoff)
-	}
-	if !next.Equal(trialNext) {
-		t.Fatalf("trial next probe = %v, want unchanged %v", next, trialNext)
-	}
+	require.False(t, count != 0 || backoff != 0, "trial retry state = %d/%v, want 0/0", count, backoff)
+	require.True(t, next.Equal(trialNext), "trial next probe = %v, want unchanged %v", next, trialNext)
 
 	up := newUpgradeHarness(t)
 	base = time.Now()
@@ -1992,23 +1870,18 @@ func TestOffPhaseProbeRetryNotUsedOutsideOffPhase(t *testing.T) {
 	for i := range config.HTTP3RescueFailThreshold {
 		up.injectProbe(at.Add(time.Duration(i)*15*time.Second), outcomeOK(20<<10, 60*time.Millisecond), outcomeFailed())
 	}
-	if phase := phaseOf(up.tr); phase != upgradeOff {
-		t.Fatalf("phase = %v, want off after repeated h3-only failures during upgrade", phase)
+	{
+		phase := phaseOf(up.tr)
+		require.Equal(t, upgradeOff, phase, "phase = %v, want off after repeated h3-only failures during upgrade", phase)
 	}
 	up.tr.stateMu.Lock()
 	count, backoff, next = up.tr.probeRetryCount, retryBackoffFor(up.tr.probeRetryCount), up.tr.nextProbeAt
 	retryPending := up.tr.retryProbePending
 	up.tr.stateMu.Unlock()
-	if count != 0 || backoff != 0 {
-		t.Fatalf("reverted retry state = %d/%v, want 0/0", count, backoff)
-	}
-	if !retryPending {
-		t.Fatal("reverting from upgraded must keep the existing cooldown retry")
-	}
+	require.False(t, count != 0 || backoff != 0, "reverted retry state = %d/%v, want 0/0", count, backoff)
+	require.True(t, retryPending, "reverting from upgraded must keep the existing cooldown retry")
 	wantNext := at.Add(15 * time.Second).Add(config.H3UpgradeCooldown)
-	if !next.Equal(wantNext) {
-		t.Fatalf("next probe after revert = %v, want cooldown schedule %v", next, wantNext)
-	}
+	require.True(t, next.Equal(wantNext), "next probe after revert = %v, want cooldown schedule %v", next, wantNext)
 }
 
 // trial 探针在飞时 trial 超时回退，迟到结果不能当成 off 单侧失败提前排期或消费冷却重试。
@@ -2027,13 +1900,9 @@ func TestLateTrialProbeResultDoesNotOverrideRevertCooldown(t *testing.T) {
 	cooldownNext := h.tr.nextProbeAt
 	pending := h.tr.retryProbePending
 	h.tr.stateMu.Unlock()
-	if phase != upgradeOff || !pending {
-		t.Fatalf("phase=%v retryProbePending=%v, want off with cooldown retry", phase, pending)
-	}
+	require.False(t, phase != upgradeOff || !pending, "phase=%v retryProbePending=%v, want off with cooldown retry", phase, pending)
 	wantNext := timeoutAt.Add(config.H3UpgradeCooldown)
-	if !cooldownNext.Equal(wantNext) {
-		t.Fatalf("next probe after trial timeout = %v, want %v", cooldownNext, wantNext)
-	}
+	require.True(t, cooldownNext.Equal(wantNext), "next probe after trial timeout = %v, want %v", cooldownNext, wantNext)
 
 	lateAt := timeoutAt.Add(time.Second)
 	h.injectProbeFrom(lateAt, outcomeOK(20<<20, 60*time.Millisecond), outcomeFailed(),
@@ -2044,10 +1913,7 @@ func TestLateTrialProbeResultDoesNotOverrideRevertCooldown(t *testing.T) {
 	pending = h.tr.retryProbePending
 	count := h.tr.probeRetryCount
 	h.tr.stateMu.Unlock()
-	if !next.Equal(wantNext) || !pending || count != 0 {
-		t.Fatalf("late trial result: next=%v pending=%v count=%d, want next=%v pending=true count=0",
-			next, pending, count, wantNext)
-	}
+	require.False(t, !next.Equal(wantNext) || !pending || count != 0, "late trial result: next=%v pending=%v count=%d, want next=%v pending=true count=0", next, pending, count, wantNext)
 
 	h.primary.stats.ActiveStreams = config.H3UpgradeIdleMaxStreams + 1
 	var calls atomic.Int32
@@ -2056,8 +1922,9 @@ func TestLateTrialProbeResultDoesNotOverrideRevertCooldown(t *testing.T) {
 		return outcomeOK(20<<20, 60*time.Millisecond)
 	}
 	h.tr.upgradeTick(lateAt.Add(config.H3UpgradeProbeRetryBase))
-	if got := calls.Load(); got != 0 {
-		t.Fatalf("probe calls at the old short-retry time = %d, want 0 before cooldown ends", got)
+	{
+		got := calls.Load()
+		require.EqualValues(t, 0, got, "probe calls at the old short-retry time = %d, want 0 before cooldown ends", got)
 	}
 }
 
@@ -2078,9 +1945,7 @@ func TestLateOffProbeAcrossTrialReentryDoesNotScheduleRetry(t *testing.T) {
 	cooldownNext := h.tr.nextProbeAt
 	pending := h.tr.retryProbePending
 	h.tr.stateMu.Unlock()
-	if !pending {
-		t.Fatal("trial timeout revert must leave the cooldown retry pending")
-	}
+	require.True(t, pending, "trial timeout revert must leave the cooldown retry pending")
 
 	h.injectProbeFrom(timeoutAt.Add(time.Second), outcomeOK(20<<20, 60*time.Millisecond), outcomeFailed(), launch)
 	h.tr.stateMu.Lock()
@@ -2089,54 +1954,56 @@ func TestLateOffProbeAcrossTrialReentryDoesNotScheduleRetry(t *testing.T) {
 	pending = h.tr.retryProbePending
 	h.tr.probeInFlight = false
 	h.tr.stateMu.Unlock()
-	if !next.Equal(cooldownNext) || !pending || count != 0 {
-		t.Fatalf("late off probe across trial: next=%v pending=%v count=%d, want next=%v pending=true count=0",
-			next, pending, count, cooldownNext)
-	}
+	require.False(t, !next.Equal(cooldownNext) || !pending || count != 0, "late off probe across trial: next=%v pending=%v count=%d, want next=%v pending=true count=0", next, pending, count, cooldownNext)
 }
 
 // 空闲门控上限放宽为每条路径 64 条活跃流、上传 64 KiB/s、下载 256 KiB/s；等于上限放行，超过才拦截。
 func TestProbeIdleGateLimitsAndReasons(t *testing.T) {
-	if config.H3UpgradeIdleMaxStreams != 64 ||
+	require.False(t, config.H3UpgradeIdleMaxStreams != 64 ||
 		config.H3UpgradeIdleMaxUploadBPS != 64<<10 ||
-		config.H3UpgradeIdleMaxDownloadBPS != 256<<10 {
-		t.Fatalf("idle limits = streams %d, upload %d, download %d; want 64 / 64KiB / 256KiB",
-			config.H3UpgradeIdleMaxStreams, config.H3UpgradeIdleMaxUploadBPS, config.H3UpgradeIdleMaxDownloadBPS)
-	}
+		config.H3UpgradeIdleMaxDownloadBPS != 256<<10, "idle limits = streams %d, upload %d, download %d; want 64 / 64KiB / 256KiB", config.H3UpgradeIdleMaxStreams, config.H3UpgradeIdleMaxUploadBPS, config.H3UpgradeIdleMaxDownloadBPS)
 	h := newUpgradeHarness(t)
-	if _, err := h.tr.secondaryTransport(); err != nil {
-		t.Fatalf("secondaryTransport: %v", err)
+	{
+		_, err := h.tr.secondaryTransport()
+		require.NoError(t, err, "secondaryTransport")
 	}
-	if got := h.tr.probeIdleBlock(); got != "" {
-		t.Fatalf("idle block at zero load = %q", got)
+	{
+		got := h.tr.probeIdleBlock()
+		require.Empty(t, got, "idle block at zero load = %q", got)
 	}
 	h.primary.stats.ActiveStreams = config.H3UpgradeIdleMaxStreams
-	if got := h.tr.probeIdleBlock(); got != "" {
-		t.Fatalf("idle block at the h2 stream limit = %q", got)
+	{
+		got := h.tr.probeIdleBlock()
+		require.Empty(t, got, "idle block at the h2 stream limit = %q", got)
 	}
 	h.primary.stats.ActiveStreams++
-	if got, want := h.tr.probeIdleBlock(), "client busy: h2 active streams above 64"; got != want {
-		t.Fatalf("h2 stream busy reason = %q, want %q", got, want)
+	{
+		got, want := h.tr.probeIdleBlock(), "client busy: h2 active streams above 64"
+		require.Equal(t, want, got, "h2 stream busy reason = %q, want %q", got, want)
 	}
 	h.primary.stats.ActiveStreams = 0
 	h.secondary.stats.ActiveStreams = config.H3UpgradeIdleMaxStreams + 1
-	if got, want := h.tr.probeIdleBlock(), "client busy: h3 active streams above 64"; got != want {
-		t.Fatalf("h3 stream busy reason = %q, want %q", got, want)
+	{
+		got, want := h.tr.probeIdleBlock(), "client busy: h3 active streams above 64"
+		require.Equal(t, want, got, "h3 stream busy reason = %q, want %q", got, want)
 	}
 	h.secondary.stats.ActiveStreams = 0
 	h.tr.probeSpeed = func() (int64, int64) {
 		return config.H3UpgradeIdleMaxUploadBPS, config.H3UpgradeIdleMaxDownloadBPS
 	}
-	if got := h.tr.probeIdleBlock(); got != "" {
-		t.Fatalf("idle block at the speed limits = %q", got)
+	{
+		got := h.tr.probeIdleBlock()
+		require.Empty(t, got, "idle block at the speed limits = %q", got)
 	}
 	h.tr.probeSpeed = func() (int64, int64) { return config.H3UpgradeIdleMaxUploadBPS + 1, 0 }
-	if got, want := h.tr.probeIdleBlock(), "client busy: upload above 64 KiB/s"; got != want {
-		t.Fatalf("upload busy reason = %q, want %q", got, want)
+	{
+		got, want := h.tr.probeIdleBlock(), "client busy: upload above 64 KiB/s"
+		require.Equal(t, want, got, "upload busy reason = %q, want %q", got, want)
 	}
 	h.tr.probeSpeed = func() (int64, int64) { return 0, config.H3UpgradeIdleMaxDownloadBPS + 1 }
-	if got, want := h.tr.probeIdleBlock(), "client busy: download above 256 KiB/s"; got != want {
-		t.Fatalf("download busy reason = %q, want %q", got, want)
+	{
+		got, want := h.tr.probeIdleBlock(), "client busy: download above 256 KiB/s"
+		require.Equal(t, want, got, "download busy reason = %q, want %q", got, want)
 	}
 }
 
@@ -2154,20 +2021,18 @@ func TestUpgradeBlockedReasonShowsProbeIdleGate(t *testing.T) {
 	h.tr.upgradeTick(base.Add(time.Second))
 
 	up := h.tr.Stats().H3Upgrade
-	if up == nil || up.BlockedReason != "client busy: h2 active streams above 64" {
-		t.Fatalf("blocked reason with busy h2 = %+v", up)
-	}
-	if up.ProbeIdleSkips != 1 || up.NextProbeAt != nil {
-		t.Fatalf("idle-gated stats = %+v, want one skip and no future schedule", up)
-	}
+	require.False(t, up == nil || up.BlockedReason != "client busy: h2 active streams above 64", "blocked reason with busy h2 = %+v", up)
+	require.False(t, up.ProbeIdleSkips != 1 || up.NextProbeAt != nil, "idle-gated stats = %+v, want one skip and no future schedule", up)
 	h.primary.stats.ActiveStreams = 0
 	h.tr.probeSpeed = func() (int64, int64) { return config.H3UpgradeIdleMaxUploadBPS + 1, 0 }
-	if got := h.tr.Stats().H3Upgrade.BlockedReason; got != "client busy: upload above 64 KiB/s" {
-		t.Fatalf("blocked reason after gate changes to upload = %q", got)
+	{
+		got := h.tr.Stats().H3Upgrade.BlockedReason
+		require.Equal(t, "client busy: upload above 64 KiB/s", got, "blocked reason after gate changes to upload = %q", got)
 	}
 	h.tr.probeSpeed = func() (int64, int64) { return 0, 0 }
-	if got := h.tr.Stats().H3Upgrade.BlockedReason; got != "waiting for a fresh h2 probe" {
-		t.Fatalf("blocked reason once idle = %q, want waiting for a fresh h2 probe", got)
+	{
+		got := h.tr.Stats().H3Upgrade.BlockedReason
+		require.Equal(t, "waiting for a fresh h2 probe", got, "blocked reason once idle = %q, want waiting for a fresh h2 probe", got)
 	}
 }
 
@@ -2176,21 +2041,19 @@ func TestH2DownAbortsUpgrade(t *testing.T) {
 	h := newUpgradeHarness(t)
 	h.startRepairTrial(t, time.Now())
 	h.tr.markH2Down(errors.New("tcp blocked"))
-	if phase := phaseOf(h.tr); phase != upgradeOff {
-		t.Fatalf("phase = %v, want off after h2 down", phase)
+	{
+		phase := phaseOf(h.tr)
+		require.Equal(t, upgradeOff, phase, "phase = %v, want off after h2 down", phase)
 	}
-	if state := h.tr.Stats().H3State; state != "active" {
-		t.Fatalf("H3State = %q, want active (rescue)", state)
+	{
+		state := h.tr.Stats().H3State
+		require.Equal(t, diag.H3StateActive, state, "H3State = %q, want active (rescue)", state)
 	}
 	before := h.secondary.opened.Load()
 	stream, err := h.tr.Open(context.Background(), transport.OpenRequest{})
-	if err != nil {
-		t.Fatalf("Open during h2 down: %v", err)
-	}
+	require.NoError(t, err, "Open during h2 down")
 	_ = stream.Close()
-	if h.secondary.opened.Load() != before+1 {
-		t.Fatal("h2 down must route new streams through the h3 rescue path")
-	}
+	require.Equal(t, before+1, h.secondary.opened.Load(), "h2 down must route new streams through the h3 rescue path")
 }
 
 // 只有 h2/h3 都相对空闲才发起探针：活跃流或隧道速度超阈值时等待下个判定周期重试。
@@ -2207,53 +2070,39 @@ func TestProbeLaunchWaitsForIdle(t *testing.T) {
 
 	h.primary.stats.ActiveStreams = config.H3UpgradeIdleMaxStreams + 1
 	h.tr.upgradeTick(time.Now())
-	if calls.Load() != 0 {
-		t.Fatalf("probe launched with busy h2: calls=%d", calls.Load())
-	}
+	require.EqualValues(t, 0, calls.Load(), "probe launched with busy h2: calls=%d", calls.Load())
 	h.primary.stats.ActiveStreams = 0
-	if _, err := h.tr.secondaryTransport(); err != nil {
-		t.Fatalf("secondaryTransport: %v", err)
+	{
+		_, err := h.tr.secondaryTransport()
+		require.NoError(t, err, "secondaryTransport")
 	}
 	h.secondary.stats.ActiveStreams = config.H3UpgradeIdleMaxStreams + 1
 	h.tr.upgradeTick(time.Now())
-	if calls.Load() != 0 {
-		t.Fatalf("probe launched with busy h3: calls=%d", calls.Load())
-	}
+	require.EqualValues(t, 0, calls.Load(), "probe launched with busy h3: calls=%d", calls.Load())
 	h.secondary.stats.ActiveStreams = 0
 	h.tr.probeSpeed = func() (int64, int64) {
 		return 0, config.H3UpgradeIdleMaxDownloadBPS + 1
 	}
 	h.tr.upgradeTick(time.Now())
-	if calls.Load() != 0 {
-		t.Fatalf("probe launched with busy download: calls=%d", calls.Load())
-	}
+	require.EqualValues(t, 0, calls.Load(), "probe launched with busy download: calls=%d", calls.Load())
 	h.tr.probeSpeed = func() (int64, int64) {
 		return config.H3UpgradeIdleMaxUploadBPS + 1, 0
 	}
 	h.tr.upgradeTick(time.Now())
-	if calls.Load() != 0 {
-		t.Fatalf("probe launched with busy upload: calls=%d", calls.Load())
-	}
+	require.EqualValues(t, 0, calls.Load(), "probe launched with busy upload: calls=%d", calls.Load())
 	up := h.tr.Stats().H3Upgrade
-	if up == nil || up.ProbeIdleSkips != 4 || up.ProbeFloorBPS != int64(config.H3UpgradeMinGoodput) {
-		t.Fatalf("idle-skip/floor stats = %+v, want 4 skips and floor %d", up, config.H3UpgradeMinGoodput)
-	}
+	require.False(t, up == nil || up.ProbeIdleSkips != 4 || up.ProbeFloorBPS != int64(config.H3UpgradeMinGoodput), "idle-skip/floor stats = %+v, want 4 skips and floor %d", up, config.H3UpgradeMinGoodput)
 
 	h.tr.probeSpeed = func() (int64, int64) { return 0, 0 }
 	h.tr.upgradeTick(time.Now())
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		h.tr.stateMu.Lock()
 		inFlight := h.tr.probeInFlight
 		h.tr.stateMu.Unlock()
-		if !inFlight && calls.Load() == 2 {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	if got := calls.Load(); got != 2 {
-		t.Fatalf("probe calls = %d, want one h2/h3 pair once idle", got)
-	}
+		got := calls.Load()
+		assert.False(c, inFlight, "probe still in flight")
+		assert.EqualValues(c, 2, got, "probe calls = %d, want one h2/h3 pair once idle", got)
+	}, 3*time.Second, 5*time.Millisecond)
 }
 
 // 探针期间开始有真实流量：整轮作废、不写入质量状态，并留待下个判定周期重试。
@@ -2278,34 +2127,22 @@ func TestProbeRoundDiscardedWhenBusyStarts(t *testing.T) {
 	}
 
 	h.tr.upgradeTick(time.Now())
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
+	require.Eventually(t, func() bool {
 		h.tr.stateMu.Lock()
-		inFlight := h.tr.probeInFlight
-		h.tr.stateMu.Unlock()
-		if !inFlight {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	if got := calls.Load(); got != 1 {
-		t.Fatalf("probe calls = %d, want the round aborted after the first path", got)
+		defer h.tr.stateMu.Unlock()
+		return !h.tr.probeInFlight
+	}, 3*time.Second, 5*time.Millisecond, "probe round did not finish after being discarded as busy")
+	{
+		got := calls.Load()
+		require.EqualValues(t, 1, got, "probe calls = %d, want the round aborted after the first path", got)
 	}
 	h.tr.stateMu.Lock()
 	defer h.tr.stateMu.Unlock()
-	if h.tr.probeInFlight {
-		t.Fatal("probeInFlight still set after discarded round")
-	}
-	if h.tr.quality.h2.probe.valid || h.tr.quality.h3.probe.valid ||
-		h.tr.quality.h2.probe.round != 0 || h.tr.quality.h3.probe.round != 0 {
-		t.Fatalf("busy round polluted quality: h2=%+v h3=%+v", h.tr.quality.h2.probe, h.tr.quality.h3.probe)
-	}
-	if !h.tr.nextProbeAt.IsZero() {
-		t.Fatalf("discarded round must retry next tick, nextProbeAt=%v", h.tr.nextProbeAt)
-	}
-	if h.tr.probeIdleSkips != 1 {
-		t.Fatalf("probeIdleSkips = %d, want 1 for a discarded busy round", h.tr.probeIdleSkips)
-	}
+	require.False(t, h.tr.probeInFlight, "probeInFlight still set after discarded round")
+	require.False(t, h.tr.quality.h2.probe.valid || h.tr.quality.h3.probe.valid ||
+		h.tr.quality.h2.probe.round != 0 || h.tr.quality.h3.probe.round != 0, "busy round polluted quality: h2=%+v h3=%+v", h.tr.quality.h2.probe, h.tr.quality.h3.probe)
+	require.True(t, h.tr.nextProbeAt.IsZero(), "discarded round must retry next tick, nextProbeAt=%v", h.tr.nextProbeAt)
+	require.EqualValues(t, 1, h.tr.probeIdleSkips, "probeIdleSkips = %d, want 1 for a discarded busy round", h.tr.probeIdleSkips)
 }
 
 // 两条路径都不足测速下限时不启动机会型/修复型升级。
@@ -2316,16 +2153,18 @@ func TestQualitySwitchBelowProbeFloorIsIgnored(t *testing.T) {
 	h.advertise()
 	start := base.Add(time.Second)
 	h.injectProbe(start, outcomeOK(100<<10, 60*time.Millisecond), outcomeOK(200<<10, 60*time.Millisecond))
-	if phase := phaseOf(h.tr); phase != upgradeOff {
-		t.Fatalf("phase = %v, want off below probe floor even when h3 is faster", phase)
+	{
+		phase := phaseOf(h.tr)
+		require.Equal(t, upgradeOff, phase, "phase = %v, want off below probe floor even when h3 is faster", phase)
 	}
 
 	repair := newUpgradeHarness(t)
 	repair.prime(base)
 	repair.advertise()
 	repair.injectProbe(start, outcomeFailed(), outcomeOK(200<<10, 80*time.Millisecond))
-	if phase := phaseOf(repair.tr); phase != upgradeOff {
-		t.Fatalf("phase = %v, want off for repair target below probe floor", phase)
+	{
+		phase := phaseOf(repair.tr)
+		require.Equal(t, upgradeOff, phase, "phase = %v, want off for repair target below probe floor", phase)
 	}
 }
 
@@ -2338,16 +2177,19 @@ func TestRepairTrialBelowFloorDoesNotConfirm(t *testing.T) {
 		at := start.Add(time.Duration(i*15) * time.Second)
 		h.injectProbe(at, outcomeOK(20<<10, 60*time.Millisecond), outcomeOK(200<<10, 80*time.Millisecond))
 	}
-	if phase := phaseOf(h.tr); phase != upgradeTrial {
-		t.Fatalf("phase = %v, want trial; below-floor h3 must not confirm", phase)
+	{
+		phase := phaseOf(h.tr)
+		require.Equal(t, upgradeTrial, phase, "phase = %v, want trial; below-floor h3 must not confirm", phase)
 	}
-	if up := h.tr.Stats().H3Upgrade; up == nil || up.TrialConfirm != 0 || up.TrialReject != 0 {
-		t.Fatalf("upgrade stats after below-floor probes = %+v, want no verdicts", up)
+	{
+		up := h.tr.Stats().H3Upgrade
+		require.False(t, up == nil || up.TrialConfirm != 0 || up.TrialReject != 0, "upgrade stats after below-floor probes = %+v, want no verdicts", up)
 	}
 	at := start.Add(time.Duration(3*15) * time.Second)
 	h.injectProbe(at, outcomeOK(20<<10, 60*time.Millisecond), outcomeOK(400<<10, 80*time.Millisecond))
-	if phase := phaseOf(h.tr); phase != upgradeUpgraded {
-		t.Fatalf("phase = %v, want upgraded after the first above-floor confirmation", phase)
+	{
+		phase := phaseOf(h.tr)
+		require.Equal(t, upgradeUpgraded, phase, "phase = %v, want upgraded after the first above-floor confirmation", phase)
 	}
 }
 
@@ -2358,22 +2200,25 @@ func TestUpgradedRevertRequiresH2AtFloor(t *testing.T) {
 	start := h.startRepairTrial(t, base)
 	at := start.Add(time.Second)
 	h.injectProbe(at, outcomeOK(20<<10, 60*time.Millisecond), outcomeOK(400<<10, 80*time.Millisecond))
-	if phase := phaseOf(h.tr); phase != upgradeUpgraded {
-		t.Fatalf("phase = %v, want upgraded", phase)
+	{
+		phase := phaseOf(h.tr)
+		require.Equal(t, upgradeUpgraded, phase, "phase = %v, want upgraded", phase)
 	}
 	for range 2 {
 		at = at.Add(10 * time.Second)
 		h.injectProbe(at, outcomeOK(config.H3UpgradeMinGoodput-1, 60*time.Millisecond), outcomeOK(150<<10, 80*time.Millisecond))
 	}
-	if phase := phaseOf(h.tr); phase != upgradeUpgraded {
-		t.Fatalf("phase = %v, want upgraded while h2 probe is below the floor", phase)
+	{
+		phase := phaseOf(h.tr)
+		require.Equal(t, upgradeUpgraded, phase, "phase = %v, want upgraded while h2 probe is below the floor", phase)
 	}
 	for range 2 {
 		at = at.Add(10 * time.Second)
 		h.injectProbe(at, outcomeOK(config.H3UpgradeMinGoodput, 60*time.Millisecond), outcomeOK(150<<10, 80*time.Millisecond))
 	}
-	if phase := phaseOf(h.tr); phase != upgradeOff {
-		t.Fatalf("phase = %v, want off after h2 reaches the floor and h3 is not better", phase)
+	{
+		phase := phaseOf(h.tr)
+		require.Equal(t, upgradeOff, phase, "phase = %v, want off after h2 reaches the floor and h3 is not better", phase)
 	}
 }
 
@@ -2385,8 +2230,9 @@ func TestRepairTrialInconclusiveProbeDoesNotLookHealthy(t *testing.T) {
 	start := h.startRepairTrial(t, base)
 	h.injectProbe(start.Add(15*time.Second), probeOutcome{status: probeInconclusive},
 		outcomeOK(400<<10, 80*time.Millisecond))
-	if phase := phaseOf(h.tr); phase != upgradeUpgraded {
-		t.Fatalf("phase = %v, want upgraded; inconclusive h2 probe must not clear degradation evidence", phase)
+	{
+		phase := phaseOf(h.tr)
+		require.Equal(t, upgradeUpgraded, phase, "phase = %v, want upgraded; inconclusive h2 probe must not clear degradation evidence", phase)
 	}
 }
 
@@ -2396,17 +2242,17 @@ func TestStaleEpochAbandonDoesNotAffectCurrentPhase(t *testing.T) {
 	h.startRepairTrial(t, time.Now())
 	current := h.tr.upgradeEpoch.Load()
 	h.tr.abandonUpgrade(current-1, "stale")
-	if phase := phaseOf(h.tr); phase != upgradeTrial {
-		t.Fatalf("phase = %v, want trial after stale abandon", phase)
+	{
+		phase := phaseOf(h.tr)
+		require.Equal(t, upgradeTrial, phase, "phase = %v, want trial after stale abandon", phase)
 	}
 	h.secondary.openErr = errors.New("old open failure")
 	stream, err := h.tr.openUpgraded(context.Background(), transport.OpenRequest{}, current-1, h.tr.h2DownGen.Load())
-	if err != nil {
-		t.Fatalf("openUpgraded with stale epoch must fall back to h2: %v", err)
-	}
+	require.NoError(t, err, "openUpgraded with stale epoch must fall back to h2")
 	_ = stream.Close()
-	if phase := phaseOf(h.tr); phase != upgradeTrial {
-		t.Fatalf("phase = %v, want trial after stale h3 open failure", phase)
+	{
+		phase := phaseOf(h.tr)
+		require.Equal(t, upgradeTrial, phase, "phase = %v, want trial after stale h3 open failure", phase)
 	}
 	h.tr.stateMu.Lock()
 	h.tr.revertUpgradeLocked(time.Now(), "test abort", 0)
@@ -2415,9 +2261,7 @@ func TestStaleEpochAbandonDoesNotAffectCurrentPhase(t *testing.T) {
 	h.tr.stateMu.Lock()
 	cool := h.tr.cooldownUntil
 	h.tr.stateMu.Unlock()
-	if !cool.IsZero() {
-		t.Fatalf("stale abandon set cooldown while off: %v", cool)
-	}
+	require.True(t, cool.IsZero(), "stale abandon set cooldown while off: %v", cool)
 }
 
 // /stats 诊断快照暴露探针状态、配对、下限以及退出原因/冷却，而不是把旧样本当成当前证据。
@@ -2426,23 +2270,15 @@ func TestUpgradeStatsObservability(t *testing.T) {
 	h := newUpgradeHarness(t)
 	start := h.startRepairTrial(t, base)
 	up := h.tr.Stats().H3Upgrade
-	if up == nil {
-		t.Fatal("upgrade stats missing while enabled")
-	}
-	if up.Phase != "trial" || up.H2ProbeStatus != "ok" || up.H3ProbeStatus != "ok" ||
-		!up.ProbePaired || up.ProbeFloorBPS != int64(config.H3UpgradeMinGoodput) {
-		t.Fatalf("initial upgrade stats = %+v", up)
-	}
-	if up.ProbeIdleSkips != 0 || up.CooldownMS != 0 || up.LastExitReason != "" {
-		t.Fatalf("unexpected initial exit/idle stats = %+v", up)
-	}
+	require.NotNil(t, up, "upgrade stats missing while enabled")
+	require.False(t, up.Phase != "trial" || up.H2ProbeStatus != "ok" || up.H3ProbeStatus != "ok" ||
+		!up.ProbePaired || up.ProbeFloorBPS != int64(config.H3UpgradeMinGoodput), "initial upgrade stats = %+v", up)
+	require.False(t, up.ProbeIdleSkips != 0 || up.CooldownMS != 0 || up.LastExitReason != "", "unexpected initial exit/idle stats = %+v", up)
 
 	h.injectProbe(start.Add(15*time.Second), probeOutcome{status: probeInconclusive},
 		outcomeOK(400<<10, 80*time.Millisecond))
 	up = h.tr.Stats().H3Upgrade
-	if up.H2ProbeStatus != "inconclusive" || up.H3ProbeStatus != "ok" || up.ProbePaired {
-		t.Fatalf("stats after inconclusive probe = %+v", up)
-	}
+	require.False(t, up.H2ProbeStatus != "inconclusive" || up.H3ProbeStatus != "ok" || up.ProbePaired, "stats after inconclusive probe = %+v", up)
 
 	exited := newUpgradeHarness(t)
 	exited.startRepairTrial(t, base)
@@ -2450,10 +2286,8 @@ func TestUpgradeStatsObservability(t *testing.T) {
 	exited.injectProbe(at, outcomeOK(20<<10, 60*time.Millisecond), outcomeFailed())
 	exited.injectProbe(at.Add(15*time.Second), outcomeOK(20<<10, 60*time.Millisecond), outcomeFailed())
 	up = exited.tr.Stats().H3Upgrade
-	if up == nil || up.Phase != "off" || up.LastExitReason == "" || up.CooldownMS <= 0 ||
-		up.H3ProbeStatus != "failed" || up.ProbePaired {
-		t.Fatalf("stats after failed exit = %+v", up)
-	}
+	require.False(t, up == nil || up.Phase != "off" || up.LastExitReason == "" || up.CooldownMS <= 0 ||
+		up.H3ProbeStatus != "failed" || up.ProbePaired, "stats after failed exit = %+v", up)
 }
 
 // trial 的开始时间与确认/拒绝计数在退出后仍保留到下一次 trial；探针轮次随每轮推进。
@@ -2462,34 +2296,26 @@ func TestUpgradeStatsTrialDiagnosticsPersistAfterExit(t *testing.T) {
 	base := time.Now()
 	start := h.startRepairTrial(t, base)
 	up := h.tr.Stats().H3Upgrade
-	if up == nil || up.TrialStartedAt == nil || !up.TrialStartedAt.Equal(start) ||
-		up.TrialConfirm != 0 || up.TrialReject != 0 || up.ProbeRound != 1 {
-		t.Fatalf("initial trial diagnostics = %+v", up)
-	}
+	require.False(t, up == nil || up.TrialStartedAt == nil || !up.TrialStartedAt.Equal(start) ||
+		up.TrialConfirm != 0 || up.TrialReject != 0 || up.ProbeRound != 1, "initial trial diagnostics = %+v", up)
 
 	at := start.Add(15 * time.Second)
 	h.injectProbe(at, outcomeOK(20<<10, 60*time.Millisecond), outcomeOK(400<<10, 650*time.Millisecond))
 	up = h.tr.Stats().H3Upgrade
-	if up.TrialConfirm != 0 || up.TrialReject != 1 || up.ProbeRound != 2 {
-		t.Fatalf("trial diagnostics after one reject = %+v", up)
-	}
+	require.False(t, up.TrialConfirm != 0 || up.TrialReject != 1 || up.ProbeRound != 2, "trial diagnostics after one reject = %+v", up)
 
 	h.injectProbe(at.Add(15*time.Second), outcomeOK(20<<10, 60*time.Millisecond), outcomeOK(400<<10, 80*time.Millisecond))
 	up = h.tr.Stats().H3Upgrade
-	if up.Phase != "upgraded" || up.TrialConfirm != 1 || up.TrialReject != 1 ||
-		up.TrialStartedAt == nil || !up.TrialStartedAt.Equal(start) || up.ProbeRound != 3 {
-		t.Fatalf("trial diagnostics after promotion = %+v", up)
-	}
+	require.False(t, up.Phase != "upgraded" || up.TrialConfirm != 1 || up.TrialReject != 1 ||
+		up.TrialStartedAt == nil || !up.TrialStartedAt.Equal(start) || up.ProbeRound != 3, "trial diagnostics after promotion = %+v", up)
 
 	timeout := newUpgradeHarness(t)
 	timeoutStart := timeout.startRepairTrial(t, base)
 	timeout.tr.upgradeTick(timeoutStart.Add(config.H3UpgradeTrialTimeout + time.Second))
 	up = timeout.tr.Stats().H3Upgrade
-	if up.Phase != "off" || up.LastExitReason != "trial ended without enough evidence" ||
+	require.False(t, up.Phase != "off" || up.LastExitReason != "trial ended without enough evidence" ||
 		up.TrialStartedAt == nil || !up.TrialStartedAt.Equal(timeoutStart) ||
-		up.TrialConfirm != 0 || up.TrialReject != 0 || up.ProbeRound != 1 {
-		t.Fatalf("trial diagnostics after timeout = %+v", up)
-	}
+		up.TrialConfirm != 0 || up.TrialReject != 0 || up.ProbeRound != 1, "trial diagnostics after timeout = %+v", up)
 }
 
 // 探针端点不可用不再永久禁用升级：冷却结束后重新探测，服务端恢复即可重新进入 trial。
@@ -2500,19 +2326,17 @@ func TestProbeUnsupportedRetriesAfterCooldown(t *testing.T) {
 	h.advertise()
 	start := base.Add(time.Second)
 	h.injectProbe(start, probeOutcome{status: probeUnsupported}, probeOutcome{status: probeUnsupported})
-	if !h.tr.probeEndpointUnsupported(start.Add(time.Second)) {
-		t.Fatal("unsupported endpoint must enter cooldown")
-	}
+	require.True(t, h.tr.probeEndpointUnsupported(start.Add(time.Second)), "unsupported endpoint must enter cooldown")
 	after := start.Add(config.H3UpgradeProbeUnsupportedCooldown + time.Second)
-	if h.tr.probeEndpointUnsupported(after) {
-		t.Fatal("unsupported cooldown must expire")
-	}
+	require.False(t, h.tr.probeEndpointUnsupported(after), "unsupported cooldown must expire")
 	h.injectProbe(after, outcomeOK(20<<10, 60*time.Millisecond), outcomeOK(400<<10, 80*time.Millisecond))
-	if phase := phaseOf(h.tr); phase != upgradeTrial {
-		t.Fatalf("phase = %v, want trial after endpoint recovers and cooldown expires", phase)
+	{
+		phase := phaseOf(h.tr)
+		require.Equal(t, upgradeTrial, phase, "phase = %v, want trial after endpoint recovers and cooldown expires", phase)
 	}
-	if up := h.tr.Stats().H3Upgrade; up == nil || up.ProbeUnsupported {
-		t.Fatalf("stats probe_unsupported = %+v, want false after recovery", up)
+	{
+		up := h.tr.Stats().H3Upgrade
+		require.False(t, up == nil || up.ProbeUnsupported, "stats probe_unsupported = %+v, want false after recovery", up)
 	}
 }
 
@@ -2523,25 +2347,18 @@ func TestH3ProbeFailureDoesNotBlockRescue(t *testing.T) {
 	at := start.Add(time.Second)
 	h.injectProbe(at, outcomeOK(20<<10, 60*time.Millisecond), outcomeFailed())
 	h.injectProbe(at.Add(15*time.Second), outcomeOK(20<<10, 60*time.Millisecond), outcomeFailed())
-	if phase := phaseOf(h.tr); phase != upgradeOff {
-		t.Fatalf("phase = %v, want off after failing h3 probes", phase)
+	{
+		phase := phaseOf(h.tr)
+		require.Equal(t, upgradeOff, phase, "phase = %v, want off after failing h3 probes", phase)
 	}
-	if !h.tr.h3ProbeCoolingDown(time.Now()) {
-		t.Fatal("failing h3 probes must pause quality probes")
-	}
-	if h.tr.h3CoolingDown() {
-		t.Fatal("probe failures must not set the rescue cooldown")
-	}
+	require.True(t, h.tr.h3ProbeCoolingDown(time.Now()), "failing h3 probes must pause quality probes")
+	require.False(t, h.tr.h3CoolingDown(), "probe failures must not set the rescue cooldown")
 	h.tr.markH2Down(errors.New("tcp blocked"))
 	before := h.secondary.opened.Load()
 	stream, err := h.tr.Open(context.Background(), transport.OpenRequest{})
-	if err != nil {
-		t.Fatalf("Open after h2 down during probe cooldown: %v", err)
-	}
+	require.NoError(t, err, "Open after h2 down during probe cooldown")
 	_ = stream.Close()
-	if h.secondary.opened.Load() != before+1 {
-		t.Fatal("h3 rescue must stay available during probe cooldown")
-	}
+	require.Equal(t, before+1, h.secondary.opened.Load(), "h3 rescue must stay available during probe cooldown")
 }
 
 // trial 确认探针豁免空闲门控：持续繁忙时也能完成成对测量并在首轮确认后升级；
@@ -2570,22 +2387,26 @@ func TestTrialProbesBypassIdleGate(t *testing.T) {
 	h.tr.stateMu.Unlock()
 	h.tr.upgradeTick(time.Now())
 	h.waitProbeCalls(t, &calls, 2)
-	if phase := phaseOf(h.tr); phase != upgradeUpgraded {
-		t.Fatalf("phase = %v, want upgraded after busy trial probes confirm", phase)
+	{
+		phase := phaseOf(h.tr)
+		require.Equal(t, upgradeUpgraded, phase, "phase = %v, want upgraded after busy trial probes confirm", phase)
 	}
-	if up := h.tr.Stats().H3Upgrade; up == nil || up.ProbeIdleSkips != 0 || up.TrialConfirm != 1 {
-		t.Fatalf("upgrade stats after busy trial = %+v, want one confirmation and no idle skips", up)
+	{
+		up := h.tr.Stats().H3Upgrade
+		require.False(t, up == nil || up.ProbeIdleSkips != 0 || up.TrialConfirm != 1, "upgrade stats after busy trial = %+v, want one confirmation and no idle skips", up)
 	}
 
 	h.tr.stateMu.Lock()
 	h.tr.nextProbeAt = time.Now().Add(-time.Second)
 	h.tr.stateMu.Unlock()
 	h.tr.upgradeTick(time.Now())
-	if got := calls.Load(); got != 2 {
-		t.Fatalf("probe calls after upgrade while busy = %d, want no new round", got)
+	{
+		got := calls.Load()
+		require.EqualValues(t, 2, got, "probe calls after upgrade while busy = %d, want no new round", got)
 	}
-	if up := h.tr.Stats().H3Upgrade; up == nil || up.ProbeIdleSkips != 1 {
-		t.Fatalf("upgrade stats after busy periodic probe = %+v, want one idle skip", up)
+	{
+		up := h.tr.Stats().H3Upgrade
+		require.False(t, up == nil || up.ProbeIdleSkips != 1, "upgrade stats after busy periodic probe = %+v, want one idle skip", up)
 	}
 }
 
@@ -2598,20 +2419,17 @@ func TestUpgradeCooldownRetryScheduledAtCooldownEnd(t *testing.T) {
 	h.tr.startupProbePending = false
 	timeoutAt := start.Add(config.H3UpgradeTrialTimeout + time.Second)
 	h.tr.upgradeTick(timeoutAt)
-	if phase := phaseOf(h.tr); phase != upgradeOff {
-		t.Fatalf("phase = %v, want off after trial timeout", phase)
+	{
+		phase := phaseOf(h.tr)
+		require.Equal(t, upgradeOff, phase, "phase = %v, want off after trial timeout", phase)
 	}
 	cooldownEnd := timeoutAt.Add(config.H3UpgradeCooldown)
 	h.tr.stateMu.Lock()
 	next := h.tr.nextProbeAt
 	cooldown := h.tr.cooldownUntil
 	h.tr.stateMu.Unlock()
-	if !cooldown.Equal(cooldownEnd) {
-		t.Fatalf("cooldown until = %v, want %v", cooldown, cooldownEnd)
-	}
-	if !next.Equal(cooldownEnd) {
-		t.Fatalf("next probe = %v, want cooldown end %v", next, cooldownEnd)
-	}
+	require.True(t, cooldown.Equal(cooldownEnd), "cooldown until = %v, want %v", cooldown, cooldownEnd)
+	require.True(t, next.Equal(cooldownEnd), "next probe = %v, want cooldown end %v", next, cooldownEnd)
 
 	h.tr.probeSpeed = func() (int64, int64) {
 		return config.H3UpgradeIdleMaxUploadBPS + 1, 0
@@ -2622,8 +2440,9 @@ func TestUpgradeCooldownRetryScheduledAtCooldownEnd(t *testing.T) {
 		return outcomeOK(1<<20, 60*time.Millisecond)
 	}
 	h.tr.upgradeTick(cooldownEnd.Add(-time.Millisecond))
-	if got := calls.Load(); got != 0 {
-		t.Fatalf("probe calls before cooldown end = %d, want 0", got)
+	{
+		got := calls.Load()
+		require.EqualValues(t, 0, got, "probe calls before cooldown end = %d, want 0", got)
 	}
 	h.tr.upgradeTick(cooldownEnd)
 	h.waitProbeCalls(t, &calls, 2)
@@ -2632,15 +2451,15 @@ func TestUpgradeCooldownRetryScheduledAtCooldownEnd(t *testing.T) {
 	pending := h.tr.retryProbePending
 	h.tr.nextProbeAt = cooldownEnd.Add(-time.Second)
 	h.tr.stateMu.Unlock()
-	if pending {
-		t.Fatal("retry idle exemption must be consumed after launch")
-	}
+	require.False(t, pending, "retry idle exemption must be consumed after launch")
 	h.tr.upgradeTick(cooldownEnd.Add(time.Second))
-	if got := calls.Load(); got != 2 {
-		t.Fatalf("probe calls after consumed busy retry = %d, want 2", got)
+	{
+		got := calls.Load()
+		require.EqualValues(t, 2, got, "probe calls after consumed busy retry = %d, want 2", got)
 	}
-	if up := h.tr.Stats().H3Upgrade; up == nil || up.ProbeIdleSkips != 1 {
-		t.Fatalf("upgrade stats after consumed busy retry = %+v, want one idle skip", up)
+	{
+		up := h.tr.Stats().H3Upgrade
+		require.False(t, up == nil || up.ProbeIdleSkips != 1, "upgrade stats after consumed busy retry = %+v, want one idle skip", up)
 	}
 }
 
@@ -2655,8 +2474,9 @@ func TestUpgradeCooldownRetryDoesNotDelayRegularCadence(t *testing.T) {
 	h.tr.stateMu.Lock()
 	next := h.tr.nextProbeAt
 	h.tr.stateMu.Unlock()
-	if want := at.Add(time.Minute); !next.Equal(want) {
-		t.Fatalf("next probe = %v, want regular cadence %v", next, want)
+	{
+		want := at.Add(time.Minute)
+		require.True(t, next.Equal(want), "next probe = %v, want regular cadence %v", next, want)
 	}
 }
 
@@ -2669,8 +2489,9 @@ func TestInFlightOffProbeUsesTrialBypassAndMode(t *testing.T) {
 	h.injectProbe(base.Add(time.Second),
 		outcomeOK(1<<20, 60*time.Millisecond),
 		outcomeOK(2<<20, 60*time.Millisecond))
-	if phase := phaseOf(h.tr); phase != upgradeOff {
-		t.Fatalf("phase = %v, want off without Alt-Svc", phase)
+	{
+		phase := phaseOf(h.tr)
+		require.Equal(t, upgradeOff, phase, "phase = %v, want off without Alt-Svc", phase)
 	}
 	h.advertise()
 	h.tr.startupProbePending = false
@@ -2698,9 +2519,7 @@ func TestInFlightOffProbeUsesTrialBypassAndMode(t *testing.T) {
 	h.tr.probeFn = func(ctx context.Context, tr transport.Transport) probeOutcome {
 		n := calls.Add(1)
 		mode, ok := ctx.Value(probeRoundModeKey{}).(probeRoundMode)
-		if !ok {
-			t.Errorf("probe context is missing measurement mode")
-		}
+		assert.True(t, ok, "probe context is missing measurement mode")
 		if n <= int32(len(modes)) {
 			modes[n-1] = mode
 		}
@@ -2715,26 +2534,27 @@ func TestInFlightOffProbeUsesTrialBypassAndMode(t *testing.T) {
 	}
 
 	h.tr.upgradeTick(time.Now())
-	if phase := phaseOf(h.tr); phase != upgradeTrial {
-		t.Fatalf("phase after probe launch tick = %v, want trial", phase)
+	{
+		phase := phaseOf(h.tr)
+		require.Equal(t, upgradeTrial, phase, "phase after probe launch tick = %v, want trial", phase)
 	}
 	select {
 	case <-started:
 	case <-time.After(2 * time.Second):
-		t.Fatal("off-phase probe did not start before phase transition")
+		require.FailNow(t, "off-phase probe did not start before phase transition")
 	}
 	busy.Store(true)
 	release <- struct{}{}
 	h.waitProbeCalls(t, &calls, 2)
 
-	if modes[0] != probeRoundTrial || modes[1] != probeRoundTrial {
-		t.Fatalf("probe modes = %v, want both trial", modes)
+	require.False(t, modes[0] != probeRoundTrial || modes[1] != probeRoundTrial, "probe modes = %v, want both trial", modes)
+	{
+		phase := phaseOf(h.tr)
+		require.Equal(t, upgradeUpgraded, phase, "phase after in-flight trial probe = %v, want upgraded", phase)
 	}
-	if phase := phaseOf(h.tr); phase != upgradeUpgraded {
-		t.Fatalf("phase after in-flight trial probe = %v, want upgraded", phase)
-	}
-	if up := h.tr.Stats().H3Upgrade; up == nil || up.ProbeIdleSkips != 0 || up.TrialConfirm != 1 {
-		t.Fatalf("upgrade stats after in-flight trial probe = %+v, want one confirmation and no idle skips", up)
+	{
+		up := h.tr.Stats().H3Upgrade
+		require.False(t, up == nil || up.ProbeIdleSkips != 0 || up.TrialConfirm != 1, "upgrade stats after in-flight trial probe = %+v, want one confirmation and no idle skips", up)
 	}
 }
 
@@ -2754,17 +2574,12 @@ func TestProbeDoesNotRequireAltSvcInUpgradePhase(t *testing.T) {
 	}
 
 	h.tr.upgradeTick(time.Now())
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		h.tr.stateMu.Lock()
 		inFlight := h.tr.probeInFlight
 		h.tr.stateMu.Unlock()
-		if !inFlight && calls.Load() == 2 {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	if got := calls.Load(); got != 2 {
-		t.Fatalf("probe calls = %d, want a pair even with expired Alt-Svc in trial", got)
-	}
+		got := calls.Load()
+		assert.False(c, inFlight, "probe still in flight")
+		assert.EqualValues(c, 2, got, "probe calls = %d, want a pair even with expired Alt-Svc in trial", got)
+	}, 3*time.Second, 5*time.Millisecond)
 }

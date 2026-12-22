@@ -38,7 +38,7 @@ func TestTunEngineFailureTearsDownTunnel(t *testing.T) {
 	case msg := <-ui.notices:
 		require.Contains(t, msg, "系统全局流量已停止")
 	default:
-		t.Fatal("engine failure must notify the user")
+		require.Fail(t, "engine failure must notify the user")
 	}
 }
 

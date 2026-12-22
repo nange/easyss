@@ -1,9 +1,11 @@
 package probeutil
 
 import (
-	"math"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestIsPayloadContentType(t *testing.T) {
@@ -20,8 +22,9 @@ func TestIsPayloadContentType(t *testing.T) {
 		{"", false},
 		{"not a media type", false},
 	} {
-		if got := IsPayloadContentType(tc.value); got != tc.want {
-			t.Errorf("IsPayloadContentType(%q) = %v, want %v", tc.value, got, tc.want)
+		{
+			got := IsPayloadContentType(tc.value)
+			assert.Equal(t, tc.want, got, "IsPayloadContentType(%q) = %v, want %v", tc.value, got, tc.want)
 		}
 	}
 }
@@ -49,10 +52,7 @@ func TestGoodput(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			got := Goodput(tc.total, tc.first, tc.elapsed)
-			if math.Abs(got-tc.want) > 1 {
-				t.Fatalf("Goodput(%d, %d, %v) = %v, want %v",
-					tc.total, tc.first, tc.elapsed, got, tc.want)
-			}
+			require.InDelta(t, tc.want, got, 1, "Goodput(%d, %d, %v) = %v, want %v", tc.total, tc.first, tc.elapsed, got, tc.want)
 		})
 	}
 }

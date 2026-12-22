@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/nange/easyss/v3/config"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // newTestResolveCache 固定测试用的 TTL；需要断言过期的用例再覆写 c.ttl。
@@ -29,15 +31,12 @@ func TestResolveCacheReusesResult(t *testing.T) {
 
 	for range 3 {
 		addrs, err := c.lookup(context.Background(), "example.com:443")
-		if err != nil {
-			t.Fatalf("lookup: %v", err)
-		}
-		if len(addrs) != 1 {
-			t.Fatalf("addrs = %v, want one address", addrs)
-		}
+		require.NoError(t, err, "lookup")
+		require.Len(t, addrs, 1, "addrs = %v, want one address", addrs)
 	}
-	if got := calls.Load(); got != 1 {
-		t.Errorf("resolve calls = %d, want 1 (cached)", got)
+	{
+		got := calls.Load()
+		assert.EqualValues(t, 1, got, "resolve calls = %d, want 1 (cached)", got)
 	}
 }
 
@@ -49,17 +48,22 @@ func TestResolveCacheExpires(t *testing.T) {
 		calls.Add(1)
 		return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
 	})
+	now := time.Unix(1_700_000_000, 0)
+	c.now = func() time.Time { return now }
 	c.ttl = 5 * time.Millisecond
 
-	if _, err := c.lookup(context.Background(), "example.com:443"); err != nil {
-		t.Fatalf("first lookup: %v", err)
+	{
+		_, err := c.lookup(context.Background(), "example.com:443")
+		require.NoError(t, err, "first lookup")
 	}
-	time.Sleep(15 * time.Millisecond)
-	if _, err := c.lookup(context.Background(), "example.com:443"); err != nil {
-		t.Fatalf("second lookup: %v", err)
+	now = now.Add(c.ttl + time.Nanosecond)
+	{
+		_, err := c.lookup(context.Background(), "example.com:443")
+		require.NoError(t, err, "second lookup")
 	}
-	if got := calls.Load(); got != 2 {
-		t.Errorf("resolve calls = %d, want 2 (entry expired)", got)
+	{
+		got := calls.Load()
+		assert.EqualValues(t, 2, got, "resolve calls = %d, want 2 (entry expired)", got)
 	}
 }
 
@@ -73,18 +77,18 @@ func TestResolveCacheSkipsLiteralIP(t *testing.T) {
 	})
 
 	for range 2 {
-		if _, err := c.lookup(context.Background(), "1.1.1.1:443"); err != nil {
-			t.Fatalf("lookup: %v", err)
+		{
+			_, err := c.lookup(context.Background(), "1.1.1.1:443")
+			require.NoError(t, err, "lookup")
 		}
 	}
-	if got := calls.Load(); got != 2 {
-		t.Errorf("resolve calls = %d, want 2 (literal IPs bypass the cache)", got)
+	{
+		got := calls.Load()
+		assert.EqualValues(t, 2, got, "resolve calls = %d, want 2 (literal IPs bypass the cache)", got)
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(c.entries) != 0 {
-		t.Errorf("cache entries = %d, want 0", len(c.entries))
-	}
+	assert.Empty(t, c.entries, "cache entries = %d, want 0", len(c.entries))
 }
 
 func TestResolveCacheDoesNotCacheErrors(t *testing.T) {
@@ -99,43 +103,77 @@ func TestResolveCacheDoesNotCacheErrors(t *testing.T) {
 		return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
 	})
 
-	if _, err := c.lookup(context.Background(), "example.com:443"); !errors.Is(err, wantErr) {
-		t.Fatalf("first lookup error = %v, want %v", err, wantErr)
+	{
+		_, err := c.lookup(context.Background(), "example.com:443")
+		require.ErrorIs(t, err, wantErr, "first lookup error = %v, want %v", err, wantErr)
 	}
 	addrs, err := c.lookup(context.Background(), "example.com:443")
-	if err != nil {
-		t.Fatalf("second lookup: %v", err)
+	require.NoError(t, err, "second lookup")
+	require.Len(t, addrs, 1, "addrs = %v, want one address", addrs)
+	{
+		got := calls.Load()
+		assert.EqualValues(t, 2, got, "resolve calls = %d, want 2 (errors are not cached)", got)
 	}
-	if len(addrs) != 1 {
-		t.Fatalf("addrs = %v, want one address", addrs)
-	}
-	if got := calls.Load(); got != 2 {
-		t.Errorf("resolve calls = %d, want 2 (errors are not cached)", got)
-	}
+}
+
+// lookupReachedContext 在 lookup 执行到等待 singleflight 结果的 select 时关闭 reached：
+// lookup 在 DoChan 注册完成后才求值 Done，因此可据此确认调用方已经进入并发等待。
+type lookupReachedContext struct {
+	context.Context
+	reached chan struct{}
+	once    sync.Once
+}
+
+func newLookupReachedContext(parent context.Context) *lookupReachedContext {
+	return &lookupReachedContext{Context: parent, reached: make(chan struct{})}
+}
+
+func (c *lookupReachedContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.reached) })
+	return c.Context.Done()
 }
 
 func TestResolveCacheCoalescesConcurrentMisses(t *testing.T) {
 	t.Parallel()
 
+	const callers = 8
 	var calls atomic.Int64
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseResolver := func() { releaseOnce.Do(func() { close(release) }) }
 	c := newTestResolveCache(func(context.Context, string) ([]netip.Addr, error) {
 		calls.Add(1)
-		time.Sleep(30 * time.Millisecond)
+		<-release
 		return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
 	})
 
 	var wg sync.WaitGroup
-	for range 8 {
+	t.Cleanup(func() {
+		releaseResolver()
+		wg.Wait()
+	})
+	waiters := make([]*lookupReachedContext, callers)
+	for i := range callers {
+		ctx := newLookupReachedContext(context.Background())
+		waiters[i] = ctx
 		wg.Go(func() {
-			if _, err := c.lookup(context.Background(), "example.com:443"); err != nil {
-				t.Errorf("lookup: %v", err)
-			}
+			_, err := c.lookup(ctx, "example.com:443")
+			assert.NoError(t, err, "lookup")
 		})
 	}
+	for _, ctx := range waiters {
+		select {
+		case <-ctx.reached:
+		case <-time.After(5 * time.Second):
+			require.FailNow(t, "a concurrent caller never reached the singleflight wait")
+		}
+	}
+	releaseResolver()
 	wg.Wait()
 
-	if got := calls.Load(); got != 1 {
-		t.Errorf("resolve calls = %d, want 1 (concurrent misses coalesced)", got)
+	{
+		got := calls.Load()
+		assert.EqualValues(t, 1, got, "resolve calls = %d, want 1 (concurrent misses coalesced)", got)
 	}
 }
 
@@ -148,16 +186,15 @@ func TestResolveCacheBoundsEntries(t *testing.T) {
 	c.max = 4
 
 	for i := range 10 {
-		if _, err := c.lookup(context.Background(), fmt.Sprintf("host%d.example.com:443", i)); err != nil {
-			t.Fatalf("lookup %d: %v", i, err)
+		{
+			_, err := c.lookup(context.Background(), fmt.Sprintf("host%d.example.com:443", i))
+			require.NoError(t, err, "lookup %d", i)
 		}
 	}
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(c.entries) > c.max {
-		t.Errorf("cache entries = %d, want <= %d", len(c.entries), c.max)
-	}
+	assert.LessOrEqual(t, len(c.entries), c.max, "cache entries = %d, want <= %d", len(c.entries), c.max)
 }
 
 // TestResolveCacheEvictsExpiredFirst 固定容量满时先清过期条目：过期的解析结果不该把
@@ -179,11 +216,10 @@ func TestResolveCacheEvictsExpiredFirst(t *testing.T) {
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(c.entries) != 1 {
-		t.Fatalf("entries = %d, want 1 (expired entries purged)", len(c.entries))
-	}
-	if _, ok := c.entries["c.example.com"]; !ok {
-		t.Error("new entry was not stored")
+	require.Len(t, c.entries, 1, "entries = %d, want 1 (expired entries purged)", len(c.entries))
+	{
+		_, ok := c.entries["c.example.com"]
+		assert.True(t, ok, "new entry was not stored")
 	}
 }
 
@@ -206,15 +242,15 @@ func TestResolveCacheEvictsSoonestExpiring(t *testing.T) {
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(c.entries) != 2 {
-		t.Fatalf("entries = %d, want 2", len(c.entries))
-	}
-	if _, ok := c.entries["a.example.com"]; ok {
-		t.Error("the soonest-expiring entry must be evicted")
+	require.Len(t, c.entries, 2, "entries = %d, want 2", len(c.entries))
+	{
+		_, ok := c.entries["a.example.com"]
+		assert.False(t, ok, "the soonest-expiring entry must be evicted")
 	}
 	for _, key := range []string{"b.example.com", "c.example.com"} {
-		if _, ok := c.entries[key]; !ok {
-			t.Errorf("entry %q was evicted", key)
+		{
+			_, ok := c.entries[key]
+			assert.True(t, ok, "entry %q was evicted", key)
 		}
 	}
 }
@@ -237,9 +273,8 @@ func TestResolveCacheKey(t *testing.T) {
 	}
 	for _, tt := range tests {
 		key, ok := resolveCacheKey(tt.target)
-		if key != tt.key || ok != tt.ok {
-			t.Errorf("resolveCacheKey(%q) = (%q, %v), want (%q, %v)", tt.target, key, ok, tt.key, tt.ok)
-		}
+		assert.Equal(t, tt.key, key, "resolveCacheKey(%q) = (%q, %v), want (%q, %v)", tt.target, key, ok, tt.key, tt.ok)
+		assert.Equal(t, tt.ok, ok, "resolveCacheKey(%q) = (%q, %v), want (%q, %v)", tt.target, key, ok, tt.key, tt.ok)
 	}
 }
 
@@ -261,11 +296,10 @@ func TestNewProxyHandlerResolveCacheTTL(t *testing.T) {
 			t.Parallel()
 
 			h := NewProxyHandler(ProxyHandlerConfig{Timeouts: config.Timeouts{Base: tt.base}})
-			if h.deps.resolveCache == nil {
-				t.Fatal("expected a resolve cache")
-			}
-			if got := h.deps.resolveCache.ttl; got != tt.want {
-				t.Errorf("resolve cache TTL = %v, want %v", got, tt.want)
+			require.NotNil(t, h.deps.resolveCache, "expected a resolve cache")
+			{
+				got := h.deps.resolveCache.ttl
+				assert.Equal(t, tt.want, got, "resolve cache TTL = %v, want %v", got, tt.want)
 			}
 		})
 	}

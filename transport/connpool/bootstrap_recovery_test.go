@@ -18,6 +18,7 @@ import (
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/stats"
 	"github.com/nange/easyss/v3/transport"
+	"github.com/stretchr/testify/require"
 )
 
 func newRecoveryStream(t *testing.T) *poolStream {
@@ -37,8 +38,9 @@ func TestHTTP2Stream_AwaitResponse(t *testing.T) {
 		s.deliver(roundTripResult{
 			resp: &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("ok"))},
 		})
-		if err := s.AwaitResponse(context.Background()); err != nil {
-			t.Fatalf("AwaitResponse = %v, want nil for a ready response", err)
+		{
+			err := s.AwaitResponse(context.Background())
+			require.NoError(t, err, "AwaitResponse = %v, want nil for a ready response", err)
 		}
 	})
 
@@ -47,9 +49,7 @@ func TestHTTP2Stream_AwaitResponse(t *testing.T) {
 		sentinel := errors.New("connection reset by peer")
 		s.deliver(roundTripResult{err: sentinel})
 		err := s.AwaitResponse(context.Background())
-		if !errors.Is(err, sentinel) {
-			t.Fatalf("AwaitResponse = %v, want it to wrap the transport error", err)
-		}
+		require.ErrorIs(t, err, sentinel, "AwaitResponse = %v, want it to wrap the transport error", err)
 	})
 
 	t.Run("handshake rejection is a ready result", func(t *testing.T) {
@@ -58,8 +58,9 @@ func TestHTTP2Stream_AwaitResponse(t *testing.T) {
 			StatusCode: http.StatusBadRequest,
 			Status:     "400 Bad Request",
 		}})
-		if err := s.AwaitResponse(context.Background()); err != nil {
-			t.Fatalf("AwaitResponse = %v, want nil for a rejected handshake (not a network failure)", err)
+		{
+			err := s.AwaitResponse(context.Background())
+			require.NoError(t, err, "AwaitResponse = %v, want nil for a rejected handshake (not a network failure)", err)
 		}
 	})
 
@@ -67,8 +68,9 @@ func TestHTTP2Stream_AwaitResponse(t *testing.T) {
 		s := newRecoveryStream(t)
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 		defer cancel()
-		if err := s.AwaitResponse(ctx); !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("AwaitResponse = %v, want context.DeadlineExceeded", err)
+		{
+			err := s.AwaitResponse(ctx)
+			require.ErrorIs(t, err, context.DeadlineExceeded, "AwaitResponse = %v, want context.DeadlineExceeded", err)
 		}
 	})
 }
@@ -81,9 +83,7 @@ func TestHTTP2Stream_ConnAlive(t *testing.T) {
 		s := livenessStream(newProbeSlot(), prober.alive)
 
 		alive, ok := s.ConnAlive(context.Background())
-		if !ok || !alive {
-			t.Fatalf("ConnAlive = (%v, %v), want (true, true)", alive, ok)
-		}
+		require.False(t, !ok || !alive, "ConnAlive = (%v, %v), want (true, true)", alive, ok)
 	})
 
 	t.Run("rate limited response counts as alive", func(t *testing.T) {
@@ -95,9 +95,7 @@ func TestHTTP2Stream_ConnAlive(t *testing.T) {
 		s := livenessStream(newProbeSlot(), prober.alive)
 
 		alive, ok := s.ConnAlive(context.Background())
-		if !ok || !alive {
-			t.Fatalf("ConnAlive = (%v, %v), want (true, true) for a 429", alive, ok)
-		}
+		require.False(t, !ok || !alive, "ConnAlive = (%v, %v), want (true, true) for a 429", alive, ok)
 	})
 
 	t.Run("fallback page counts as alive", func(t *testing.T) {
@@ -110,9 +108,7 @@ func TestHTTP2Stream_ConnAlive(t *testing.T) {
 		s := livenessStream(newProbeSlot(), prober.alive)
 
 		alive, ok := s.ConnAlive(context.Background())
-		if !ok || !alive {
-			t.Fatalf("ConnAlive = (%v, %v), want (true, true) for a fallback page", alive, ok)
-		}
+		require.False(t, !ok || !alive, "ConnAlive = (%v, %v), want (true, true) for a fallback page", alive, ok)
 	})
 
 	t.Run("unreachable server is dead", func(t *testing.T) {
@@ -123,9 +119,7 @@ func TestHTTP2Stream_ConnAlive(t *testing.T) {
 		s := livenessStream(newProbeSlot(), prober.alive)
 
 		alive, ok := s.ConnAlive(context.Background())
-		if !ok || alive {
-			t.Fatalf("ConnAlive = (%v, %v), want (false, true) for an unreachable server", alive, ok)
-		}
+		require.False(t, !ok || alive, "ConnAlive = (%v, %v), want (false, true) for an unreachable server", alive, ok)
 	})
 
 	t.Run("probe timeout is unknown", func(t *testing.T) {
@@ -143,19 +137,19 @@ func TestHTTP2Stream_ConnAlive(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 		defer cancel()
 		alive, ok := s.ConnAlive(ctx)
-		if ok || alive {
-			t.Fatalf("ConnAlive = (%v, %v), want (false, false) after the probe's own budget expired", alive, ok)
-		}
+		require.False(t, ok || alive, "ConnAlive = (%v, %v), want (false, false) after the probe's own budget expired", alive, ok)
 	})
 
 	t.Run("no liveness function cannot judge", func(t *testing.T) {
 		s := &poolStream{slot: newProbeSlot()}
-		if alive, ok := s.ConnAlive(context.Background()); ok || alive {
-			t.Fatalf("ConnAlive = (%v, %v), want (false, false) without a prober", alive, ok)
+		{
+			alive, ok := s.ConnAlive(context.Background())
+			require.False(t, ok || alive, "ConnAlive = (%v, %v), want (false, false) without a prober", alive, ok)
 		}
 		empty := &poolStream{}
-		if alive, ok := empty.ConnAlive(context.Background()); ok || alive {
-			t.Fatalf("ConnAlive = (%v, %v), want (false, false) without a slot", alive, ok)
+		{
+			alive, ok := empty.ConnAlive(context.Background())
+			require.False(t, ok || alive, "ConnAlive = (%v, %v), want (false, false) without a slot", alive, ok)
 		}
 	})
 
@@ -164,8 +158,9 @@ func TestHTTP2Stream_ConnAlive(t *testing.T) {
 		slot := newProbeSlot()
 		prober := &slotProber{serverURL: "https://127.0.0.1:1", token: "unused"}
 		s := &poolStream{slot: slot, liveness: prober.alive}
-		if alive, ok := s.ConnAlive(context.Background()); ok || alive {
-			t.Fatalf("ConnAlive = (%v, %v), want (false, false) before the request is submitted", alive, ok)
+		{
+			alive, ok := s.ConnAlive(context.Background())
+			require.False(t, ok || alive, "ConnAlive = (%v, %v), want (false, false) before the request is submitted", alive, ok)
 		}
 	})
 }
@@ -219,12 +214,11 @@ func TestHTTP2Stream_InvalidateConnClosesExactlyOnce(t *testing.T) {
 	}
 	wg.Wait()
 
-	if got := conn.closes.Load(); got != 1 {
-		t.Fatalf("underlying Close called %d times, want exactly 1", got)
+	{
+		got := conn.closes.Load()
+		require.Equal(t, int32(1), got, "underlying Close called %d times, want exactly 1", got)
 	}
-	if slot.connIdentity() != nil {
-		t.Fatal("the generation's conn pointer must be cleared after invalidation")
-	}
+	require.Nil(t, slot.connIdentity(), "the generation's conn pointer must be cleared after invalidation")
 }
 
 // 流只持有自己提交时的那一代：槽位换代并拨出新连接后，旧一代的判死既杀不掉
@@ -236,34 +230,26 @@ func TestHTTP2Stream_InvalidateConnDoesNotKillNewConnection(t *testing.T) {
 	slot := slotWithGenFactory()
 	oldGen := slot.generation()
 	staleSC := attachConn(slot, stale)
-	if !slot.invalidateConnIf(oldGen, staleSC, "other stream") {
-		t.Fatal("the first invalidation must win")
-	}
+	require.True(t, slot.invalidateConnIf(oldGen, staleSC, "other stream"), "the first invalidation must win")
 	newGen := slot.generation()
-	if newGen == oldGen {
-		t.Fatal("the pool must have been replaced")
-	}
+	require.NotSame(t, oldGen, newGen, "the pool must have been replaced")
 	healthySC := attachConn(slot, healthy)
 
 	s := &poolStream{slot: slot}
 	s.gen.Store(oldGen)
 	s.conn.Store(staleSC)
-	if !s.InvalidateConn() {
-		t.Fatal("a stream on an already invalidated connection must report handled instead of falling back to global CloseIdle")
-	}
+	require.True(t, s.InvalidateConn(), "a stream on an already invalidated connection must report handled instead of falling back to global CloseIdle")
 
-	if got := stale.closes.Load(); got != 1 {
-		t.Fatalf("stale connection closed %d times, want 1 (the first invalidation only)", got)
+	{
+		got := stale.closes.Load()
+		require.Equal(t, int32(1), got, "stale connection closed %d times, want 1 (the first invalidation only)", got)
 	}
-	if got := healthy.closes.Load(); got != 0 {
-		t.Fatalf("the healthy connection on the new generation was closed %d times, want 0", got)
+	{
+		got := healthy.closes.Load()
+		require.Zero(t, got, "the healthy connection on the new generation was closed %d times, want 0", got)
 	}
-	if slot.generation() != newGen {
-		t.Fatal("a retired generation's identity must not replace the current pool")
-	}
-	if newGen.conn.Load() != healthySC {
-		t.Fatal("the newer generation must keep its own connection")
-	}
+	require.Same(t, newGen, slot.generation(), "a retired generation's identity must not replace the current pool")
+	require.Same(t, healthySC, newGen.conn.Load(), "the newer generation must keep its own connection")
 }
 
 // net/http 在连接满流或 GOAWAY 后会于同一代里再拨一条并顶替身份。旧流失效只关闭
@@ -281,22 +267,18 @@ func TestHTTP2Stream_InvalidateConnClosesOnlySameGenerationOldIdentity(t *testin
 	replacement := &countingConn{}
 	replacementID := attachConn(slot, replacement)
 
-	if !s.InvalidateConn() {
-		t.Fatal("the old stream must be able to invalidate the connection it actually used")
-	}
+	require.True(t, s.InvalidateConn(), "the old stream must be able to invalidate the connection it actually used")
 
-	if got := replacement.closes.Load(); got != 0 {
-		t.Fatalf("the replacement connection was closed %d times, want 0", got)
+	{
+		got := replacement.closes.Load()
+		require.Zero(t, got, "the replacement connection was closed %d times, want 0", got)
 	}
-	if got := dead.closes.Load(); got != 1 {
-		t.Fatalf("the old connection was closed %d times, want 1", got)
+	{
+		got := dead.closes.Load()
+		require.Equal(t, int32(1), got, "the old connection was closed %d times, want 1", got)
 	}
-	if slot.generation() != gen {
-		t.Fatal("a failed identity CAS must keep the generation")
-	}
-	if gen.conn.Load() != replacementID {
-		t.Fatal("the replacement must stay the generation's connection identity")
-	}
+	require.Same(t, gen, slot.generation(), "a failed identity CAS must keep the generation")
+	require.Same(t, replacementID, gen.conn.Load(), "the replacement must stay the generation's connection identity")
 }
 
 // 一次 RoundTrip 可能因 errClientConnUnusable 带未读 body 重试并再次触发 GotConn：记最后
@@ -308,14 +290,16 @@ func TestHTTP2Stream_NoteConnKeepsTheLastConnection(t *testing.T) {
 	s := &poolStream{}
 	s.noteConn(httptrace.GotConnInfo{Conn: &trackedConnForTest{self: first}})
 	s.noteConn(httptrace.GotConnInfo{Conn: &trackedConnForTest{self: second}})
-	if got := s.conn.Load(); got != second {
-		t.Fatalf("identity = %p, want the connection of the last GotConn %p", got, second)
+	{
+		got := s.conn.Load()
+		require.Same(t, second, got, "identity = %p, want the connection of the last GotConn %p", got, second)
 	}
 
 	s.noteConn(httptrace.GotConnInfo{Conn: &countingConn{}})
 	s.noteConn(httptrace.GotConnInfo{Conn: &trackedConnForTest{}})
-	if got := s.conn.Load(); got != second {
-		t.Fatal("an unusable report must not overwrite the recorded identity")
+	{
+		got := s.conn.Load()
+		require.Same(t, second, got, "an unusable report must not overwrite the recorded identity")
 	}
 }
 
@@ -336,15 +320,15 @@ func TestHTTP2Stream_InvalidateConnClosesRetriedConnection(t *testing.T) {
 
 	s.InvalidateConn()
 
-	if got := retried.closes.Load(); got != 1 {
-		t.Fatalf("the retried connection closed %d times, want 1", got)
+	{
+		got := retried.closes.Load()
+		require.Equal(t, int32(1), got, "the retried connection closed %d times, want 1", got)
 	}
-	if got := first.closes.Load(); got != 0 {
-		t.Fatalf("the first connection closed %d times, want 0: net/http already replaced it", got)
+	{
+		got := first.closes.Load()
+		require.Zero(t, got, "the first connection closed %d times, want 0: net/http already replaced it", got)
 	}
-	if slot.generation() == gen {
-		t.Fatal("invalidating the stream's connection must replace the generation")
-	}
+	require.NotSame(t, gen, slot.generation(), "invalidating the stream's connection must replace the generation")
 }
 
 // 身份只来自 GotConn：没有它就不失效，绝不退回"这一代的当前连接"。未提交（gen 为 nil）
@@ -356,22 +340,14 @@ func TestHTTP2Stream_InvalidateConnWithoutIdentityIsNoOp(t *testing.T) {
 
 	s := &poolStream{slot: slot} // gen 为 nil：请求还没提交
 	s.InvalidateConn()
-	if conn.closes.Load() != 0 {
-		t.Fatal("no connection may be closed before the request is submitted")
-	}
-	if slot.connIdentity() != sc {
-		t.Fatal("the connection identity must be untouched")
-	}
+	require.Zero(t, conn.closes.Load(), "no connection may be closed before the request is submitted")
+	require.Same(t, sc, slot.connIdentity(), "the connection identity must be untouched")
 
 	noConn := &poolStream{slot: slot}
 	noConn.gen.Store(gen)
 	noConn.InvalidateConn()
-	if conn.closes.Load() != 0 {
-		t.Fatal("a stream that never got a connection must not close the generation's connection")
-	}
-	if slot.generation() != gen || slot.connIdentity() != sc {
-		t.Fatal("the generation and its connection must be untouched")
-	}
+	require.Zero(t, conn.closes.Load(), "a stream that never got a connection must not close the generation's connection")
+	require.False(t, slot.generation() != gen || slot.connIdentity() != sc, "the generation and its connection must be untouched")
 
 	noSlot := &poolStream{}
 	noSlot.InvalidateConn()
@@ -387,31 +363,23 @@ func TestTrackedConnCloseRetiresGeneration(t *testing.T) {
 	sc := attachConn(slot, conn)
 
 	tracked := &trackedConnForTest{Conn: conn, gen: gen, self: sc}
-	if err := tracked.Close(); err != nil {
-		t.Fatalf("trackedConnForTest.Close: %v", err)
+	{
+		err := tracked.Close()
+		require.NoError(t, err, "trackedConnForTest.Close")
 	}
 
-	if got := conn.closes.Load(); got != 1 {
-		t.Fatalf("connection closed %d times, want 1", got)
+	{
+		got := conn.closes.Load()
+		require.Equal(t, int32(1), got, "connection closed %d times, want 1", got)
 	}
-	if gen.conn.Load() != nil {
-		t.Fatal("the retired generation must not keep a connection identity")
-	}
-	if slot.generation() == gen {
-		t.Fatal("closing the connection must advance the generation")
-	}
-	if slot.connIdentity() != nil {
-		t.Fatal("the new generation must start without a connection")
-	}
-	if slot.pool() == oldPool {
-		t.Fatal("the new generation must have its own pool")
-	}
+	require.Nil(t, gen.conn.Load(), "the retired generation must not keep a connection identity")
+	require.NotSame(t, gen, slot.generation(), "closing the connection must advance the generation")
+	require.Nil(t, slot.connIdentity(), "the new generation must start without a connection")
+	require.NotSame(t, oldPool, slot.pool(), "the new generation must have its own pool")
 
 	next := slot.generation()
 	_ = tracked.Close()
-	if slot.generation() != next {
-		t.Fatal("a repeated close must not advance the generation again")
-	}
+	require.Same(t, next, slot.generation(), "a repeated close must not advance the generation again")
 }
 
 // blockingCloseConn 的 Close 阻塞到 unblock，把"关闭还没完成"的窗口稳定留在测试里。
@@ -455,21 +423,20 @@ func TestTrackedConnCloseRetiresBeforeClosing(t *testing.T) {
 	select {
 	case <-conn.closeStarted:
 	case <-time.After(time.Second):
-		t.Fatal("the underlying connection was never closed")
+		require.Fail(t, "the underlying connection was never closed")
 	}
 
-	if slot.generation() == gen {
-		t.Fatal("the generation must be retired before the connection is closed")
-	}
-	if prev := gen.conn.Swap(NewConn(&countingConn{})); prev != nil {
-		t.Fatal("a dial completing during Close would still see the retired connection")
+	require.NotSame(t, gen, slot.generation(), "the generation must be retired before the connection is closed")
+	{
+		prev := gen.conn.Swap(NewConn(&countingConn{}))
+		require.Nil(t, prev, "a dial completing during Close would still see the retired connection")
 	}
 
 	conn.unblock()
 	select {
 	case <-closed:
 	case <-time.After(time.Second):
-		t.Fatal("Close did not return after the connection was released")
+		require.Fail(t, "Close did not return after the connection was released")
 	}
 }
 
@@ -487,28 +454,22 @@ func TestTrackedConnCloseKeepsNewerGeneration(t *testing.T) {
 	slot.gen.Store(newGen)
 
 	tracked := &trackedConnForTest{Conn: old, gen: oldGen, self: oldSC}
-	if err := tracked.Close(); err != nil {
-		t.Fatalf("trackedConnForTest.Close: %v", err)
+	{
+		err := tracked.Close()
+		require.NoError(t, err, "trackedConnForTest.Close")
 	}
 
-	if got := old.closes.Load(); got != 1 {
-		t.Fatalf("old connection closed %d times, want 1", got)
+	{
+		got := old.closes.Load()
+		require.Equal(t, int32(1), got, "old connection closed %d times, want 1", got)
 	}
-	if oldGen.conn.Load() != nil {
-		t.Fatal("trackedConnForTest.Close must clear the pointer it owns")
-	}
-	if slot.generation() != newGen {
-		t.Fatal("a stale generation must not replace the current pool")
-	}
-	if newGen.conn.Load() != newSC {
-		t.Fatal("trackedConnForTest.Close must not clear a newer generation's pointer")
-	}
+	require.Nil(t, oldGen.conn.Load(), "trackedConnForTest.Close must clear the pointer it owns")
+	require.Same(t, newGen, slot.generation(), "a stale generation must not replace the current pool")
+	require.Same(t, newSC, newGen.conn.Load(), "trackedConnForTest.Close must not clear a newer generation's pointer")
 
 	stale := &trackedConnForTest{Conn: newConn, gen: oldGen, self: newSC}
 	_ = stale.Close()
-	if newGen.conn.Load() != newSC {
-		t.Fatal("a retired generation's identity must not clear the current connection")
-	}
+	require.Same(t, newSC, newGen.conn.Load(), "a retired generation's identity must not clear the current connection")
 }
 
 func newH2Server(t *testing.T) (*httptest.Server, *atomic.Int32) {
@@ -543,9 +504,7 @@ func newRecoveryTransport(t *testing.T, serverURL, probeToken string) transport.
 		MaxSlotCount: 1,
 		Timeouts:     config.Timeouts{Base: time.Second},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	t.Cleanup(func() { _ = tr.Close() })
 	return tr
 }
@@ -563,15 +522,14 @@ func TestHTTP2Transport_InvalidateConnForcesNewConnection(t *testing.T) {
 			Salt:         "dGVzdHNhbHR0ZXN0c2FsdA",
 			HighPriority: true,
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		return stream
 	}
 
 	first := open()
-	if _, err := first.Write([]byte("abcd")); err != nil {
-		t.Fatalf("write bootstrap record: %v", err)
+	{
+		_, err := first.Write([]byte("abcd"))
+		require.NoError(t, err, "write bootstrap record")
 	}
 	first.InvalidateConn()
 	_ = first.Close()
@@ -582,13 +540,15 @@ func TestHTTP2Transport_InvalidateConnForcesNewConnection(t *testing.T) {
 
 	second := open()
 	defer second.Close() //nolint:errcheck
-	if _, err := second.Write([]byte("abcd")); err != nil {
-		t.Fatalf("write on the second stream: %v", err)
+	{
+		_, err := second.Write([]byte("abcd"))
+		require.NoError(t, err, "write on the second stream")
 	}
 	_, _ = io.Copy(io.Discard, second)
 
-	if got := conns.Load(); got < 2 {
-		t.Fatalf("server saw %d connections, want at least 2 after invalidation", got)
+	{
+		got := conns.Load()
+		require.GreaterOrEqual(t, got, int32(2), "server saw %d connections, want at least 2 after invalidation", got)
 	}
 }
 
@@ -608,13 +568,12 @@ func TestHTTP2Transport_AwaitAndLivenessWiring(t *testing.T) {
 		Salt:         "dGVzdHNhbHR0ZXN0c2FsdA",
 		HighPriority: true,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	defer stream.Close() //nolint:errcheck
 
-	if alive, known := stream.ConnAlive(context.Background()); known || alive {
-		t.Fatalf("ConnAlive = (%v, %v), want (false, false) without a probe token", alive, known)
+	{
+		alive, known := stream.ConnAlive(context.Background())
+		require.False(t, known || alive, "ConnAlive = (%v, %v), want (false, false) without a probe token", alive, known)
 	}
 }
 
@@ -631,11 +590,13 @@ func TestHTTP2Stream_CloseClosesLateResponseBody(t *testing.T) {
 		_ = s.Close()
 		s.deliver(roundTripResult{resp: &http.Response{StatusCode: http.StatusOK, Body: body}})
 
-		if got := body.closed.Load(); got != 1 {
-			t.Fatalf("late response body closed %d times, want 1", got)
+		{
+			got := body.closed.Load()
+			require.Equal(t, int32(1), got, "late response body closed %d times, want 1", got)
 		}
-		if _, err := s.Read(make([]byte, 4)); !errors.Is(err, io.ErrClosedPipe) {
-			t.Fatalf("Read = %v, want io.ErrClosedPipe on an abandoned stream", err)
+		{
+			_, err := s.Read(make([]byte, 4))
+			require.ErrorIs(t, err, io.ErrClosedPipe, "Read = %v, want io.ErrClosedPipe on an abandoned stream", err)
 		}
 	})
 
@@ -644,11 +605,13 @@ func TestHTTP2Stream_CloseClosesLateResponseBody(t *testing.T) {
 		body := newBody()
 		s.deliver(roundTripResult{resp: &http.Response{StatusCode: http.StatusOK, Body: body}})
 
-		if err := s.Close(); err != nil {
-			t.Fatalf("Close: %v", err)
+		{
+			err := s.Close()
+			require.NoError(t, err, "Close")
 		}
-		if got := body.closed.Load(); got != 1 {
-			t.Fatalf("undelivered response body closed %d times, want 1", got)
+		{
+			got := body.closed.Load()
+			require.Equal(t, int32(1), got, "undelivered response body closed %d times, want 1", got)
 		}
 	})
 }
@@ -701,31 +664,26 @@ func TestHTTP2Transport_LivenessSharesInflightConnection(t *testing.T) {
 		Salt:         "dGVzdHNhbHR0ZXN0c2FsdA",
 		HighPriority: true,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	defer stream.Close() //nolint:errcheck
 
-	if _, err := stream.Write([]byte("abcd")); err != nil {
-		t.Fatalf("write bootstrap record: %v", err)
+	{
+		_, err := stream.Write([]byte("abcd"))
+		require.NoError(t, err, "write bootstrap record")
 	}
 	select {
 	case <-inflight:
 	case <-time.After(2 * time.Second):
-		t.Fatal("the server never received the in-flight request")
+		require.Fail(t, "the server never received the in-flight request")
 	}
 
 	// 测试用 realFactory 走 tls.Client 包装后的 http.Transport，GotConn 看不到适配器身份；
 	// 生产 http2 适配器的 trackedConn 会回报该身份。这里直接绑定到本流实际提交的那一代连接，
 	// 复刻 GotConn 之后的不变量，使后续探测必须验证"同连接"门禁。
 	ps, ok := stream.(*poolStream)
-	if !ok {
-		t.Fatalf("stream type = %T, want *poolStream", stream)
-	}
+	require.True(t, ok, "stream type = %T, want *poolStream", stream)
 	gen := ps.gen.Load()
-	if gen == nil || gen.conn.Load() == nil {
-		t.Fatal("test stream has no submitted connection identity")
-	}
+	require.False(t, gen == nil || gen.conn.Load() == nil, "test stream has no submitted connection identity")
 	ps.conn.Store(gen.conn.Load())
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -733,11 +691,10 @@ func TestHTTP2Transport_LivenessSharesInflightConnection(t *testing.T) {
 
 	start := time.Now()
 	alive, known := stream.ConnAlive(ctx)
-	if !known || !alive {
-		t.Fatalf("ConnAlive = (%v, %v), want (true, true) while a stream is in flight", alive, known)
-	}
-	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
-		t.Fatalf("liveness probe took %v, want it served concurrently on the shared connection", elapsed)
+	require.False(t, !known || !alive, "ConnAlive = (%v, %v), want (true, true) while a stream is in flight", alive, known)
+	{
+		elapsed := time.Since(start)
+		require.LessOrEqual(t, elapsed, 500*time.Millisecond, "liveness probe took %v, want it served concurrently on the shared connection", elapsed)
 	}
 }
 
@@ -817,9 +774,7 @@ func TestHTTP2Transport_InvalidateConnReplacesPool(t *testing.T) {
 		MaxSlotCount: 1,
 		Timeouts:     config.Timeouts{Base: time.Second},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	t.Cleanup(func() { unblock(); _ = tr.Close() })
 
 	open := func() transport.Stream {
@@ -829,9 +784,7 @@ func TestHTTP2Transport_InvalidateConnReplacesPool(t *testing.T) {
 			Salt:         bootstrapSalt,
 			HighPriority: true,
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		return stream
 	}
 
@@ -839,8 +792,9 @@ func TestHTTP2Transport_InvalidateConnReplacesPool(t *testing.T) {
 	// h2 栈，窗口随之关闭。
 	dead := open()
 	t.Cleanup(func() { _ = dead.Close() })
-	if _, err := dead.Write([]byte("abcd")); err != nil {
-		t.Fatalf("write bootstrap: %v", err)
+	{
+		_, err := dead.Write([]byte("abcd"))
+		require.NoError(t, err, "write bootstrap")
 	}
 	awaitResponse(t, dead, time.Second)
 
@@ -861,25 +815,22 @@ func TestHTTP2Transport_InvalidateConnReplacesPool(t *testing.T) {
 	select {
 	case writeErr = <-writeDone:
 	case <-time.After(2 * time.Second):
-		t.Fatal("the stream after invalidation was still bound to the invalidated connection " +
+		require.Fail(t, "the stream after invalidation was still bound to the invalidated connection "+
 			"(its write never completed): the connection pool was not replaced")
 	}
-	if writeErr != nil {
-		t.Fatalf("write on the stream after invalidation: %v", writeErr)
-	}
+	require.NoError(t, writeErr, "write on the stream after invalidation: %v", writeErr)
 
-	if got := dials.Load(); got != before+1 {
-		t.Fatalf("dials after invalidation = %d, want %d: the next stream must dial a fresh connection",
-			got, before+1)
+	{
+		got := dials.Load()
+		require.Equal(t, before+1, got, "dials after invalidation = %d, want %d: the next stream must dial a fresh connection", got, before+1)
 	}
 	// 写入成功只说明记录离开了客户端，还要等它在服务端被处理才能确认落在新连接上。
 	awaitResponse(t, second, time.Second)
-	deadline := time.Now().Add(2 * time.Second)
-	for requests.Load() < 2 && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
-	if got := requests.Load(); got != 2 {
-		t.Fatalf("server handled %d requests, want 2 (the judged-dead one + the one after invalidation)", got)
+	require.Eventually(t, func() bool { return requests.Load() >= 2 }, 2*time.Second, time.Millisecond,
+		"server did not handle the second request")
+	{
+		got := requests.Load()
+		require.Equal(t, int32(2), got, "server handled %d requests, want 2 (the judged-dead one + the one after invalidation)", got)
 	}
 }
 
@@ -941,11 +892,10 @@ func TestHTTP2Transport_SecondConnInGenerationIsObservable(t *testing.T) {
 			Salt:         "dGVzdHNhbHR0ZXN0c2FsdA",
 			HighPriority: true,
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := stream.Write([]byte("abcd")); err != nil {
-			t.Fatalf("write bootstrap record: %v", err)
+		require.NoError(t, err)
+		{
+			_, err := stream.Write([]byte("abcd"))
+			require.NoError(t, err, "write bootstrap record")
 		}
 		return stream
 	}
@@ -958,21 +908,23 @@ func TestHTTP2Transport_SecondConnInGenerationIsObservable(t *testing.T) {
 	select {
 	case <-started:
 	case <-time.After(5 * time.Second):
-		t.Fatal("the first stream never reached the server")
+		require.Fail(t, "the first stream never reached the server")
 	}
 
 	second := open()
 	select {
 	case <-started:
 	case <-time.After(5 * time.Second):
-		t.Fatal("the second stream never reached the server")
+		require.Fail(t, "the second stream never reached the server")
 	}
 
-	if got := stats.Collect().SecondConnInGeneration; got < 1 {
-		t.Fatalf("second dial in one generation was not counted (got %d)", got)
+	{
+		got := stats.Collect().SecondConnInGeneration
+		require.GreaterOrEqual(t, got, int64(1), "second dial in one generation was not counted (got %d)", got)
 	}
-	if got := conns.Load(); got < 2 {
-		t.Fatalf("server saw %d connections, want at least 2 (one per concurrent stream)", got)
+	{
+		got := conns.Load()
+		require.GreaterOrEqual(t, got, int32(2), "server saw %d connections, want at least 2 (one per concurrent stream)", got)
 	}
 
 	unblock()

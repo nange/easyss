@@ -89,7 +89,7 @@ func TestScriptArgsWithoutV6(t *testing.T) {
 	for _, platform := range []ScriptPlatform{PlatformLinux, PlatformDarwin, PlatformWindows} {
 		got := args.CreateFor(platform)
 		require.Len(t, got, 9, "%s: the create script takes nine positional parameters", platform)
-		require.Equal(t, "", got[6], "%s: an empty server ipv6 keeps the script's ipv6 branch a no-op", platform)
+		require.Empty(t, got[6], "%s: an empty server ipv6 keeps the script's ipv6 branch a no-op", platform)
 	}
 }
 
@@ -164,7 +164,7 @@ func TestOsascriptRunScriptKeepsPositionalArgs(t *testing.T) {
 		LocalGatewayV6: "fe80::2",
 	}
 	args := NewScriptArgs(dev, "", 1500).CreateFor(PlatformDarwin)
-	require.Equal(t, "", args[6], "the fixture must exercise an empty server ipv6")
+	require.Empty(t, args[6], "the fixture must exercise an empty server ipv6")
 
 	require.Equal(t,
 		`do shell script "sh '/tmp/t.sh' 'utun8' '198.18.0.1' '198.18.0.1' '192.168.3.1' '2001:db8::1' 'fe80::1' '' 'fe80::2' '1500'" with administrator privileges`,
@@ -190,10 +190,10 @@ func TestZeroScriptArgsRenderAnEmptyMTU(t *testing.T) {
 	for _, platform := range []ScriptPlatform{PlatformLinux, PlatformDarwin, PlatformWindows} {
 		args := zero.CreateFor(platform)
 		require.Len(t, args, 9, "%s: the create script takes nine positional parameters", platform)
-		require.Equal(t, "", args[8],
+		require.Empty(t, args[8],
 			"%s: 非正 MTU 必须渲染成空串，脚本据此跳过 MTU 步骤", platform)
 	}
 
 	neg := ScriptArgs{MTU: -5}
-	require.Equal(t, "", neg.CreateFor(PlatformLinux)[8])
+	require.Empty(t, neg.CreateFor(PlatformLinux)[8])
 }

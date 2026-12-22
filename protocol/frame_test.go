@@ -3,6 +3,9 @@ package protocol
 import (
 	"bytes"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestFrameEncodeDecode(t *testing.T) {
@@ -12,22 +15,12 @@ func TestFrameEncodeDecode(t *testing.T) {
 	buf := AppendFrame(nil, f)
 
 	got, n, err := DecodeFrame(buf)
-	if err != nil {
-		t.Fatalf("DecodeFrame: %v", err)
-	}
-	if n != len(buf) {
-		t.Errorf("consumed: got %d, want %d", n, len(buf))
-	}
+	require.NoError(t, err, "DecodeFrame")
+	assert.Equal(t, len(buf), n, "consumed: got %d, want %d", n, len(buf))
 
-	if got.Type != FrameDATA {
-		t.Errorf("Type: got %d, want %d", got.Type, FrameDATA)
-	}
-	if got.Length != uint16(len(payload)) {
-		t.Errorf("Length: got %d, want %d", got.Length, len(payload))
-	}
-	if !bytes.Equal(got.Payload, payload) {
-		t.Errorf("Payload: got %v, want %v", got.Payload, payload)
-	}
+	assert.Equal(t, FrameDATA, got.Type, "Type: got %d, want %d", got.Type, FrameDATA)
+	assert.Equal(t, uint16(len(payload)), got.Length, "Length: got %d, want %d", got.Length, len(payload))
+	assert.True(t, bytes.Equal(got.Payload, payload), "Payload: got %v, want %v", got.Payload, payload)
 }
 
 func TestAppendFrameDerivesLengthFromPayload(t *testing.T) {
@@ -37,15 +30,9 @@ func TestAppendFrameDerivesLengthFromPayload(t *testing.T) {
 	buf := AppendFrame(nil, f)
 
 	got, n, err := DecodeFrame(buf)
-	if err != nil {
-		t.Fatalf("DecodeFrame: %v", err)
-	}
-	if n != FrameHeaderSize+3 {
-		t.Fatalf("consumed: got %d, want %d", n, FrameHeaderSize+3)
-	}
-	if got.Type != FrameDATA || string(got.Payload) != "abc" {
-		t.Errorf("decoded %d/%q, want %d/%q", got.Type, got.Payload, FrameDATA, "abc")
-	}
+	require.NoError(t, err, "DecodeFrame")
+	require.Equal(t, FrameHeaderSize+3, n, "consumed: got %d, want %d", n, FrameHeaderSize+3)
+	assert.False(t, got.Type != FrameDATA || string(got.Payload) != "abc", "decoded %d/%q, want %d/%q", got.Type, got.Payload, FrameDATA, "abc")
 }
 
 func TestFrameHANDSHAKE(t *testing.T) {
@@ -57,28 +44,18 @@ func TestFrameHANDSHAKE(t *testing.T) {
 	}
 
 	f := NewFrameHANDSHAKE(hs)
-	if f.Type != FrameHANDSHAKE {
-		t.Errorf("Type: got %d, want %d", f.Type, FrameHANDSHAKE)
-	}
+	assert.Equal(t, FrameHANDSHAKE, f.Type, "Type: got %d, want %d", f.Type, FrameHANDSHAKE)
 
 	decoded, err := DecodeHandshake(f.Payload)
-	if err != nil {
-		t.Fatalf("DecodeHandshake: %v", err)
-	}
+	require.NoError(t, err, "DecodeHandshake")
 
-	if decoded.Version != hs.Version || decoded.Proto != hs.Proto || decoded.Method != hs.Method || decoded.Target != hs.Target {
-		t.Errorf("handshake mismatch: got %+v, want %+v", decoded, hs)
-	}
+	assert.False(t, decoded.Version != hs.Version || decoded.Proto != hs.Proto || decoded.Method != hs.Method || decoded.Target != hs.Target, "handshake mismatch: got %+v, want %+v", decoded, hs)
 }
 
 func TestHandshakeMatchesEndpoint(t *testing.T) {
 	hs := Handshake{Proto: ProtoTCP}
-	if !hs.MatchesEndpoint("/v3/tcp") {
-		t.Error("expected match for /v3/tcp")
-	}
-	if hs.MatchesEndpoint("/v3/udp") {
-		t.Error("expected no match for /v3/udp")
-	}
+	assert.True(t, hs.MatchesEndpoint("/v3/tcp"), "expected match for /v3/tcp")
+	assert.False(t, hs.MatchesEndpoint("/v3/udp"), "expected no match for /v3/udp")
 }
 
 func TestEncodeFrames(t *testing.T) {
@@ -93,25 +70,15 @@ func TestEncodeFrames(t *testing.T) {
 	var decoded []Frame
 	for len(remaining) > 0 {
 		f, n, err := DecodeFrame(remaining)
-		if err != nil {
-			t.Fatalf("DecodeFrame: %v", err)
-		}
+		require.NoError(t, err, "DecodeFrame")
 		decoded = append(decoded, f)
 		remaining = remaining[n:]
 	}
 
-	if len(decoded) != 3 {
-		t.Fatalf("got %d frames, want 3", len(decoded))
-	}
-	if decoded[0].Type != FrameDATA {
-		t.Errorf("frame 0 type: got %d, want %d", decoded[0].Type, FrameDATA)
-	}
-	if decoded[1].Type != FramePADDING {
-		t.Errorf("frame 1 type: got %d, want %d", decoded[1].Type, FramePADDING)
-	}
-	if decoded[2].Type != FrameFIN {
-		t.Errorf("frame 2 type: got %d, want %d", decoded[2].Type, FrameFIN)
-	}
+	require.Len(t, decoded, 3, "got %d frames, want 3", len(decoded))
+	assert.Equal(t, FrameDATA, decoded[0].Type, "frame 0 type: got %d, want %d", decoded[0].Type, FrameDATA)
+	assert.Equal(t, FramePADDING, decoded[1].Type, "frame 1 type: got %d, want %d", decoded[1].Type, FramePADDING)
+	assert.Equal(t, FrameFIN, decoded[2].Type, "frame 2 type: got %d, want %d", decoded[2].Type, FrameFIN)
 }
 
 func TestDATAGRAMFrame(t *testing.T) {
@@ -121,12 +88,8 @@ func TestDATAGRAMFrame(t *testing.T) {
 	}
 
 	f := NewFrameDATAGRAM(payload)
-	if f.Type != FrameDATAGRAM {
-		t.Errorf("Type: got %d, want %d", f.Type, FrameDATAGRAM)
-	}
-	if int(f.Length) != 1500 {
-		t.Errorf("Length: got %d, want 1500", f.Length)
-	}
+	assert.Equal(t, FrameDATAGRAM, f.Type, "Type: got %d, want %d", f.Type, FrameDATAGRAM)
+	assert.Equal(t, 1500, int(f.Length), "Length: got %d, want 1500", f.Length)
 }
 
 func TestFramePayloadConstructorsCopyInput(t *testing.T) {
@@ -136,10 +99,6 @@ func TestFramePayloadConstructorsCopyInput(t *testing.T) {
 
 	data[0] = 'x'
 
-	if string(dataFrame.Payload) != "hello" {
-		t.Fatalf("DATA payload was mutated: %q", dataFrame.Payload)
-	}
-	if string(dgramFrame.Payload) != "hello" {
-		t.Fatalf("DATAGRAM payload was mutated: %q", dgramFrame.Payload)
-	}
+	require.Equal(t, "hello", string(dataFrame.Payload), "DATA payload was mutated: %q", dataFrame.Payload)
+	require.Equal(t, "hello", string(dgramFrame.Payload), "DATAGRAM payload was mutated: %q", dgramFrame.Payload)
 }

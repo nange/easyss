@@ -124,7 +124,7 @@ func readWithinTimeout(t *testing.T, r io.Reader, n int) []byte {
 		require.NoError(t, got.err)
 		return got.buf
 	case <-time.After(10 * time.Second):
-		t.Fatalf("reading %d bytes timed out", n)
+		require.FailNowf(t, "read timed out", "reading %d bytes timed out", n)
 		return nil
 	}
 }

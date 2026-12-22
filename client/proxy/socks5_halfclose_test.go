@@ -1,13 +1,14 @@
 package proxy
 
 import (
-	"bytes"
 	"io"
 	"net"
 	"testing"
 	"time"
 
 	"github.com/nange/easyss/v3/config"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // socksHalfCloseStub 是一个支持半关闭观测的 SOCKS5 服务端桩：完成无认证握手与
@@ -17,9 +18,7 @@ func socksHalfCloseStub(t *testing.T) (addr string, connected, sawEOF chan struc
 	t.Helper()
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("stub listen: %v", err)
-	}
+	require.NoError(t, err, "stub listen")
 	t.Cleanup(func() { _ = ln.Close() })
 
 	connected = make(chan struct{}, 1)
@@ -91,48 +90,43 @@ func TestDialSOCKS5SupportsHalfClose(t *testing.T) {
 		SocksAddr:  stubAddr,
 		Timeouts:   config.Timeouts{Base: 5 * time.Second},
 	})
-	if err != nil {
-		t.Fatalf("NewHTTPProxyServer: %v", err)
-	}
+	require.NoError(t, err, "NewHTTPProxyServer")
 
 	conn, err := srv.dialSOCKS5("203.0.113.9:443")
-	if err != nil {
-		t.Fatalf("dialSOCKS5: %v", err)
-	}
+	require.NoError(t, err, "dialSOCKS5")
 	defer conn.Close() //nolint:errcheck
 
 	select {
 	case <-connected:
 	case <-time.After(5 * time.Second):
-		t.Fatal("stub never reached the relay stage")
+		require.Fail(t, "stub never reached the relay stage")
 	}
 
 	// CloseWrite 必须被实现，否则半关闭无法传播。
 	cw, ok := conn.(interface{ CloseWrite() error })
-	if !ok {
-		t.Fatalf("%T does not implement CloseWrite", conn)
+	require.True(t, ok, "%T does not implement CloseWrite", conn)
+	{
+		_, err := conn.Write([]byte("hello"))
+		require.NoError(t, err, "write")
 	}
-	if _, err := conn.Write([]byte("hello")); err != nil {
-		t.Fatalf("write: %v", err)
-	}
-	if err := cw.CloseWrite(); err != nil {
-		t.Fatalf("CloseWrite: %v", err)
+	{
+		err := cw.CloseWrite()
+		require.NoError(t, err, "CloseWrite")
 	}
 
 	// 服务端必须在预算内看到 EOF，即半关闭真的传播出去了。
 	select {
 	case <-sawEOF:
 	case <-time.After(3 * time.Second):
-		t.Fatal("stub did not observe EOF after CloseWrite (half-close was not propagated)")
+		require.Fail(t, "stub did not observe EOF after CloseWrite (half-close was not propagated)")
 	}
 
 	// 反方向仍须可用。
 	got := make([]byte, 4)
 	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
-	if _, err := io.ReadFull(conn, got); err != nil {
-		t.Fatalf("read after half-close: %v", err)
+	{
+		_, err := io.ReadFull(conn, got)
+		require.NoError(t, err, "read after half-close")
 	}
-	if !bytes.Equal(got, []byte("late")) {
-		t.Errorf("reverse-direction data = %q, want %q", got, "late")
-	}
+	assert.Equal(t, []byte("late"), got, "reverse-direction data = %q, want %q", got, "late")
 }

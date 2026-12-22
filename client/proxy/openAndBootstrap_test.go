@@ -15,6 +15,8 @@ import (
 	"github.com/nange/easyss/v3/protocol"
 	"github.com/nange/easyss/v3/shaper"
 	"github.com/nange/easyss/v3/transport"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 type mockStream struct {
@@ -135,14 +137,17 @@ func (s *awaitableStream) pathEventTotal() int {
 // assertPathEvents 固定代理只在生命周期动作成功后显式上报一次对应路径事件，不产生其它事件。
 func assertPathEvents(t *testing.T, s *awaitableStream, wantUnresponsive, wantDead int) {
 	t.Helper()
-	if got := s.pathEventCount(transport.PathUnresponsive); got != wantUnresponsive {
-		t.Errorf("PathUnresponsive events = %d, want %d", got, wantUnresponsive)
+	{
+		got := s.pathEventCount(transport.PathUnresponsive)
+		assert.Equal(t, wantUnresponsive, got, "PathUnresponsive events = %d, want %d", got, wantUnresponsive)
 	}
-	if got := s.pathEventCount(transport.PathDead); got != wantDead {
-		t.Errorf("PathDead events = %d, want %d", got, wantDead)
+	{
+		got := s.pathEventCount(transport.PathDead)
+		assert.Equal(t, wantDead, got, "PathDead events = %d, want %d", got, wantDead)
 	}
-	if got := s.pathEventTotal(); got != wantUnresponsive+wantDead {
-		t.Errorf("path events total = %d, want %d", got, wantUnresponsive+wantDead)
+	{
+		got := s.pathEventTotal()
+		assert.Equal(t, wantUnresponsive+wantDead, got, "path events total = %d, want %d", got, wantUnresponsive+wantDead)
 	}
 }
 
@@ -160,22 +165,20 @@ func TestOpenAndBootstrap_DeadlineUnknownRetiresWithoutRetry(t *testing.T) {
 	h := newTestStreamHandler(tr)
 
 	_, err := h.openAndBootstrap(context.Background(), testTCPRequest("example.com:443"))
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("expected context.DeadlineExceeded, got: %v", err)
+	require.ErrorIs(t, err, context.DeadlineExceeded, "expected context.DeadlineExceeded, got: %v", err)
+	assert.Equal(t, 1, tr.openCalls(), "Open calls = %d, want 1 (a written bootstrap must not be replayed after a timeout)", tr.openCalls())
+	{
+		await, alive, invalidates, closes := first.counters()
+		assert.False(t, await != 1 || alive != 1 || invalidates != 0 || closes != 1, "first stream: await=%d alive=%d invalidates=%d closes=%d, want 1/1/0/1 (unknown verdict must not hard-close)", await, alive, invalidates, closes)
 	}
-	if tr.openCalls() != 1 {
-		t.Errorf("Open calls = %d, want 1 (a written bootstrap must not be replayed after a timeout)", tr.openCalls())
-	}
-	if await, alive, invalidates, closes := first.counters(); await != 1 || alive != 1 || invalidates != 0 || closes != 1 {
-		t.Errorf("first stream: await=%d alive=%d invalidates=%d closes=%d, want 1/1/0/1 (unknown verdict must not hard-close)",
-			await, alive, invalidates, closes)
-	}
-	if got := first.retireCount(); got != 1 {
-		t.Errorf("first stream retires = %d, want 1 (future streams must move to a new generation)", got)
+	{
+		got := first.retireCount()
+		assert.Equal(t, 1, got, "first stream retires = %d, want 1 (future streams must move to a new generation)", got)
 	}
 	assertPathEvents(t, first, 1, 0)
-	if got := tr.closeIdleCalls(); got != 0 {
-		t.Errorf("CloseIdle calls = %d, want 0 (per-generation retire is enough)", got)
+	{
+		got := tr.closeIdleCalls()
+		assert.Equal(t, 0, got, "CloseIdle calls = %d, want 0 (per-generation retire is enough)", got)
 	}
 }
 
@@ -188,22 +191,20 @@ func TestOpenAndBootstrap_DeadlineConfirmedDeadInvalidatesWithoutRetry(t *testin
 	h := newTestStreamHandler(tr)
 
 	_, err := h.openAndBootstrap(context.Background(), testTCPRequest("example.com:443"))
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("expected context.DeadlineExceeded, got: %v", err)
+	require.ErrorIs(t, err, context.DeadlineExceeded, "expected context.DeadlineExceeded, got: %v", err)
+	assert.Equal(t, 1, tr.openCalls(), "Open calls = %d, want 1 (confirmed-dead must not replay a written bootstrap)", tr.openCalls())
+	{
+		await, alive, invalidates, closes := first.counters()
+		assert.False(t, await != 1 || alive != 1 || invalidates != 1 || closes != 1, "first stream: await=%d alive=%d invalidates=%d closes=%d, want 1/1/1/1 (confirmed dead must hard-close)", await, alive, invalidates, closes)
 	}
-	if tr.openCalls() != 1 {
-		t.Errorf("Open calls = %d, want 1 (confirmed-dead must not replay a written bootstrap)", tr.openCalls())
-	}
-	if await, alive, invalidates, closes := first.counters(); await != 1 || alive != 1 || invalidates != 1 || closes != 1 {
-		t.Errorf("first stream: await=%d alive=%d invalidates=%d closes=%d, want 1/1/1/1 (confirmed dead must hard-close)",
-			await, alive, invalidates, closes)
-	}
-	if got := first.retireCount(); got != 0 {
-		t.Errorf("first stream retires = %d, want 0 after a confirmed-dead verdict", got)
+	{
+		got := first.retireCount()
+		assert.Equal(t, 0, got, "first stream retires = %d, want 0 after a confirmed-dead verdict", got)
 	}
 	assertPathEvents(t, first, 0, 1)
-	if got := tr.closeIdleCalls(); got != 0 {
-		t.Errorf("CloseIdle calls = %d, want 0", got)
+	{
+		got := tr.closeIdleCalls()
+		assert.Equal(t, 0, got, "CloseIdle calls = %d, want 0", got)
 	}
 }
 
@@ -234,24 +235,22 @@ func TestOpenAndBootstrap_NotDeliveredErrorRetriesOnFreshStream(t *testing.T) {
 			h := newTestStreamHandler(tr)
 
 			bs, err := h.openAndBootstrap(context.Background(), testTCPRequest("example.com:443"))
-			if err != nil {
-				t.Fatalf("expected success after retry, got: %v", err)
-			}
+			require.NoError(t, err, "expected success after retry, got")
 			defer bs.stream.Close() //nolint:errcheck
 
-			if tr.openCalls() != 2 {
-				t.Errorf("Open calls = %d, want 2 (a request proven not delivered may retry)", tr.openCalls())
+			assert.Equal(t, 2, tr.openCalls(), "Open calls = %d, want 2 (a request proven not delivered may retry)", tr.openCalls())
+			{
+				await, alive, invalidates, closes := first.counters()
+				assert.False(t, await != 1 || alive != tc.wantAlive || invalidates != 0 || closes != 1, "first stream: await=%d alive=%d invalidates=%d closes=%d, want 1/%d/0/1", await, alive, invalidates, closes, tc.wantAlive)
 			}
-			if await, alive, invalidates, closes := first.counters(); await != 1 || alive != tc.wantAlive || invalidates != 0 || closes != 1 {
-				t.Errorf("first stream: await=%d alive=%d invalidates=%d closes=%d, want 1/%d/0/1",
-					await, alive, invalidates, closes, tc.wantAlive)
-			}
-			if got := first.retireCount(); got != 0 {
-				t.Errorf("first stream retires = %d, want 0 (pool/dial retirement is not a path failure)", got)
+			{
+				got := first.retireCount()
+				assert.Equal(t, 0, got, "first stream retires = %d, want 0 (pool/dial retirement is not a path failure)", got)
 			}
 			assertPathEvents(t, first, 0, 0)
-			if got := tr.closeIdleCalls(); got != 0 {
-				t.Errorf("CloseIdle calls = %d, want 0", got)
+			{
+				got := tr.closeIdleCalls()
+				assert.Equal(t, 0, got, "CloseIdle calls = %d, want 0", got)
 			}
 		})
 	}
@@ -265,23 +264,19 @@ func TestOpenAndBootstrap_LateResponseKeepsAliveConnection(t *testing.T) {
 	h := newTestStreamHandler(tr)
 
 	bs, err := h.openAndBootstrap(context.Background(), testTCPRequest("example.com:443"))
-	if err != nil {
-		t.Fatalf("expected the alive connection to be kept, got: %v", err)
-	}
+	require.NoError(t, err, "expected the alive connection to be kept, got")
 	defer bs.stream.Close() //nolint:errcheck
 
-	if tr.openCalls() != 1 {
-		t.Errorf("expected 1 Open call (no retry for an alive connection), got %d", tr.openCalls())
+	assert.Equal(t, 1, tr.openCalls(), "expected 1 Open call (no retry for an alive connection), got %d", tr.openCalls())
+	{
+		_, alive, invalidates, closes := first.counters()
+		assert.False(t, alive != 1 || invalidates != 0 || closes != 0, "first stream: alive=%d invalidates=%d closes=%d, want 1/0/0", alive, invalidates, closes)
 	}
-	if _, alive, invalidates, closes := first.counters(); alive != 1 || invalidates != 0 || closes != 0 {
-		t.Errorf("first stream: alive=%d invalidates=%d closes=%d, want 1/0/0", alive, invalidates, closes)
+	{
+		got := first.retireCount()
+		assert.Equal(t, 0, got, "first stream retires = %d, want 0 for an alive connection", got)
 	}
-	if got := first.retireCount(); got != 0 {
-		t.Errorf("first stream retires = %d, want 0 for an alive connection", got)
-	}
-	if tr.closeIdleCalls() != 0 {
-		t.Errorf("expected no CloseIdle call, got %d", tr.closeIdleCalls())
-	}
+	assert.Equal(t, 0, tr.closeIdleCalls(), "expected no CloseIdle call, got %d", tr.closeIdleCalls())
 }
 
 // TestOpenAndBootstrap_TransportErrorAfterWriteDoesNotRetry 验证流级传输错误与超时同样
@@ -293,21 +288,20 @@ func TestOpenAndBootstrap_TransportErrorAfterWriteDoesNotRetry(t *testing.T) {
 	h := newTestStreamHandler(tr)
 
 	_, err := h.openAndBootstrap(context.Background(), testTCPRequest("example.com:443"))
-	if !errors.Is(err, sentinel) {
-		t.Fatalf("expected error to wrap %v, got: %v", sentinel, err)
+	require.ErrorIs(t, err, sentinel, "expected error to wrap %v, got: %v", sentinel, err)
+	assert.Equal(t, 1, tr.openCalls(), "Open calls = %d, want 1 (a stream-level error after write must not replay the payload)", tr.openCalls())
+	{
+		await, alive, invalidates, closes := first.counters()
+		assert.False(t, await != 1 || alive != 0 || invalidates != 0 || closes != 1, "first stream: await=%d alive=%d invalidates=%d closes=%d, want 1/0/0/1", await, alive, invalidates, closes)
 	}
-	if tr.openCalls() != 1 {
-		t.Errorf("Open calls = %d, want 1 (a stream-level error after write must not replay the payload)", tr.openCalls())
-	}
-	if await, alive, invalidates, closes := first.counters(); await != 1 || alive != 0 || invalidates != 0 || closes != 1 {
-		t.Errorf("first stream: await=%d alive=%d invalidates=%d closes=%d, want 1/0/0/1", await, alive, invalidates, closes)
-	}
-	if got := first.retireCount(); got != 1 {
-		t.Errorf("first stream retires = %d, want 1", got)
+	{
+		got := first.retireCount()
+		assert.Equal(t, 1, got, "first stream retires = %d, want 1", got)
 	}
 	assertPathEvents(t, first, 1, 0)
-	if got := tr.closeIdleCalls(); got != 0 {
-		t.Errorf("CloseIdle calls = %d, want 0", got)
+	{
+		got := tr.closeIdleCalls()
+		assert.Equal(t, 0, got, "CloseIdle calls = %d, want 0", got)
 	}
 }
 
@@ -317,24 +311,23 @@ func TestOpenAndBootstrap_PostWriteFailureFallsBackWithDefaultCapabilities(t *te
 	first := &awaiterStream{}
 	tr := &mockTransport{streams: []transport.Stream{first}}
 	tr.onCloseIdle = func() {
-		if got := first.awaits(); got < 2 {
-			t.Errorf("CloseIdle ran before the failed stream settled (awaits=%d)", got)
+		{
+			got := first.awaits()
+			assert.GreaterOrEqual(t, got, 2, "CloseIdle ran before the failed stream settled (awaits=%d)", got)
 		}
 	}
 	h := newTestStreamHandler(tr)
 
 	_, err := h.openAndBootstrap(context.Background(), testTCPRequest("example.com:443"))
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("expected context.DeadlineExceeded, got: %v", err)
+	require.ErrorIs(t, err, context.DeadlineExceeded, "expected context.DeadlineExceeded, got: %v", err)
+	assert.Equal(t, 1, tr.openCalls(), "Open calls = %d, want 1 (a written bootstrap must not be replayed)", tr.openCalls())
+	{
+		got := tr.closeIdleCalls()
+		assert.Equal(t, 1, got, "CloseIdle calls = %d, want 1 fallback for a transport without retire", got)
 	}
-	if tr.openCalls() != 1 {
-		t.Errorf("Open calls = %d, want 1 (a written bootstrap must not be replayed)", tr.openCalls())
-	}
-	if got := tr.closeIdleCalls(); got != 1 {
-		t.Errorf("CloseIdle calls = %d, want 1 fallback for a transport without retire", got)
-	}
-	if got := first.awaits(); got != 2 {
-		t.Errorf("await calls = %d, want 2 (response wait plus settle)", got)
+	{
+		got := first.awaits()
+		assert.Equal(t, 2, got, "await calls = %d, want 2 (response wait plus settle)", got)
 	}
 }
 
@@ -370,29 +363,25 @@ func TestOpenAndBootstrap_PostWriteFailureFallsBackWhenCapabilityFails(t *testin
 			tr := &mockTransport{streams: []transport.Stream{first}}
 			tr.onCloseIdle = func() {
 				await, _, _, closes := first.counters()
-				if await < 2 || closes != 1 {
-					t.Errorf("CloseIdle ran before the failed stream settled and closed (await=%d closes=%d)", await, closes)
-				}
+				assert.False(t, await < 2 || closes != 1, "CloseIdle ran before the failed stream settled and closed (await=%d closes=%d)", await, closes)
 			}
 			h := newTestStreamHandler(tr)
 
 			_, err := h.openAndBootstrap(context.Background(), testTCPRequest("example.com:443"))
-			if !errors.Is(err, context.DeadlineExceeded) {
-				t.Fatalf("expected context.DeadlineExceeded, got: %v", err)
+			require.ErrorIs(t, err, context.DeadlineExceeded, "expected context.DeadlineExceeded, got: %v", err)
+			assert.Equal(t, 1, tr.openCalls(), "Open calls = %d, want 1 (a written bootstrap must not be replayed)", tr.openCalls())
+			{
+				await, alive, invalidates, closes := first.counters()
+				assert.False(t, await != 2 || alive != 1 || invalidates != tt.wantInvalidates || closes != 1, "await=%d alive=%d invalidates=%d closes=%d, want 2/1/%d/1", await, alive, invalidates, closes, tt.wantInvalidates)
 			}
-			if tr.openCalls() != 1 {
-				t.Errorf("Open calls = %d, want 1 (a written bootstrap must not be replayed)", tr.openCalls())
-			}
-			if await, alive, invalidates, closes := first.counters(); await != 2 || alive != 1 || invalidates != tt.wantInvalidates || closes != 1 {
-				t.Errorf("await=%d alive=%d invalidates=%d closes=%d, want 2/1/%d/1",
-					await, alive, invalidates, closes, tt.wantInvalidates)
-			}
-			if got := first.retireCount(); got != tt.wantRetires {
-				t.Errorf("retires = %d, want %d", got, tt.wantRetires)
+			{
+				got := first.retireCount()
+				assert.Equal(t, tt.wantRetires, got, "retires = %d, want %d", got, tt.wantRetires)
 			}
 			assertPathEvents(t, first, 0, 0)
-			if got := tr.closeIdleCalls(); got != 1 {
-				t.Errorf("CloseIdle calls = %d, want 1 fallback", got)
+			{
+				got := tr.closeIdleCalls()
+				assert.Equal(t, 1, got, "CloseIdle calls = %d, want 1 fallback", got)
 			}
 		})
 	}
@@ -411,19 +400,17 @@ func TestOpenAndBootstrap_RetiredErrorRetriesUntilBudgetExhausted(t *testing.T) 
 	h := newTestStreamHandler(tr)
 
 	_, err := h.openAndBootstrap(context.Background(), testTCPRequest("example.com:443"))
-	if !errors.Is(err, transport.ErrPoolRetired) {
-		t.Fatalf("expected ErrPoolRetired, got: %v", err)
-	}
-	if tr.openCalls() != bootstrapMaxAttempts {
-		t.Errorf("Open calls = %d, want %d", tr.openCalls(), bootstrapMaxAttempts)
-	}
+	require.ErrorIs(t, err, transport.ErrPoolRetired, "expected ErrPoolRetired, got: %v", err)
+	assert.Equal(t, bootstrapMaxAttempts, tr.openCalls(), "Open calls = %d, want %d", tr.openCalls(), bootstrapMaxAttempts)
 	for i, stream := range streams {
 		first := stream.(*awaitableStream)
-		if _, _, invalidates, _ := first.counters(); invalidates != 0 {
-			t.Errorf("stream %d invalidates = %d, want 0", i, invalidates)
+		{
+			_, _, invalidates, _ := first.counters()
+			assert.Equal(t, 0, invalidates, "stream %d invalidates = %d, want 0", i, invalidates)
 		}
-		if got := first.retireCount(); got != 0 {
-			t.Errorf("stream %d retires = %d, want 0", i, got)
+		{
+			got := first.retireCount()
+			assert.Equal(t, 0, got, "stream %d retires = %d, want 0", i, got)
 		}
 		assertPathEvents(t, first, 0, 0)
 	}
@@ -441,21 +428,17 @@ func TestOpenAndBootstrap_ContextCanceledNoRetry(t *testing.T) {
 	h := newTestStreamHandler(tr)
 
 	_, err := h.openAndBootstrap(ctx, testTCPRequest("example.com:443"))
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("expected context.Canceled, got: %v", err)
-	}
-	if tr.openCalls() != 1 {
-		t.Errorf("expected 1 Open call (no retry after cancellation), got %d", tr.openCalls())
-	}
-	if tr.closeIdleCalls() != 0 {
-		t.Errorf("expected no CloseIdle call after cancellation, got %d", tr.closeIdleCalls())
-	}
+	require.ErrorIs(t, err, context.Canceled, "expected context.Canceled, got: %v", err)
+	assert.Equal(t, 1, tr.openCalls(), "expected 1 Open call (no retry after cancellation), got %d", tr.openCalls())
+	assert.Equal(t, 0, tr.closeIdleCalls(), "expected no CloseIdle call after cancellation, got %d", tr.closeIdleCalls())
 	// 取消不是判死：只关本流，绝不失效或退役连接——它健康且被同槽位的在飞流共享。
-	if _, _, invalidates, closes := first.counters(); invalidates != 0 || closes != 1 {
-		t.Errorf("first stream: invalidates=%d closes=%d, want 0/1", invalidates, closes)
+	{
+		_, _, invalidates, closes := first.counters()
+		assert.False(t, invalidates != 0 || closes != 1, "first stream: invalidates=%d closes=%d, want 0/1", invalidates, closes)
 	}
-	if got := first.retireCount(); got != 0 {
-		t.Errorf("first stream retires = %d, want 0 after cancellation", got)
+	{
+		got := first.retireCount()
+		assert.Equal(t, 0, got, "first stream retires = %d, want 0 after cancellation", got)
 	}
 	assertPathEvents(t, first, 0, 0)
 }
@@ -468,19 +451,17 @@ func TestOpenAndBootstrap_ResponseReadyNoRetry(t *testing.T) {
 	h := newTestStreamHandler(tr)
 
 	bs, err := h.openAndBootstrap(context.Background(), testTCPRequest("example.com:443"))
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	require.NoError(t, err, "unexpected error")
 	defer bs.stream.Close() //nolint:errcheck
 
-	if tr.openCalls() != 1 {
-		t.Errorf("expected 1 Open call, got %d", tr.openCalls())
+	assert.Equal(t, 1, tr.openCalls(), "expected 1 Open call, got %d", tr.openCalls())
+	{
+		_, _, invalidates, _ := first.counters()
+		assert.Equal(t, 0, invalidates, "a ready response must not invalidate the connection, got %d", invalidates)
 	}
-	if _, _, invalidates, _ := first.counters(); invalidates != 0 {
-		t.Errorf("a ready response must not invalidate the connection, got %d", invalidates)
-	}
-	if got := first.retireCount(); got != 0 {
-		t.Errorf("a ready response must not retire the connection, got %d", got)
+	{
+		got := first.retireCount()
+		assert.Equal(t, 0, got, "a ready response must not retire the connection, got %d", got)
 	}
 }
 
@@ -494,21 +475,23 @@ func TestOpenAndBootstrap_ServerPageFailsWithoutRetire(t *testing.T) {
 	h := newTestStreamHandler(tr)
 
 	_, err := h.openAndBootstrap(context.Background(), testTCPRequest("example.com:443"))
-	if !transport.IsServerAnsweredWithPage(err) {
-		t.Fatalf("error = %v, want ServerAnsweredWithPageError preserved", err)
+	require.True(t, transport.IsServerAnsweredWithPage(err), "error = %v, want ServerAnsweredWithPageError preserved", err)
+	{
+		got := tr.openCalls()
+		assert.Equal(t, 1, got, "Open calls = %d, want 1 (a server rejection is not a network failure)", got)
 	}
-	if got := tr.openCalls(); got != 1 {
-		t.Errorf("Open calls = %d, want 1 (a server rejection is not a network failure)", got)
+	{
+		_, _, invalidates, closes := first.counters()
+		assert.False(t, invalidates != 0 || closes != 1, "first stream: invalidates=%d closes=%d, want 0/1", invalidates, closes)
 	}
-	if _, _, invalidates, closes := first.counters(); invalidates != 0 || closes != 1 {
-		t.Errorf("first stream: invalidates=%d closes=%d, want 0/1", invalidates, closes)
-	}
-	if got := first.retireCount(); got != 0 {
-		t.Errorf("first stream retires = %d, want 0 for a server rejection", got)
+	{
+		got := first.retireCount()
+		assert.Equal(t, 0, got, "first stream retires = %d, want 0 for a server rejection", got)
 	}
 	assertPathEvents(t, first, 0, 0)
-	if got := tr.closeIdleCalls(); got != 0 {
-		t.Errorf("CloseIdle calls = %d, want 0 (a rejection must not discard the pool)", got)
+	{
+		got := tr.closeIdleCalls()
+		assert.Equal(t, 0, got, "CloseIdle calls = %d, want 0 (a rejection must not discard the pool)", got)
 	}
 }
 
@@ -542,26 +525,25 @@ func TestOpenAndBootstrap_WriteFailureFallbackSettlesBeforeCloseIdle(t *testing.
 	second := &awaitableStream{}
 	tr := &mockTransport{streams: []transport.Stream{first, second}}
 	tr.onCloseIdle = func() {
-		if got := first.awaits(); got < 1 {
-			t.Errorf("CloseIdle ran before the failed stream settled (awaits=%d)", got)
+		{
+			got := first.awaits()
+			assert.GreaterOrEqual(t, got, 1, "CloseIdle ran before the failed stream settled (awaits=%d)", got)
 		}
 	}
 	h := newTestStreamHandler(tr)
 
 	bs, err := h.openAndBootstrap(context.Background(), testTCPRequest("example.com:443"))
-	if err != nil {
-		t.Fatalf("expected success after retry, got: %v", err)
-	}
+	require.NoError(t, err, "expected success after retry, got")
 	defer bs.stream.Close() //nolint:errcheck
 
-	if tr.openCalls() != 2 {
-		t.Errorf("Open calls = %d, want 2", tr.openCalls())
+	assert.Equal(t, 2, tr.openCalls(), "Open calls = %d, want 2", tr.openCalls())
+	{
+		got := tr.closeIdleCalls()
+		assert.Equal(t, 1, got, "CloseIdle calls = %d, want 1 (fallback for a transport without retire)", got)
 	}
-	if got := tr.closeIdleCalls(); got != 1 {
-		t.Errorf("CloseIdle calls = %d, want 1 (fallback for a transport without retire)", got)
-	}
-	if got := first.awaits(); got != 1 {
-		t.Errorf("first stream awaits = %d, want 1 (settle)", got)
+	{
+		got := first.awaits()
+		assert.Equal(t, 1, got, "first stream awaits = %d, want 1 (settle)", got)
 	}
 }
 
@@ -594,16 +576,12 @@ func TestOpenAndBootstrap_ResponseWindowIsBounded(t *testing.T) {
 	h := newTestStreamHandler(tr)
 
 	_, err := h.openAndBootstrap(context.Background(), testTCPRequest("example.com:443"))
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("expected context.DeadlineExceeded, got: %v", err)
-	}
+	require.ErrorIs(t, err, context.DeadlineExceeded, "expected context.DeadlineExceeded, got: %v", err)
 	select {
 	case elapsed := <-windowEnded:
-		if elapsed < window {
-			t.Errorf("AwaitResponse returned after %v, want >= the %v window", elapsed, window)
-		}
+		assert.GreaterOrEqual(t, elapsed, window, "AwaitResponse returned after %v, want >= the %v window", elapsed, window)
 	case <-time.After(time.Second):
-		t.Fatal("AwaitResponse was never interrupted by the bootstrap window")
+		require.Fail(t, "AwaitResponse was never interrupted by the bootstrap window")
 	}
 }
 
@@ -678,15 +656,9 @@ func TestOpenAndBootstrap_SuccessFirstTry(t *testing.T) {
 	h := newTestStreamHandler(tr)
 
 	bs, err := h.openAndBootstrap(context.Background(), testTCPRequest("example.com:443"))
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if bs == nil {
-		t.Fatal("expected non-nil bootstrapSession")
-	}
-	if tr.openCalls() != 1 {
-		t.Errorf("expected 1 Open call, got %d", tr.openCalls())
-	}
+	require.NoError(t, err, "unexpected error")
+	require.NotNil(t, bs, "expected non-nil bootstrapSession")
+	assert.Equal(t, 1, tr.openCalls(), "expected 1 Open call, got %d", tr.openCalls())
 	defer bs.stream.Close() //nolint:errcheck
 }
 
@@ -700,15 +672,9 @@ func TestOpenAndBootstrap_RetryOnErrClosedPipe(t *testing.T) {
 	h := newTestStreamHandler(tr)
 
 	bs, err := h.openAndBootstrap(context.Background(), testTCPRequest("example.com:443"))
-	if err != nil {
-		t.Fatalf("expected success after retry, got: %v", err)
-	}
-	if bs == nil {
-		t.Fatal("expected non-nil bootstrapSession")
-	}
-	if tr.openCalls() != 2 {
-		t.Errorf("expected 2 Open calls, got %d", tr.openCalls())
-	}
+	require.NoError(t, err, "expected success after retry, got")
+	require.NotNil(t, bs, "expected non-nil bootstrapSession")
+	assert.Equal(t, 2, tr.openCalls(), "expected 2 Open calls, got %d", tr.openCalls())
 	defer bs.stream.Close() //nolint:errcheck
 }
 
@@ -722,23 +688,22 @@ func TestOpenAndBootstrap_WriteFailureRetiresGenerationWithoutClosingConnection(
 	h := newTestStreamHandler(tr)
 
 	bs, err := h.openAndBootstrap(context.Background(), testTCPRequest("example.com:443"))
-	if err != nil {
-		t.Fatalf("expected success after retry, got: %v", err)
-	}
+	require.NoError(t, err, "expected success after retry, got")
 	defer bs.stream.Close() //nolint:errcheck
 
-	if tr.openCalls() != 2 {
-		t.Errorf("Open calls = %d, want 2", tr.openCalls())
-	}
-	if got := first.retireCount(); got != 1 {
-		t.Errorf("first stream retires = %d, want 1", got)
+	assert.Equal(t, 2, tr.openCalls(), "Open calls = %d, want 2", tr.openCalls())
+	{
+		got := first.retireCount()
+		assert.Equal(t, 1, got, "first stream retires = %d, want 1", got)
 	}
 	assertPathEvents(t, first, 1, 0)
-	if _, _, invalidates, _ := first.counters(); invalidates != 0 {
-		t.Errorf("first stream invalidates = %d, want 0 (a stream-level write error is not a confirmed dead connection)", invalidates)
+	{
+		_, _, invalidates, _ := first.counters()
+		assert.Equal(t, 0, invalidates, "first stream invalidates = %d, want 0 (a stream-level write error is not a confirmed dead connection)", invalidates)
 	}
-	if got := tr.closeIdleCalls(); got != 0 {
-		t.Errorf("CloseIdle calls = %d, want 0 (per-generation retire is enough)", got)
+	{
+		got := tr.closeIdleCalls()
+		assert.Equal(t, 0, got, "CloseIdle calls = %d, want 0 (per-generation retire is enough)", got)
 	}
 }
 
@@ -760,23 +725,22 @@ func TestOpenAndBootstrap_WriteFailureFromRetiredPoolRetriesWithoutRetire(t *tes
 			h := newTestStreamHandler(tr)
 
 			bs, err := h.openAndBootstrap(context.Background(), testTCPRequest("example.com:443"))
-			if err != nil {
-				t.Fatalf("expected success after retry, got: %v", err)
-			}
+			require.NoError(t, err, "expected success after retry, got")
 			defer bs.stream.Close() //nolint:errcheck
 
-			if tr.openCalls() != 2 {
-				t.Errorf("Open calls = %d, want 2", tr.openCalls())
-			}
-			if got := first.retireCount(); got != 0 {
-				t.Errorf("first stream retires = %d, want 0 (pool retirement is not a path failure)", got)
+			assert.Equal(t, 2, tr.openCalls(), "Open calls = %d, want 2", tr.openCalls())
+			{
+				got := first.retireCount()
+				assert.Equal(t, 0, got, "first stream retires = %d, want 0 (pool retirement is not a path failure)", got)
 			}
 			assertPathEvents(t, first, 0, 0)
-			if _, _, invalidates, closes := first.counters(); invalidates != 0 || closes != 1 {
-				t.Errorf("first stream: invalidates=%d closes=%d, want 0/1", invalidates, closes)
+			{
+				_, _, invalidates, closes := first.counters()
+				assert.False(t, invalidates != 0 || closes != 1, "first stream: invalidates=%d closes=%d, want 0/1", invalidates, closes)
 			}
-			if got := tr.closeIdleCalls(); got != 0 {
-				t.Errorf("CloseIdle calls = %d, want 0", got)
+			{
+				got := tr.closeIdleCalls()
+				assert.Equal(t, 0, got, "CloseIdle calls = %d, want 0", got)
 			}
 		})
 	}
@@ -810,21 +774,23 @@ func TestOpenAndBootstrap_HandshakeRejectionDuringWriteIsTerminal(t *testing.T) 
 			h := newTestStreamHandler(tr)
 
 			_, err := h.openAndBootstrap(context.Background(), testTCPRequest("example.com:443"))
-			if !tc.match(err) {
-				t.Fatalf("error = %v, want the server rejection preserved", err)
+			require.True(t, tc.match(err), "error = %v, want the server rejection preserved", err)
+			{
+				got := tr.openCalls()
+				assert.Equal(t, 1, got, "Open calls = %d, want 1 (a server rejection must not be retried)", got)
 			}
-			if got := tr.openCalls(); got != 1 {
-				t.Errorf("Open calls = %d, want 1 (a server rejection must not be retried)", got)
-			}
-			if got := first.retireCount(); got != 0 {
-				t.Errorf("first stream retires = %d, want 0 (a server rejection is not a path failure)", got)
+			{
+				got := first.retireCount()
+				assert.Equal(t, 0, got, "first stream retires = %d, want 0 (a server rejection is not a path failure)", got)
 			}
 			assertPathEvents(t, first, 0, 0)
-			if _, _, invalidates, closes := first.counters(); invalidates != 0 || closes != 1 {
-				t.Errorf("first stream: invalidates=%d closes=%d, want 0/1", invalidates, closes)
+			{
+				_, _, invalidates, closes := first.counters()
+				assert.False(t, invalidates != 0 || closes != 1, "first stream: invalidates=%d closes=%d, want 0/1", invalidates, closes)
 			}
-			if got := tr.closeIdleCalls(); got != 0 {
-				t.Errorf("CloseIdle calls = %d, want 0", got)
+			{
+				got := tr.closeIdleCalls()
+				assert.Equal(t, 0, got, "CloseIdle calls = %d, want 0", got)
 			}
 		})
 	}
@@ -841,21 +807,23 @@ func TestOpenAndBootstrap_WriteRejectionOutranksNotSent(t *testing.T) {
 	h := newTestStreamHandler(tr)
 
 	_, err := h.openAndBootstrap(context.Background(), testTCPRequest("example.com:443"))
-	if !transport.IsHandshakeRejected(err) {
-		t.Fatalf("error = %v, want the server rejection preserved", err)
+	require.True(t, transport.IsHandshakeRejected(err), "error = %v, want the server rejection preserved", err)
+	{
+		got := tr.openCalls()
+		assert.Equal(t, 1, got, "Open calls = %d, want 1 (a server rejection must not be retried)", got)
 	}
-	if got := tr.openCalls(); got != 1 {
-		t.Errorf("Open calls = %d, want 1 (a server rejection must not be retried)", got)
-	}
-	if got := first.retireCount(); got != 0 {
-		t.Errorf("first stream retires = %d, want 0 (a server rejection is not a path failure)", got)
+	{
+		got := first.retireCount()
+		assert.Equal(t, 0, got, "first stream retires = %d, want 0 (a server rejection is not a path failure)", got)
 	}
 	assertPathEvents(t, first, 0, 0)
-	if _, _, invalidates, closes := first.counters(); invalidates != 0 || closes != 1 {
-		t.Errorf("first stream: invalidates=%d closes=%d, want 0/1", invalidates, closes)
+	{
+		_, _, invalidates, closes := first.counters()
+		assert.False(t, invalidates != 0 || closes != 1, "first stream: invalidates=%d closes=%d, want 0/1", invalidates, closes)
 	}
-	if got := tr.closeIdleCalls(); got != 0 {
-		t.Errorf("CloseIdle calls = %d, want 0", got)
+	{
+		got := tr.closeIdleCalls()
+		assert.Equal(t, 0, got, "CloseIdle calls = %d, want 0", got)
 	}
 }
 
@@ -869,15 +837,9 @@ func TestOpenAndBootstrap_NoRetryOnNonClosedPipeErr(t *testing.T) {
 	h := newTestStreamHandler(tr)
 
 	_, err := h.openAndBootstrap(context.Background(), testTCPRequest("example.com:443"))
-	if err == nil {
-		t.Fatal("expected error, got nil")
-	}
-	if !errors.Is(err, otherErr) {
-		t.Errorf("expected error to wrap otherErr, got: %v", err)
-	}
-	if tr.openCalls() != 1 {
-		t.Errorf("expected 1 Open call (no retry), got %d", tr.openCalls())
-	}
+	require.Error(t, err, "expected error, got nil")
+	require.ErrorIs(t, err, otherErr, "expected error to wrap otherErr, got: %v", err)
+	assert.Equal(t, 1, tr.openCalls(), "expected 1 Open call (no retry), got %d", tr.openCalls())
 }
 
 func TestOpenAndBootstrap_AllRetriesFail(t *testing.T) {
@@ -891,15 +853,9 @@ func TestOpenAndBootstrap_AllRetriesFail(t *testing.T) {
 	h := newTestStreamHandler(tr)
 
 	_, err := h.openAndBootstrap(context.Background(), testTCPRequest("example.com:443"))
-	if err == nil {
-		t.Fatal("expected error, got nil")
-	}
-	if !errors.Is(err, io.ErrClosedPipe) {
-		t.Errorf("expected error to wrap io.ErrClosedPipe, got: %v", err)
-	}
-	if tr.openCalls() != bootstrapMaxAttempts {
-		t.Errorf("expected %d Open calls (max attempts), got %d", bootstrapMaxAttempts, tr.openCalls())
-	}
+	require.Error(t, err, "expected error, got nil")
+	require.ErrorIs(t, err, io.ErrClosedPipe, "expected error to wrap io.ErrClosedPipe, got: %v", err)
+	assert.Equal(t, bootstrapMaxAttempts, tr.openCalls(), "expected %d Open calls (max attempts), got %d", bootstrapMaxAttempts, tr.openCalls())
 }
 
 func TestOpenAndBootstrap_OpenFailureNoRetry(t *testing.T) {
@@ -910,15 +866,9 @@ func TestOpenAndBootstrap_OpenFailureNoRetry(t *testing.T) {
 	h := newTestStreamHandler(tr)
 
 	_, err := h.openAndBootstrap(context.Background(), testTCPRequest("example.com:443"))
-	if err == nil {
-		t.Fatal("expected error, got nil")
-	}
-	if !errors.Is(err, openErr) {
-		t.Errorf("expected error to wrap openErr, got: %v", err)
-	}
-	if tr.openCalls() != 1 {
-		t.Errorf("expected 1 Open call, got %d", tr.openCalls())
-	}
+	require.Error(t, err, "expected error, got nil")
+	require.ErrorIs(t, err, openErr, "expected error to wrap openErr, got: %v", err)
+	assert.Equal(t, 1, tr.openCalls(), "expected 1 Open call, got %d", tr.openCalls())
 }
 
 // saltCapturingTransport 包装 Transport 并记录每次 Open 的 Salt。
@@ -952,22 +902,14 @@ func TestOpenAndBootstrap_FreshSaltPerAttempt(t *testing.T) {
 	h := newTestStreamHandler(wrapped)
 
 	bs, err := h.openAndBootstrap(context.Background(), testTCPRequest("example.com:443"))
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	require.NoError(t, err, "unexpected error")
 	defer bs.stream.Close() //nolint:errcheck
 
 	wrapped.mu.Lock()
 	defer wrapped.mu.Unlock()
-	if len(wrapped.salts) != 2 {
-		t.Fatalf("expected 2 salts, got %d", len(wrapped.salts))
-	}
-	if wrapped.salts[0] == "" || wrapped.salts[1] == "" {
-		t.Error("expected non-empty salts")
-	}
-	if wrapped.salts[0] == wrapped.salts[1] {
-		t.Error("expected different salts for each retry attempt")
-	}
+	require.Len(t, wrapped.salts, 2, "expected 2 salts, got %d", len(wrapped.salts))
+	assert.False(t, wrapped.salts[0] == "" || wrapped.salts[1] == "", "expected non-empty salts")
+	assert.NotEqual(t, wrapped.salts[1], wrapped.salts[0], "expected different salts for each retry attempt")
 }
 
 // TestBootstrapRecordFitsWriteLimit 固定"手工拼装的引导记录一定能被加密层接受"：引导
@@ -991,34 +933,27 @@ func TestBootstrapRecordFitsWriteLimit(t *testing.T) {
 			key[i] = byte(i + 1)
 		}
 		sk, err := crypto.NewStreamKeys(key, []byte("1234567890123456"), "/v3/udp")
-		if err != nil {
-			t.Fatalf("stream keys: %v", err)
-		}
+		require.NoError(t, err, "stream keys")
 		w, err := sk.BootstrapWriter(io.Discard)
-		if err != nil {
-			t.Fatalf("bootstrap writer: %v", err)
-		}
+		require.NoError(t, err, "bootstrap writer")
 		return w.WriteRecord(plaintext)
 	}
 
 	maxPayload := bootstrapMaxPayload(target)
 	for _, size := range []int{0, 1, 1400, maxPayload - 1, maxPayload} {
 		plaintext, err := build(datagram(size))
-		if err != nil {
-			t.Fatalf("payload=%d: 判据说可以合并，拼装却拒绝了：%v", size, err)
-		}
-		if len(plaintext) > protocol.MaxWriteRecordPlaintext {
-			t.Fatalf("payload=%d: 明文 %d 超过写入上限 %d",
-				size, len(plaintext), protocol.MaxWriteRecordPlaintext)
-		}
-		if err := write(plaintext); err != nil {
-			t.Fatalf("payload=%d: 判据说可以合并，加密层却拒绝了：%v", size, err)
+		require.NoError(t, err, "payload=%d: 判据说可以合并，拼装却拒绝了：%v", size, err)
+		require.LessOrEqual(t, len(plaintext), protocol.MaxWriteRecordPlaintext, "payload=%d: 明文 %d 超过写入上限 %d", size, len(plaintext), protocol.MaxWriteRecordPlaintext)
+		{
+			err := write(plaintext)
+			require.NoError(t, err, "payload=%d: 判据说可以合并，加密层却拒绝了：%v", size, err)
 		}
 	}
 
 	// 判据边界正好贴着写入上限：再多 1 字节连填充也放不下，拼装函数必须自己拒绝。
-	if _, err := build(datagram(maxPayload + 1)); err == nil {
-		t.Fatal("超出判据的载荷必须被拼装函数拒绝")
+	{
+		_, err := build(datagram(maxPayload + 1))
+		require.Error(t, err, "超出判据的载荷必须被拼装函数拒绝")
 	}
 	// 同一个越界长度也要确认加密层确实不收：三者夹的是同一条线。
 	over := protocol.EncodeFrames([]protocol.Frame{
@@ -1030,8 +965,9 @@ func TestBootstrapRecordFitsWriteLimit(t *testing.T) {
 		}),
 		protocol.NewFrameDATAGRAM(make([]byte, maxPayload+1)),
 	})
-	if err := write(over); err == nil {
-		t.Fatal("超出判据的载荷本应无法写入引导记录")
+	{
+		err := write(over)
+		require.Error(t, err, "超出判据的载荷本应无法写入引导记录")
 	}
 
 	// 填充长度随机（1~63 字节），距上限 60 字节的载荷约有四成次数会被顶过上限，
@@ -1039,15 +975,11 @@ func TestBootstrapRecordFitsWriteLimit(t *testing.T) {
 	nearLimit := maxPayload - 60
 	for i := range 200 {
 		plaintext, err := build(datagram(nearLimit))
-		if err != nil {
-			t.Fatalf("第 %d 次：%v", i, err)
-		}
-		if len(plaintext) > protocol.MaxWriteRecordPlaintext {
-			t.Fatalf("第 %d 次：填充把明文顶到 %d，超过上限 %d",
-				i, len(plaintext), protocol.MaxWriteRecordPlaintext)
-		}
-		if err := write(plaintext); err != nil {
-			t.Fatalf("第 %d 次：%v", i, err)
+		require.NoError(t, err, "第 %d 次：%v", i, err)
+		require.LessOrEqual(t, len(plaintext), protocol.MaxWriteRecordPlaintext, "第 %d 次：填充把明文顶到 %d，超过上限 %d", i, len(plaintext), protocol.MaxWriteRecordPlaintext)
+		{
+			err := write(plaintext)
+			require.NoError(t, err, "第 %d 次：%v", i, err)
 		}
 	}
 }

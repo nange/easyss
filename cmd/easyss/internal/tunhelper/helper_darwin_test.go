@@ -54,7 +54,7 @@ func TestBareV6Addr(t *testing.T) {
 		CreateFor(tun.PlatformDarwin)[4])
 	require.Equal(t, "2001:db8::1", tun.NewScriptArgs(tun.DeviceConfig{TunIPV6Sub: "2001:db8::1"}, "", 1500).
 		CreateFor(tun.PlatformDarwin)[4])
-	require.Equal(t, "", tun.NewScriptArgs(tun.DeviceConfig{}, "", 1500).CreateFor(tun.PlatformDarwin)[4])
+	require.Empty(t, tun.NewScriptArgs(tun.DeviceConfig{}, "", 1500).CreateFor(tun.PlatformDarwin)[4])
 }
 
 // TestTunRouteResidueUsesTheTunGateway 钉住 darwin 的残留判定：判据是本会话的 TUN

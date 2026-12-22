@@ -13,6 +13,7 @@ import (
 
 	"github.com/nange/easyss/v3/client/tun"
 	"github.com/nange/easyss/v3/client/tun/scripts"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -377,12 +378,9 @@ func TestCreateScriptsGuardEveryCommand(t *testing.T) {
 				if strings.Contains(line, "()") || strings.HasPrefix(line, "}") {
 					continue // 函数定义或其右花括号
 				}
-				if !slices.ContainsFunc(tc.wrappers, func(w string) bool {
+				assert.True(t, slices.ContainsFunc(tc.wrappers, func(w string) bool {
 					return strings.HasPrefix(line, w)
-				}) {
-					t.Errorf("%s: %q calls a tool without an exit code guard, its failure would be invisible",
-						tc.name, line)
-				}
+				}), "%s: %q calls a tool without an exit code guard, its failure would be invisible", tc.name, line)
 			}
 		})
 	}

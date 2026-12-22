@@ -1,7 +1,6 @@
 package proxy
 
 import (
-	"errors"
 	"io"
 	"net"
 	"sync"
@@ -14,6 +13,7 @@ import (
 	"github.com/nange/easyss/v3/shaper"
 	"github.com/nange/easyss/v3/stats"
 	"github.com/nange/easyss/v3/transport"
+	"github.com/stretchr/testify/require"
 )
 
 // drainMockStream 是一个 transport.Stream，其 Read 会阻塞直到 Close 被调用，
@@ -109,17 +109,14 @@ func TestStreamRelayDrainsIdleStreamOnDrainingSlot(t *testing.T) {
 
 	select {
 	case err := <-done:
-		if !errors.Is(err, ErrStreamIdleTimeout) {
-			t.Fatalf("expected ErrStreamIdleTimeout (drained), got %v", err)
-		}
+		require.ErrorIs(t, err, ErrStreamIdleTimeout, "expected ErrStreamIdleTimeout (drained), got %v", err)
 	case <-time.After(5 * time.Second):
-		t.Fatal("relay did not drain the idle stream in time")
+		require.Fail(t, "relay did not drain the idle stream in time")
 	}
-	if !stream.closed() {
-		t.Fatal("expected the stream to be closed by the drain")
-	}
-	if got := stats.Collect().StreamsDrained; got != 1 {
-		t.Fatalf("StreamsDrained = %d, want 1", got)
+	require.True(t, stream.closed(), "expected the stream to be closed by the drain")
+	{
+		got := stats.Collect().StreamsDrained
+		require.Equal(t, int64(1), got, "StreamsDrained = %d, want 1", got)
 	}
 }
 
@@ -135,12 +132,10 @@ func TestStreamRelayKeepsIdleStreamOnHealthySlot(t *testing.T) {
 
 	select {
 	case err := <-done:
-		t.Fatalf("relay ended early on a healthy slot: %v", err)
+		require.Failf(t, "relay ended early on a healthy slot", "err=%v", err)
 	case <-time.After(300 * time.Millisecond):
 	}
-	if stream.closed() {
-		t.Fatal("stream must not be closed while the slot is healthy")
-	}
+	require.False(t, stream.closed(), "stream must not be closed while the slot is healthy")
 
 	// 关闭流以干净地结束中继。
 	_ = stream.Close()
@@ -148,6 +143,6 @@ func TestStreamRelayKeepsIdleStreamOnHealthySlot(t *testing.T) {
 	case err := <-done:
 		_ = err
 	case <-time.After(2 * time.Second):
-		t.Fatal("relay did not end after the stream was closed")
+		require.Fail(t, "relay did not end after the stream was closed")
 	}
 }

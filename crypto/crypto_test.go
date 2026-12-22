@@ -204,7 +204,7 @@ func TestStreamKeysAndRecords(t *testing.T) {
 	rw := NewRecordWriter(&buf, enc, counter, aad)
 	err = rw.WriteRecord(plaintext)
 	require.NoError(t, err)
-	require.Greater(t, buf.Len(), 0)
+	require.Positive(t, buf.Len())
 
 	readerEnc, readerCounter, err := sk.newEncryptor(bootstrapPhase, DirC2S, protocol.MethodAES256GCM)
 	require.NoError(t, err)
@@ -256,9 +256,7 @@ func TestCounterNonceConcurrentNext(t *testing.T) {
 
 	seen := make(map[uint64]bool, total)
 	for _, c := range counters {
-		if seen[c] {
-			t.Fatalf("duplicate nonce counter: %d", c)
-		}
+		require.False(t, seen[c], "duplicate nonce counter: %d", c)
 		seen[c] = true
 	}
 

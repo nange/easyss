@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/gogpu/systray"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -170,7 +171,7 @@ func TestUWPItems_RebuildOnlyWhenItemsGrow(t *testing.T) {
 // 权限，列出可点击的条目只会让每次点击都静默失败（只留一行日志）。
 func TestUWPInstallWithoutElevationOnlyExplainsWhy(t *testing.T) {
 	u := &UWP{}
-	u.install(systray.NewMenu(), func() { t.Error("普通权限下不应重建菜单") }, false)
+	u.install(systray.NewMenu(), func() { assert.Fail(t, "普通权限下不应重建菜单") }, false)
 
 	require.False(t, u.elevated)
 	require.Empty(t, u.items)

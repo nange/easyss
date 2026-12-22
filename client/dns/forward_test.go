@@ -2,17 +2,38 @@ package dns
 
 import (
 	"net"
-	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/miekg/dns"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // alwaysTunActive 让不关心 TUN 前提的用例照常解析；TUN 未生效时的拒答由
 // TestForwardServerRefusesWithoutTun 单独覆盖。
 func alwaysTunActive() bool { return true }
+
+// writeTestAddressAnswer 返回 A/AAAA 各一条固定地址（TTL 600s），供测试 DNS 服务器复用。
+func writeTestAddressAnswer(w dns.ResponseWriter, r *dns.Msg) {
+	m := new(dns.Msg)
+	m.SetReply(r)
+	q := r.Question[0]
+	switch q.Qtype {
+	case dns.TypeA:
+		m.Answer = append(m.Answer, &dns.A{
+			Hdr: dns.RR_Header{Name: q.Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 600},
+			A:   net.ParseIP("1.2.3.4"),
+		})
+	case dns.TypeAAAA:
+		m.Answer = append(m.Answer, &dns.AAAA{
+			Hdr:  dns.RR_Header{Name: q.Name, Rrtype: dns.TypeAAAA, Class: dns.ClassINET, Ttl: 600},
+			AAAA: net.ParseIP("2001:db8::1"),
+		})
+	}
+	_ = w.WriteMsg(m)
+}
 
 // startTestDNSServer 在随机端口上启动一个本地 UDP DNS 服务器。当 fail 为
 // true 时，它对每个查询都回复 SERVFAIL；否则正常应答 A/AAAA 记录。返回
@@ -20,9 +41,7 @@ func alwaysTunActive() bool { return true }
 func startTestDNSServer(t *testing.T, fail bool) string {
 	t.Helper()
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	srv := &dns.Server{PacketConn: pc, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
 		m := new(dns.Msg)
 		m.SetReply(r)
@@ -31,20 +50,7 @@ func startTestDNSServer(t *testing.T, fail bool) string {
 			_ = w.WriteMsg(m)
 			return
 		}
-		q := r.Question[0]
-		switch q.Qtype {
-		case dns.TypeA:
-			m.Answer = append(m.Answer, &dns.A{
-				Hdr: dns.RR_Header{Name: q.Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 600},
-				A:   net.ParseIP("1.2.3.4"),
-			})
-		case dns.TypeAAAA:
-			m.Answer = append(m.Answer, &dns.AAAA{
-				Hdr:  dns.RR_Header{Name: q.Name, Rrtype: dns.TypeAAAA, Class: dns.ClassINET, Ttl: 600},
-				AAAA: net.ParseIP("2001:db8::1"),
-			})
-		}
-		_ = w.WriteMsg(m)
+		writeTestAddressAnswer(w, r)
 	})}
 	go func() {
 		_ = srv.ActivateAndServe()
@@ -60,9 +66,7 @@ func startTestDNSServer(t *testing.T, fail bool) string {
 func startBlackholeDNSServer(t *testing.T) string {
 	t.Helper()
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -81,32 +85,15 @@ func startBlackholeDNSServer(t *testing.T) string {
 }
 
 // startSlowTestDNSServer 启动一个本地 UDP DNS 服务器，对每个查询都延迟 delay
-// 后才应答 A/AAAA 记录。用于观察"同一条目的 A 与 AAAA 是否并发"：串行时第二个
-// 查询只拿得到剩余预算。
+// 后才应答 A/AAAA 记录。这里的延迟是刻意的计时语义：NXDOMAIN 竞速用例需要慢但会
+// 成功的正应答；A/AAAA 并发性由 startBarrierTestDNSServer 的显式屏障判定。
 func startSlowTestDNSServer(t *testing.T, delay time.Duration) string {
 	t.Helper()
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	srv := &dns.Server{PacketConn: pc, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
 		time.Sleep(delay)
-		m := new(dns.Msg)
-		m.SetReply(r)
-		q := r.Question[0]
-		switch q.Qtype {
-		case dns.TypeA:
-			m.Answer = append(m.Answer, &dns.A{
-				Hdr: dns.RR_Header{Name: q.Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 600},
-				A:   net.ParseIP("1.2.3.4"),
-			})
-		case dns.TypeAAAA:
-			m.Answer = append(m.Answer, &dns.AAAA{
-				Hdr:  dns.RR_Header{Name: q.Name, Rrtype: dns.TypeAAAA, Class: dns.ClassINET, Ttl: 600},
-				AAAA: net.ParseIP("2001:db8::1"),
-			})
-		}
-		_ = w.WriteMsg(m)
+		writeTestAddressAnswer(w, r)
 	})}
 	go func() {
 		_ = srv.ActivateAndServe()
@@ -117,14 +104,45 @@ func startSlowTestDNSServer(t *testing.T, delay time.Duration) string {
 	return pc.LocalAddr().String()
 }
 
+// startBarrierTestDNSServer 等 A 与 AAAA 两种查询都到达服务端后才一起应答：串行实现发不出
+// 第二个查询，只能等到调用方的条目预算耗尽；并发实现立即被放行，不依赖真实延迟。
+func startBarrierTestDNSServer(t *testing.T) string {
+	t.Helper()
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	var (
+		arrived  atomic.Int32
+		released atomic.Bool
+	)
+	release := make(chan struct{})
+	stop := make(chan struct{})
+	srv := &dns.Server{PacketConn: pc, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
+		if arrived.Add(1) >= 2 && released.CompareAndSwap(false, true) {
+			close(release)
+		}
+		select {
+		case <-release:
+		case <-stop:
+			return
+		}
+		writeTestAddressAnswer(w, r)
+	})}
+	go func() {
+		_ = srv.ActivateAndServe()
+	}()
+	t.Cleanup(func() {
+		close(stop)
+		_ = srv.Shutdown()
+	})
+	return pc.LocalAddr().String()
+}
+
 // startTestDNSHandler 在随机端口上启动一个本地 UDP DNS 服务器，把收到的每个
 // 查询交给 handler，返回服务器地址并注册清理函数。
 func startTestDNSHandler(t *testing.T, handler dns.HandlerFunc) string {
 	t.Helper()
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	srv := &dns.Server{PacketConn: pc, Handler: handler}
 	go func() {
 		_ = srv.ActivateAndServe()
@@ -201,19 +219,11 @@ func TestForwardQueryFallsBackToSystemDNS(t *testing.T) {
 	msg := new(dns.Msg)
 	msg.SetQuestion("example.com.", dns.TypeA)
 	reply, err := fs.forwardQuery(msg)
-	if err != nil {
-		t.Fatalf("forwardQuery error: %v", err)
-	}
-	if len(reply.Answer) != 1 {
-		t.Fatalf("expected 1 answer, got %d", len(reply.Answer))
-	}
+	require.NoError(t, err, "forwardQuery error")
+	require.Len(t, reply.Answer, 1, "expected 1 answer, got %d", len(reply.Answer))
 	a, ok := reply.Answer[0].(*dns.A)
-	if !ok {
-		t.Fatalf("expected A record, got %T", reply.Answer[0])
-	}
-	if a.A.String() != "1.2.3.4" {
-		t.Errorf("unexpected answer: %s", a.A.String())
-	}
+	require.True(t, ok, "expected A record, got %T", reply.Answer[0])
+	assert.Equal(t, "1.2.3.4", a.A.String(), "unexpected answer: %s", a.A.String())
 }
 
 func TestForwardQueryAllServersUnavailable(t *testing.T) {
@@ -230,12 +240,8 @@ func TestForwardQueryAllServersUnavailable(t *testing.T) {
 	msg := new(dns.Msg)
 	msg.SetQuestion("example.com.", dns.TypeA)
 	reply, err := fs.forwardQuery(msg)
-	if err == nil {
-		t.Fatal("expected error")
-	}
-	if reply != nil {
-		t.Fatalf("expected nil reply, got %v", reply)
-	}
+	require.Error(t, err, "expected error")
+	require.Nil(t, reply, "expected nil reply, got %v", reply)
 }
 
 // TestForwardQueryInvalidatesStaleSystemDNS 守住换 WAN 后的恢复路径：缓存的系统 DNS
@@ -253,22 +259,17 @@ func TestForwardQueryInvalidatesStaleSystemDNS(t *testing.T) {
 
 	msg := new(dns.Msg)
 	msg.SetQuestion("example.com.", dns.TypeA)
-	if _, err := fs.forwardQuery(msg); err == nil {
-		t.Fatal("expected the stale system dns to fail")
+	{
+		_, err := fs.forwardQuery(msg)
+		require.Error(t, err, "expected the stale system dns to fail")
 	}
-	if sys.invalidated != 1 {
-		t.Fatalf("a fully failed system dns list must be invalidated once, got %d", sys.invalidated)
-	}
+	require.Equal(t, 1, sys.invalidated, "a fully failed system dns list must be invalidated once, got %d", sys.invalidated)
 
 	// 作废后重新发现到的列表生效：下一条查询走新地址。
 	sys.servers = []string{liveAddr}
 	reply, err := fs.forwardQuery(msg)
-	if err != nil {
-		t.Fatalf("forwardQuery after invalidation: %v", err)
-	}
-	if len(reply.Answer) != 1 {
-		t.Fatalf("expected 1 answer, got %d", len(reply.Answer))
-	}
+	require.NoError(t, err, "forwardQuery after invalidation")
+	require.Len(t, reply.Answer, 1, "expected 1 answer, got %d", len(reply.Answer))
 }
 
 type switchingSystemServers struct {
@@ -296,15 +297,9 @@ func TestForwardQueryPassesThroughNXDOMAIN(t *testing.T) {
 	msg := new(dns.Msg)
 	msg.SetQuestion("nope.example.com.", dns.TypeA)
 	reply, err := fs.forwardQuery(msg)
-	if err != nil {
-		t.Fatalf("forwardQuery: %v, want the NXDOMAIN reply", err)
-	}
-	if reply.Rcode != dns.RcodeNameError {
-		t.Fatalf("rcode = %s, want NXDOMAIN", dns.RcodeToString[reply.Rcode])
-	}
-	if sys.invalidated != 0 {
-		t.Fatalf("a served negative answer must not invalidate the system dns cache, got %d", sys.invalidated)
-	}
+	require.NoError(t, err, "forwardQuery: %v, want the NXDOMAIN reply", err)
+	require.Equal(t, dns.RcodeNameError, reply.Rcode, "rcode = %s, want NXDOMAIN", dns.RcodeToString[reply.Rcode])
+	require.Equal(t, 0, sys.invalidated, "a served negative answer must not invalidate the system dns cache, got %d", sys.invalidated)
 }
 
 // TestForwardQueryInvalidatesOnAllServfail 守住失效判据的另一半：整份列表只回 SERVFAIL 说明
@@ -321,12 +316,11 @@ func TestForwardQueryInvalidatesOnAllServfail(t *testing.T) {
 
 	msg := new(dns.Msg)
 	msg.SetQuestion("example.com.", dns.TypeA)
-	if _, err := fs.forwardQuery(msg); err == nil {
-		t.Fatal("expected an error when every upstream answers SERVFAIL")
+	{
+		_, err := fs.forwardQuery(msg)
+		require.Error(t, err, "expected an error when every upstream answers SERVFAIL")
 	}
-	if sys.invalidated != 1 {
-		t.Fatalf("a SERVFAIL-only list must be invalidated once, got %d", sys.invalidated)
-	}
+	require.Equal(t, 1, sys.invalidated, "a SERVFAIL-only list must be invalidated once, got %d", sys.invalidated)
 }
 
 // TestForwardQueryPrefersPositiveAnswerOverNXDOMAIN 守住"否定应答要等正应答"：并行竞速下先到
@@ -346,13 +340,8 @@ func TestForwardQueryPrefersPositiveAnswerOverNXDOMAIN(t *testing.T) {
 	msg := new(dns.Msg)
 	msg.SetQuestion("split.example.com.", dns.TypeA)
 	reply, err := fs.forwardQuery(msg)
-	if err != nil {
-		t.Fatalf("forwardQuery: %v", err)
-	}
-	if reply.Rcode != dns.RcodeSuccess || len(reply.Answer) != 1 {
-		t.Fatalf("want the positive answer, got rcode=%s answers=%d",
-			dns.RcodeToString[reply.Rcode], len(reply.Answer))
-	}
+	require.NoError(t, err, "forwardQuery")
+	require.False(t, reply.Rcode != dns.RcodeSuccess || len(reply.Answer) != 1, "want the positive answer, got rcode=%s answers=%d", dns.RcodeToString[reply.Rcode], len(reply.Answer))
 }
 
 // TestForwardServerServesNXDOMAIN 走真实 socket 守住负应答透传：handleDNS 里的 SetReply 会把
@@ -367,21 +356,15 @@ func TestForwardServerServesNXDOMAIN(t *testing.T) {
 	fs.dnsServers = []string{"127.0.0.1:1"}
 
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	go func() { _ = fs.Serve(pc) }()
 	t.Cleanup(func() { _ = fs.Shutdown() })
 
 	msg := new(dns.Msg)
 	msg.SetQuestion("nope.example.com.", dns.TypeA)
 	reply, _, err := (&dns.Client{Timeout: time.Second}).Exchange(msg, pc.LocalAddr().String())
-	if err != nil {
-		t.Fatalf("exchange: %v", err)
-	}
-	if reply.Rcode != dns.RcodeNameError {
-		t.Fatalf("rcode = %s, want NXDOMAIN", dns.RcodeToString[reply.Rcode])
-	}
+	require.NoError(t, err, "exchange")
+	require.Equal(t, dns.RcodeNameError, reply.Rcode, "rcode = %s, want NXDOMAIN", dns.RcodeToString[reply.Rcode])
 }
 
 // TestForwardServerRefusesWithoutTun 守住 fail-closed：TUN 未生效时上游查询只能从物理网卡
@@ -396,35 +379,22 @@ func TestForwardServerRefusesWithoutTun(t *testing.T) {
 	fs.dnsServers = []string{upstream}
 
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	go func() { _ = fs.Serve(pc) }()
 	t.Cleanup(func() { _ = fs.Shutdown() })
 
 	msg := new(dns.Msg)
 	msg.SetQuestion("example.com.", dns.TypeA)
 	reply, _, err := (&dns.Client{Timeout: time.Second}).Exchange(msg, pc.LocalAddr().String())
-	if err != nil {
-		t.Fatalf("exchange: %v", err)
-	}
-	if reply.Rcode != dns.RcodeRefused {
-		t.Fatalf("rcode = %s, want REFUSED while the tun is inactive", dns.RcodeToString[reply.Rcode])
-	}
-	if len(reply.Answer) != 0 {
-		t.Fatalf("a refused query must carry no answer, got %d records", len(reply.Answer))
-	}
+	require.NoError(t, err, "exchange")
+	require.Equal(t, dns.RcodeRefused, reply.Rcode, "rcode = %s, want REFUSED while the tun is inactive", dns.RcodeToString[reply.Rcode])
+	require.Empty(t, reply.Answer, "a refused query must carry no answer, got %d records", len(reply.Answer))
 
 	// 判据是每次查询现读运行期状态：TUN 起来后同一条服务器必须恢复解析。
 	tunActive.Store(true)
 	reply, _, err = (&dns.Client{Timeout: time.Second}).Exchange(msg, pc.LocalAddr().String())
-	if err != nil {
-		t.Fatalf("exchange after tun activation: %v", err)
-	}
-	if reply.Rcode != dns.RcodeSuccess || len(reply.Answer) != 1 {
-		t.Fatalf("want the forwarded answer once the tun is active, got rcode=%s answers=%d",
-			dns.RcodeToString[reply.Rcode], len(reply.Answer))
-	}
+	require.NoError(t, err, "exchange after tun activation")
+	require.False(t, reply.Rcode != dns.RcodeSuccess || len(reply.Answer) != 1, "want the forwarded answer once the tun is active, got rcode=%s answers=%d", dns.RcodeToString[reply.Rcode], len(reply.Answer))
 }
 
 // TestForwardQuerySkipsSelfAsUpstream 守住自身地址过滤：漏掉它会递归进自身堆积 goroutine
@@ -444,14 +414,13 @@ func TestForwardQuerySkipsSelfAsUpstream(t *testing.T) {
 
 	got := fs.systemDNSServers()
 	want := []string{"127.0.0.1:1"}
-	if !slices.Equal(got, want) {
-		t.Fatalf("systemDNSServers = %v, want only the non-self server %v", got, want)
-	}
+	require.Equal(t, want, got, "systemDNSServers = %v, want only the non-self server %v", got, want)
 
 	msg := new(dns.Msg)
 	msg.SetQuestion("example.com.", dns.TypeA)
-	if _, err := fs.forwardQuery(msg); err == nil {
-		t.Fatal("expected error: both the builtin and the non-self fallback server are unreachable")
+	{
+		_, err := fs.forwardQuery(msg)
+		require.Error(t, err, "expected error: both the builtin and the non-self fallback server are unreachable")
 	}
 }
 
@@ -507,26 +476,21 @@ func TestIsSelfUpstreamAddr(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := isSelfUpstreamAddr(tt.addr, tt.listenAddr); got != tt.want {
-				t.Errorf("isSelfUpstreamAddr(%q, %q) = %v, want %v", tt.addr, tt.listenAddr, got, tt.want)
+			{
+				got := isSelfUpstreamAddr(tt.addr, tt.listenAddr)
+				assert.Equal(t, tt.want, got, "isSelfUpstreamAddr(%q, %q) = %v, want %v", tt.addr, tt.listenAddr, got, tt.want)
 			}
 		})
 	}
 
 	// 本机网卡地址：仅当端口等于监听端口时才算自环。
 	local := localIPv4(t)
-	if !isSelfUpstreamAddr(local+":53", ":53") {
-		t.Errorf("isSelfUpstreamAddr(%q:53, \":53\") = false, want true (a local interface address on the listen port reaches ourselves)", local)
-	}
-	if isSelfUpstreamAddr(local+":5353", ":53") {
-		t.Errorf("isSelfUpstreamAddr(%q:5353, \":53\") = true, want false (another port on this host is not our listener)", local)
-	}
+	assert.True(t, isSelfUpstreamAddr(local+":53", ":53"), "isSelfUpstreamAddr(%q:53, \":53\") = false, want true (a local interface address on the listen port reaches ourselves)", local)
+	assert.False(t, isSelfUpstreamAddr(local+":5353", ":53"), "isSelfUpstreamAddr(%q:5353, \":53\") = true, want false (another port on this host is not our listener)", local)
 
 	// 监听具体地址时，同一端口上的其他本机地址并不会经过本监听 socket
 	// （只有绑定的那个地址会），但环回仍然会经过通配之外的自身。
-	if !isSelfUpstreamAddr("127.0.0.1:53", "127.0.0.1:53") {
-		t.Error("isSelfUpstreamAddr(127.0.0.1:53, 127.0.0.1:53) = false, want true")
-	}
+	assert.True(t, isSelfUpstreamAddr("127.0.0.1:53", "127.0.0.1:53"), "isSelfUpstreamAddr(127.0.0.1:53, 127.0.0.1:53) = false, want true")
 }
 
 // TestForwardQuerySharesNoMsgAcrossUpstreams 固定每个并发上游拿到独立的 *dns.Msg：
@@ -546,8 +510,9 @@ func TestForwardQuerySharesNoMsgAcrossUpstreams(t *testing.T) {
 		msg := new(dns.Msg)
 		msg.SetQuestion("example.com.", dns.TypeA)
 		msg.SetEdns0(1232, false)
-		if _, err := fs.forwardQuery(msg); err != nil {
-			t.Fatalf("forwardQuery: %v", err)
+		{
+			_, err := fs.forwardQuery(msg)
+			require.NoError(t, err, "forwardQuery")
 		}
 	}
 }

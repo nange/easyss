@@ -18,6 +18,7 @@ import (
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/crypto"
 	serverconfig "github.com/nange/easyss/v3/server/config"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -71,31 +72,40 @@ func TestProbeEndpointServedOverH3(t *testing.T) {
 
 	// 与 failover 的质量探针同形：POST /v3/probe，请求体是保持打开的流（不写任何字节），
 	// 服务端不读请求体就应答；客户端必须能在不关闭请求体的情况下收到响应并读完载荷。
-	deadline := time.Now().Add(10 * time.Second)
-	for {
+	var (
+		resp  *http.Response
+		bodyR *io.PipeReader
+		bodyW *io.PipeWriter
+	)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		pr, pw := io.Pipe()
 		req, err := http.NewRequest(http.MethodPost, url, pr)
-		require.NoError(t, err)
+		if !assert.NoError(c, err, "build h3 probe request") {
+			_ = pr.Close()
+			_ = pw.Close()
+			return
+		}
 		req.Header.Set("x-es", token)
 		req.Header.Set("Content-Type", "application/octet-stream")
 		req.Header.Set("Cache-Control", "no-store")
-		resp, err := client.Do(req)
-		if err == nil {
-			body, readErr := io.ReadAll(resp.Body)
-			_ = resp.Body.Close()
+		r, err := client.Do(req)
+		if err != nil {
+			_ = pr.Close()
 			_ = pw.Close()
-			require.NoError(t, readErr)
-			require.Equal(t, http.StatusOK, resp.StatusCode)
-			require.Equal(t, "application/octet-stream", resp.Header.Get("Content-Type"))
-			require.Len(t, body, config.ProbePayloadSize)
+			assert.NoError(c, err, "h3 probe request")
 			return
 		}
-		_ = pw.Close()
-		if time.Now().After(deadline) {
-			t.Fatalf("h3 probe request: %v", err)
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
+		resp, bodyR, bodyW = r, pr, pw
+	}, 10*time.Second, 50*time.Millisecond)
+	require.NotNil(t, resp, "h3 probe request returned no response")
+	body, readErr := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	_ = bodyW.Close()
+	_ = bodyR.Close()
+	require.NoError(t, readErr)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Equal(t, "application/octet-stream", resp.Header.Get("Content-Type"))
+	require.Len(t, body, config.ProbePayloadSize)
 }
 
 // startH3TestServer 起一个 h3 与 TCP 共端口的 Server。Start 阻塞在 ServeTLS，因此放后台
@@ -120,19 +130,11 @@ func startH3TestServer(t *testing.T) (*Server, int) {
 	hold.release()
 	startTestServer(t, srv)
 
-	deadline := time.Now().Add(5 * time.Second)
-	for {
+	require.Eventually(t, func() bool {
 		srv.mu.Lock()
-		bound := srv.h3Conn != nil
-		srv.mu.Unlock()
-		if bound {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("h3 UDP listener was never published")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+		defer srv.mu.Unlock()
+		return srv.h3Conn != nil
+	}, 5*time.Second, 10*time.Millisecond, "h3 UDP listener was never published")
 
 	srv.mu.Lock()
 	udpAddr := srv.h3Conn.LocalAddr()
@@ -151,7 +153,7 @@ func startTestServer(t *testing.T, srv *Server) {
 		case err := <-startDone:
 			require.ErrorIs(t, err, http.ErrServerClosed)
 		case <-time.After(10 * time.Second):
-			t.Error("Start did not return after Shutdown")
+			assert.Fail(t, "Start did not return after Shutdown")
 		}
 	})
 }
@@ -259,7 +261,7 @@ func TestH3ExplicitEnableFailsOnBindError(t *testing.T) {
 		require.ErrorContains(t, err, "listen udp")
 	case <-time.After(5 * time.Second):
 		_ = srv.Shutdown(context.Background())
-		t.Fatal("Start did not fail on the occupied UDP port")
+		require.FailNow(t, "Start did not fail on the occupied UDP port")
 	}
 }
 
@@ -309,8 +311,8 @@ func reserveDualPort(t *testing.T) (int, *dualPortHold) {
 		t.Cleanup(hold.release)
 		return port, hold
 	}
-	t.Fatalf("no loopback port free on both tcp and udp in [%d, %d) nor from the kernel, last error: %v%s",
-		h3TestPortBase, h3TestPortBase+h3TestPortSpan, lastErr, excludedPortRanges())
+	require.FailNow(t, fmt.Sprintf("no loopback port free on both tcp and udp in [%d, %d) nor from the kernel, last error: %v%s",
+		h3TestPortBase, h3TestPortBase+h3TestPortSpan, lastErr, excludedPortRanges()))
 	return 0, nil
 }
 
@@ -380,15 +382,14 @@ func bindDualPort(port int) (*dualPortHold, error) {
 // getWithRetry 容忍启动窗口：Start 在后台线程里发布监听面，首次请求可能落在发布之前。
 func getWithRetry(t *testing.T, client *http.Client, url string) *http.Response {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		resp, err := client.Get(url)
-		if err == nil {
-			return resp
+	var resp *http.Response
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		r, err := client.Get(url)
+		if !assert.NoError(c, err, "GET %s", url) {
+			return
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("GET %s: %v", url, err)
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
+		resp = r
+	}, 10*time.Second, 50*time.Millisecond)
+	require.NotNil(t, resp, "GET %s returned no response", url)
+	return resp
 }

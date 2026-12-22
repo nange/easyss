@@ -9,6 +9,7 @@ import (
 
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/transport"
+	"github.com/stretchr/testify/require"
 )
 
 func waitFor(t *testing.T, what string, cond func() bool) {
@@ -18,14 +19,7 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 
 func waitForWithin(t *testing.T, timeout time.Duration, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if cond() {
-			return
-		}
-		time.Sleep(2 * time.Millisecond)
-	}
-	t.Fatalf("timed out waiting for %s", what)
+	require.Eventually(t, cond, timeout, 2*time.Millisecond, "timed out waiting for %s", what)
 }
 
 // h2 恢复意味着共享网络或对端已经可用：清掉救援/质量探针的软冷却，并强制发起一轮
@@ -67,23 +61,11 @@ func TestH2RecoveryClearsNetworkSoftStateAndRevalidates(t *testing.T) {
 	cooldown := tr.cooldownUntil
 	nextProbe := tr.nextProbeAt
 	tr.stateMu.Unlock()
-	if backoff != 0 || tr.h3CoolingDown() || tr.h3ProbeCoolingDown(time.Now()) {
-		t.Fatalf("h3 soft cooldown leaked across h2 recovery: backoff=%v rescue_cooling=%v probe_cooling=%v",
-			backoff, tr.h3CoolingDown(), tr.h3ProbeCoolingDown(time.Now()))
-	}
-	if tr.h3Failures.Load() != 0 || !cooldown.IsZero() || !nextProbe.IsZero() {
-		t.Fatalf("stale h3 failure state survived recovery: failures=%d cooldown=%v next_probe=%v",
-			tr.h3Failures.Load(), cooldown, nextProbe)
-	}
-	if !healPending {
-		t.Fatal("h2 recovery must request one probe bypassing the idle gate")
-	}
-	if tr.pathDown.Load() {
-		t.Fatal("h2 recovery must clear the shared path-down state")
-	}
-	if wrongOrder.Load() {
-		t.Fatal("h2 recovery published the recovered state before recycling idle connections")
-	}
+	require.False(t, backoff != 0 || tr.h3CoolingDown() || tr.h3ProbeCoolingDown(time.Now()), "h3 soft cooldown leaked across h2 recovery: backoff=%v rescue_cooling=%v probe_cooling=%v", backoff, tr.h3CoolingDown(), tr.h3ProbeCoolingDown(time.Now()))
+	require.False(t, tr.h3Failures.Load() != 0 || !cooldown.IsZero() || !nextProbe.IsZero(), "stale h3 failure state survived recovery: failures=%d cooldown=%v next_probe=%v", tr.h3Failures.Load(), cooldown, nextProbe)
+	require.True(t, healPending, "h2 recovery must request one probe bypassing the idle gate")
+	require.False(t, tr.pathDown.Load(), "h2 recovery must clear the shared path-down state")
+	require.False(t, wrongOrder.Load(), "h2 recovery published the recovered state before recycling idle connections")
 }
 
 // 旧一代的 h2 恢复结果不能清掉新判死代次里刚 arm 的 h3 冷却。
@@ -124,10 +106,7 @@ func TestH2RecoveryRejectsStaleGeneration(t *testing.T) {
 	gotUntil := tr.h3CooldownUntil.Load()
 	gotBackoff := tr.h3RescueBackoff
 	tr.stateMu.Unlock()
-	if gotUntil != wantUntil || gotBackoff != wantBackoff || !tr.h3CoolingDown() {
-		t.Fatalf("stale h2 recovery cleared the new h3 cooldown: until=%d (want %d), backoff=%v (want %v), cooling=%v",
-			gotUntil, wantUntil, gotBackoff, wantBackoff, tr.h3CoolingDown())
-	}
+	require.False(t, gotUntil != wantUntil || gotBackoff != wantBackoff || !tr.h3CoolingDown(), "stale h2 recovery cleared the new h3 cooldown: until=%d (want %d), backoff=%v (want %v), cooling=%v", gotUntil, wantUntil, gotBackoff, wantBackoff, tr.h3CoolingDown())
 }
 
 type switchingTransport struct {
@@ -160,12 +139,8 @@ func TestH3RescueCooldownEscalatesAndSuccessResets(t *testing.T) {
 	first := tr.h3RescueBackoff
 	firstUntil := tr.h3CooldownUntil.Load()
 	tr.stateMu.Unlock()
-	if first != config.HTTP3RescueCooldownBase {
-		t.Fatalf("first rescue cooldown = %v, want %v", first, config.HTTP3RescueCooldownBase)
-	}
-	if firstUntil <= time.Now().UnixNano() {
-		t.Fatal("the first rescue failure must arm a future cooldown")
-	}
+	require.Equal(t, config.HTTP3RescueCooldownBase, first, "first rescue cooldown = %v, want %v", first, config.HTTP3RescueCooldownBase)
+	require.Greater(t, firstUntil, time.Now().UnixNano(), "the first rescue failure must arm a future cooldown")
 
 	for range config.HTTP3RescueFailThreshold {
 		tr.observeRescue(gen, false)
@@ -173,18 +148,16 @@ func TestH3RescueCooldownEscalatesAndSuccessResets(t *testing.T) {
 	tr.stateMu.Lock()
 	second := tr.h3RescueBackoff
 	tr.stateMu.Unlock()
-	if want := min(first*2, config.HTTP3RescueCooldown); second != want {
-		t.Fatalf("second rescue cooldown = %v, want %v", second, want)
+	{
+		want := min(first*2, config.HTTP3RescueCooldown)
+		require.Equal(t, want, second, "second rescue cooldown = %v, want %v", second, want)
 	}
 
 	tr.observeRescue(gen, true)
 	tr.stateMu.Lock()
 	reset := tr.h3RescueBackoff
 	tr.stateMu.Unlock()
-	if reset != 0 || tr.h3CoolingDown() || tr.h3Failures.Load() != 0 {
-		t.Fatalf("rescue success must clear the cooldown: backoff=%v cooling=%v failures=%d",
-			reset, tr.h3CoolingDown(), tr.h3Failures.Load())
-	}
+	require.False(t, reset != 0 || tr.h3CoolingDown() || tr.h3Failures.Load() != 0, "rescue success must clear the cooldown: backoff=%v cooling=%v failures=%d", reset, tr.h3CoolingDown(), tr.h3Failures.Load())
 }
 
 // h3 处于救援冷却且 h2 仍不可用时，轻量存活探测成功要能提前解除冷却，
@@ -221,15 +194,9 @@ func TestH3RescueLivenessClearsCooldown(t *testing.T) {
 		defer tr.stateMu.Unlock()
 		return !tr.h3CoolingDown() && tr.h3RescueBackoff == 0 && secondary.idleClosed.Load() > 0
 	})
-	if secondary.opened.Load() == 0 {
-		t.Fatal("the h3 cooldown must be retried by a liveness probe")
-	}
-	if tr.h3Failures.Load() != 0 {
-		t.Fatalf("h3 rescue failures = %d, want cleared by liveness success", tr.h3Failures.Load())
-	}
-	if wrongOrder.Load() {
-		t.Fatal("h3 liveness success cleared the cooldown before recycling idle connections")
-	}
+	require.NotEqualValues(t, 0, secondary.opened.Load(), "the h3 cooldown must be retried by a liveness probe")
+	require.EqualValues(t, 0, tr.h3Failures.Load(), "h3 rescue failures = %d, want cleared by liveness success", tr.h3Failures.Load())
+	require.False(t, wrongOrder.Load(), "h3 liveness success cleared the cooldown before recycling idle connections")
 }
 
 // 救援存活探测失败时先回收旧 h3 连接并拉长下一次冷却，避免一直对着同一条旧连接重试。
@@ -260,10 +227,7 @@ func TestH3RescueLivenessFailureRecyclesAndEscalates(t *testing.T) {
 	tr.stateMu.Lock()
 	backoff := tr.h3RescueBackoff
 	tr.stateMu.Unlock()
-	if backoff <= 10*time.Millisecond {
-		t.Fatalf("rescue cooldown after a failed liveness probe = %v, want escalation above the first 10ms cooldown",
-			backoff)
-	}
+	require.Greater(t, backoff, 10*time.Millisecond, "rescue cooldown after a failed liveness probe = %v, want escalation above the first 10ms cooldown", backoff)
 }
 
 // 成对探针确认两条路径同时失败时，下一轮不能等 30 分钟的常态探针：后台轻量探测
@@ -297,30 +261,23 @@ func TestBothProbeFailureRunsPathHealAndRevalidates(t *testing.T) {
 		h.tr.stateMu.Unlock()
 		return !inFlight && !h.tr.pathDown.Load() && pending && !h.tr.pathHealRunning.Load()
 	})
-	if got := calls.Load(); got != 2 {
-		t.Fatalf("quality probe calls = %d, want one paired probe (2 path calls)", got)
+	{
+		got := calls.Load()
+		require.EqualValues(t, 2, got, "quality probe calls = %d, want one paired probe (2 path calls)", got)
 	}
-	if h.primary.idleClosed.Load() == 0 || h.secondary.idleClosed.Load() == 0 {
-		t.Fatal("path recovery must recycle idle connections on both transports")
-	}
+	require.False(t, h.primary.idleClosed.Load() == 0 || h.secondary.idleClosed.Load() == 0, "path recovery must recycle idle connections on both transports")
 	h.tr.stateMu.Lock()
 	attempt := h.tr.pathHealAttempt
 	h.tr.stateMu.Unlock()
-	if attempt != 0 {
-		t.Fatalf("path heal attempt = %d, want reset after recovery", attempt)
-	}
-	if wrongOrder.Load() {
-		t.Fatal("path heal published recovery before recycling idle connections")
-	}
+	require.Equal(t, 0, attempt, "path heal attempt = %d, want reset after recovery", attempt)
+	require.False(t, wrongOrder.Load(), "path heal published recovery before recycling idle connections")
 
 	// h3 修复前可能被海量流占用；恢复后的复核必须由 heal 标记豁免空闲门控。
 	h.primary.stats.ActiveStreams = config.H3UpgradeIdleMaxStreams + 1
 	h.tr.stateMu.Lock()
 	gate := h.tr.probeLaunchGateLocked(time.Now(), false)
 	h.tr.stateMu.Unlock()
-	if !gate.ready || !gate.healForce || !gate.bypassIdle {
-		t.Fatalf("heal probe gate = %+v, want a ready probe bypassing the idle gate", gate)
-	}
+	require.False(t, !gate.ready || !gate.healForce || !gate.bypassIdle, "heal probe gate = %+v, want a ready probe bypassing the idle gate", gate)
 }
 
 // 明确归因到 h3 的探针失败必须先回收 h3 空闲连接，下一次探针才会使用新连接，
@@ -372,6 +329,8 @@ func TestH3RecoveryWakesOnRearmedCooldown(t *testing.T) {
 	tr.stateMu.Unlock()
 	tr.startH3Recovery()
 	waitFor(t, "h3 recovery loop", func() bool { return tr.recoveringH3.Load() })
+	// 循环内部没有“已进入旧 timer 等待”的可观测状态；这段真实退避窗口保证随后重新 arm
+	// 短冷却时，唤醒的是睡在旧 timer 上的循环，而不是尚未读取状态的同一次启动。
 	time.Sleep(50 * time.Millisecond)
 
 	tr.stateMu.Lock()
@@ -398,6 +357,8 @@ func TestPathHealWakesOnNewAttempt(t *testing.T) {
 	h.tr.stateMu.Unlock()
 	h.tr.startPathHeal()
 	waitFor(t, "path heal loop", func() bool { return h.tr.pathHealRunning.Load() })
+	// 与 h3 恢复循环相同：没有可观察的“已睡在旧 timer 上”状态，保留真实退避窗口让
+	// 新的 attempt 必须经由唤醒信号生效，而不是被首次迭代直接读到。
 	time.Sleep(50 * time.Millisecond)
 
 	h.tr.stateMu.Lock()
@@ -446,8 +407,5 @@ func TestStalePathHealDoesNotClearNewCooldown(t *testing.T) {
 	gotUntil := tr.h3CooldownUntil.Load()
 	gotBackoff := tr.h3RescueBackoff
 	tr.stateMu.Unlock()
-	if gotUntil != wantUntil || gotBackoff != wantBackoff || !tr.h3CoolingDown() {
-		t.Fatalf("stale path heal cleared the new h3 cooldown: until=%d (want %d), backoff=%v (want %v), cooling=%v",
-			gotUntil, wantUntil, gotBackoff, wantBackoff, tr.h3CoolingDown())
-	}
+	require.False(t, gotUntil != wantUntil || gotBackoff != wantBackoff || !tr.h3CoolingDown(), "stale path heal cleared the new h3 cooldown: until=%d (want %d), backoff=%v (want %v), cooling=%v", gotUntil, wantUntil, gotBackoff, wantBackoff, tr.h3CoolingDown())
 }

@@ -3,6 +3,8 @@ package proxy
 import (
 	"net"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 // 本文件承载 UDP 中继的测试辅助。它们原本放在生产文件 socks5.go 里，但没有任何
@@ -28,9 +30,7 @@ func (s *Socks5Server) udpRelayCount() int {
 func newDisposableUDPRelay(t *testing.T, s *Socks5Server, clientAddr *net.UDPAddr) *udpRelay {
 	t.Helper()
 	socket, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatalf("listen disposable relay socket: %v", err)
-	}
+	require.NoError(t, err, "listen disposable relay socket")
 	t.Cleanup(func() { socket.Close() }) //nolint:errcheck
 	return s.registerTestUDPRelay(socket, clientAddr)
 }

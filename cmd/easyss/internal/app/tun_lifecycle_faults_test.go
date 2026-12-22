@@ -60,7 +60,7 @@ func TestFaultStartFailureRollsBackTheSession(t *testing.T) {
 	case got := <-ui.tunFailures:
 		require.ErrorIs(t, got, errStart, "界面必须收到启动失败的真实原因")
 	default:
-		t.Fatal("the UI was not told about the failed start")
+		require.Fail(t, "the UI was not told about the failed start")
 	}
 }
 
@@ -95,16 +95,12 @@ func TestFaultStopRacesWithStart(t *testing.T) {
 		wg.Wait()
 
 		// 等待可能迟到的失败回调完成回滚，再核对状态。
-		deadline := time.Now().Add(5 * time.Second)
-		for time.Now().Before(deadline) {
+		require.Eventually(t, func() bool {
 			a.sess.tunMu.Lock()
-			done := a.sess.tunMgr == nil
-			a.sess.tunMu.Unlock()
-			if done {
-				break
-			}
-			time.Sleep(time.Millisecond)
-		}
+			defer a.sess.tunMu.Unlock()
+			return a.sess.tunMgr == nil
+		}, 5*time.Second, time.Millisecond,
+			"并发之后不得留下无人持有的 manager：它会把引擎与路由一起留着")
 
 		a.sess.tunMu.Lock()
 		remaining := a.sess.tunMgr
@@ -133,7 +129,7 @@ func TestFaultLeftoverRoutesAreRolledBack(t *testing.T) {
 		require.Equal(t, []string{"utun9"}, verified, "拆除必须复核启用时记录的会话")
 		select {
 		case msg := <-ui.notices:
-			t.Fatalf("回滚成功的拆除不该打扰用户，收到通知: %s", msg)
+			require.Failf(t, "回滚成功的拆除不该打扰用户", "收到通知: %s", msg)
 		default:
 		}
 	})
@@ -154,7 +150,7 @@ func TestFaultLeftoverRoutesAreRolledBack(t *testing.T) {
 		case msg := <-ui.notices:
 			require.Contains(t, msg, "残留", "用户必须被告知路由仍然残留：这是断网的原因")
 		default:
-			t.Fatal("残留没有被上报给用户")
+			require.Fail(t, "残留没有被上报给用户")
 		}
 	})
 }

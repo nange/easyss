@@ -10,6 +10,7 @@ import (
 
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/transport"
+	"github.com/stretchr/testify/require"
 )
 
 // ownerPool 是可观测、可阻塞的池，用来固定代际所有权的时序。
@@ -103,9 +104,7 @@ func newOwnerTransport(t *testing.T, f *ownerFactory) transport.Transport {
 		StreamThreshold: 1,
 		Timeouts:        config.Timeouts{Base: time.Second},
 	})
-	if err != nil {
-		t.Fatalf("NewH2: %v", err)
-	}
+	require.NoError(t, err, "NewH2")
 	t.Cleanup(func() { _ = tr.Close() })
 	return tr
 }
@@ -117,13 +116,9 @@ func openOwnerStream(t *testing.T, tr transport.Transport) (transport.Stream, *p
 		Salt:         "dGVzdHNhbHR0ZXN0c2FsdA",
 		HighPriority: true,
 	})
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
+	require.NoError(t, err, "Open")
 	ps, ok := stream.(*poolStream)
-	if !ok {
-		t.Fatalf("stream type = %T, want *poolStream", stream)
-	}
+	require.True(t, ok, "stream type = %T, want *poolStream", stream)
 	waitFor(t, "stream acquires a generation lease", func() bool { return ps.gen.Load() != nil })
 	return stream, ps
 }
@@ -142,40 +137,45 @@ func TestRetiredGenerationWaitsForLeaseAndRoundTrip(t *testing.T) {
 	select {
 	case <-oldPool.rtEntered:
 	case <-time.After(2 * time.Second):
-		t.Fatal("RoundTrip never entered old pool")
+		require.Fail(t, "RoundTrip never entered old pool")
 	}
 	oldGen := ps.gen.Load()
 	tok := oldGen.RegisterConn(&countingConn{})
 
 	oldGen.Retire(tok)
-	if ps.slot.generation() == oldGen {
-		t.Fatal("natural connection retire must advance the slot generation")
+	require.NotSame(t, oldGen, ps.slot.generation(), "natural connection retire must advance the slot generation")
+	{
+		got := oldPool.retireDials.Load()
+		require.Equal(t, int32(1), got, "old pool RetireNewDials = %d, want 1", got)
 	}
-	if got := oldPool.retireDials.Load(); got != 1 {
-		t.Fatalf("old pool RetireNewDials = %d, want 1", got)
-	}
-	if got := oldPool.closes.Load(); got != 0 {
-		t.Fatalf("old pool closed %d times while the stream lease is active", got)
+	{
+		got := oldPool.closes.Load()
+		require.Zero(t, got, "old pool closed %d times while the stream lease is active", got)
 	}
 
 	// 调用方已关闭流，但 RoundTrip 还没返回：租约必须继续保护旧池。
-	if err := stream.Close(); err != nil {
-		t.Fatalf("stream.Close: %v", err)
+	{
+		err := stream.Close()
+		require.NoError(t, err, "stream.Close")
 	}
-	if got := oldPool.closes.Load(); got != 0 {
-		t.Fatalf("old pool closed %d times while RoundTrip was still in progress", got)
+	{
+		got := oldPool.closes.Load()
+		require.Zero(t, got, "old pool closed %d times while RoundTrip was still in progress", got)
 	}
 	close(oldPool.rtRelease)
 	waitFor(t, "old pool closed after last lease settled", func() bool { return oldPool.closes.Load() == 1 })
 
-	if err := tr.Close(); err != nil {
-		t.Fatalf("Transport.Close: %v", err)
+	{
+		err := tr.Close()
+		require.NoError(t, err, "Transport.Close")
 	}
-	if got := oldPool.closes.Load(); got != 1 {
-		t.Fatalf("old pool closed %d times after Transport.Close, want exactly once", got)
+	{
+		got := oldPool.closes.Load()
+		require.Equal(t, int32(1), got, "old pool closed %d times after Transport.Close, want exactly once", got)
 	}
-	if got := f.pool(1).closes.Load(); got != 1 {
-		t.Fatalf("current generation pool closed %d times by Transport.Close, want 1", got)
+	{
+		got := f.pool(1).closes.Load()
+		require.Equal(t, int32(1), got, "current generation pool closed %d times by Transport.Close, want 1", got)
 	}
 }
 
@@ -189,21 +189,26 @@ func TestTransportCloseForceClosesRetiredLeasedGeneration(t *testing.T) {
 	tok := oldGen.RegisterConn(&countingConn{})
 
 	oldGen.Retire(tok)
-	if got := oldPool.closes.Load(); got != 0 {
-		t.Fatalf("old pool closed %d times before its lease was released", got)
+	{
+		got := oldPool.closes.Load()
+		require.Zero(t, got, "old pool closed %d times before its lease was released", got)
 	}
-	if err := tr.Close(); err != nil {
-		t.Fatalf("Transport.Close: %v", err)
+	{
+		err := tr.Close()
+		require.NoError(t, err, "Transport.Close")
 	}
-	if got := oldPool.closes.Load(); got != 1 {
-		t.Fatalf("retired leased pool closed %d times by Transport.Close, want 1", got)
+	{
+		got := oldPool.closes.Load()
+		require.Equal(t, int32(1), got, "retired leased pool closed %d times by Transport.Close, want 1", got)
 	}
-	if got := f.pool(1).closes.Load(); got != 1 {
-		t.Fatalf("current pool closed %d times by Transport.Close, want 1", got)
+	{
+		got := f.pool(1).closes.Load()
+		require.Equal(t, int32(1), got, "current pool closed %d times by Transport.Close, want 1", got)
 	}
 	_ = stream.Close()
-	if got := oldPool.closes.Load(); got != 1 {
-		t.Fatalf("old pool closed %d times after late lease release, want 1", got)
+	{
+		got := oldPool.closes.Load()
+		require.Equal(t, int32(1), got, "old pool closed %d times after late lease release, want 1", got)
 	}
 }
 
@@ -230,39 +235,39 @@ func TestTransportCloseCoversConcurrentRetirement(t *testing.T) {
 	select {
 	case <-oldPool.retireEntered:
 	case <-time.After(2 * time.Second):
-		t.Fatal("retire never reached RetireNewDials")
+		require.Fail(t, "retire never reached RetireNewDials")
 	}
-	if ps.slot.generation() == oldGen {
-		t.Fatal("generation must already be replaced before RetireNewDials blocks")
-	}
+	require.NotSame(t, oldGen, ps.slot.generation(), "generation must already be replaced before RetireNewDials blocks")
 
 	closeDone := make(chan error, 1)
 	go func() { closeDone <- tr.Close() }()
 	select {
 	case err := <-closeDone:
-		if err != nil {
-			t.Fatalf("Transport.Close: %v", err)
-		}
+		require.NoError(t, err, "Transport.Close")
 	case <-time.After(2 * time.Second):
-		t.Fatal("Transport.Close must not wait for an in-progress retire to call RetireNewDials")
+		require.Fail(t, "Transport.Close must not wait for an in-progress retire to call RetireNewDials")
 	}
-	if got := oldPool.closes.Load(); got != 1 {
-		t.Fatalf("retired pool closed %d times by Transport.Close, want 1", got)
+	{
+		got := oldPool.closes.Load()
+		require.Equal(t, int32(1), got, "retired pool closed %d times by Transport.Close, want 1", got)
 	}
-	if got := f.pool(1).closes.Load(); got != 1 {
-		t.Fatalf("current pool closed %d times by Transport.Close, want 1", got)
+	{
+		got := f.pool(1).closes.Load()
+		require.Equal(t, int32(1), got, "current pool closed %d times by Transport.Close, want 1", got)
 	}
 	close(oldPool.retireRelease)
 	select {
 	case <-retireDone:
 	case <-time.After(2 * time.Second):
-		t.Fatal("retire did not finish after releasing RetireNewDials")
+		require.Fail(t, "retire did not finish after releasing RetireNewDials")
 	}
-	if got := oldPool.closes.Load(); got != 1 {
-		t.Fatalf("old pool closed %d times after concurrent retire finished, want 1", got)
+	{
+		got := oldPool.closes.Load()
+		require.Equal(t, int32(1), got, "old pool closed %d times after concurrent retire finished, want 1", got)
 	}
-	if created := f.poolCount(); created != 2 {
-		t.Fatalf("pools created = %d after Close, want 2", created)
+	{
+		created := f.poolCount()
+		require.Equal(t, 2, created, "pools created = %d after Close, want 2", created)
 	}
 	_ = stream.Close()
 }
@@ -276,70 +281,64 @@ func TestRetireConnRetiresGenerationWithoutClosingLeasedPool(t *testing.T) {
 	stream, ps := openOwnerStream(t, tr)
 	oldGen := ps.gen.Load()
 
-	if !stream.RetireConn() {
-		t.Fatal("RetireConn = false, want true")
+	require.True(t, stream.RetireConn(), "RetireConn = false, want true")
+	require.NotSame(t, oldGen, ps.slot.generation(), "soft retire must advance the slot to a new generation")
+	{
+		got := oldPool.retireDials.Load()
+		require.Equal(t, int32(1), got, "old pool RetireNewDials = %d, want 1", got)
 	}
-	if ps.slot.generation() == oldGen {
-		t.Fatal("soft retire must advance the slot to a new generation")
-	}
-	if got := oldPool.retireDials.Load(); got != 1 {
-		t.Fatalf("old pool RetireNewDials = %d, want 1", got)
-	}
-	if got := oldPool.closes.Load(); got != 0 {
-		t.Fatalf("old pool closed %d times while the stream lease is active, want 0", got)
+	{
+		got := oldPool.closes.Load()
+		require.Zero(t, got, "old pool closed %d times while the stream lease is active, want 0", got)
 	}
 
 	second, ps2 := openOwnerStream(t, tr)
 	newGen := ps2.gen.Load()
-	if newGen == nil || newGen == oldGen {
-		t.Fatalf("second stream generation = %p, want a generation after %p", newGen, oldGen)
-	}
-	if got := f.pool(1).closes.Load(); got != 0 {
-		t.Fatalf("replacement pool closed %d times before its stream finished, want 0", got)
+	require.False(t, newGen == nil || newGen == oldGen, "second stream generation = %p, want a generation after %p", newGen, oldGen)
+	{
+		got := f.pool(1).closes.Load()
+		require.Zero(t, got, "replacement pool closed %d times before its stream finished, want 0", got)
 	}
 	// 旧流再次退役自己已经退役的代：仍报告 true，但不触碰当前代。
-	if !stream.RetireConn() {
-		t.Fatal("retiring an already retired generation must still report true")
+	require.True(t, stream.RetireConn(), "retiring an already retired generation must still report true")
+	require.Same(t, newGen, ps.slot.generation(), "retiring an old generation replaced the current generation")
+	{
+		got := oldPool.retireDials.Load()
+		require.Equal(t, int32(1), got, "old pool RetireNewDials = %d after repeated retire, want 1", got)
 	}
-	if ps.slot.generation() != newGen {
-		t.Fatal("retiring an old generation replaced the current generation")
-	}
-	if got := oldPool.retireDials.Load(); got != 1 {
-		t.Fatalf("old pool RetireNewDials = %d after repeated retire, want 1", got)
-	}
-	if got := oldPool.closes.Load(); got != 0 {
-		t.Fatalf("old pool closed %d times before the last lease was released, want 0", got)
+	{
+		got := oldPool.closes.Load()
+		require.Zero(t, got, "old pool closed %d times before the last lease was released, want 0", got)
 	}
 
-	if err := stream.Close(); err != nil {
-		t.Fatalf("first stream.Close: %v", err)
+	{
+		err := stream.Close()
+		require.NoError(t, err, "first stream.Close")
 	}
 	waitFor(t, "old pool closed after last lease", func() bool { return oldPool.closes.Load() == 1 })
-	if got := f.pool(1).closes.Load(); got != 0 {
-		t.Fatalf("replacement pool closed %d times after old pool drained, want 0", got)
+	{
+		got := f.pool(1).closes.Load()
+		require.Zero(t, got, "replacement pool closed %d times after old pool drained, want 0", got)
 	}
-	if err := second.Close(); err != nil {
-		t.Fatalf("second stream.Close: %v", err)
+	{
+		err := second.Close()
+		require.NoError(t, err, "second stream.Close")
 	}
-	if err := tr.Close(); err != nil {
-		t.Fatalf("Transport.Close: %v", err)
+	{
+		err := tr.Close()
+		require.NoError(t, err, "Transport.Close")
 	}
-	if got := oldPool.closes.Load(); got != 1 {
-		t.Fatalf("old pool closed %d times after Transport.Close, want 1", got)
+	{
+		got := oldPool.closes.Load()
+		require.Equal(t, int32(1), got, "old pool closed %d times after Transport.Close, want 1", got)
 	}
 }
 
 // 流尚未提交或没有可退役代时 RetireConn 必须返回 false，不能凭空换代。
 func TestPoolStreamRetireConnWithoutSubmissionIsNoop(t *testing.T) {
-	if (&poolStream{}).RetireConn() {
-		t.Fatal("a bare stream has nothing to retire")
-	}
+	require.False(t, (&poolStream{}).RetireConn(), "a bare stream has nothing to retire")
 	slot := &transportSlot{}
 	s := &poolStream{slot: slot}
-	if s.RetireConn() {
-		t.Fatal("a stream that was never submitted must not retire the slot")
-	}
-	if slot.generation() != nil {
-		t.Fatal("the slot must stay untouched")
-	}
+	require.False(t, s.RetireConn(), "a stream that was never submitted must not retire the slot")
+	require.Nil(t, slot.generation(), "the slot must stay untouched")
 }

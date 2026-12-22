@@ -1,17 +1,17 @@
 package util
 
 import (
-	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestFileExists(t *testing.T) {
 	e, err := FileExists("./file.go")
-	assert.Nil(t, err)
+	require.NoError(t, err)
 	assert.True(t, e)
 }
 
@@ -22,10 +22,10 @@ func TestCurrentDir(t *testing.T) {
 
 func TestWriteToTemp(t *testing.T) {
 	filePath, err := WriteToTemp("test.dat", []byte("Hello world!"))
-	assert.Nil(t, err)
+	require.NoError(t, err)
 
 	e, err := FileExists(filePath)
-	assert.Nil(t, err)
+	require.NoError(t, err)
 	assert.True(t, e)
 }
 
@@ -34,24 +34,24 @@ func TestReadFileLinesMissingFile(t *testing.T) {
 	// （配置错误的规则文件路径不能被调用方忽视）。rule.ParseFile 直接依赖
 	// 这条语义把"路径写错"升级为启动错误。
 	_, err := ReadFileLines("definitely-not-exists.txt")
-	assert.NotNil(t, err)
-	assert.True(t, errors.Is(err, os.ErrNotExist))
+	require.Error(t, err)
+	require.ErrorIs(t, err, os.ErrNotExist)
 }
 
 func TestResolvePath(t *testing.T) {
 	// 空字符串原样返回。
-	assert.Equal(t, "", ResolvePath(""))
+	assert.Empty(t, ResolvePath(""))
 
 	// 绝对路径原样返回。
 	abs, err := filepath.Abs("direct.txt")
-	assert.Nil(t, err)
+	require.NoError(t, err)
 	assert.True(t, filepath.IsAbs(abs))
 	assert.Equal(t, abs, ResolvePath(abs))
 
 	// 存在于当前工作目录中的相对路径保持原样。
 	relExisting := "file.go"
 	e, err := FileExists(relExisting)
-	assert.Nil(t, err)
+	require.NoError(t, err)
 	assert.True(t, e)
 	assert.Equal(t, relExisting, ResolvePath(relExisting))
 
@@ -63,15 +63,15 @@ func TestResolvePath(t *testing.T) {
 
 func TestResolvePathInExeDir(t *testing.T) {
 	// 空字符串与绝对路径原样返回。
-	assert.Equal(t, "", ResolvePathInExeDir(""))
+	assert.Empty(t, ResolvePathInExeDir(""))
 	abs, err := filepath.Abs("direct.txt")
-	assert.Nil(t, err)
+	require.NoError(t, err)
 	assert.Equal(t, abs, ResolvePathInExeDir(abs))
 
 	// 与 ResolvePath 不同：当前工作目录存在同名文件时也按可执行文件目录解析。
 	existing := "file.go"
 	e, err := FileExists(existing)
-	assert.Nil(t, err)
+	require.NoError(t, err)
 	assert.True(t, e)
 	assert.Equal(t, filepath.Join(CurrentDir(), existing), ResolvePathInExeDir(existing))
 }

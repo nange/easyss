@@ -4,6 +4,8 @@ import (
 	"testing"
 
 	"github.com/nange/easyss/v3/config"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 type stubFactory struct{}
@@ -28,17 +30,15 @@ func TestScheduler_ColdStartSlots(t *testing.T) {
 			sch := newH2Scheduler(tc.maxSlots, slots, 32, tc.prioritySlots)
 
 			pool, live := sch.grow(true)
-			if pool != sch.priority {
-				t.Fatal("grow must activate the priority pool")
+			require.Same(t, sch.priority, pool, "grow must activate the priority pool")
+			assert.Equal(t, int32(2), live, "cold start live = %d, want 2", live)
+			{
+				got := sch.priority.liveCount.Load()
+				assert.Equal(t, int32(2), got, "priority liveCount = %d, want 2", got)
 			}
-			if live != 2 {
-				t.Errorf("cold start live = %d, want 2", live)
-			}
-			if got := sch.priority.liveCount.Load(); got != 2 {
-				t.Errorf("priority liveCount = %d, want 2", got)
-			}
-			if got := sch.bulk.liveCount.Load(); got != 0 {
-				t.Errorf("bulk liveCount = %d, want 0", got)
+			{
+				got := sch.bulk.liveCount.Load()
+				assert.Zero(t, got, "bulk liveCount = %d, want 0", got)
 			}
 		})
 	}
@@ -51,11 +51,13 @@ func TestScheduler_ColdStartSlotsBulk(t *testing.T) {
 		slots[i] = slotWithPool()
 	}
 	sch := newH2Scheduler(15, slots, 4, 6)
-	if pool, _ := sch.grow(false); pool != sch.bulk {
-		t.Fatal("grow must activate the bulk pool")
+	{
+		pool, _ := sch.grow(false)
+		require.Same(t, sch.bulk, pool, "grow must activate the bulk pool")
 	}
-	if got := sch.bulk.liveCount.Load(); got != 2 {
-		t.Errorf("bulk liveCount = %d, want 2", got)
+	{
+		got := sch.bulk.liveCount.Load()
+		assert.Equal(t, int32(2), got, "bulk liveCount = %d, want 2", got)
 	}
 }
 
@@ -70,17 +72,14 @@ func TestScheduler_ColdStartResetsEveryActivatedSlot(t *testing.T) {
 	slots[2].expiring.Store(true)
 
 	sch := newH2Scheduler(3, slots, 64, 2)
-	if _, live := sch.grow(true); live != 2 {
-		t.Fatalf("grow live = %d, want 2", live)
+	{
+		_, live := sch.grow(true)
+		require.Equal(t, int32(2), live, "grow live = %d, want 2", live)
 	}
 	for i := range 2 {
-		if slots[i].expiring.Load() || slots[i].degraded.Load() {
-			t.Errorf("slot %d kept stale rotation flags", i)
-		}
+		assert.False(t, slots[i].expiring.Load() || slots[i].degraded.Load(), "slot %d kept stale rotation flags", i)
 	}
-	if !slots[2].expiring.Load() {
-		t.Error("an inactive slot must keep its flags")
-	}
+	assert.True(t, slots[2].expiring.Load(), "an inactive slot must keep its flags")
 }
 
 // h2 的槽位分配仍由 ratio 推导，阈值夹到全局上限。
@@ -108,24 +107,23 @@ func TestNewH2SlotSplitAndThresholdCap(t *testing.T) {
 			cfg := tc.cfg
 			cfg.Factory = stubFactory{}
 			tr, err := NewH2(cfg)
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			t.Cleanup(func() { _ = tr.Close() })
 
 			pt, ok := tr.(*poolTransport)
-			if !ok {
-				t.Fatalf("NewH2 returned %T, want *poolTransport", tr)
-			}
+			require.True(t, ok, "NewH2 returned %T, want *poolTransport", tr)
 			sched := h2Sched(t, pt)
-			if got := sched.priority.maxSlots; got != tc.wantPriority {
-				t.Errorf("priority maxSlots = %d, want %d", got, tc.wantPriority)
+			{
+				got := sched.priority.maxSlots
+				assert.Equal(t, tc.wantPriority, got, "priority maxSlots = %d, want %d", got, tc.wantPriority)
 			}
-			if got := sched.bulk.maxSlots; got != tc.wantBulk {
-				t.Errorf("bulk maxSlots = %d, want %d", got, tc.wantBulk)
+			{
+				got := sched.bulk.maxSlots
+				assert.Equal(t, tc.wantBulk, got, "bulk maxSlots = %d, want %d", got, tc.wantBulk)
 			}
-			if got := sched.priority.base; got != tc.wantThreshold {
-				t.Errorf("priority base = %d, want %d", got, tc.wantThreshold)
+			{
+				got := sched.priority.base
+				assert.Equal(t, tc.wantThreshold, got, "priority base = %d, want %d", got, tc.wantThreshold)
 			}
 		})
 	}

@@ -3,6 +3,9 @@ package util
 import (
 	"net"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // TestLocalProxyListenAddr 钉住本地代理入口的监听地址：bind_all 时监听 [::]，
@@ -29,9 +32,9 @@ func TestLocalProxyListenAddr(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := LocalProxyListenAddr(tt.bindAll, tt.port); got != tt.want {
-				t.Errorf("LocalProxyListenAddr(%v, %d) = %q, want %q",
-					tt.bindAll, tt.port, got, tt.want)
+			{
+				got := LocalProxyListenAddr(tt.bindAll, tt.port)
+				assert.Equal(t, tt.want, got, "LocalProxyListenAddr(%v, %d) = %q, want %q", tt.bindAll, tt.port, got, tt.want)
 			}
 		})
 	}
@@ -61,9 +64,9 @@ func TestLocalProxyDialAddr(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := LocalProxyDialAddr(tt.bindAll, tt.port); got != tt.want {
-				t.Errorf("LocalProxyDialAddr(%v, %d) = %q, want %q",
-					tt.bindAll, tt.port, got, tt.want)
+			{
+				got := LocalProxyDialAddr(tt.bindAll, tt.port)
+				assert.Equal(t, tt.want, got, "LocalProxyDialAddr(%v, %d) = %q, want %q", tt.bindAll, tt.port, got, tt.want)
 			}
 		})
 	}
@@ -83,10 +86,7 @@ func TestLocalProxyDialAddrReachesIPv6OnlyListener(t *testing.T) {
 	port := ln.Addr().(*net.TCPAddr).Port
 	dial := LocalProxyDialAddr(true, port)
 	conn, err := net.Dial("tcp", dial)
-	if err != nil {
-		t.Fatalf("the dial address handed to local consumers (%s) cannot reach an "+
-			"IPv6-only listener: %v", dial, err)
-	}
+	require.NoError(t, err, "the dial address handed to local consumers (%s) cannot reach an IPv6-only listener: %v", dial, err)
 	_ = conn.Close()
 }
 
@@ -114,9 +114,9 @@ func TestSocks5URI(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := Socks5URI(tt.bindAll, tt.port); got != tt.want {
-				t.Errorf("Socks5URI(%v, %d) = %q, want %q",
-					tt.bindAll, tt.port, got, tt.want)
+			{
+				got := Socks5URI(tt.bindAll, tt.port)
+				assert.Equal(t, tt.want, got, "Socks5URI(%v, %d) = %q, want %q", tt.bindAll, tt.port, got, tt.want)
 			}
 		})
 	}

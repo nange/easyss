@@ -15,6 +15,8 @@ import (
 	clientconfig "github.com/nange/easyss/v3/client/config"
 	easydns "github.com/nange/easyss/v3/client/dns"
 	"github.com/nange/easyss/v3/config"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func testConfig() *clientconfig.ClientConfig {
@@ -56,9 +58,7 @@ func TestStopImmediatelyAfterRun(t *testing.T) {
 func occupyTCPPort(t *testing.T) (net.Listener, int) {
 	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
+	require.NoError(t, err, "listen")
 	t.Cleanup(func() { l.Close() }) //nolint:errcheck
 	return l, l.Addr().(*net.TCPAddr).Port
 }
@@ -67,9 +67,7 @@ func occupyTCPPort(t *testing.T) (net.Listener, int) {
 func freePort(t *testing.T) int {
 	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
+	require.NoError(t, err, "listen")
 	port := l.Addr().(*net.TCPAddr).Port
 	l.Close() //nolint:errcheck
 	return port
@@ -81,15 +79,11 @@ func freePortPair(t *testing.T) (int, int) {
 	t.Helper()
 
 	first, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
+	require.NoError(t, err, "listen")
 	defer first.Close() //nolint:errcheck
 
 	second, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
+	require.NoError(t, err, "listen")
 	defer second.Close() //nolint:errcheck
 
 	return first.Addr().(*net.TCPAddr).Port, second.Addr().(*net.TCPAddr).Port
@@ -115,9 +109,7 @@ func startRetrying(t *testing.T, start func() (*Core, error)) *Core {
 		if err == nil {
 			return core
 		}
-		if !isListenError(err) || attempt == listenRetries {
-			t.Fatalf("Run failed after %d attempt(s): %v", attempt, err)
-		}
+		require.False(t, !isListenError(err) || attempt == listenRetries, "Run failed after %d attempt(s): %v", attempt, err)
 	}
 }
 
@@ -131,14 +123,12 @@ func runExpectingListenError(t *testing.T, want string, start func() (*Core, err
 		core, err := start()
 		if err == nil {
 			core.Stop()
-			t.Fatalf("Run succeeded, want a listen error containing %q", want)
+			require.Failf(t, "Run succeeded, want a listen error", "containing %q", want)
 		}
 		if strings.Contains(err.Error(), want) {
 			return
 		}
-		if !isListenError(err) || attempt == listenRetries {
-			t.Fatalf("Run failed with %v, want a listen error containing %q", err, want)
-		}
+		require.False(t, !isListenError(err) || attempt == listenRetries, "Run failed with %v, want a listen error containing %q", err, want)
 	}
 }
 
@@ -151,11 +141,9 @@ func TestRunFailsFastOnSocksPortConflict(t *testing.T) {
 	core, err := Run(cfg)
 	if err == nil {
 		core.Stop()
-		t.Fatal("expected error when socks port is occupied")
+		require.Failf(t, "Run succeeded", "expected error when socks port %d is occupied", port)
 	}
-	if !strings.Contains(err.Error(), "socks5 server listen") {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	require.ErrorContains(t, err, "socks5 server listen", "unexpected error: %v", err)
 }
 
 func TestRunFailsFastOnHTTPPortConflict(t *testing.T) {
@@ -182,18 +170,14 @@ func TestRunValidatesHTTPWithoutSocksBeforeBinding(t *testing.T) {
 		core, err := Run(cfg)
 		if core != nil {
 			core.Stop()
-			t.Fatal("expected no core when socks_port is disabled")
+			require.Fail(t, "expected no core when socks_port is disabled")
 		}
-		if !errors.Is(err, ErrSocksRequired) {
-			t.Fatalf("expected ErrSocksRequired before binding, got: %v", err)
-		}
+		require.ErrorIs(t, err, ErrSocksRequired, "expected ErrSocksRequired before binding, got: %v", err)
 	})
 
 	t.Run("forward dns port occupied", func(t *testing.T) {
 		pc, err := net.ListenPacket("udp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatalf("listen packet: %v", err)
-		}
+		require.NoError(t, err, "listen packet")
 		defer pc.Close() //nolint:errcheck
 
 		opts := defaultOptions()
@@ -207,11 +191,9 @@ func TestRunValidatesHTTPWithoutSocksBeforeBinding(t *testing.T) {
 		core, err := runWithOptions(cfg, opts)
 		if core != nil {
 			core.Stop()
-			t.Fatal("expected no core when socks_port is disabled")
+			require.Fail(t, "expected no core when socks_port is disabled")
 		}
-		if !errors.Is(err, ErrSocksRequired) {
-			t.Fatalf("expected ErrSocksRequired before binding, got: %v", err)
-		}
+		require.ErrorIs(t, err, ErrSocksRequired, "expected ErrSocksRequired before binding, got: %v", err)
 	})
 }
 
@@ -223,9 +205,7 @@ func TestRunValidatesHTTPWithoutSocksBeforeBinding(t *testing.T) {
 // 按它校验会把正常重启打成配置错误；TUN 未生效由 ForwardServer 逐条查询拒答。
 func TestRunRejectsForwardDNSWithoutSocks(t *testing.T) {
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen packet: %v", err)
-	}
+	require.NoError(t, err, "listen packet")
 	defer pc.Close() //nolint:errcheck
 
 	opts := defaultOptions()
@@ -240,20 +220,16 @@ func TestRunRejectsForwardDNSWithoutSocks(t *testing.T) {
 	core, err := runWithOptions(cfg, opts)
 	if core != nil {
 		core.Stop()
-		t.Fatal("expected no core when the local socks5 endpoint is missing")
+		require.Fail(t, "expected no core when the local socks5 endpoint is missing")
 	}
-	if !errors.Is(err, ErrForwardDNSRequiresSocks) {
-		t.Fatalf("expected ErrForwardDNSRequiresSocks before binding, got: %v", err)
-	}
+	require.ErrorIs(t, err, ErrForwardDNSRequiresSocks, "expected ErrForwardDNSRequiresSocks before binding, got: %v", err)
 }
 
 // TestRunFailsFastOnForwardDNSConflict 守住 forward DNS 绑定失败同样中止 Run（与
 // SOCKS5/HTTP 一样在 Run 里同步绑定）；注入回环临时端口是因为绑定 :53 需要 root。
 func TestRunFailsFastOnForwardDNSConflict(t *testing.T) {
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen packet: %v", err)
-	}
+	require.NoError(t, err, "listen packet")
 	defer pc.Close() //nolint:errcheck
 
 	addr := pc.LocalAddr().String()
@@ -283,9 +259,7 @@ func TestRunServesForwardDNSOnInjectedAddr(t *testing.T) {
 	var addr string
 	core := startRetrying(t, func() (*Core, error) {
 		pc, err := net.ListenPacket("udp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatalf("listen packet: %v", err)
-		}
+		require.NoError(t, err, "listen packet")
 		addr = pc.LocalAddr().String()
 		_ = pc.Close() // 让 Run 去绑定同一个地址
 		opts.forwardDNSListenAddr = addr
@@ -297,21 +271,18 @@ func TestRunServesForwardDNSOnInjectedAddr(t *testing.T) {
 	msg := new(dns.Msg)
 	msg.SetQuestion("example.com.", dns.TypeA)
 	client := &dns.Client{Timeout: 2 * time.Second}
-	var lastErr error
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
+	var gotRcode int
+	require.EventuallyWithT(t, func(collect *assert.CollectT) {
 		resp, _, err := client.Exchange(msg, addr)
-		if err == nil && resp != nil {
-			if resp.Rcode != dns.RcodeRefused {
-				t.Fatalf("rcode = %s, want REFUSED while the tun is inactive",
-					dns.RcodeToString[resp.Rcode])
-			}
+		if !assert.NoError(collect, err, "exchange with injected forward dns socket") {
 			return
 		}
-		lastErr = err
-		time.Sleep(20 * time.Millisecond)
-	}
-	t.Fatalf("the injected forward dns socket never answered: %v", lastErr)
+		if !assert.NotNil(collect, resp, "forward dns returned no response") {
+			return
+		}
+		gotRcode = resp.Rcode
+	}, 3*time.Second, 20*time.Millisecond, "the injected forward dns socket never answered")
+	require.Equal(t, dns.RcodeRefused, gotRcode, "rcode = %s, want REFUSED while the tun is inactive", dns.RcodeToString[gotRcode])
 }
 
 // TestForwardDNSListenAddr 钉住 forward DNS 必须监听所有网卡的 53 端口：只监听回环会让
@@ -320,21 +291,13 @@ func TestForwardDNSListenAddr(t *testing.T) {
 	t.Parallel()
 
 	addr := defaultOptions().forwardDNSListenAddr
-	if addr != ":53" {
-		t.Fatalf("forwardDNSListenAddr = %q, want \":53\"", addr)
-	}
+	require.Equal(t, ":53", addr, "forwardDNSListenAddr = %q, want \":53\"", addr)
 
 	host, port, err := net.SplitHostPort(addr)
-	if err != nil {
-		t.Fatalf("SplitHostPort(%q): %v", addr, err)
-	}
+	require.NoError(t, err, "SplitHostPort(%q)", addr)
 	// 通配地址：空 host 等价于 0.0.0.0，绝不能被写成某个具体网卡地址。
-	if host != "" {
-		t.Errorf("forward dns must listen on all interfaces, got host %q", host)
-	}
-	if port != "53" {
-		t.Errorf("forward dns must listen on port 53, got %q", port)
-	}
+	assert.Empty(t, host, "forward dns must listen on all interfaces, got host %q", host)
+	assert.Equal(t, "53", port, "forward dns must listen on port 53, got %q", port)
 }
 
 // TestForwardDNSListenErrorMentionsPortConflict 验证 53 端口冲突的错误信息
@@ -347,13 +310,9 @@ func TestForwardDNSListenErrorMentionsPortConflict(t *testing.T) {
 	err := forwardDNSListenError(":53", sentinel)
 
 	for _, want := range []string{":53", "dnsmasq", "systemd-resolved", "enable_forward_dns"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("error %q must mention %q", err, want)
-		}
+		assert.Contains(t, err.Error(), want, "error %q must mention %q", err, want)
 	}
-	if !errors.Is(err, sentinel) {
-		t.Errorf("error must wrap the original bind error, got %v", err)
-	}
+	require.ErrorIs(t, err, sentinel, "error must wrap the original bind error, got %v", err)
 }
 
 func TestRunOKWhenPortsAreFree(t *testing.T) {
@@ -379,25 +338,26 @@ func TestResolveServerDomain(t *testing.T) {
 		attempts++
 		return nil
 	}
-	if err := newCore(opts).resolveServerDomain(cfgIP); err != nil {
-		t.Fatalf("IP address should not resolve: %v", err)
+	{
+		err := newCore(opts).resolveServerDomain(cfgIP)
+		require.NoError(t, err, "IP address should not resolve")
 	}
-	if attempts != 0 {
-		t.Fatalf("IP address should not query DNS, got %d attempts", attempts)
-	}
+	require.Equal(t, 0, attempts, "IP address should not query DNS, got %d attempts", attempts)
 
 	// 没有默认服务器：跳过。
 	cfgNone := testConfig()
 	cfgNone.Servers = nil
-	if err := newCore(opts).resolveServerDomain(cfgNone); err != nil {
-		t.Fatalf("no server should not resolve: %v", err)
+	{
+		err := newCore(opts).resolveServerDomain(cfgNone)
+		require.NoError(t, err, "no server should not resolve")
 	}
 
 	// 没有本地 socks5 服务：没有可预填充的 DNS 缓存，跳过。
 	cfgDomain := testConfig()
 	cfgDomain.Servers[0].Host = "proxy.example.com"
-	if err := newCore(opts).resolveServerDomain(cfgDomain); err != nil {
-		t.Fatalf("no socks5 server should not resolve: %v", err)
+	{
+		err := newCore(opts).resolveServerDomain(cfgDomain)
+		require.NoError(t, err, "no socks5 server should not resolve")
 	}
 
 	// 非 TUN 模式失败：仅一次有界尝试，返回错误。
@@ -408,27 +368,20 @@ func TestResolveServerDomain(t *testing.T) {
 	}
 	attempts = 0
 	err := newCore(opts).resolveServerDomain(cfgDomain)
-	if err == nil {
-		t.Fatal("expected error on resolution failure")
-	}
-	if !strings.Contains(err.Error(), "resolution failed") {
-		t.Fatalf("unexpected error text: %v", err)
-	}
-	if attempts != 1 {
-		t.Fatalf("non-TUN should attempt once, got %d", attempts)
-	}
+	require.Error(t, err, "expected error on resolution failure")
+	require.Contains(t, err.Error(), "resolution failed", "unexpected error text: %v", err)
+	require.Equal(t, 1, attempts, "non-TUN should attempt once, got %d", attempts)
 
 	// TUN 模式失败同样只尝试一次：重试由 Run 派发到后台，不再阻塞启动。
 	cfgTun := testConfig()
 	cfgTun.Servers[0].Host = "proxy.example.com"
 	cfgTun.Local.EnableTun2socks = true
 	attempts = 0
-	if err := newCore(opts).resolveServerDomain(cfgTun); err == nil {
-		t.Fatal("expected error on TUN resolution failure")
+	{
+		err := newCore(opts).resolveServerDomain(cfgTun)
+		require.Error(t, err, "expected error on TUN resolution failure")
 	}
-	if attempts != 1 {
-		t.Fatalf("TUN should attempt once (retries happen in the background), got %d", attempts)
-	}
+	require.Equal(t, 1, attempts, "TUN should attempt once (retries happen in the background), got %d", attempts)
 
 	// 成功：无错误。
 	opts.prePopulate = func(*easydns.Cache, context.Context, string, []string, bool) error {
@@ -436,24 +389,22 @@ func TestResolveServerDomain(t *testing.T) {
 		return nil
 	}
 	attempts = 0
-	if err := newCore(opts).resolveServerDomain(cfgDomain); err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	{
+		err := newCore(opts).resolveServerDomain(cfgDomain)
+		require.NoError(t, err, "unexpected error")
 	}
-	if attempts != 1 {
-		t.Fatalf("expected a single successful attempt, got %d", attempts)
-	}
+	require.Equal(t, 1, attempts, "expected a single successful attempt, got %d", attempts)
 
 	// 未配置 DNS 服务器：直接返回错误且不尝试。
 	oldDirect := clientconfig.DirectDNSServers
 	clientconfig.DirectDNSServers = nil
 	t.Cleanup(func() { clientconfig.DirectDNSServers = oldDirect })
 	attempts = 0
-	if err := newCore(opts).resolveServerDomain(cfgDomain); err == nil {
-		t.Fatal("expected error when no dns servers configured")
+	{
+		err := newCore(opts).resolveServerDomain(cfgDomain)
+		require.Error(t, err, "expected error when no dns servers configured")
 	}
-	if attempts != 0 {
-		t.Fatalf("no dns servers should short-circuit without attempts, got %d", attempts)
-	}
+	require.Equal(t, 0, attempts, "no dns servers should short-circuit without attempts, got %d", attempts)
 }
 
 // testOptions 把后台重试的时序缩到测试尺度；DNS 包的熔断/系统 DNS 缓存是进程级
@@ -502,31 +453,25 @@ func TestRunDegradesWhenServerDomainUnresolved(t *testing.T) {
 	})
 	defer core.Stop()
 
-	if !errors.Is(core.StartupWarn, ErrServerDomainUnresolved) {
-		t.Fatalf("StartupWarn = %v, want ErrServerDomainUnresolved", core.StartupWarn)
-	}
+	require.ErrorIs(t, core.StartupWarn, ErrServerDomainUnresolved, "StartupWarn = %v, want ErrServerDomainUnresolved", core.StartupWarn)
 	select {
 	case <-core.ServerDomainReady():
-		t.Fatal("ready channel must stay open while the domain is unresolved")
+		require.Fail(t, "ready channel must stay open while the domain is unresolved")
 	default:
 	}
 
 	select {
 	case <-core.ServerDomainReady():
 	case <-time.After(5 * time.Second):
-		t.Fatal("ready channel was not closed after the background retry succeeded")
+		require.Fail(t, "ready channel was not closed after the background retry succeeded")
 	}
 
 	mu.Lock()
 	gotAttempts, gotResets := attempts, resets
 	mu.Unlock()
-	if gotAttempts < 3 {
-		t.Fatalf("attempts = %d, want >= 3", gotAttempts)
-	}
+	require.GreaterOrEqual(t, gotAttempts, 3, "attempts = %d, want >= 3", gotAttempts)
 	// 前台那次尝试不清缓存；此后每次后台尝试都先清一次。
-	if gotResets != gotAttempts-1 {
-		t.Fatalf("resolve-state resets = %d, want one per background attempt (%d)", gotResets, gotAttempts-1)
-	}
+	require.Equal(t, gotAttempts-1, gotResets, "resolve-state resets = %d, want one per background attempt (%d)", gotResets, gotAttempts-1)
 }
 
 // TestRunServerDomainReadyImmediately 验证无需解析（字面 IP）时启动即就绪，
@@ -549,19 +494,19 @@ func TestRunServerDomainReadyImmediately(t *testing.T) {
 	})
 	defer core.Stop()
 
-	if core.StartupWarn != nil {
-		t.Fatalf("StartupWarn = %v, want nil", core.StartupWarn)
-	}
+	require.NoError(t, core.StartupWarn, "StartupWarn = %v, want nil", core.StartupWarn)
 	select {
 	case <-core.ServerDomainReady():
 	default:
-		t.Fatal("ready channel must be closed for a literal server IP")
+		require.Fail(t, "ready channel must be closed for a literal server IP")
 	}
 
-	time.Sleep(5 * opts.retryMax)
-	if got := attempts.Load(); got != 0 {
-		t.Fatalf("literal IP must not trigger resolution attempts, got %d", got)
-	}
+	// 字面 IP 不会启动后台解析；保持原 5*retryMax 观察窗口，确认期间尝试计数始终为 0。
+	require.Never(t, func() bool {
+		return attempts.Load() != 0
+	}, 5*opts.retryMax, time.Millisecond, "literal IP must not trigger resolution attempts")
+	got := attempts.Load()
+	require.Zero(t, got, "literal IP must not trigger resolution attempts, got %d", got)
 }
 
 // TestServerDomainRetryStopsOnStop 验证核心停止后后台重试不再发起新的解析。
@@ -584,22 +529,22 @@ func TestServerDomainRetryStopsOnStop(t *testing.T) {
 	})
 
 	// 等到后台确实在重试。
-	deadline := time.Now().Add(5 * time.Second)
-	for attempts.Load() < 2 {
-		if time.Now().After(deadline) {
-			t.Fatal("background retry never started")
-		}
-		time.Sleep(2 * time.Millisecond)
-	}
+	require.Eventually(t, func() bool {
+		return attempts.Load() >= 2
+	}, 5*time.Second, 2*time.Millisecond, "background retry never started")
 
 	core.Stop()
 
-	// 让进行中的那次尝试收尾（最坏 startupResolveTimeout），随后取样两次：
-	// 停止之后不允许再出现新的尝试。
-	time.Sleep(3 * opts.startupResolveTimeout)
-	settled := attempts.Load()
-	time.Sleep(5 * opts.retryMax)
-	if got := attempts.Load(); got != settled {
-		t.Fatalf("retry kept running after Stop: %d -> %d", settled, got)
+	// Stop 取消进行中的尝试并让重试 goroutine 退出；退出后在原观察窗口内确认计数不再增长。
+	select {
+	case <-core.retryDone:
+	case <-time.After(3 * opts.startupResolveTimeout):
+		require.Fail(t, "background retry did not stop after Stop")
 	}
+	settled := attempts.Load()
+	require.Never(t, func() bool {
+		return attempts.Load() != settled
+	}, 5*opts.retryMax, time.Millisecond, "retry kept running after Stop: before=%d", settled)
+	got := attempts.Load()
+	require.Equal(t, settled, got, "retry kept running after Stop: %d -> %d", settled, got)
 }

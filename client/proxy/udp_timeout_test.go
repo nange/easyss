@@ -11,6 +11,8 @@ import (
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/protocol"
 	"github.com/nange/easyss/v3/transport"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // blockingStream 是一个 transport.Stream，其 Read 会阻塞直到 Close 被调用，
@@ -73,9 +75,7 @@ func newTimeoutTestServer(t *testing.T, streams []transport.Stream) *Socks5Serve
 			DNSResp:    testDNSRespTimeout,
 		},
 	})
-	if err != nil {
-		t.Fatalf("NewSocks5Server: %v", err)
-	}
+	require.NoError(t, err, "NewSocks5Server")
 	return srv
 }
 
@@ -88,13 +88,9 @@ func hasExchange(s *Socks5Server, key string) bool {
 // 或截止时间到期。
 func waitExchangeReaped(t *testing.T, s *Socks5Server, key string) {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	for hasExchange(s, key) {
-		if time.Now().After(deadline) {
-			t.Fatalf("exchange %q not reaped within deadline", key)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	require.Eventually(t, func() bool {
+		return !hasExchange(s, key)
+	}, 2*time.Second, 10*time.Millisecond, "exchange %q not reaped within deadline", key)
 }
 
 // TestUDPExchangeDNSResponseTimeout 验证当 DNS 响应读空闲超时（dnsInterceptor.respTimeout）
@@ -107,24 +103,16 @@ func TestUDPExchangeDNSResponseTimeout(t *testing.T) {
 
 	key := "127.0.0.1:12345_8.8.8.8:53"
 	ue, created, err := srv.udp.acquireExchange(context.Background(), key, "8.8.8.8:53", []byte("dns query payload"))
-	if err != nil {
-		t.Fatalf("acquireExchange: %v", err)
-	}
-	if !created {
-		t.Fatal("expected exchange to be created")
-	}
+	require.NoError(t, err, "acquireExchange")
+	require.True(t, created, "expected exchange to be created")
 
 	go srv.udp.receiveLoop(ue, key, testDNSRespTimeout, nil)
 
-	if !hasExchange(srv, key) {
-		t.Fatal("expected exchange to be registered before the timeout")
-	}
+	require.True(t, hasExchange(srv, key), "expected exchange to be registered before the timeout")
 
 	waitExchangeReaped(t, srv, key)
 
-	if !bs.isClosed() {
-		t.Error("expected exchange stream to be closed after response timeout")
-	}
+	assert.True(t, bs.isClosed(), "expected exchange stream to be closed after response timeout")
 }
 
 // TestUDPExchangeNoTimeoutWhenDisabled 验证 respTimeout=0（非 DNS 的 UDP 路径）时，
@@ -136,22 +124,16 @@ func TestUDPExchangeNoTimeoutWhenDisabled(t *testing.T) {
 
 	key := "127.0.0.1:12345_8.8.8.8:443"
 	ue, created, err := srv.udp.acquireExchange(context.Background(), key, "8.8.8.8:443", []byte("udp payload"))
-	if err != nil {
-		t.Fatalf("acquireExchange: %v", err)
-	}
-	if !created {
-		t.Fatal("expected exchange to be created")
-	}
+	require.NoError(t, err, "acquireExchange")
+	require.True(t, created, "expected exchange to be created")
 
 	go srv.udp.receiveLoop(ue, key, 0, nil)
 
-	time.Sleep(testDNSRespTimeout * 2)
-	if !hasExchange(srv, key) {
-		t.Fatal("exchange must not be reaped when the response timeout is disabled")
-	}
-	if bs.isClosed() {
-		t.Error("stream must not be closed when the response timeout is disabled")
-	}
+	require.Never(t, func() bool {
+		return !hasExchange(srv, key) || bs.isClosed()
+	}, testDNSRespTimeout*2, 10*time.Millisecond, "exchange was reaped or stream closed when response timeout is disabled")
+	require.True(t, hasExchange(srv, key), "exchange must not be reaped when the response timeout is disabled")
+	assert.False(t, bs.isClosed(), "stream must not be closed when the response timeout is disabled")
 
 	// 收尾：关闭交换使阻塞的 receiveLoop 退出并清理键，然后等待协程结束。
 	ue.Close() //nolint:errcheck
@@ -168,13 +150,9 @@ func TestUDPResponseTimeoutSkipsFreshExchange(t *testing.T) {
 
 	lastRecv.Store(time.Now().UnixNano())
 	newUDPResponseTimeout(ue, "fresh", timeout, &lastRecv)()
-	if ue.closed.Load() {
-		t.Fatal("a freshly active exchange must not be closed by a late timeout callback")
-	}
+	require.False(t, ue.closed.Load(), "a freshly active exchange must not be closed by a late timeout callback")
 
 	lastRecv.Store(time.Now().Add(-2 * timeout).UnixNano())
 	newUDPResponseTimeout(ue, "idle", timeout, &lastRecv)()
-	if !ue.closed.Load() {
-		t.Fatal("an idle exchange must be closed by the timeout callback")
-	}
+	require.True(t, ue.closed.Load(), "an idle exchange must be closed by the timeout callback")
 }

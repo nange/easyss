@@ -1,6 +1,10 @@
 package util
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
 
 func TestShellQuote(t *testing.T) {
 	cases := []struct {
@@ -16,15 +20,17 @@ func TestShellQuote(t *testing.T) {
 	}
 
 	for _, c := range cases {
-		if got := shellQuote(c.in); got != c.want {
-			t.Fatalf("shellQuote(%q) = %q, want %q", c.in, got, c.want)
+		{
+			got := shellQuote(c.in)
+			require.Equal(t, c.want, got, "shellQuote(%q) = %q, want %q", c.in, got, c.want)
 		}
 	}
 }
 
 func TestShellJoin(t *testing.T) {
 	got := ShellJoin([]string{"tail", "-n", "50", "-f", "/tmp/a b.log"})
-	if want := "tail -n 50 -f '/tmp/a b.log'"; got != want {
-		t.Fatalf("ShellJoin = %q, want %q", got, want)
+	{
+		want := "tail -n 50 -f '/tmp/a b.log'"
+		require.Equal(t, want, got, "ShellJoin = %q, want %q", got, want)
 	}
 }

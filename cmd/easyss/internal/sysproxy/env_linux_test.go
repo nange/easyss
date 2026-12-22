@@ -8,6 +8,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/stretchr/testify/require"
 	wsysproxy "github.com/wzshiming/sysproxy"
 )
 
@@ -114,8 +115,8 @@ func assertNoDBusSystemdFlag(t *testing.T, cmds []recordedProxyEnvCmd) {
 	t.Helper()
 
 	for _, cmd := range cmds {
-		if cmd.name == "dbus-update-activation-environment" && slices.Contains(cmd.args, "--systemd") {
-			t.Fatalf("dbus-update-activation-environment must not use --systemd, got %v", cmd.args)
+		if cmd.name == "dbus-update-activation-environment" {
+			require.NotContains(t, cmd.args, "--systemd", "dbus-update-activation-environment must not use --systemd, got %v", cmd.args)
 		}
 	}
 }
@@ -125,25 +126,18 @@ func TestSysProxyEnvValuesCoverEveryKey(t *testing.T) {
 
 	values := sysProxyEnvValues("127.0.0.1:5080")
 
-	if len(values) != len(sysProxyEnvKeys) {
-		t.Fatalf("values cover %d keys, sysProxyEnvKeys lists %d", len(values), len(sysProxyEnvKeys))
-	}
+	require.Len(t, values, len(sysProxyEnvKeys), "values cover %d keys, sysProxyEnvKeys lists %d", len(values), len(sysProxyEnvKeys))
 	for _, key := range sysProxyEnvKeys {
-		if _, ok := values[key]; !ok {
-			t.Fatalf("no value for key %q", key)
-		}
+		_, ok := values[key]
+		require.True(t, ok, "no value for key %q", key)
 	}
 
 	const addr = "http://127.0.0.1:5080"
 	for _, key := range []string{"http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"} {
-		if values[key] != addr {
-			t.Fatalf("%s = %q, want %q", key, values[key], addr)
-		}
+		require.Equal(t, addr, values[key], "%s = %q, want %q", key, values[key], addr)
 	}
 	for _, key := range []string{"no_proxy", "NO_PROXY"} {
-		if values[key] != sysProxyNoProxy {
-			t.Fatalf("%s = %q, want %q", key, values[key], sysProxyNoProxy)
-		}
+		require.Equal(t, sysProxyNoProxy, values[key], "%s = %q, want %q", key, values[key], sysProxyNoProxy)
 	}
 }
 
@@ -157,9 +151,7 @@ func TestSysProxyEnvValuesFollowBindAll(t *testing.T) {
 
 	const addr = "http://[::1]:5080"
 	for _, key := range []string{"http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"} {
-		if values[key] != addr {
-			t.Fatalf("%s = %q, want %q", key, values[key], addr)
-		}
+		require.Equal(t, addr, values[key], "%s = %q, want %q", key, values[key], addr)
 	}
 }
 
@@ -169,23 +161,17 @@ func TestProxyEnvStateSetPublishesToSystemdUserManager(t *testing.T) {
 	state, cmds := stubProxyEnvExec(t, sysProxyEnvDump, false)
 
 	applied, err := state.set("127.0.0.1:5080")
-	if err != nil {
-		t.Fatalf("set: %v", err)
-	}
-	if !applied {
-		t.Fatal("set reported that nothing was applied")
-	}
+	require.NoError(t, err, "set")
+	require.True(t, applied, "set reported that nothing was applied")
 
 	wanted := append([]string{"--user", "set-environment"}, sysProxyAssignments("127.0.0.1:5080")...)
-	if args := findProxyEnvCmd(*cmds, "systemctl", wanted...); args == nil {
-		t.Fatalf("systemd user manager not updated, commands: %v", *cmds)
-	}
+	args := findProxyEnvCmd(*cmds, "systemctl", wanted...)
+	require.NotNil(t, args, "systemd user manager not updated, commands: %v", *cmds)
 
 	// 一个存储就足够了：同时发布到 D-Bus 会重复工作，而且在 dbus-broker
 	// 下还会指向完全相同的环境。
-	if args := findProxyEnvCmd(*cmds, "dbus-update-activation-environment"); args != nil {
-		t.Fatalf("D-Bus activation environment updated although systemd worked: %v", args)
-	}
+	args = findProxyEnvCmd(*cmds, "dbus-update-activation-environment")
+	require.Nil(t, args, "D-Bus activation environment updated although systemd worked: %v", args)
 }
 
 func TestProxyEnvStateUnsetRestoresPreviousValues(t *testing.T) {
@@ -193,44 +179,31 @@ func TestProxyEnvStateUnsetRestoresPreviousValues(t *testing.T) {
 
 	state, cmds := stubProxyEnvExec(t, sysProxyEnvDump, false)
 
-	if _, err := state.set("127.0.0.1:5080"); err != nil {
-		t.Fatalf("set: %v", err)
-	}
+	_, err := state.set("127.0.0.1:5080")
+	require.NoError(t, err, "set")
 	*cmds = nil
 
 	applied, err := state.unset()
-	if err != nil {
-		t.Fatalf("unset: %v", err)
-	}
-	if !applied {
-		t.Fatal("unset reported that nothing was restored")
-	}
+	require.NoError(t, err, "unset")
+	require.True(t, applied, "unset reported that nothing was restored")
 
 	// easyss 启动前已存在的变量会被恢复。
 	restored := []string{"http_proxy=http://old.example:1234", "NO_PROXY=example.com"}
-	if args := findProxyEnvCmd(*cmds, "systemctl", append([]string{"--user", "set-environment"}, restored...)...); args == nil {
-		t.Fatalf("previous values not restored, commands: %v", *cmds)
-	}
+	args := findProxyEnvCmd(*cmds, "systemctl", append([]string{"--user", "set-environment"}, restored...)...)
+	require.NotNil(t, args, "previous values not restored, commands: %v", *cmds)
 
 	// easyss 引入的变量会被再次移除。
 	unsetArgs := findProxyEnvCmd(*cmds, "systemctl", "--user", "unset-environment")
-	if unsetArgs == nil {
-		t.Fatalf("variables not unset, commands: %v", *cmds)
-	}
+	require.NotNil(t, unsetArgs, "variables not unset, commands: %v", *cmds)
 	for _, key := range []string{"https_proxy", "no_proxy", "HTTP_PROXY", "HTTPS_PROXY"} {
-		if !slices.Contains(unsetArgs, key) {
-			t.Fatalf("%s not unset, got %v", key, unsetArgs)
-		}
+		require.Contains(t, unsetArgs, key, "%s not unset, got %v", key, unsetArgs)
 	}
 	for _, key := range []string{"http_proxy", "NO_PROXY"} {
-		if slices.Contains(unsetArgs, key) {
-			t.Fatalf("%s was unset even though it existed before, got %v", key, unsetArgs)
-		}
+		require.NotContains(t, unsetArgs, key, "%s was unset even though it existed before, got %v", key, unsetArgs)
 	}
 
-	if args := findProxyEnvCmd(*cmds, "dbus-update-activation-environment"); args != nil {
-		t.Fatalf("D-Bus activation environment touched although systemd was used: %v", args)
-	}
+	args = findProxyEnvCmd(*cmds, "dbus-update-activation-environment")
+	require.Nil(t, args, "D-Bus activation environment touched although systemd was used: %v", args)
 	assertNoDBusSystemdFlag(t, *cmds)
 }
 
@@ -240,33 +213,25 @@ func TestProxyEnvStateSetFallsBackToDBus(t *testing.T) {
 	state, cmds := stubFailingCommand(t, "systemctl")
 
 	applied, err := state.set("127.0.0.1:5080")
-	if err != nil {
-		t.Fatalf("set: %v", err)
-	}
-	if !applied {
-		t.Fatal("set did not fall back to the D-Bus activation environment")
-	}
+	require.NoError(t, err, "set")
+	require.True(t, applied, "set did not fall back to the D-Bus activation environment")
 
-	if args := findProxyEnvCmd(*cmds, "dbus-update-activation-environment", sysProxyAssignments("127.0.0.1:5080")...); args == nil {
-		t.Fatalf("D-Bus activation environment not updated, commands: %v", *cmds)
-	}
+	args := findProxyEnvCmd(*cmds, "dbus-update-activation-environment", sysProxyAssignments("127.0.0.1:5080")...)
+	require.NotNil(t, args, "D-Bus activation environment not updated, commands: %v", *cmds)
 	assertNoDBusSystemdFlag(t, *cmds)
 
 	*cmds = nil
 
-	if _, err := state.unset(); err != nil {
-		t.Fatalf("unset: %v", err)
-	}
+	_, err = state.unset()
+	require.NoError(t, err, "unset")
 
 	// dbus-daemon 无法删除变量，因此预先存在的值会被放回，而 easyss 添加
 	// 的变量则被清空。
 	wanted := []string{"http_proxy=http://old.example:1234", "https_proxy=", "NO_PROXY=example.com"}
-	if args := findProxyEnvCmd(*cmds, "dbus-update-activation-environment", wanted...); args == nil {
-		t.Fatalf("D-Bus activation environment not restored, commands: %v", *cmds)
-	}
-	if args := findProxyEnvCmd(*cmds, "systemctl", "--user", "unset-environment"); args != nil {
-		t.Fatalf("systemd was updated although the D-Bus store was used: %v", args)
-	}
+	args = findProxyEnvCmd(*cmds, "dbus-update-activation-environment", wanted...)
+	require.NotNil(t, args, "D-Bus activation environment not restored, commands: %v", *cmds)
+	args = findProxyEnvCmd(*cmds, "systemctl", "--user", "unset-environment")
+	require.Nil(t, args, "systemd was updated although the D-Bus store was used: %v", args)
 }
 
 func TestProxyEnvStateUnsetWithoutApplyIsNoop(t *testing.T) {
@@ -275,15 +240,9 @@ func TestProxyEnvStateUnsetWithoutApplyIsNoop(t *testing.T) {
 	state, cmds := stubProxyEnvExec(t, sysProxyEnvDump, false)
 
 	applied, err := state.unset()
-	if err != nil {
-		t.Fatalf("unset: %v", err)
-	}
-	if applied {
-		t.Fatal("unset claimed to restore something without a preceding set")
-	}
-	if len(*cmds) != 0 {
-		t.Fatalf("unexpected commands: %v", *cmds)
-	}
+	require.NoError(t, err, "unset")
+	require.False(t, applied, "unset claimed to restore something without a preceding set")
+	require.Empty(t, *cmds, "unexpected commands: %v", *cmds)
 }
 
 func TestProxyEnvStateSetReportsFailureWhenNoStoreIsReachable(t *testing.T) {
@@ -292,18 +251,13 @@ func TestProxyEnvStateSetReportsFailureWhenNoStoreIsReachable(t *testing.T) {
 	state, _ := stubProxyEnvExec(t, sysProxyEnvDump, true)
 
 	applied, err := state.set("127.0.0.1:5080")
-	if applied {
-		t.Fatal("set reported success although every command failed")
-	}
-	if err == nil {
-		t.Fatal("expected an error when no environment store could be updated")
-	}
+	require.False(t, applied, "set reported success although every command failed")
+	require.Error(t, err, "expected an error when no environment store could be updated")
 
 	// 失败的 set 不能让后续的 unset 误以为有工作要做。
 	unsetApplied, unsetErr := state.unset()
-	if unsetApplied || unsetErr != nil {
-		t.Fatalf("unset = (%v, %v), want (false, nil)", unsetApplied, unsetErr)
-	}
+	require.False(t, unsetApplied, "unset = (%v, %v), want (false, nil)", unsetApplied, unsetErr)
+	require.NoError(t, unsetErr, "unset = (%v, %v), want (false, nil)", unsetApplied, unsetErr)
 }
 
 func TestProxyEnvStateUnsetKeepsStateWhenRestoreFails(t *testing.T) {
@@ -320,25 +274,20 @@ func TestProxyEnvStateUnsetKeepsStateWhenRestoreFails(t *testing.T) {
 		return "", nil
 	})
 
-	if _, err := state.set("127.0.0.1:5080"); err != nil {
-		t.Fatalf("set: %v", err)
-	}
+	_, err := state.set("127.0.0.1:5080")
+	require.NoError(t, err, "set")
 
 	failSystemd = true
-	if applied, err := state.unset(); applied || err == nil {
-		t.Fatalf("unset = (%v, %v), want a failure", applied, err)
-	}
+	applied, err := state.unset()
+	require.False(t, applied, "unset = (%v, %v), want a failure", applied, err)
+	require.Error(t, err, "unset = (%v, %v), want a failure", applied, err)
 
 	// 快照在失败后仍然保留，因此重试——托盘撤销勾选并让用户再次点击——
 	// 仍然可以恢复这些值。
 	failSystemd = false
-	applied, err := state.unset()
-	if err != nil {
-		t.Fatalf("retry of unset: %v", err)
-	}
-	if !applied {
-		t.Fatal("retry of unset restored nothing")
-	}
+	applied, err = state.unset()
+	require.NoError(t, err, "retry of unset")
+	require.True(t, applied, "retry of unset restored nothing")
 }
 
 // 桌面设置写入失败时，Linux 会话环境仍可独立生效并让 Enable 成功。
@@ -349,17 +298,14 @@ func TestEnableFallsBackToSessionEnvWhenDesktopSetFails(t *testing.T) {
 	fake := &fakeDesktop{setErr: errors.New("session bus unavailable")}
 	state.setDesktop = fake.set
 
-	if err := state.Enable("127.0.0.1:5080"); err != nil {
-		t.Fatalf("Enable = %v, want the session environment fallback to succeed", err)
-	}
-	if got := fake.callCount(); got != 1 {
-		t.Fatalf("desktop Set calls = %d, want 1", got)
-	}
+	err := state.Enable("127.0.0.1:5080")
+	require.NoError(t, err, "Enable = %v, want the session environment fallback to succeed", err)
+	got := fake.callCount()
+	require.Equal(t, 1, got, "desktop Set calls = %d, want 1", got)
 
 	wanted := append([]string{"--user", "set-environment"}, sysProxyAssignments("127.0.0.1:5080")...)
-	if args := findProxyEnvCmd(*cmds, "systemctl", wanted...); args == nil {
-		t.Fatalf("session environment not updated, commands: %v", *cmds)
-	}
+	args := findProxyEnvCmd(*cmds, "systemctl", wanted...)
+	require.NotNil(t, args, "session environment not updated, commands: %v", *cmds)
 }
 
 // 桌面接管确认成功后，即使会话环境撤销成功，桌面关闭失败也必须上报。
@@ -371,9 +317,8 @@ func TestDisableReportsDesktopFailureWhenSessionEnvSucceeds(t *testing.T) {
 	fake := &fakeDesktop{}
 	state.setDesktop = fake.set
 
-	if err := state.Enable(addr); err != nil {
-		t.Fatalf("Enable: %v", err)
-	}
+	err := state.Enable(addr)
+	require.NoError(t, err, "Enable")
 	closeErr := errors.New("close locked")
 	fake.mu.Lock()
 	fake.onSet = func(call int, store *wsysproxy.Settings, desired wsysproxy.Settings) error {
@@ -385,16 +330,14 @@ func TestDisableReportsDesktopFailureWhenSessionEnvSucceeds(t *testing.T) {
 	}
 	fake.mu.Unlock()
 
-	if err := state.Disable(); !errors.Is(err, closeErr) {
-		t.Fatalf("Disable = %v, want desktop close failure", err)
-	}
+	err = state.Disable()
+	require.ErrorIs(t, err, closeErr, "Disable = %v, want desktop close failure", err)
 
 	fake.mu.Lock()
 	fake.onSet = nil
 	fake.mu.Unlock()
-	if err := state.Disable(); err != nil {
-		t.Fatalf("retry Disable: %v", err)
-	}
+	err = state.Disable()
+	require.NoError(t, err, "retry Disable")
 	requireDesktopSettings(t, fake.current(), wsysproxy.Settings{})
 }
 
@@ -407,15 +350,12 @@ func TestDisableToleratesDesktopFailureAfterEnvOnlyEnable(t *testing.T) {
 	fake := &fakeDesktop{setErr: errors.New("dconf unavailable")}
 	state.setDesktop = fake.set
 
-	if err := state.Enable(addr); err != nil {
-		t.Fatalf("Enable: %v", err)
-	}
-	if err := state.Disable(); err != nil {
-		t.Fatalf("Disable = %v, want session environment cleanup to succeed", err)
-	}
-	if got := fake.callCount(); got != 2 {
-		t.Fatalf("desktop Set calls = %d, want enable and clear attempts", got)
-	}
+	err := state.Enable(addr)
+	require.NoError(t, err, "Enable")
+	err = state.Disable()
+	require.NoError(t, err, "Disable = %v, want session environment cleanup to succeed", err)
+	got := fake.callCount()
+	require.Equal(t, 2, got, "desktop Set calls = %d, want enable and clear attempts", got)
 }
 
 // 桌面设置已关闭时，会话环境撤销失败同样必须上报，避免新应用继承指向失效入口的变量。
@@ -436,17 +376,14 @@ func TestDisableReportsSessionEnvFailureWhenDesktopCleared(t *testing.T) {
 	fake := &fakeDesktop{}
 	state.setDesktop = fake.set
 
-	if err := state.Enable(addr); err != nil {
-		t.Fatalf("Enable: %v", err)
-	}
+	err := state.Enable(addr)
+	require.NoError(t, err, "Enable")
 	failEnv = true
-	if err := state.Disable(); err == nil {
-		t.Fatal("Disable = nil, want session environment failure")
-	}
+	err = state.Disable()
+	require.Error(t, err, "Disable = nil, want session environment failure")
 
 	failEnv = false
-	if err := state.Disable(); err != nil {
-		t.Fatalf("retry Disable: %v", err)
-	}
+	err = state.Disable()
+	require.NoError(t, err, "retry Disable")
 	requireDesktopSettings(t, fake.current(), wsysproxy.Settings{})
 }

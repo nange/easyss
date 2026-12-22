@@ -11,6 +11,8 @@ import (
 
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/transport"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestUTLSDialUsesHTTP2(t *testing.T) {
@@ -29,18 +31,15 @@ func TestUTLSDialUsesHTTP2(t *testing.T) {
 	t.Cleanup(slot.pool().CloseIdleConnections)
 
 	req, err := http.NewRequest(http.MethodPost, srv.URL, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	resp, err := slot.pool().RoundTrip(req)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	defer resp.Body.Close() //nolint:errcheck
 	_, _ = io.Copy(io.Discard, resp.Body)
 
-	if got := <-protoCh; got != "HTTP/2.0" {
-		t.Fatalf("server got %s, want HTTP/2.0", got)
+	{
+		got := <-protoCh
+		require.Equal(t, "HTTP/2.0", got, "server got %s, want HTTP/2.0", got)
 	}
 }
 
@@ -62,9 +61,7 @@ func TestHTTP2Transport_Non200StatusIsRejected(t *testing.T) {
 		Factory:   realFactory{tlsCfg: &tls.Config{InsecureSkipVerify: true}},
 		Timeouts:  config.Timeouts{Base: time.Second},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	t.Cleanup(func() { _ = tr.Close() })
 
 	stream, err := tr.Open(context.Background(), transport.OpenRequest{
@@ -72,19 +69,13 @@ func TestHTTP2Transport_Non200StatusIsRejected(t *testing.T) {
 		Salt:         "dGVzdHNhbHR0ZXN0c2FsdA",
 		HighPriority: true,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	defer stream.Close() //nolint:errcheck
 
 	buf := make([]byte, 16)
 	_, err = stream.Read(buf)
-	if err == nil {
-		t.Fatal("expected a rejection error, got nil")
-	}
-	if !transport.IsHandshakeRejected(err) {
-		t.Fatalf("expected HandshakeRejectedError, got: %v", err)
-	}
+	require.Error(t, err, "expected a rejection error, got nil")
+	require.True(t, transport.IsHandshakeRejected(err), "expected HandshakeRejectedError, got: %v", err)
 }
 
 // TestHTTP2Transport_200StatusReadsBody 验证 200 响应会作为普通的可读正文呈现。
@@ -105,9 +96,7 @@ func TestHTTP2Transport_200StatusReadsBody(t *testing.T) {
 		Factory:   realFactory{tlsCfg: &tls.Config{InsecureSkipVerify: true}},
 		Timeouts:  config.Timeouts{Base: time.Second},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	t.Cleanup(func() { _ = tr.Close() })
 
 	stream, err := tr.Open(context.Background(), transport.OpenRequest{
@@ -115,18 +104,12 @@ func TestHTTP2Transport_200StatusReadsBody(t *testing.T) {
 		Salt:         "dGVzdHNhbHR0ZXN0c2FsdA",
 		HighPriority: true,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	defer stream.Close() //nolint:errcheck
 
 	body, err := io.ReadAll(stream)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(body) != "hello" {
-		t.Fatalf("got %q, want %q", body, "hello")
-	}
+	require.NoError(t, err)
+	require.Equal(t, "hello", string(body), "got %q, want %q", body, "hello")
 }
 
 // TestHTTP2Transport_200PageIsRejected 验证 200 + 网页在响应头阶段就被识别：口令不匹配
@@ -148,9 +131,7 @@ func TestHTTP2Transport_200PageIsRejected(t *testing.T) {
 		Factory:   realFactory{tlsCfg: &tls.Config{InsecureSkipVerify: true}},
 		Timeouts:  config.Timeouts{Base: time.Second},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	t.Cleanup(func() { _ = tr.Close() })
 
 	stream, err := tr.Open(context.Background(), transport.OpenRequest{
@@ -158,15 +139,11 @@ func TestHTTP2Transport_200PageIsRejected(t *testing.T) {
 		Salt:         "dGVzdHNhbHR0ZXN0c2FsdA",
 		HighPriority: true,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	defer stream.Close() //nolint:errcheck
 
 	_, err = stream.Read(make([]byte, 16))
-	if !transport.IsServerAnsweredWithPage(err) {
-		t.Fatalf("expected ServerAnsweredWithPageError, got: %v", err)
-	}
+	require.True(t, transport.IsServerAnsweredWithPage(err), "expected ServerAnsweredWithPageError, got: %v", err)
 }
 
 func TestIsWebPageResponse(t *testing.T) {
@@ -185,8 +162,9 @@ func TestIsWebPageResponse(t *testing.T) {
 		{ct: "application/xhtml+xml", want: true},
 	}
 	for _, tt := range tests {
-		if got := isWebPageResponse(tt.ct); got != tt.want {
-			t.Errorf("isWebPageResponse(%q) = %v, want %v", tt.ct, got, tt.want)
+		{
+			got := isWebPageResponse(tt.ct)
+			assert.Equal(t, tt.want, got, "isWebPageResponse(%q) = %v, want %v", tt.ct, got, tt.want)
 		}
 	}
 }
@@ -215,9 +193,7 @@ func TestHTTP2Transport_GrowEventAttribution(t *testing.T) {
 		Factory:   realFactory{tlsCfg: &tls.Config{InsecureSkipVerify: true}},
 		Timeouts:  config.Timeouts{Base: time.Second},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	t.Cleanup(func() { _ = tr.Close() })
 
 	open := func(target string) {
@@ -228,9 +204,7 @@ func TestHTTP2Transport_GrowEventAttribution(t *testing.T) {
 			HighPriority: true,
 			Target:       target,
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		_, _ = io.Copy(io.Discard, stream)
 		stream.Close() //nolint:errcheck
 	}
@@ -238,27 +212,18 @@ func TestHTTP2Transport_GrowEventAttribution(t *testing.T) {
 	// 首条流：触发 priority 池的首次激活（+2）。
 	open("example.com:443")
 	evs := tr.Stats().GrowEvents
-	if len(evs) != 1 {
-		t.Fatalf("GrowEvents = %d, want 1 after the triggering Open", len(evs))
-	}
+	require.Len(t, evs, 1, "GrowEvents = %d, want 1 after the triggering Open", len(evs))
 	ev := evs[0]
-	if ev.Pool != "priority" {
-		t.Fatalf("event pool = %q, want priority", ev.Pool)
-	}
-	if ev.Live != 2 {
-		t.Fatalf("event live = %d, want 2 (first activation)", ev.Live)
-	}
-	if ev.Endpoint != config.EndpointTCP {
-		t.Fatalf("event endpoint = %q, want %q", ev.Endpoint, config.EndpointTCP)
-	}
-	if ev.Target != "example.com:443" {
-		t.Fatalf("event target = %q, want example.com:443", ev.Target)
-	}
+	require.Equal(t, "priority", ev.Pool, "event pool = %q, want priority", ev.Pool)
+	require.Equal(t, 2, ev.Live, "event live = %d, want 2 (first activation)", ev.Live)
+	require.Equal(t, config.EndpointTCP, ev.Endpoint, "event endpoint = %q, want %q", ev.Endpoint, config.EndpointTCP)
+	require.Equal(t, "example.com:443", ev.Target, "event target = %q, want example.com:443", ev.Target)
 
 	// 第二条流：池有空闲容量，无生长，无新事件。
 	open("example.org:443")
-	if got := len(tr.Stats().GrowEvents); got != 1 {
-		t.Fatalf("GrowEvents = %d, want 1 (no growth for the second Open)", got)
+	{
+		got := len(tr.Stats().GrowEvents)
+		require.Equal(t, 1, got, "GrowEvents = %d, want 1 (no growth for the second Open)", got)
 	}
 }
 
@@ -270,36 +235,22 @@ func TestTrackReadMarksSlotHeavy(t *testing.T) {
 
 		// 低于快阈值且对慢路径而言太年轻：不标记。
 		stream.trackRead(config.HeavyStreamThresholdBytes - 1)
-		if slot.heavy.Load() != 0 || stream.heavyState.Load() != heavyIdle {
-			t.Fatalf("marked heavy before threshold: slot.heavy=%d state=%d", slot.heavy.Load(), stream.heavyState.Load())
-		}
+		require.False(t, slot.heavy.Load() != 0 || stream.heavyState.Load() != heavyIdle, "marked heavy before threshold: slot.heavy=%d state=%d", slot.heavy.Load(), stream.heavyState.Load())
 
 		// 越过快阈值：恰好标记一次。
 		stream.trackRead(2)
-		if slot.heavy.Load() != 1 || stream.heavyState.Load() != heavyMarked {
-			t.Fatalf("expected heavy mark after threshold: slot.heavy=%d state=%d", slot.heavy.Load(), stream.heavyState.Load())
-		}
-		if slot.bytesRecv.Load() != int64(config.HeavyStreamThresholdBytes+1) {
-			t.Fatalf("bytesRecv not accumulated: %d", slot.bytesRecv.Load())
-		}
-		if slot.connBytes.Load() != slot.bytesRecv.Load() {
-			t.Fatalf("connBytes = %d, want %d", slot.connBytes.Load(), slot.bytesRecv.Load())
-		}
+		require.False(t, slot.heavy.Load() != 1 || stream.heavyState.Load() != heavyMarked, "expected heavy mark after threshold: slot.heavy=%d state=%d", slot.heavy.Load(), stream.heavyState.Load())
+		require.Equal(t, int64(config.HeavyStreamThresholdBytes+1), slot.bytesRecv.Load(), "bytesRecv not accumulated: %d", slot.bytesRecv.Load())
+		require.Equal(t, slot.bytesRecv.Load(), slot.connBytes.Load(), "connBytes = %d, want %d", slot.connBytes.Load(), slot.bytesRecv.Load())
 
 		// 后续传输不得重复标记。
 		stream.trackRead(64 * 1024)
-		if slot.heavy.Load() != 1 {
-			t.Fatalf("heavy marked more than once: %d", slot.heavy.Load())
-		}
+		require.Equal(t, int32(1), slot.heavy.Load(), "heavy marked more than once: %d", slot.heavy.Load())
 
 		// 流结束时释放：镜像 Open 中的 doneOnce 逻辑。
 		stream.releaseHeavy()
-		if slot.heavy.Load() != 0 {
-			t.Fatalf("heavy mark not released: %d", slot.heavy.Load())
-		}
-		if stream.heavyState.Load() != heavyReleased {
-			t.Fatalf("state = %d, want released", stream.heavyState.Load())
-		}
+		require.Zero(t, slot.heavy.Load(), "heavy mark not released: %d", slot.heavy.Load())
+		require.Equal(t, heavyReleased, stream.heavyState.Load(), "state = %d, want released", stream.heavyState.Load())
 	})
 
 	// 慢路径：链路不佳时，即使不足 1MB 的传输也会长期存活，
@@ -313,15 +264,11 @@ func TestTrackReadMarksSlotHeavy(t *testing.T) {
 
 		// 低于慢阈值：无论存活多久都不标记。
 		stream.trackRead(config.HeavyStreamSlowThresholdBytes - 1)
-		if slot.heavy.Load() != 0 {
-			t.Fatalf("marked heavy below slow threshold: %d", slot.heavy.Load())
-		}
+		require.Zero(t, slot.heavy.Load(), "marked heavy below slow threshold: %d", slot.heavy.Load())
 
 		// 达到或超过慢阈值且存活足够久：标记一次。
 		stream.trackRead(1024)
-		if slot.heavy.Load() != 1 || stream.heavyState.Load() != heavyMarked {
-			t.Fatalf("expected heavy mark on slow path: slot.heavy=%d state=%d", slot.heavy.Load(), stream.heavyState.Load())
-		}
+		require.False(t, slot.heavy.Load() != 1 || stream.heavyState.Load() != heavyMarked, "expected heavy mark on slow path: slot.heavy=%d state=%d", slot.heavy.Load(), stream.heavyState.Load())
 	})
 
 	// 低于快阈值且年轻的流不得被标记。
@@ -330,18 +277,14 @@ func TestTrackReadMarksSlotHeavy(t *testing.T) {
 		stream := &poolStream{slot: slot, startTime: time.Now()}
 
 		stream.trackRead(config.HeavyStreamSlowThresholdBytes)
-		if slot.heavy.Load() != 0 {
-			t.Fatalf("young stream marked heavy: %d", slot.heavy.Load())
-		}
+		require.Zero(t, slot.heavy.Load(), "young stream marked heavy: %d", slot.heavy.Load())
 	})
 
 	// nil 槽位是无操作（例如测试构造的流）。
 	t.Run("nil slot no-op", func(t *testing.T) {
 		noSlot := &poolStream{}
 		noSlot.trackRead(config.HeavyStreamThresholdBytes)
-		if noSlot.heavyState.Load() != heavyIdle {
-			t.Fatal("nil slot must not be marked heavy")
-		}
+		require.Equal(t, heavyIdle, noSlot.heavyState.Load(), "nil slot must not be marked heavy")
 	})
 
 	// 在流从未够格成为 heavy 之前释放，绝不能增加槽位计数器，
@@ -351,16 +294,10 @@ func TestTrackReadMarksSlotHeavy(t *testing.T) {
 		stream := &poolStream{slot: slot, startTime: time.Now()}
 		stream.releaseHeavy()
 		stream.trackRead(config.HeavyStreamThresholdBytes)
-		if slot.heavy.Load() != 0 {
-			t.Fatalf("heavy marked after release: %d", slot.heavy.Load())
-		}
-		if stream.heavyState.Load() != heavyReleased {
-			t.Fatalf("state = %d, want released", stream.heavyState.Load())
-		}
+		require.Zero(t, slot.heavy.Load(), "heavy marked after release: %d", slot.heavy.Load())
+		require.Equal(t, heavyReleased, stream.heavyState.Load(), "state = %d, want released", stream.heavyState.Load())
 		// 双重释放不得把计数器减到零以下。
 		stream.releaseHeavy()
-		if slot.heavy.Load() != 0 {
-			t.Fatalf("double release changed counter: %d", slot.heavy.Load())
-		}
+		require.Zero(t, slot.heavy.Load(), "double release changed counter: %d", slot.heavy.Load())
 	})
 }

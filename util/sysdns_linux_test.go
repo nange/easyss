@@ -3,9 +3,11 @@
 package util
 
 import (
-	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // recordingTunDNS 记录 resolvectl 命令，使断言 DNS 配置不触碰运行测试的机器的解析器。
@@ -28,8 +30,9 @@ func TestSetTunLinkDNSPinsResolverToTun(t *testing.T) {
 
 	rec := &recordingTunDNS{}
 
-	if err := setTunLinkDNS("tun-easyss", []string{"223.5.5.5"}, rec.run); err != nil {
-		t.Fatalf("setTunLinkDNS: %v", err)
+	{
+		err := setTunLinkDNS("tun-easyss", []string{"223.5.5.5"}, rec.run)
+		require.NoError(t, err, "setTunLinkDNS")
 	}
 
 	want := [][]string{
@@ -38,9 +41,7 @@ func TestSetTunLinkDNSPinsResolverToTun(t *testing.T) {
 		{"resolvectl", "default-route", "tun-easyss", "yes"},
 		{"resolvectl", "default-route", iface, "no"},
 	}
-	if !reflect.DeepEqual(rec.commands, want) {
-		t.Errorf("commands = %v, want %v", rec.commands, want)
-	}
+	assert.Equal(t, want, rec.commands, "commands = %v, want %v", rec.commands, want)
 }
 
 func TestEnsureSysDNSForTunReassertsState(t *testing.T) {
@@ -71,12 +72,11 @@ func TestEnsureSysDNSForTunReassertsState(t *testing.T) {
 				"resolvectl default-route " + iface: tc.reply,
 			}}
 
-			if err := ensureSysDNSForTun("tun-easyss", []string{"223.5.5.5"}, rec.run); err != nil {
-				t.Fatalf("ensureSysDNSForTun: %v", err)
+			{
+				err := ensureSysDNSForTun("tun-easyss", []string{"223.5.5.5"}, rec.run)
+				require.NoError(t, err, "ensureSysDNSForTun")
 			}
-			if len(rec.commands) != tc.wantCmds {
-				t.Errorf("issued %d commands (%v), want %d", len(rec.commands), rec.commands, tc.wantCmds)
-			}
+			assert.Len(t, rec.commands, tc.wantCmds, "issued %d commands (%v), want %d", len(rec.commands), rec.commands, tc.wantCmds)
 		})
 	}
 }
@@ -93,8 +93,9 @@ func TestResolvectlBool(t *testing.T) {
 	}
 
 	for _, tc := range cases {
-		if got := resolvectlBool(tc.in); got != tc.want {
-			t.Errorf("resolvectlBool(%q) = %q, want %q", tc.in, got, tc.want)
+		{
+			got := resolvectlBool(tc.in)
+			assert.Equal(t, tc.want, got, "resolvectlBool(%q) = %q, want %q", tc.in, got, tc.want)
 		}
 	}
 }

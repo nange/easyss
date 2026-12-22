@@ -65,7 +65,7 @@ func TestResolveServerIPV6IPServer(t *testing.T) {
 	cfg = &clientconfig.ClientConfig{
 		Servers: []*clientconfig.ServerProfile{{Host: "1.2.3.4", Default: true}},
 	}
-	assert.Equal(t, "", resolveServerIPV6(context.Background(), cfg))
+	assert.Empty(t, resolveServerIPV6(context.Background(), cfg))
 }
 
 // 预解析地址为空时 serverUDPAddrs 退回系统解析，同样必须受拨号 ctx 约束，
@@ -79,8 +79,9 @@ func TestServerUDPAddrsHonorsCanceledContext(t *testing.T) {
 	c := &Client{cfg: cfg}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if addrs, err := c.serverUDPAddrs(ctx); err == nil {
-		t.Fatalf("serverUDPAddrs returned %v for a canceled context, want an error", addrs)
+	{
+		addrs, err := c.serverUDPAddrs(ctx)
+		require.Error(t, err, "serverUDPAddrs returned %v for a canceled context, want an error", addrs)
 	}
 }
 
@@ -100,7 +101,7 @@ func TestResolveServerIPV6BoundedByContext(t *testing.T) {
 	defer cancel()
 	start := time.Now()
 	got := resolveServerIPV6(ctx, cfg)
-	assert.Equal(t, "", got)
+	assert.Empty(t, got)
 	assert.Less(t, time.Since(start), 2*time.Second)
 }
 
@@ -141,7 +142,7 @@ func TestRefreshServerIPV6(t *testing.T) {
 
 	// nil 客户端安全返回空串。
 	var nilClient *Client
-	assert.Equal(t, "", nilClient.RefreshServerIPV6())
+	assert.Empty(t, nilClient.RefreshServerIPV6())
 
 	// 已有解析结果：不重新查询，但仍刷新本机 IPv6 出口。
 	c := newClient(t, domainCfg("auto"))
@@ -154,11 +155,11 @@ func TestRefreshServerIPV6(t *testing.T) {
 		Servers: []*clientconfig.ServerProfile{{Host: "1.2.3.4", Default: true}},
 		Routing: clientconfig.RoutingConfig{IPV6Rule: "auto"},
 	})
-	assert.Equal(t, "", c.RefreshServerIPV6())
+	assert.Empty(t, c.RefreshServerIPV6())
 
 	// IPv6 规则禁用：不解析。
 	c = newClient(t, domainCfg("disable"))
-	assert.Equal(t, "", c.RefreshServerIPV6())
+	assert.Empty(t, c.RefreshServerIPV6())
 
 	// 正向路径：本地 DNS 应答 AAAA ::1，结果写回路由引擎。
 	addr, shutdown := startLocalDNSServer(t)
@@ -311,8 +312,9 @@ func TestWithDomainFallbackReserve(t *testing.T) {
 	t.Run("no deadline is left untouched", func(t *testing.T) {
 		ctx, cancel := withDomainFallbackReserve(context.Background())
 		defer cancel()
-		if _, ok := ctx.Deadline(); ok {
-			t.Fatal("a context without a deadline must not gain one")
+		{
+			_, ok := ctx.Deadline()
+			require.False(t, ok, "a context without a deadline must not gain one")
 		}
 	})
 
@@ -327,8 +329,9 @@ func TestWithDomainFallbackReserve(t *testing.T) {
 		require.True(t, ok, "expected a reserved deadline")
 		want, _ := parent.Deadline()
 		want = want.Add(-serverIPDialTimeout)
-		if diff := got.Sub(want); diff > 50*time.Millisecond || diff < -50*time.Millisecond {
-			t.Fatalf("reserved deadline = %v, want %v (±50ms)", got, want)
+		{
+			diff := got.Sub(want)
+			require.False(t, diff > 50*time.Millisecond || diff < -50*time.Millisecond, "reserved deadline = %v, want %v (±50ms)", got, want)
 		}
 	})
 
@@ -341,9 +344,7 @@ func TestWithDomainFallbackReserve(t *testing.T) {
 
 		got, _ := ctx.Deadline()
 		want, _ := parent.Deadline()
-		if !got.Equal(want) {
-			t.Fatalf("deadline = %v, want the parent deadline %v untouched", got, want)
-		}
+		require.True(t, got.Equal(want), "deadline = %v, want the parent deadline %v untouched", got, want)
 	})
 }
 
@@ -378,14 +379,14 @@ func TestDialWithConfigReservesBudgetForDomainFallback(t *testing.T) {
 	conn, err := c.dialWithConfig(ctx, "tcp", "server.invalid:443")
 	require.NoError(t, err, "the domain fallback must still have budget after the pinned attempt")
 	require.NotNil(t, conn)
-	if domainDials != 1 {
-		t.Fatalf("domain dials = %d, want 1", domainDials)
+	require.Equal(t, 1, domainDials, "domain dials = %d, want 1", domainDials)
+	{
+		elapsed := time.Since(start)
+		require.LessOrEqual(t, elapsed, serverIPDialTimeout/2, "pinned phase took %v, want it cut short by the reserve", elapsed)
 	}
-	if elapsed := time.Since(start); elapsed > serverIPDialTimeout/2 {
-		t.Fatalf("pinned phase took %v, want it cut short by the reserve", elapsed)
-	}
-	if err := <-pinnedBudget; err == nil {
-		t.Fatal("the pinned dial must have failed on an exhausted budget")
+	{
+		err := <-pinnedBudget
+		require.Error(t, err, "the pinned dial must have failed on an exhausted budget")
 	}
 	require.NotNil(t, c.serverIPs.Load(), "a failed dial must not drop the pre-resolved ips")
 	assert.Equal(t, []string{"10.255.255.1"}, *c.serverIPs.Load())
@@ -407,10 +408,6 @@ func TestDialServerIPsStopsWhenBudgetExhausted(t *testing.T) {
 	cancel()
 
 	_, err := c.dialServerIPs(expired, "tcp4", []string{"10.0.0.1", "10.0.0.2", "10.0.0.3"}, "443")
-	if err == nil {
-		t.Fatal("expected the exhausted budget to be reported")
-	}
-	if calls != 0 {
-		t.Fatalf("dial calls = %d, want 0 after the budget was exhausted", calls)
-	}
+	require.Error(t, err, "expected the exhausted budget to be reported")
+	require.Equal(t, 0, calls, "dial calls = %d, want 0 after the budget was exhausted", calls)
 }

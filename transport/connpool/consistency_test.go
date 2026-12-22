@@ -12,6 +12,7 @@ import (
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/transport"
 	"github.com/nange/easyss/v3/transport/diag"
+	"github.com/stretchr/testify/require"
 )
 
 // TestStatsConnsStatusConsistencyUnderShrink 用 shrinker 与 stats 读取两个 goroutine
@@ -28,18 +29,14 @@ func TestStatsConnsStatusConsistencyUnderShrink(t *testing.T) {
 	var over atomic.Int64
 	var badIdx atomic.Int64
 	var reads atomic.Int64
-	done := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Add(2)
 
+	// 固定迭代次数而非按墙钟跑：两个 goroutine 仍同时压调度器与渲染路径。
+	const iterations = 50_000
 	go func() {
 		defer wg.Done()
-		for {
-			select {
-			case <-done:
-				return
-			default:
-			}
+		for range iterations {
 			sch.mu.Lock()
 			sch.shrinkIdleLocked()
 			sch.mu.Unlock()
@@ -50,12 +47,7 @@ func TestStatsConnsStatusConsistencyUnderShrink(t *testing.T) {
 
 	go func() {
 		defer wg.Done()
-		for {
-			select {
-			case <-done:
-				return
-			default:
-			}
+		for range iterations {
 			// 在调度器读锁下渲染，与生产 Stats() 快照完全一致：
 			// shrink/grow 在写锁下交换删除槽位，不加锁的渲染会与
 			// 数组交换产生竞争。
@@ -86,16 +78,11 @@ func TestStatsConnsStatusConsistencyUnderShrink(t *testing.T) {
 		}
 	}()
 
-	time.Sleep(200 * time.Millisecond)
-	close(done)
 	wg.Wait()
+	require.Equal(t, int64(iterations), reads.Load(), "stats reader did not complete every iteration")
 	t.Logf("reads=%d over_by_total=%d bad_idx_total=%d", reads.Load(), over.Load(), badIdx.Load())
-	if over.Load() > 0 {
-		t.Fatalf("conns_status rendered more entries than Conns: over=%d", over.Load())
-	}
-	if badIdx.Load() > 0 {
-		t.Fatalf("conns_status indices are not consecutive from 0: bad=%d", badIdx.Load())
-	}
+	require.LessOrEqual(t, over.Load(), int64(0), "conns_status rendered more entries than Conns: over=%d", over.Load())
+	require.LessOrEqual(t, badIdx.Load(), int64(0), "conns_status indices are not consecutive from 0: bad=%d", badIdx.Load())
 }
 
 // parseIndices 提取每条目的前导 "<index>:"，同时验证数组形状。
@@ -134,20 +121,12 @@ func TestGrowEventRingOrderAndCap(t *testing.T) {
 	}
 
 	evs := tr.Stats().GrowEvents
-	if len(evs) != maxGrowEvents {
-		t.Fatalf("GrowEvents = %d, want %d (ring bound)", len(evs), maxGrowEvents)
-	}
+	require.Len(t, evs, maxGrowEvents, "GrowEvents = %d, want %d (ring bound)", len(evs), maxGrowEvents)
 	// 最新在前：最后记录的事件（live = maxGrowEvents+3）位于快照头部，
 	// 存留最久的（live = 4）位于尾部。
-	if evs[0].Live != maxGrowEvents+3 {
-		t.Fatalf("head event live = %d, want %d (newest first)", evs[0].Live, maxGrowEvents+3)
-	}
-	if evs[0].Pool != "bulk" || evs[0].Endpoint != config.EndpointUDP || evs[0].Target != "8.8.8.8:53" {
-		t.Fatalf("head event fields wrong: %+v", evs[0])
-	}
-	if evs[len(evs)-1].Live != 4 {
-		t.Fatalf("tail event live = %d, want 4 (oldest surviving)", evs[len(evs)-1].Live)
-	}
+	require.Equal(t, maxGrowEvents+3, evs[0].Live, "head event live = %d, want %d (newest first)", evs[0].Live, maxGrowEvents+3)
+	require.False(t, evs[0].Pool != "bulk" || evs[0].Endpoint != config.EndpointUDP || evs[0].Target != "8.8.8.8:53", "head event fields wrong: %+v", evs[0])
+	require.Equal(t, 4, evs[len(evs)-1].Live, "tail event live = %d, want 4 (oldest surviving)", evs[len(evs)-1].Live)
 }
 
 // 存储层保留原时区，Stats() 导出的 recent_grow_events[].time 必须统一为中国标准时间。
@@ -160,35 +139,30 @@ func TestGrowEventTimesUseChinaTimezone(t *testing.T) {
 	tr.growMu.Unlock()
 
 	evs := tr.Stats().GrowEvents
-	if len(evs) != 1 {
-		t.Fatalf("GrowEvents = %d, want 1", len(evs))
-	}
-	if !evs[0].Time.Equal(want) {
-		t.Fatalf("GrowEvent.Time = %v, want same instant %v", evs[0].Time, want)
-	}
-	if _, offset := evs[0].Time.Zone(); offset != 8*60*60 {
-		t.Fatalf("GrowEvent.Time offset = %d, want +08:00", offset)
+	require.Len(t, evs, 1, "GrowEvents = %d, want 1", len(evs))
+	require.True(t, evs[0].Time.Equal(want), "GrowEvent.Time = %v, want same instant %v", evs[0].Time, want)
+	{
+		_, offset := evs[0].Time.Zone()
+		require.Equal(t, 8*60*60, offset, "GrowEvent.Time offset = %d, want +08:00", offset)
 	}
 	raw, err := json.Marshal(evs[0])
-	if err != nil {
-		t.Fatalf("marshal grow event: %v", err)
-	}
+	require.NoError(t, err, "marshal grow event")
 	var decoded struct {
 		Time string `json:"time"`
 	}
-	if err := json.Unmarshal(raw, &decoded); err != nil {
-		t.Fatalf("unmarshal grow event: %v", err)
+	{
+		err := json.Unmarshal(raw, &decoded)
+		require.NoError(t, err, "unmarshal grow event")
 	}
-	if wantJSON := "2026-12-18T20:00:00+08:00"; decoded.Time != wantJSON {
-		t.Fatalf("grow event time = %q, want %q", decoded.Time, wantJSON)
+	{
+		wantText := "2026-12-18T20:00:00+08:00"
+		require.Equal(t, wantText, decoded.Time, "grow event time = %q, want %q", decoded.Time, wantText)
 	}
 
 	tr.growMu.Lock()
 	stored := tr.growEvents[0].Time
 	tr.growMu.Unlock()
-	if stored.Location() != time.UTC {
-		t.Fatalf("stored grow event time was mutated to %v", stored.Location())
-	}
+	require.Same(t, time.UTC, stored.Location(), "stored grow event time was mutated to %v", stored.Location())
 }
 
 // TestGrowEventRingConcurrent 压力测试增长事件环形缓冲：一个生产者
@@ -201,17 +175,13 @@ func TestGrowEventRingConcurrent(t *testing.T) {
 	}
 	tr := &poolTransport{sched: newH2Scheduler(4, slots, 4, 2)}
 
-	done := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Add(2)
+	// 固定迭代次数而非按墙钟跑：生产者与快照读取仍并发执行。
+	const iterations = 50_000
 	go func() {
 		defer wg.Done()
-		for {
-			select {
-			case <-done:
-				return
-			default:
-			}
+		for range iterations {
 			tr.recordGrowEvent("bulk", 3, transport.OpenRequest{
 				Endpoint: config.EndpointTCP,
 				Target:   "1.2.3.4:53",
@@ -220,21 +190,15 @@ func TestGrowEventRingConcurrent(t *testing.T) {
 	}()
 	go func() {
 		defer wg.Done()
-		for {
-			select {
-			case <-done:
-				return
-			default:
-			}
+		for range iterations {
 			_ = tr.Stats()
 		}
 	}()
 
-	time.Sleep(200 * time.Millisecond)
-	close(done)
 	wg.Wait()
 
-	if got := len(tr.Stats().GrowEvents); got > maxGrowEvents {
-		t.Fatalf("GrowEvents = %d, want <= %d", got, maxGrowEvents)
+	{
+		got := len(tr.Stats().GrowEvents)
+		require.LessOrEqual(t, got, maxGrowEvents, "GrowEvents = %d, want <= %d", got, maxGrowEvents)
 	}
 }

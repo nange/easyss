@@ -31,6 +31,7 @@ import (
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/log"
 	serverconfig "github.com/nange/easyss/v3/server/config"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -481,7 +482,7 @@ func TestFindExistingACMEEmail_Empty(t *testing.T) {
 	tmpDir := t.TempDir()
 
 	result := findExistingACMEEmail(tmpDir)
-	require.Equal(t, "", result)
+	require.Empty(t, result)
 }
 
 func TestFindExistingACMEEmail_NoUsers(t *testing.T) {
@@ -491,7 +492,7 @@ func TestFindExistingACMEEmail_NoUsers(t *testing.T) {
 	require.NoError(t, os.MkdirAll(acmePath, 0700))
 
 	result := findExistingACMEEmail(tmpDir)
-	require.Equal(t, "", result)
+	require.Empty(t, result)
 }
 
 func TestResolveEmail_Configured(t *testing.T) {
@@ -775,22 +776,15 @@ func TestServerUploadFlowControlInFlightPerStream(t *testing.T) {
 	// 在途量停止增长即额度耗尽（handler 不读就不会再有 WINDOW_UPDATE）。
 	var inFlight int64
 	stableSince := time.Now()
-	deadline := time.Now().Add(20 * time.Second)
-	for {
-		time.Sleep(100 * time.Millisecond)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		cur := written.Load()
 		if cur != inFlight {
 			inFlight = cur
 			stableSince = time.Now()
-			continue
 		}
-		if time.Since(stableSince) >= time.Second {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("in-flight bytes never stabilized, written=%d", cur)
-		}
-	}
+		// 稳定窗口保持 1s：只有整整 1s 没有新增在途字节，才认为额度已经耗尽。
+		assert.GreaterOrEqual(c, time.Since(stableSince), time.Second, "in-flight bytes never stabilized, written=%d", cur)
+	}, 20*time.Second, 100*time.Millisecond)
 
 	// 在途上限取两个窗口的较小者：单流受流窗口限制，整条连接不会超过连接窗口。
 	window := int64(min(http2Cfg.MaxReceiveBufferPerStream, http2Cfg.MaxReceiveBufferPerConnection))

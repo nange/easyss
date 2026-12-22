@@ -1,8 +1,6 @@
 package proxy
 
 import (
-	"errors"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -12,6 +10,8 @@ import (
 	"time"
 
 	"github.com/nange/easyss/v3/config"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // closeLifecycleBudget 把"永久挂住"变成一次快速失败；正常路径远小于该值。
@@ -26,9 +26,7 @@ func freeLoopbackAddr(t *testing.T) string {
 	t.Helper()
 
 	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
+	require.NoError(t, err, "listen")
 	addr := l.Addr().String()
 	l.Close() //nolint:errcheck
 	return addr
@@ -44,12 +42,11 @@ func TestHTTPProxyCloseBeforeStartReleasesListener(t *testing.T) {
 		SocksAddr:  "127.0.0.1:1",
 		Timeouts:   config.Timeouts{Base: time.Second},
 	})
-	if err != nil {
-		t.Fatalf("NewHTTPProxyServer: %v", err)
-	}
+	require.NoError(t, err, "NewHTTPProxyServer")
 
-	if err := srv.Close(); err != nil {
-		t.Fatalf("Close before Start: %v", err)
+	{
+		err := srv.Close()
+		require.NoError(t, err, "Close before Start")
 	}
 
 	startDone := make(chan error, 1)
@@ -57,17 +54,13 @@ func TestHTTPProxyCloseBeforeStartReleasesListener(t *testing.T) {
 
 	select {
 	case err := <-startDone:
-		if !errors.Is(err, http.ErrServerClosed) {
-			t.Fatalf("Start after Close: got %v, want %v", err, http.ErrServerClosed)
-		}
+		require.ErrorIs(t, err, http.ErrServerClosed, "Start after Close: got %v, want %v", err, http.ErrServerClosed)
 	case <-time.After(closeLifecycleBudget):
-		t.Fatal("Start after Close kept serving (listener leaked, port held forever)")
+		require.Fail(t, "Start after Close kept serving (listener leaked, port held forever)")
 	}
 
 	l, err := net.Listen("tcp", addr)
-	if err != nil {
-		t.Fatalf("port %s is still held after Close: %v", addr, err)
-	}
+	require.NoError(t, err, "port %s is still held after Close", addr)
 	l.Close() //nolint:errcheck
 }
 
@@ -78,15 +71,15 @@ func TestHTTPProxyCloseIsIdempotent(t *testing.T) {
 		SocksAddr:  "127.0.0.1:1",
 		Timeouts:   config.Timeouts{Base: time.Second},
 	})
-	if err != nil {
-		t.Fatalf("NewHTTPProxyServer: %v", err)
-	}
+	require.NoError(t, err, "NewHTTPProxyServer")
 
-	if err := srv.Close(); err != nil {
-		t.Fatalf("first Close: %v", err)
+	{
+		err := srv.Close()
+		require.NoError(t, err, "first Close")
 	}
-	if err := srv.Close(); err != nil {
-		t.Fatalf("second Close: %v", err)
+	{
+		err := srv.Close()
+		require.NoError(t, err, "second Close")
 	}
 }
 
@@ -99,69 +92,51 @@ func TestSocks5CloseIsIdempotent(t *testing.T) {
 	go func() { startDone <- srv.Start() }()
 
 	// 等 Start 真正绑上端口，让第一次 Close 覆盖"服务器已在运行"这条路径。
-	if err := waitListenerUp(srv.listenAddr, closeLifecycleBudget); err != nil {
-		t.Fatal(err)
-	}
+	waitListenerUp(t, srv.listenAddr, closeLifecycleBudget)
 
 	firstErr := srv.Close()
-	if firstErr != nil {
-		t.Fatalf("first Close: %v", firstErr)
-	}
+	require.NoError(t, firstErr, "first Close: %v", firstErr)
 
 	start := time.Now()
 	secondErr := srv.Close()
 	elapsed := time.Since(start)
-	if secondErr != firstErr {
-		t.Fatalf("second Close = %v, want the cached first result %v", secondErr, firstErr)
-	}
-	if elapsed > closeIdempotentBudget {
-		t.Fatalf("second Close took %s, want an immediate no-op (<= %s)", elapsed, closeIdempotentBudget)
-	}
+	require.NoError(t, secondErr, "second Close = %v, want the cached first result %v", secondErr, firstErr)
+	require.LessOrEqual(t, elapsed, closeIdempotentBudget, "second Close took %s, want an immediate no-op (<= %s)", elapsed, closeIdempotentBudget)
 
 	select {
 	case err := <-startDone:
-		if err != nil {
-			t.Fatalf("Start after Close: %v", err)
-		}
+		require.NoError(t, err, "Start after Close")
 	case <-time.After(closeLifecycleBudget):
-		t.Fatal("Start did not return after Close (listener leaked)")
+		require.Fail(t, "Start did not return after Close (listener leaked)")
 	}
-	if err := waitListenerGone(srv.listenAddr, closeFastReleaseBudget); err != nil {
-		t.Fatal(err)
-	}
+	waitListenerGone(t, srv.listenAddr, closeFastReleaseBudget, "")
 }
 
-func waitListenerUp(addr string, budget time.Duration) error {
-	deadline := time.Now().Add(budget)
-	for {
+func waitListenerUp(t *testing.T, addr string, budget time.Duration) {
+	t.Helper()
+	require.Eventually(t, func() bool {
 		c, err := net.DialTimeout("tcp", addr, 100*time.Millisecond)
-		if err == nil {
-			c.Close() //nolint:errcheck
-			return nil
+		if err != nil {
+			return false
 		}
-		if !time.Now().Before(deadline) {
-			return fmt.Errorf("socks5 listener on %s never came up within %s", addr, budget)
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+		_ = c.Close()
+		return true
+	}, budget, 20*time.Millisecond, "socks5 listener on %s never came up within %s", addr, budget)
 }
 
 // socks5Stub 是最小的 SOCKS5 服务端桩：完成无认证握手与 CONNECT 应答，回一个最小 HTTP 响应后保持
 // 连接打开。它记录当前打开的连接数，使"连接池有没有被关闭"可以被直接观测。
 type socks5Stub struct {
-	ln     net.Listener
-	open   atomic.Int64
-	closed chan struct{}
+	ln   net.Listener
+	open atomic.Int64
 }
 
 func startSocks5Stub(t *testing.T) (*socks5Stub, string) {
 	t.Helper()
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("stub listen: %v", err)
-	}
-	stub := &socks5Stub{ln: ln, closed: make(chan struct{}, 64)}
+	require.NoError(t, err, "stub listen")
+	stub := &socks5Stub{ln: ln}
 	t.Cleanup(func() { _ = ln.Close() })
 
 	go func() {
@@ -181,10 +156,6 @@ func (s *socks5Stub) serve(conn net.Conn) {
 	defer func() {
 		s.open.Add(-1)
 		_ = conn.Close()
-		select {
-		case s.closed <- struct{}{}:
-		default:
-		}
 	}()
 
 	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
@@ -264,15 +235,11 @@ func TestHTTPProxyCloseReleasesReverseProxyIdleConns(t *testing.T) {
 		SocksAddr:  socksAddr,
 		Timeouts:   config.Timeouts{Base: 5 * time.Second},
 	})
-	if err != nil {
-		t.Fatalf("NewHTTPProxyServer: %v", err)
-	}
+	require.NoError(t, err, "NewHTTPProxyServer")
 	go srv.Start() //nolint:errcheck
 
 	proxyURL, err := url.Parse("http://" + srv.listenAddr)
-	if err != nil {
-		t.Fatalf("parse proxy url: %v", err)
-	}
+	require.NoError(t, err, "parse proxy url")
 	client := &http.Client{
 		Timeout:   5 * time.Second,
 		Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)},
@@ -280,51 +247,29 @@ func TestHTTPProxyCloseReleasesReverseProxyIdleConns(t *testing.T) {
 	defer client.CloseIdleConnections()
 
 	var resp *http.Response
-	deadline := time.Now().Add(closeLifecycleBudget)
-	for {
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		var err error
 		resp, err = client.Get("http://example.com/")
-		if err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("request through the http proxy never succeeded: %v", err)
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+		assert.NoError(c, err, "request through the http proxy")
+	}, closeLifecycleBudget, 20*time.Millisecond, "request through the http proxy never succeeded")
 	body, _ := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || string(body) != "ok" {
-		t.Fatalf("unexpected response: %d %q", resp.StatusCode, body)
-	}
+	require.False(t, resp.StatusCode != http.StatusOK || string(body) != "ok", "unexpected response: %d %q", resp.StatusCode, body)
 
-	if !waitForStubConns(t, stub, 1) {
-		t.Fatal("reverse proxy did not pool its SOCKS5 connection")
-	}
+	waitForStubConns(t, stub, 1, "reverse proxy did not pool its SOCKS5 connection")
 
-	if err := srv.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
+	{
+		err := srv.Close()
+		require.NoError(t, err, "Close")
 	}
 
 	// Close 之后空闲连接必须被回收，否则一直占着 SOCKS5 侧的资源。
-	if !waitForStubConns(t, stub, 0) {
-		t.Fatal("Close left the reverse proxy's idle SOCKS5 connection open")
-	}
+	waitForStubConns(t, stub, 0, "Close left the reverse proxy's idle SOCKS5 connection open")
 }
 
-func waitForStubConns(t *testing.T, stub *socks5Stub, want int64) bool {
+func waitForStubConns(t *testing.T, stub *socks5Stub, want int64, msg string) {
 	t.Helper()
-
-	deadline := time.Now().Add(closeLifecycleBudget)
-	for {
-		if got := stub.open.Load(); got == want {
-			return true
-		}
-		if !time.Now().Before(deadline) {
-			return false
-		}
-		select {
-		case <-stub.closed:
-		case <-time.After(20 * time.Millisecond):
-		}
-	}
+	require.Eventually(t, func() bool {
+		return stub.open.Load() == want
+	}, closeLifecycleBudget, 20*time.Millisecond, msg)
 }

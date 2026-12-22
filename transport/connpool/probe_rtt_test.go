@@ -10,6 +10,7 @@ import (
 	"github.com/nange/easyss/v3/crypto"
 	"github.com/nange/easyss/v3/server/handler"
 	"github.com/nange/easyss/v3/stats"
+	"github.com/stretchr/testify/require"
 )
 
 // TestProbeRTTCountsRequestToFirstBodyByte 守住 probe 的计时基准：样本必须从发起请求算
@@ -21,17 +22,11 @@ func TestProbeRTTCountsRequestToFirstBodyByte(t *testing.T) {
 	const serverDelay = 100 * time.Millisecond
 
 	masterKey, err := crypto.DeriveMasterKey("test-password")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	token, err := crypto.ProbeToken(masterKey)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	ph, err := handler.NewProbeHandler(masterKey, make([]byte, testProbePayloadSize), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 
 	mux := http.NewServeMux()
 	mux.Handle("/v3/probe", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -55,17 +50,12 @@ func TestProbeRTTCountsRequestToFirstBodyByte(t *testing.T) {
 	stats.ResetCounters()
 	prober := &slotProber{serverURL: ts.URL, token: token}
 	speed, verdict := prober.probe(t.Context(), slot)
-	if verdict != probeFast {
-		t.Fatalf("verdict = %v, want probeFast (speed=%v)", verdict, speed)
-	}
+	require.Equal(t, probeFast, verdict, "verdict = %v, want probeFast (speed=%v)", verdict, speed)
 	snap := stats.Collect()
 	got := snap.AvgRTT()
 
 	t.Logf("recordedRTT=%v rttCount=%d", got.Round(time.Microsecond), snap.RTTCount)
 
 	// 服务端写出首个字节前至少停了 serverDelay，正确的样本不可能短于它。
-	if got < serverDelay {
-		t.Fatalf("recorded RTT = %v, want >= server delay %v: sample only measured buffer drain, not request-to-first-byte",
-			got, serverDelay)
-	}
+	require.GreaterOrEqual(t, got, serverDelay, "recorded RTT = %v, want >= server delay %v: sample only measured buffer drain, not request-to-first-byte", got, serverDelay)
 }

@@ -4,6 +4,9 @@ import (
 	"os/exec"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // allowedTun2socksPackages 是服务端依赖闭包里允许出现的 tun2socks 包。用 go list
@@ -40,19 +43,16 @@ func TestServerDepsKeepTun2socksProtocolOnly(t *testing.T) {
 			continue
 		}
 		tun2socks = append(tun2socks, dep)
-		if _, ok := allowedTun2socksPackages[dep]; !ok {
-			t.Errorf("服务端依赖了 %s：它不在允许清单里（只允许 SOCKS5 协议层及其缓冲池）", dep)
+		{
+			_, ok := allowedTun2socksPackages[dep]
+			assert.True(t, ok, "服务端依赖了 %s：它不在允许清单里（只允许 SOCKS5 协议层及其缓冲池）", dep)
 		}
 	}
-	if len(tun2socks) == 0 {
-		t.Errorf("服务端依赖闭包里没有出现任何 tun2socks 包；本守卫已失效，请同步更新")
-	}
+	assert.NotEmpty(t, tun2socks, "服务端依赖闭包里没有出现任何 tun2socks 包；本守卫已失效，请同步更新")
 
 	for _, forbidden := range forbiddenServerDeps {
 		for dep := range deps {
-			if dep == forbidden || strings.HasPrefix(dep, forbidden+"/") {
-				t.Errorf("服务端依赖了 %s：它属于客户端的 TUN 实现，会把二进制显著撑大", dep)
-			}
+			assert.False(t, dep == forbidden || strings.HasPrefix(dep, forbidden+"/"), "服务端依赖了 %s：它属于客户端的 TUN 实现，会把二进制显著撑大", dep)
 		}
 	}
 }
@@ -62,9 +62,7 @@ func serverDependencyClosure(t *testing.T) map[string]struct{} {
 	t.Helper()
 
 	out, err := exec.Command("go", "list", "-deps", serverPackage).Output()
-	if err != nil {
-		t.Fatalf("go list -deps %s: %v", serverPackage, err)
-	}
+	require.NoError(t, err, "go list -deps %s", serverPackage)
 
 	deps := make(map[string]struct{})
 	for line := range strings.SplitSeq(strings.TrimSpace(string(out)), "\n") {

@@ -19,6 +19,7 @@ import (
 	"github.com/nange/easyss/v3/crypto"
 	"github.com/nange/easyss/v3/protocol"
 	"github.com/nange/easyss/v3/shaper"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -216,7 +217,7 @@ func nonCanonicalSalt(t *testing.T, saltB64 string) string {
 			return cand
 		}
 	}
-	t.Fatalf("no non-canonical encoding found for %q", saltB64)
+	require.FailNow(t, "no non-canonical encoding found for salt", "saltB64 = %q", saltB64)
 	return ""
 }
 
@@ -340,7 +341,5 @@ func TestServeHTTP_ValidHandshakeOctetStream(t *testing.T) {
 	resp, _ := postBootstrap(t, tr, srv.URL+config.EndpointTCP, saltB64, bytes.NewReader(body))
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	ct := resp.Header.Get("Content-Type")
-	if !strings.HasPrefix(ct, "application/octet-stream") {
-		t.Errorf("Content-Type = %q, want application/octet-stream", ct)
-	}
+	assert.True(t, strings.HasPrefix(ct, "application/octet-stream"), "Content-Type = %q, want application/octet-stream", ct)
 }

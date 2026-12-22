@@ -8,6 +8,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 func waitProbeLifecycleSignal(t *testing.T, ch <-chan struct{}, what string) {
@@ -15,7 +17,7 @@ func waitProbeLifecycleSignal(t *testing.T, ch <-chan struct{}, what string) {
 	select {
 	case <-ch:
 	case <-time.After(2 * time.Second):
-		t.Fatalf("timed out waiting for %s", what)
+		require.Failf(t, "timed out waiting for probe lifecycle signal", "waiting for %s", what)
 	}
 }
 
@@ -24,9 +26,7 @@ func requireGenerationLeases(t *testing.T, slot *transportSlot, gen *slotTranspo
 	slot.genMu.Lock()
 	got := gen.leases
 	slot.genMu.Unlock()
-	if got != want {
-		t.Fatalf("generation leases = %d, want %d", got, want)
-	}
+	require.Equal(t, want, got, "generation leases = %d, want %d", got, want)
 }
 
 // 探针的租约必须覆盖 RoundTrip 到响应体读完：期间这一代被软退役只能停止发新租约，
@@ -46,22 +46,19 @@ func TestSlotProberProbeHoldsGenerationLease(t *testing.T) {
 	}()
 	waitProbeLifecycleSignal(t, oldPool.rtEntered, "probe RoundTrip")
 
-	if !slot.retireConnForRetry(oldGen) {
-		t.Fatal("soft retire while the probe is in flight failed")
-	}
+	require.True(t, slot.retireConnForRetry(oldGen), "soft retire while the probe is in flight failed")
 	requireGenerationLeases(t, slot, oldGen, 1)
-	if got := oldPool.closes.Load(); got != 0 {
-		t.Fatalf("probe generation closed %d times while RoundTrip is in flight, want 0", got)
+	{
+		got := oldPool.closes.Load()
+		require.Zero(t, got, "probe generation closed %d times while RoundTrip is in flight, want 0", got)
 	}
 
 	release()
 	select {
 	case verdict := <-verdicts:
-		if verdict != probeInconclusive {
-			t.Fatalf("quiescent probe verdict = %v, want probeInconclusive", verdict)
-		}
+		require.Equal(t, probeInconclusive, verdict, "quiescent probe verdict = %v, want probeInconclusive", verdict)
 	case <-time.After(2 * time.Second):
-		t.Fatal("probe did not return after RoundTrip was released")
+		require.Fail(t, "probe did not return after RoundTrip was released")
 	}
 	waitFor(t, "retired probe pool closed after the probe lease ended", func() bool { return oldPool.closes.Load() == 1 })
 }
@@ -152,22 +149,19 @@ func TestSlotProberProbeHoldsLeaseThroughBodyRead(t *testing.T) {
 	}()
 	waitProbeLifecycleSignal(t, body.entered, "probe response body read")
 
-	if !slot.retireConnForRetry(oldGen) {
-		t.Fatal("soft retire while the probe body is being read failed")
-	}
+	require.True(t, slot.retireConnForRetry(oldGen), "soft retire while the probe body is being read failed")
 	requireGenerationLeases(t, slot, oldGen, 1)
-	if got := oldPool.closes.Load(); got != 0 {
-		t.Fatalf("probe generation closed %d times while the response body is being read, want 0", got)
+	{
+		got := oldPool.closes.Load()
+		require.Zero(t, got, "probe generation closed %d times while the response body is being read, want 0", got)
 	}
 
 	release()
 	select {
 	case verdict := <-verdicts:
-		if verdict != probeFast {
-			t.Fatalf("completed probe verdict = %v, want probeFast", verdict)
-		}
+		require.Equal(t, probeFast, verdict, "completed probe verdict = %v, want probeFast", verdict)
 	case <-time.After(2 * time.Second):
-		t.Fatal("probe did not finish after the response body was released")
+		require.Fail(t, "probe did not finish after the response body was released")
 	}
 	waitFor(t, "retired probe pool closed after the body read lease ended", func() bool { return oldPool.closes.Load() == 1 })
 }
@@ -190,19 +184,18 @@ func TestSlotProberAliveHoldsGenerationLease(t *testing.T) {
 	}()
 	waitProbeLifecycleSignal(t, oldPool.rtEntered, "liveness RoundTrip")
 
-	if !slot.retireConnForRetry(oldGen) {
-		t.Fatal("soft retire while liveness is in flight failed")
-	}
+	require.True(t, slot.retireConnForRetry(oldGen), "soft retire while liveness is in flight failed")
 	requireGenerationLeases(t, slot, oldGen, 1)
-	if got := oldPool.closes.Load(); got != 0 {
-		t.Fatalf("liveness generation closed %d times while RoundTrip is in flight, want 0", got)
+	{
+		got := oldPool.closes.Load()
+		require.Zero(t, got, "liveness generation closed %d times while RoundTrip is in flight, want 0", got)
 	}
 
 	release()
 	select {
 	case <-results:
 	case <-time.After(2 * time.Second):
-		t.Fatal("liveness did not return after RoundTrip was released")
+		require.Fail(t, "liveness did not return after RoundTrip was released")
 	}
 	waitFor(t, "retired liveness pool closed after the probe lease ended", func() bool { return oldPool.closes.Load() == 1 })
 }
@@ -214,17 +207,16 @@ func TestSlotProberSkipsRetiredGeneration(t *testing.T) {
 	oldPool.rtEntered = make(chan struct{})
 	oldPool.rtRelease = make(chan struct{})
 	close(oldPool.rtRelease)
-	if !slot.retireConnForRetry(oldGen) {
-		t.Fatal("soft retire failed")
-	}
+	require.True(t, slot.retireConnForRetry(oldGen), "soft retire failed")
 
 	prober := &slotProber{serverURL: "https://example.com", token: "unused"}
-	if alive, ok := prober.alive(context.Background(), oldGen); alive || ok {
-		t.Fatalf("alive = (%v, %v) on a retired generation, want unknown", alive, ok)
+	{
+		alive, ok := prober.alive(context.Background(), oldGen)
+		require.False(t, alive || ok, "alive = (%v, %v) on a retired generation, want unknown", alive, ok)
 	}
 	select {
 	case <-oldPool.rtEntered:
-		t.Fatal("liveness RoundTrip entered a soft-retired generation")
+		require.Fail(t, "liveness RoundTrip entered a soft-retired generation")
 	default:
 	}
 	waitFor(t, "soft-retired pool closed", func() bool { return oldPool.closes.Load() == 1 })
@@ -247,12 +239,11 @@ func TestCloseIdleConnectionsHoldsGenerationLease(t *testing.T) {
 	}()
 	waitProbeLifecycleSignal(t, oldPool.idleEntered, "CloseIdleConnections")
 
-	if !slot.retireConnForRetry(oldGen) {
-		t.Fatal("soft retire while CloseIdleConnections is in flight failed")
-	}
+	require.True(t, slot.retireConnForRetry(oldGen), "soft retire while CloseIdleConnections is in flight failed")
 	requireGenerationLeases(t, slot, oldGen, 1)
-	if got := oldPool.closes.Load(); got != 0 {
-		t.Fatalf("pool closed %d times while CloseIdleConnections is in flight, want 0", got)
+	{
+		got := oldPool.closes.Load()
+		require.Zero(t, got, "pool closed %d times while CloseIdleConnections is in flight, want 0", got)
 	}
 
 	release()
@@ -270,8 +261,9 @@ func TestRetiredIdleCloseHoldsLeaseUntilItReturns(t *testing.T) {
 	oldPool.idleRelease = make(chan struct{})
 	releaseIdle := sync.OnceFunc(func() { close(oldPool.idleRelease) })
 	defer releaseIdle()
-	if lease := slot.acquireGeneration(); lease != oldGen {
-		t.Fatalf("acquired generation = %p, want %p", lease, oldGen)
+	{
+		lease := slot.acquireGeneration()
+		require.Same(t, oldGen, lease, "acquired generation = %p, want %p", lease, oldGen)
 	}
 
 	invalidated := make(chan bool, 1)
@@ -286,24 +278,19 @@ func TestRetiredIdleCloseHoldsLeaseUntilItReturns(t *testing.T) {
 	leases := oldGen.leases
 	state := oldGen.state
 	slot.genMu.Unlock()
-	if leases != 1 {
-		t.Fatalf("generation leases = %d while retire CloseIdleConnections is in flight, want 1 (close-idle lease)", leases)
-	}
-	if state != genRetiring {
-		t.Fatalf("generation state = %v while retire CloseIdleConnections is in flight, want genRetiring", state)
-	}
-	if got := oldPool.closes.Load(); got != 0 {
-		t.Fatalf("pool closed %d times while retire CloseIdleConnections is in flight, want 0", got)
+	require.Equal(t, 1, leases, "generation leases = %d while retire CloseIdleConnections is in flight, want 1 (close-idle lease)", leases)
+	require.Equal(t, genRetiring, state, "generation state = %v while retire CloseIdleConnections is in flight, want genRetiring", state)
+	{
+		got := oldPool.closes.Load()
+		require.Zero(t, got, "pool closed %d times while retire CloseIdleConnections is in flight, want 0", got)
 	}
 
 	releaseIdle()
 	select {
 	case ok := <-invalidated:
-		if !ok {
-			t.Fatal("invalidateConnIf returned false, want the generation to be invalidated")
-		}
+		require.True(t, ok, "invalidateConnIf returned false, want the generation to be invalidated")
 	case <-time.After(2 * time.Second):
-		t.Fatal("invalidateConnIf did not return after CloseIdleConnections was released")
+		require.Fail(t, "invalidateConnIf did not return after CloseIdleConnections was released")
 	}
 	waitFor(t, "retired pool closed after retire CloseIdleConnections returned", func() bool { return oldPool.closes.Load() == 1 })
 }

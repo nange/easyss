@@ -74,8 +74,6 @@ func TestRetireGenerationRetiresOldPoolDials(t *testing.T) {
 	slot.gen.Store(gen)
 
 	slot.retireGeneration(gen, tok)
-	if slot.generation() == gen {
-		t.Fatal("retireGeneration must advance to a new generation")
-	}
+	require.NotSame(t, gen, slot.generation(), "retireGeneration must advance to a new generation")
 	require.Equal(t, []string{"retire_dials"}, rec.snapshot())
 }

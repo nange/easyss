@@ -140,16 +140,24 @@ func TestGoAwayRedialKeepsOldStreamAlive(t *testing.T) {
 	useNew.Store(true)
 
 	var streamB transport.Stream
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		time.Sleep(100 * time.Millisecond)
-		stream, err := openBestEffort("B")
-		if err == nil && accepted.Load() >= 2 {
-			streamB = stream
-			break
-		}
-		if stream != nil {
-			_ = stream.Close()
+	timeout := time.NewTimer(5 * time.Second)
+	defer timeout.Stop()
+	retry := time.NewTicker(100 * time.Millisecond)
+	defer retry.Stop()
+waitForRedial:
+	for {
+		select {
+		case <-timeout.C:
+			break waitForRedial
+		case <-retry.C:
+			stream, err := openBestEffort("B")
+			if err == nil && accepted.Load() >= 2 {
+				streamB = stream
+				break waitForRedial
+			}
+			if stream != nil {
+				_ = stream.Close()
+			}
 		}
 	}
 	require.NotNil(t, streamB, "client did not redial a second connection after GOAWAY")
@@ -246,8 +254,8 @@ func dialLifecycleQUIC(t *testing.T, addr *net.UDPAddr) (*quic.Transport, *lifec
 	}, &quic.Config{})
 	if err != nil {
 		_ = qt.Close()
-		t.Fatalf("dial QUIC: %v", err)
 	}
+	require.NoError(t, err, "dial QUIC")
 	return qt, pc, conn
 }
 
@@ -279,11 +287,11 @@ func TestLateOldConnCloseDoesNotRetireNewConn(t *testing.T) {
 	}, 2*time.Second, 10*time.Millisecond)
 
 	current, _, retired, advances := g.snapshot()
-	require.Equal(t, tok1, retired[0])
-	require.Equal(t, tok2, current)
+	require.Same(t, tok1, retired[0])
+	require.Same(t, tok2, current)
 	require.Zero(t, advances, "late close of the old connection retired the replacement generation")
 	require.NoError(t, conn2.Context().Err())
-	require.Greater(t, pc1.closed.Load(), int32(0), "old connection resources were not reclaimed")
+	require.Positive(t, pc1.closed.Load(), "old connection resources were not reclaimed")
 
 	_ = conn2.CloseWithError(0, "")
 	require.Eventually(t, func() bool {
@@ -309,8 +317,8 @@ func TestCloseReclaimsAllConnectionsAndSockets(t *testing.T) {
 	require.Zero(t, pc2.closed.Load())
 
 	require.NoError(t, p.Close())
-	require.Greater(t, pc1.closed.Load(), int32(0), "old connection socket escaped Close")
-	require.Greater(t, pc2.closed.Load(), int32(0), "current connection socket escaped Close")
+	require.Positive(t, pc1.closed.Load(), "old connection socket escaped Close")
+	require.Positive(t, pc2.closed.Load(), "current connection socket escaped Close")
 	require.Eventually(t, func() bool {
 		return conn1.Context().Err() != nil && conn2.Context().Err() != nil
 	}, 2*time.Second, 10*time.Millisecond)
@@ -364,7 +372,7 @@ func TestRetiredPoolRejectsLateInstall(t *testing.T) {
 	qt, pc, conn := dialLifecycleQUIC(t, addr)
 
 	require.False(t, p.installOrClose(qt, pc, conn, nil))
-	require.Greater(t, pc.closed.Load(), int32(0), "rejected dial socket was not closed")
+	require.Positive(t, pc.closed.Load(), "rejected dial socket was not closed")
 	require.Eventually(t, func() bool { return conn.Context().Err() != nil },
 		2*time.Second, 10*time.Millisecond)
 
@@ -402,7 +410,7 @@ func TestRetireNewDialsReclaimsRacedInstallAndRejectsNextDial(t *testing.T) {
 	// 退役已生效：新的完成拨号必须当场回收，不能挂进 p.conns。
 	qt3, pc3, conn3 := dialLifecycleQUIC(t, addr)
 	require.False(t, p.installOrClose(qt3, pc3, conn3, nil))
-	require.Greater(t, pc3.closed.Load(), int32(0), "dial after retire leaked its socket")
+	require.Positive(t, pc3.closed.Load(), "dial after retire leaked its socket")
 	require.Eventually(t, func() bool { return conn3.Context().Err() != nil },
 		2*time.Second, 10*time.Millisecond)
 
@@ -412,7 +420,7 @@ func TestRetireNewDialsReclaimsRacedInstallAndRejectsNextDial(t *testing.T) {
 		defer p.mu.Unlock()
 		return p.retired && len(p.conns) == 1
 	}, 2*time.Second, 10*time.Millisecond, "the idle late dial must not wait for another connection's stream")
-	require.Greater(t, pc2.closed.Load(), int32(0), "idle m2 installed in the retire window leaked its socket")
+	require.Positive(t, pc2.closed.Load(), "idle m2 installed in the retire window leaked its socket")
 	require.Eventually(t, func() bool { return conn2.Context().Err() != nil },
 		2*time.Second, 10*time.Millisecond)
 	_, registered, _, _ := g.snapshot()
@@ -427,7 +435,7 @@ func TestRetireNewDialsReclaimsRacedInstallAndRejectsNextDial(t *testing.T) {
 		defer p.mu.Unlock()
 		return len(p.conns) == 0
 	}, 2*time.Second, 10*time.Millisecond)
-	require.Greater(t, pc1.closed.Load(), int32(0))
+	require.Positive(t, pc1.closed.Load())
 	require.Eventually(t, func() bool { return conn1.Context().Err() != nil },
 		2*time.Second, 10*time.Millisecond)
 }
@@ -555,16 +563,24 @@ func TestInvalidateNewConnKeepsOldStreamAlive(t *testing.T) {
 	go func() { _ = srvOld.Shutdown(context.Background()) }()
 	useNew.Store(true)
 	var streamB transport.Stream
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		time.Sleep(100 * time.Millisecond)
-		stream, err := openBestEffort("B")
-		if err == nil && accepted.Load() >= 2 {
-			streamB = stream
-			break
-		}
-		if stream != nil {
-			_ = stream.Close()
+	timeout := time.NewTimer(5 * time.Second)
+	defer timeout.Stop()
+	retry := time.NewTicker(100 * time.Millisecond)
+	defer retry.Stop()
+waitForRedial:
+	for {
+		select {
+		case <-timeout.C:
+			break waitForRedial
+		case <-retry.C:
+			stream, err := openBestEffort("B")
+			if err == nil && accepted.Load() >= 2 {
+				streamB = stream
+				break waitForRedial
+			}
+			if stream != nil {
+				_ = stream.Close()
+			}
 		}
 	}
 	require.NotNil(t, streamB, "client did not redial a second connection after GOAWAY")
@@ -595,7 +611,7 @@ func TestManagedConnResolvesLocalAddrAndCountsBytes(t *testing.T) {
 	m := p.connMgr
 	p.mu.Unlock()
 	require.NotNil(t, m)
-	require.Equal(t, m.tok, p.ResolveConn(&lifecycleAddrConn{local: conn.LocalAddr()}))
+	require.Same(t, m.tok, p.ResolveConn(&lifecycleAddrConn{local: conn.LocalAddr()}))
 
 	m.AddBytes(42)
 	used, ok := m.tok.BytesUsed()
@@ -667,7 +683,7 @@ func TestH3StreamConnAliveUsesActualConnectionIdentity(t *testing.T) {
 	select {
 	case <-started:
 	case <-time.After(3 * time.Second):
-		t.Fatal("server never observed the in-flight h3 request")
+		require.FailNow(t, "server never observed the in-flight h3 request")
 	}
 
 	liveCtx, cancelLive := context.WithTimeout(context.Background(), time.Second)

@@ -81,11 +81,9 @@ func TestStartTunEngineReportsFailureToUI(t *testing.T) {
 
 	select {
 	case err := <-ui.tunFailures:
-		if err == nil {
-			t.Fatal("a nil error was reported as a TUN start failure")
-		}
+		require.Error(t, err, "a nil error was reported as a TUN start failure")
 	case <-time.After(30 * time.Second):
-		t.Fatal("appUI.tunStartFailed was not called after the engine failed to start")
+		require.Fail(t, "appUI.tunStartFailed was not called after the engine failed to start")
 	}
 
 	a.sess.tunMu.Lock()
@@ -117,7 +115,7 @@ func TestStaleTunStartFailureLeavesTheCurrentSessionAlone(t *testing.T) {
 	require.True(t, a.currentConfig().Local.EnableTun2socks, "新会话的启用偏好不得被清掉")
 	select {
 	case err := <-ui.tunFailures:
-		t.Fatalf("a stale failure must not reach the UI, got %v", err)
+		require.Failf(t, "a stale failure must not reach the UI", "got %v", err)
 	default:
 	}
 }
@@ -151,7 +149,7 @@ func TestTunStartFailureRollsBackOnlyItsOwnSession(t *testing.T) {
 	case got := <-ui.tunFailures:
 		require.ErrorIs(t, got, errBoom)
 	default:
-		t.Fatal("the UI was not told about the failed start")
+		require.Fail(t, "the UI was not told about the failed start")
 	}
 }
 
@@ -160,9 +158,7 @@ func TestTunStartFailureRollsBackOnlyItsOwnSession(t *testing.T) {
 // 也不派发任何东西。这些入口必须显式判 nil，不能靠"钩子为 nil"隐式短路。
 func TestNotifyWithoutUIIsLogOnly(t *testing.T) {
 	a := &App{} // 没有界面，也没有会话：这些入口都不该依赖会话状态
-	if a.ui != nil {
-		t.Fatal("a bare App must have no UI")
-	}
+	require.Nil(t, a.ui, "a bare App must have no UI")
 
 	a.notifyTunSkipped("tun skipped")
 	a.notifyTunSkippedNoRoot()
@@ -175,7 +171,7 @@ func TestNotifyWithoutUIIsLogOnly(t *testing.T) {
 
 	select {
 	case <-ready:
-		t.Fatal("watchServerDomainReady must not consume the readiness channel without a UI")
+		require.Fail(t, "watchServerDomainReady must not consume the readiness channel without a UI")
 	case <-time.After(50 * time.Millisecond):
 	}
 	close(ready)

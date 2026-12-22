@@ -9,10 +9,13 @@ import (
 
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/protocol"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // recordingDialer 包装一个普通的 UDP dialer：记录每个拨号得到的连接，并延迟每次拨号，
 // 使并发的数据报处理器在直连 UDP 中继路径的（查 map -> 拨号 -> 插入）窗口内重叠。
+// 正确的 singleflight 只放一个 Dial 进入，测试侧无法用 barrier 等到第二个拨号，故保留固定窗口。
 type recordingDialer struct {
 	mu    sync.Mutex
 	conns []net.Conn
@@ -50,9 +53,7 @@ func newDirectUDPTestServer(t *testing.T, dial func(context.Context, string, str
 		},
 		DirectDialContext: dial,
 	})
-	if err != nil {
-		t.Fatalf("NewSocks5Server: %v", err)
-	}
+	require.NoError(t, err, "NewSocks5Server")
 	t.Cleanup(func() { srv.udp.close() })
 	return srv
 }
@@ -63,9 +64,7 @@ func newDirectUDPTestServer(t *testing.T, dial func(context.Context, string, str
 func startSilentRemoteUDP(t *testing.T) string {
 	t.Helper()
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen remote udp: %v", err)
-	}
+	require.NoError(t, err, "listen remote udp")
 	t.Cleanup(func() { pc.Close() }) //nolint:errcheck
 	go func() {
 		buf := make([]byte, 2048)
@@ -94,20 +93,19 @@ func TestDirectUDPRelayConcurrentDial(t *testing.T) {
 	for range 2 {
 		wg.Go(func() {
 			if err := srv.directUDPRelay(relay, dst, []byte{1}, clientAddr.String()); err != nil {
-				t.Errorf("directUDPRelay: %v", err)
+				assert.NoError(t, err, "directUDPRelay")
 			}
 		})
 	}
 	wg.Wait()
 
-	if got := len(d.dialed()); got != 1 {
-		t.Fatalf("dialed %d UDP sockets for one session, want 1 (duplicate dial orphans a socket and its read goroutine)", got)
+	{
+		got := len(d.dialed())
+		require.Equal(t, 1, got, "dialed %d UDP sockets for one session, want 1 (duplicate dial orphans a socket and its read goroutine)", got)
 	}
 
 	dc, ok := srv.udp.directFor(key)
-	if !ok || dc == nil {
-		t.Fatal("direct UDP session not registered in the map")
-	}
+	require.False(t, !ok || dc == nil, "direct UDP session not registered in the map")
 }
 
 // TestDirectUDPRelayStaleReadLoopKeepsLiveEntry 验证读循环为一个不再属于自己的 socket
@@ -123,47 +121,37 @@ func TestDirectUDPRelayStaleReadLoopKeepsLiveEntry(t *testing.T) {
 	relay := newDisposableUDPRelay(t, srv, clientAddr)
 	key := relay.directKey(clientAddr.String(), dst)
 
-	if err := srv.directUDPRelay(relay, dst, []byte{1}, clientAddr.String()); err != nil {
-		t.Fatalf("directUDPRelay: %v", err)
+	{
+		err := srv.directUDPRelay(relay, dst, []byte{1}, clientAddr.String())
+		require.NoError(t, err, "directUDPRelay")
 	}
 	live, ok := srv.udp.directFor(key)
-	if !ok || live == nil {
-		t.Fatal("live session missing before stale loop test")
-	}
+	require.False(t, !ok || live == nil, "live session missing before stale loop test")
 
 	// 一个同键但不属于 map 条目的过期 socket（这正是重复拨号竞争产生的结果）：
 	// 它的读循环必须退出，且不得驱逐活跃会话。
 	staleConn, err := srv.directDialContext(context.Background(), "udp", dst)
-	if err != nil {
-		t.Fatalf("dial stale conn: %v", err)
-	}
+	require.NoError(t, err, "dial stale conn")
 	stale := &directUDPConn{conn: staleConn}
-	go srv.directUDPReadLoop(relay, dst, key, stale)
+	staleDone := make(chan struct{})
+	go func() {
+		defer close(staleDone)
+		srv.directUDPReadLoop(relay, dst, key, stale)
+	}()
 	_ = staleConn.Close()
 
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		_, ok := srv.udp.directFor(key)
-		if !ok {
-			t.Fatal("stale read loop deleted the live session's map entry")
-		}
-		time.Sleep(10 * time.Millisecond)
+	select {
+	case <-staleDone:
+	case <-time.After(2 * time.Second):
+		require.Fail(t, "stale read loop did not exit")
 	}
-	time.Sleep(100 * time.Millisecond) // 等待任何迟到的删除操作落定
 	_, ok = srv.udp.directFor(key)
-	if !ok {
-		t.Fatal("live session's map entry disappeared after stale loop exit")
-	}
+	require.True(t, ok, "stale read loop deleted the live session's map entry")
 
 	// 阳性对照：所属读循环退出时仍必须清理自己的条目。
 	_ = live.conn.Close()
-	deadline = time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		_, ok = srv.udp.directFor(key)
-		if !ok {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatal("owned read loop did not delete its map entry on exit")
+	require.Eventually(t, func() bool {
+		_, exists := srv.udp.directFor(key)
+		return !exists
+	}, 2*time.Second, 10*time.Millisecond, "owned read loop did not delete its map entry on exit")
 }

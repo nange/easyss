@@ -18,6 +18,7 @@ import (
 	"github.com/nange/easyss/v3/crypto"
 	"github.com/nange/easyss/v3/protocol"
 	"github.com/nange/easyss/v3/shaper"
+	"github.com/stretchr/testify/require"
 )
 
 // deadlineRecorder 记录 ResponseController 设置的写截止时间，用来断言收尾只在超预算时
@@ -76,12 +77,10 @@ func TestTeardownSessionLeavesFastTeardownAlone(t *testing.T) {
 
 	select {
 	case deadline := <-rec.deadlines:
-		t.Fatalf("a fast teardown set a write deadline %v, want none", deadline)
+		require.FailNowf(t, "a fast teardown set a write deadline", "deadline = %v, want none", deadline)
 	default:
 	}
-	if len(sh.frames) != 0 {
-		t.Fatalf("a clean result pushed %+v, want no frames", sh.frames)
-	}
+	require.Empty(t, sh.frames, "a clean result pushed %+v, want no frames", sh.frames)
 }
 
 // TestTeardownSessionSendsRSTForFailure 固定失败结果的帧语义：收尾集中到 serveSession
@@ -92,12 +91,9 @@ func TestTeardownSessionSendsRSTForFailure(t *testing.T) {
 
 	h.teardownSession(http.NewResponseController(newDeadlineRecorder()), sh, streamResult{Err: errors.New("boom")})
 
-	if len(sh.frames) != 1 || sh.frames[0].Type != protocol.FrameRST {
-		t.Fatalf("frames = %+v, want exactly one RST", sh.frames)
-	}
-	if !sh.flushed {
-		t.Fatal("the RST must be flushed before the shaper is closed")
-	}
+	require.Len(t, sh.frames, 1, "frames = %+v, want exactly one RST", sh.frames)
+	require.Equal(t, protocol.FrameRST, sh.frames[0].Type, "frames = %+v, want exactly one RST", sh.frames)
+	require.True(t, sh.flushed, "the RST must be flushed before the shaper is closed")
 }
 
 // TestTeardownSessionResetsStreamWhenCloseBlocks 守住预算：收尾卡在响应写上时必须复位
@@ -117,18 +113,16 @@ func TestTeardownSessionResetsStreamWhenCloseBlocks(t *testing.T) {
 	select {
 	case deadline := <-rec.deadlines:
 		// 必须立即复位：再给一个未来的 deadline 等于把收尾继续往后推。
-		if deadline.After(time.Now()) {
-			t.Fatalf("write deadline = %v, want an immediate reset", deadline)
-		}
+		require.False(t, deadline.After(time.Now()), "write deadline = %v, want an immediate reset", deadline)
 	case <-time.After(2 * time.Second):
-		t.Fatal("a blocked teardown did not reset the stream within its budget")
+		require.FailNow(t, "a blocked teardown did not reset the stream within its budget")
 	}
 
 	close(release)
 	select {
 	case <-done:
 	case <-time.After(2 * time.Second):
-		t.Fatal("teardown did not return after the stream was reset")
+		require.FailNow(t, "teardown did not return after the stream was reset")
 	}
 }
 
@@ -214,9 +208,7 @@ func TestServeHTTP_HandlerExitsWhenResponseIsNotRead(t *testing.T) {
 	pr, pw := io.Pipe()
 	t.Cleanup(func() { _ = pw.Close() }) //nolint:errcheck
 	req, err := http.NewRequest(http.MethodPost, srv.URL+config.EndpointTCP, pr)
-	if err != nil {
-		t.Fatalf("new request: %v", err)
-	}
+	require.NoError(t, err, "new request")
 	req.Header.Set("x-es", saltB64)
 
 	// 请求体只写 bootstrap 记录后保持打开：客户端既不发 FIN 也不读响应。
@@ -224,19 +216,15 @@ func TestServeHTTP_HandlerExitsWhenResponseIsNotRead(t *testing.T) {
 		_, _ = pw.Write(bootstrap)
 	}()
 	resp, err := tr.RoundTrip(req)
-	if err != nil {
-		t.Fatalf("round trip: %v", err)
-	}
+	require.NoError(t, err, "round trip")
 	t.Cleanup(func() { _ = resp.Body.Close() }) //nolint:errcheck
 
 	select {
 	case <-handlerDone:
 	case <-time.After(5 * time.Second):
-		t.Fatal("handler did not exit while the client kept the response unread")
+		require.FailNow(t, "handler did not exit while the client kept the response unread")
 	}
-	if target.read.Load() == 0 {
-		t.Fatal("the target was never read: the handler did not reach the relay")
-	}
+	require.Positive(t, target.read.Load(), "the target was never read: the handler did not reach the relay")
 }
 
 // TestDialFailureWithEOFStillRequestsRST 守住拨号失败的帧语义：上游 SOCKS5 在握手阶段
@@ -247,19 +235,13 @@ func TestDialFailureWithEOFStillRequestsRST(t *testing.T) {
 
 	t.Run("tcp", func(t *testing.T) {
 		sk, err := crypto.NewStreamKeys(masterKey, make([]byte, 16), config.EndpointTCP)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		pr, pw := io.Pipe()
 		t.Cleanup(func() { _ = pw.Close() }) //nolint:errcheck
 		dr, err := sk.NewReader(pr, crypto.DirC2S, protocol.MethodAES256GCM)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		s2cWriter, err := sk.NewWriter(io.Discard, crypto.DirS2C, protocol.MethodAES256GCM)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 
 		h := newTCPHandler(config.Timeouts{Base: time.Second, StreamIdle: time.Second}, nil, defaultOutboundDeps())
 		h.dialContext = func(context.Context, string, string) (net.Conn, error) { return nil, io.EOF }
@@ -280,21 +262,13 @@ func TestDialFailureWithEOFStillRequestsRST(t *testing.T) {
 
 func assertDialFailureWantsRST(t *testing.T, res streamResult) {
 	t.Helper()
-	if !errors.Is(res.Err, io.EOF) {
-		t.Fatalf("result error = %v, want the raw dial EOF", res.Err)
-	}
-	if !res.DialFailed {
-		t.Fatal("a dial failure must be marked DialFailed")
-	}
-	if !res.needsRST() {
-		t.Fatal("a dial failure must request RST even when the underlying error is io.EOF")
-	}
+	require.ErrorIs(t, res.Err, io.EOF, "result error = %v, want the raw dial EOF", res.Err)
+	require.True(t, res.DialFailed, "a dial failure must be marked DialFailed")
+	require.True(t, res.needsRST(), "a dial failure must request RST even when the underlying error is io.EOF")
 }
 
 // TestNeedsRSTTreatsReadEOFAsClean 固定 EOF 例外只服务读方向：中继读到 EOF 是正常结束，
 // 不能被拨号失败的标记顺带改成 RST。
 func TestNeedsRSTTreatsReadEOFAsClean(t *testing.T) {
-	if (streamResult{Err: io.EOF}).needsRST() {
-		t.Fatal("a read-direction EOF must stay a clean end")
-	}
+	require.False(t, (streamResult{Err: io.EOF}).needsRST(), "a read-direction EOF must stay a clean end")
 }

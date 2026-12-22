@@ -10,6 +10,7 @@ import (
 
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/transport"
+	"github.com/stretchr/testify/require"
 )
 
 // 未进入 trial 时也必须能解释卡在哪一步，并随最新判定更新。
@@ -17,25 +18,29 @@ func TestUpgradeBlockedReasonFollowsDecision(t *testing.T) {
 	h := newUpgradeHarness(t)
 	base := time.Now()
 	h.prime(base)
-	if got := h.tr.Stats().H3Upgrade.BlockedReason; got != "server does not advertise h3" {
-		t.Fatalf("blocked reason without Alt-Svc = %q", got)
+	{
+		got := h.tr.Stats().H3Upgrade.BlockedReason
+		require.Equal(t, "server does not advertise h3", got, "blocked reason without Alt-Svc = %q", got)
 	}
 
 	h.advertise()
 	h.tr.upgradeTick(base.Add(time.Second))
-	if got := h.tr.Stats().H3Upgrade.BlockedReason; got != "waiting for a fresh h2 probe" {
-		t.Fatalf("blocked reason before probes = %q", got)
+	{
+		got := h.tr.Stats().H3Upgrade.BlockedReason
+		require.Equal(t, "waiting for a fresh h2 probe", got, "blocked reason before probes = %q", got)
 	}
 
 	at := base.Add(2 * time.Second)
 	h.injectProbe(at, outcomeOK(20<<20, 60*time.Millisecond), outcomeOK(22<<20, 100*time.Millisecond))
-	if got := h.tr.Stats().H3Upgrade.BlockedReason; got != "h3 is not clearly better than h2" {
-		t.Fatalf("blocked reason for a healthy but not-better h3 = %q", got)
+	{
+		got := h.tr.Stats().H3Upgrade.BlockedReason
+		require.Equal(t, "h3 is not clearly better than h2", got, "blocked reason for a healthy but not-better h3 = %q", got)
 	}
 
 	h.injectProbe(at.Add(time.Second), outcomeOK(20<<20, 60*time.Millisecond), outcomeOK(200<<10, 60*time.Millisecond))
-	if got := h.tr.Stats().H3Upgrade.BlockedReason; got != "h3 probe below the quality floor" {
-		t.Fatalf("blocked reason below quality floor = %q", got)
+	{
+		got := h.tr.Stats().H3Upgrade.BlockedReason
+		require.Equal(t, "h3 probe below the quality floor", got, "blocked reason below quality floor = %q", got)
 	}
 
 	expired := time.Now().Add(-config.H3UpgradeProbeTTL - time.Second)
@@ -44,8 +49,9 @@ func TestUpgradeBlockedReasonFollowsDecision(t *testing.T) {
 	h.tr.quality.h3.probe.at = expired
 	h.tr.stateMu.Unlock()
 	h.tr.upgradeTick(time.Now())
-	if got := h.tr.Stats().H3Upgrade.BlockedReason; got != "waiting for a fresh h2 probe" {
-		t.Fatalf("blocked reason after probe expiry = %q", got)
+	{
+		got := h.tr.Stats().H3Upgrade.BlockedReason
+		require.Equal(t, "waiting for a fresh h2 probe", got, "blocked reason after probe expiry = %q", got)
 	}
 }
 
@@ -65,8 +71,9 @@ func TestUpgradeBlockedReasonForH3ProbeOutcomes(t *testing.T) {
 			h.prime(base)
 			h.advertise()
 			h.injectProbe(base.Add(time.Second), outcomeOK(20<<10, 60*time.Millisecond), tt.h3)
-			if got := h.tr.Stats().H3Upgrade.BlockedReason; got != tt.want {
-				t.Fatalf("blocked reason = %q, want %q", got, tt.want)
+			{
+				got := h.tr.Stats().H3Upgrade.BlockedReason
+				require.Equal(t, tt.want, got, "blocked reason = %q, want %q", got, tt.want)
 			}
 		})
 	}
@@ -78,11 +85,13 @@ func TestUpgradeBlockedReasonClearedAfterTrialStarts(t *testing.T) {
 	h.prime(base)
 	h.advertise()
 	h.injectProbe(base.Add(time.Second), outcomeOK(20<<10, 60*time.Millisecond), outcomeOK(400<<10, 80*time.Millisecond))
-	if got := phaseOf(h.tr); got != upgradeTrial {
-		t.Fatalf("phase = %v, want trial", got)
+	{
+		got := phaseOf(h.tr)
+		require.Equal(t, upgradeTrial, got, "phase = %v, want trial", got)
 	}
-	if got := h.tr.Stats().H3Upgrade.BlockedReason; got != "" {
-		t.Fatalf("blocked reason after trial starts = %q, want empty", got)
+	{
+		got := h.tr.Stats().H3Upgrade.BlockedReason
+		require.Empty(t, got, "blocked reason after trial starts = %q, want empty", got)
 	}
 }
 
@@ -92,15 +101,17 @@ func TestUpgradeBlockedReasonCoversCooldown(t *testing.T) {
 	h.prime(base)
 	h.advertise()
 	h.injectProbe(base.Add(time.Second), outcomeFailed(), outcomeOK(400<<10, 80*time.Millisecond))
-	if got := phaseOf(h.tr); got != upgradeTrial {
-		t.Fatalf("phase = %v, want trial", got)
+	{
+		got := phaseOf(h.tr)
+		require.Equal(t, upgradeTrial, got, "phase = %v, want trial", got)
 	}
 	h.tr.stateMu.Lock()
 	h.tr.revertUpgradeLocked(base.Add(2*time.Second), "test exit", config.H3UpgradeCooldown)
 	h.tr.stateMu.Unlock()
 	h.tr.upgradeTick(base.Add(3 * time.Second))
-	if got := h.tr.Stats().H3Upgrade.BlockedReason; got != "waiting for upgrade cooldown" {
-		t.Fatalf("blocked reason during cooldown = %q", got)
+	{
+		got := h.tr.Stats().H3Upgrade.BlockedReason
+		require.Equal(t, "waiting for upgrade cooldown", got, "blocked reason during cooldown = %q", got)
 	}
 }
 
@@ -109,19 +120,16 @@ func TestUpgradeStatsBlockedReasonAfterTrialExit(t *testing.T) {
 	base := time.Now()
 	h := newUpgradeHarness(t)
 	start := h.startRepairTrial(t, base)
-	if up := h.tr.Stats().H3Upgrade; up == nil || up.BlockedReason != "" {
-		t.Fatalf("blocked reason in trial = %+v, want empty", up)
+	{
+		up := h.tr.Stats().H3Upgrade
+		require.False(t, up == nil || up.BlockedReason != "", "blocked reason in trial = %+v, want empty", up)
 	}
 	h.tr.stateMu.Lock()
 	h.tr.revertUpgradeLocked(start.Add(time.Second), "test exit", config.H3UpgradeCooldown)
 	h.tr.stateMu.Unlock()
 	up := h.tr.Stats().H3Upgrade
-	if up == nil || up.Phase != "off" {
-		t.Fatalf("upgrade stats right after exit = %+v, want phase off", up)
-	}
-	if up.BlockedReason != "waiting for upgrade cooldown" {
-		t.Fatalf("blocked reason right after exit = %q, want waiting for upgrade cooldown", up.BlockedReason)
-	}
+	require.False(t, up == nil || up.Phase != "off", "upgrade stats right after exit = %+v, want phase off", up)
+	require.Equal(t, "waiting for upgrade cooldown", up.BlockedReason, "blocked reason right after exit = %q, want waiting for upgrade cooldown", up.BlockedReason)
 }
 
 // blocked_reason 不能等下一次 tick 才反映外部条件变化。
@@ -129,12 +137,14 @@ func TestUpgradeStatsBlockedReasonFollowsCurrentGate(t *testing.T) {
 	base := time.Now()
 	h := newUpgradeHarness(t)
 	h.prime(base)
-	if up := h.tr.Stats().H3Upgrade; up == nil || up.BlockedReason != "server does not advertise h3" {
-		t.Fatalf("blocked reason before Alt-Svc = %+v", up)
+	{
+		up := h.tr.Stats().H3Upgrade
+		require.False(t, up == nil || up.BlockedReason != "server does not advertise h3", "blocked reason before Alt-Svc = %+v", up)
 	}
 	h.advertise()
-	if up := h.tr.Stats().H3Upgrade; up == nil || up.BlockedReason != "waiting for a fresh h2 probe" {
-		t.Fatalf("blocked reason after Alt-Svc without tick = %+v", up)
+	{
+		up := h.tr.Stats().H3Upgrade
+		require.False(t, up == nil || up.BlockedReason != "waiting for a fresh h2 probe", "blocked reason after Alt-Svc without tick = %+v", up)
 	}
 }
 
@@ -163,12 +173,8 @@ func TestUpgradeBlockedReasonWhenH2DownAndH3Unavailable(t *testing.T) {
 			h.tr.markH2Down(errors.New("h2 failed"))
 			tt.breakH3(h)
 			up := h.tr.Stats().H3Upgrade
-			if up == nil || up.Phase != "off" {
-				t.Fatalf("upgrade stats = %+v, want phase off", up)
-			}
-			if up.BlockedReason != "h2 is down; h3 rescue unavailable" {
-				t.Fatalf("blocked reason = %q, want h2 is down; h3 rescue unavailable", up.BlockedReason)
-			}
+			require.False(t, up == nil || up.Phase != "off", "upgrade stats = %+v, want phase off", up)
+			require.Equal(t, "h2 is down; h3 rescue unavailable", up.BlockedReason, "blocked reason = %q, want h2 is down; h3 rescue unavailable", up.BlockedReason)
 		})
 	}
 }
@@ -178,18 +184,18 @@ func TestUpgradeStatsNextProbeAt(t *testing.T) {
 	base := time.Now()
 	start := h.startRepairTrial(t, base)
 	up := h.tr.Stats().H3Upgrade
-	if up == nil || up.NextProbeAt == nil {
-		t.Fatalf("upgrade stats next probe = %+v, want scheduled time", up)
-	}
-	if want := start.Add(h.tr.trialProbeInterval); !up.NextProbeAt.Equal(want) {
-		t.Fatalf("next probe = %v, want %v", up.NextProbeAt, want)
+	require.False(t, up == nil || up.NextProbeAt == nil, "upgrade stats next probe = %+v, want scheduled time", up)
+	{
+		want := start.Add(h.tr.trialProbeInterval)
+		require.True(t, up.NextProbeAt.Equal(want), "next probe = %v, want %v", up.NextProbeAt, want)
 	}
 
 	h.tr.stateMu.Lock()
 	h.tr.nextProbeAt = time.Time{}
 	h.tr.stateMu.Unlock()
-	if up := h.tr.Stats().H3Upgrade; up == nil || up.NextProbeAt != nil {
-		t.Fatalf("unset next probe must be omitted, got %+v", up)
+	{
+		up := h.tr.Stats().H3Upgrade
+		require.False(t, up == nil || up.NextProbeAt != nil, "unset next probe must be omitted, got %+v", up)
 	}
 }
 
@@ -203,31 +209,27 @@ func TestUpgradeStatsNextProbeAtUsesChinaTimezone(t *testing.T) {
 	h.tr.stateMu.Unlock()
 
 	up := h.tr.Stats().H3Upgrade
-	if up == nil || up.NextProbeAt == nil {
-		t.Fatalf("upgrade stats next probe = %+v, want scheduled time", up)
-	}
-	if !up.NextProbeAt.Equal(want) {
-		t.Fatalf("next probe = %v, want same instant %v", up.NextProbeAt, want)
-	}
-	if _, offset := up.NextProbeAt.Zone(); offset != 8*60*60 {
-		t.Fatalf("next probe offset = %d, want +08:00", offset)
+	require.False(t, up == nil || up.NextProbeAt == nil, "upgrade stats next probe = %+v, want scheduled time", up)
+	require.True(t, up.NextProbeAt.Equal(want), "next probe = %v, want same instant %v", up.NextProbeAt, want)
+	{
+		_, offset := up.NextProbeAt.Zone()
+		require.Equal(t, 8*60*60, offset, "next probe offset = %d, want +08:00", offset)
 	}
 
 	raw, err := json.Marshal(up)
-	if err != nil {
-		t.Fatalf("marshal upgrade stats: %v", err)
-	}
+	require.NoError(t, err, "marshal upgrade stats")
 	var decoded struct {
 		NextProbeAt string `json:"next_probe_at"`
 	}
-	if err := json.Unmarshal(raw, &decoded); err != nil {
-		t.Fatalf("unmarshal upgrade stats: %v", err)
+	{
+		err := json.Unmarshal(raw, &decoded)
+		require.NoError(t, err, "unmarshal upgrade stats")
 	}
-	if !strings.HasSuffix(decoded.NextProbeAt, "+08:00") {
-		t.Fatalf("next_probe_at = %q, want +08:00 offset", decoded.NextProbeAt)
-	}
-	if got, err := time.Parse(time.RFC3339Nano, decoded.NextProbeAt); err != nil || !got.Equal(want) {
-		t.Fatalf("parse next_probe_at = %v, err = %v, want %v", got, err, want)
+	require.True(t, strings.HasSuffix(decoded.NextProbeAt, "+08:00"), "next_probe_at = %q, want +08:00 offset", decoded.NextProbeAt)
+	{
+		got, err := time.Parse(time.RFC3339Nano, decoded.NextProbeAt)
+		require.NoError(t, err, "parse next_probe_at = %q, want %v", decoded.NextProbeAt, want)
+		require.True(t, got.Equal(want), "parse next_probe_at = %v, want %v", got, want)
 	}
 }
 
@@ -243,44 +245,36 @@ func TestUpgradeStatsTrialDiagnosticsTimezoneAndProbeRound(t *testing.T) {
 	h.tr.stateMu.Unlock()
 
 	up := h.tr.Stats().H3Upgrade
-	if up == nil || up.TrialStartedAt == nil || up.LastProbeAt == nil {
-		t.Fatalf("upgrade stats trial diagnostics = %+v, want trial_started_at and last_probe_at", up)
-	}
-	if !up.TrialStartedAt.Equal(start) || !up.LastProbeAt.Equal(probeAt) {
-		t.Fatalf("trial diagnostics = %v / %v, want %v / %v", up.TrialStartedAt, up.LastProbeAt, start, probeAt)
-	}
+	require.False(t, up == nil || up.TrialStartedAt == nil || up.LastProbeAt == nil, "upgrade stats trial diagnostics = %+v, want trial_started_at and last_probe_at", up)
+	require.False(t, !up.TrialStartedAt.Equal(start) || !up.LastProbeAt.Equal(probeAt), "trial diagnostics = %v / %v, want %v / %v", up.TrialStartedAt, up.LastProbeAt, start, probeAt)
 	for name, at := range map[string]time.Time{"trial_started_at": *up.TrialStartedAt, "last_probe_at": *up.LastProbeAt} {
-		if _, offset := at.Zone(); offset != 8*60*60 {
-			t.Fatalf("%s offset = %d, want +08:00", name, offset)
+		{
+			_, offset := at.Zone()
+			require.Equal(t, 8*60*60, offset, "%s offset = %d, want +08:00", name, offset)
 		}
 	}
-	if up.ProbeRound != 7 {
-		t.Fatalf("probe_round = %d, want 7", up.ProbeRound)
-	}
+	require.EqualValues(t, 7, up.ProbeRound, "probe_round = %d, want 7", up.ProbeRound)
 
 	raw, err := json.Marshal(up)
-	if err != nil {
-		t.Fatalf("marshal upgrade stats: %v", err)
-	}
+	require.NoError(t, err, "marshal upgrade stats")
 	var decoded struct {
 		TrialStartedAt string `json:"trial_started_at"`
 		LastProbeAt    string `json:"last_probe_at"`
 		ProbeRound     uint64 `json:"probe_round"`
 	}
-	if err := json.Unmarshal(raw, &decoded); err != nil {
-		t.Fatalf("unmarshal upgrade stats: %v", err)
+	{
+		err := json.Unmarshal(raw, &decoded)
+		require.NoError(t, err, "unmarshal upgrade stats")
 	}
 	for name, got := range map[string]string{"trial_started_at": decoded.TrialStartedAt, "last_probe_at": decoded.LastProbeAt} {
-		if !strings.HasSuffix(got, "+08:00") {
-			t.Fatalf("%s = %q, want +08:00 offset", name, got)
-		}
+		require.True(t, strings.HasSuffix(got, "+08:00"), "%s = %q, want +08:00 offset", name, got)
 	}
-	if got, err := time.Parse(time.RFC3339Nano, decoded.TrialStartedAt); err != nil || !got.Equal(start) {
-		t.Fatalf("parse trial_started_at = %v, err = %v, want %v", got, err, start)
+	{
+		got, err := time.Parse(time.RFC3339Nano, decoded.TrialStartedAt)
+		require.NoError(t, err, "parse trial_started_at = %q, want %v", decoded.TrialStartedAt, start)
+		require.True(t, got.Equal(start), "parse trial_started_at = %v, want %v", got, start)
 	}
-	if decoded.ProbeRound != 7 {
-		t.Fatalf("json probe_round = %d, want 7", decoded.ProbeRound)
-	}
+	require.EqualValues(t, 7, decoded.ProbeRound, "json probe_round = %d, want 7", decoded.ProbeRound)
 }
 
 // 常态探针排期已到但空闲门控不通过时，旧时间点不再是未来排期，必须省略。
@@ -299,12 +293,8 @@ func TestUpgradeStatsNextProbeAtHiddenWhenProbeIdleGateBlocks(t *testing.T) {
 
 	h.tr.upgradeTick(base.Add(time.Second))
 	up := h.tr.Stats().H3Upgrade
-	if up == nil || up.ProbeIdleSkips != 1 {
-		t.Fatalf("upgrade stats after idle skip = %+v, want 1 idle skip", up)
-	}
-	if up.NextProbeAt != nil {
-		t.Fatalf("next probe while idle-gated = %v, want nil", *up.NextProbeAt)
-	}
+	require.False(t, up == nil || up.ProbeIdleSkips != 1, "upgrade stats after idle skip = %+v, want 1 idle skip", up)
+	require.Nil(t, up.NextProbeAt, "next probe while idle-gated, want nil")
 }
 
 // 探针执行中下一轮排期尚未确定，不能把内部节流点当作未来排期输出。
@@ -326,25 +316,18 @@ func TestUpgradeStatsNextProbeAtHiddenWhileProbeInFlight(t *testing.T) {
 	inFlight := h.tr.probeInFlight
 	next := h.tr.nextProbeAt
 	h.tr.stateMu.Unlock()
-	if !inFlight || next.IsZero() {
-		t.Fatalf("test setup: inFlight=%v nextProbeAt=%v, want a running probe with an internal throttle", inFlight, next)
-	}
-	if up := h.tr.Stats().H3Upgrade; up == nil || up.NextProbeAt != nil {
-		t.Fatalf("next probe while a probe is running = %+v, want nil", up)
+	require.False(t, !inFlight || next.IsZero(), "test setup: inFlight=%v nextProbeAt=%v, want a running probe with an internal throttle", inFlight, next)
+	{
+		up := h.tr.Stats().H3Upgrade
+		require.False(t, up == nil || up.NextProbeAt != nil, "next probe while a probe is running = %+v, want nil", up)
 	}
 
 	close(release)
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
+	require.Eventually(t, func() bool {
 		h.tr.stateMu.Lock()
-		done := !h.tr.probeInFlight
-		h.tr.stateMu.Unlock()
-		if done {
-			return
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	t.Fatal("probe round did not finish")
+		defer h.tr.stateMu.Unlock()
+		return !h.tr.probeInFlight
+	}, 3*time.Second, 5*time.Millisecond, "probe round did not finish")
 }
 
 // 探针被门禁挡住时必须省略 next_probe_at，不能继续暴露内部节流时间。
@@ -396,15 +379,9 @@ func TestUpgradeStatsNextProbeAtHiddenWhenProbeBlocked(t *testing.T) {
 			tt.block(h, base)
 			h.tr.upgradeTick(base.Add(time.Second))
 			up := h.tr.Stats().H3Upgrade
-			if up == nil {
-				t.Fatal("upgrade stats missing")
-			}
-			if up.BlockedReason != tt.wantBlocked {
-				t.Fatalf("blocked reason = %q, want %q", up.BlockedReason, tt.wantBlocked)
-			}
-			if up.NextProbeAt != nil {
-				t.Fatalf("next probe while blocked = %v, want nil", *up.NextProbeAt)
-			}
+			require.NotNil(t, up, "upgrade stats missing")
+			require.Equal(t, tt.wantBlocked, up.BlockedReason, "blocked reason = %q, want %q", up.BlockedReason, tt.wantBlocked)
+			require.Nil(t, up.NextProbeAt, "next probe while blocked, want nil")
 		})
 	}
 }
@@ -429,12 +406,8 @@ func TestUpgradeStatsNextProbeAtRequiresProbeConfig(t *testing.T) {
 	tr.stateMu.Unlock()
 	tr.upgradeTick(base.Add(time.Second))
 	up := tr.Stats().H3Upgrade
-	if up == nil {
-		t.Fatal("upgrade stats missing")
-	}
-	if up.NextProbeAt != nil {
-		t.Fatalf("next probe without probe config = %v, want nil", *up.NextProbeAt)
-	}
+	require.NotNil(t, up, "upgrade stats missing")
+	require.Nil(t, up.NextProbeAt, "next probe without probe config, want nil")
 }
 
 // 冷却门禁下对外时间取内部节流点与冷却截止时间的较晚者；冷却过期后不再计入。
@@ -488,17 +461,14 @@ func TestUpgradeStatsNextProbeAtUsesProbeCooldownDeadline(t *testing.T) {
 			h.tr.stateMu.Unlock()
 			tt.set(h.tr, base.Add(tt.deadline))
 			up := h.tr.Stats().H3Upgrade
-			if up == nil {
-				t.Fatal("upgrade stats missing")
-			}
+			require.NotNil(t, up, "upgrade stats missing")
 			if tt.want == 0 {
-				if up.NextProbeAt != nil {
-					t.Fatalf("next probe = %v, want nil", *up.NextProbeAt)
-				}
+				require.Nil(t, up.NextProbeAt, "next probe, want nil")
 				return
 			}
-			if want := base.Add(tt.want); up.NextProbeAt == nil || !up.NextProbeAt.Equal(want) {
-				t.Fatalf("next probe = %v, want %v", up.NextProbeAt, want)
+			{
+				want := base.Add(tt.want)
+				require.False(t, up.NextProbeAt == nil || !up.NextProbeAt.Equal(want), "next probe = %v, want %v", up.NextProbeAt, want)
 			}
 		})
 	}
@@ -527,19 +497,16 @@ func TestUpgradeStatsNextProbeAtStaysInUpgradePhasesWithoutAltSvc(t *testing.T) 
 			h := newUpgradeHarness(t)
 			tt.start(h, base)
 			before := h.tr.Stats().H3Upgrade
-			if before == nil || before.NextProbeAt == nil {
-				t.Fatalf("next probe before Alt-Svc expiry = %+v, want scheduled time", before)
-			}
+			require.False(t, before == nil || before.NextProbeAt == nil, "next probe before Alt-Svc expiry = %+v, want scheduled time", before)
 			h.altSvc.mu.Lock()
 			h.altSvc.expires = base.Add(-time.Minute)
 			h.altSvc.mu.Unlock()
 			after := h.tr.Stats().H3Upgrade
-			if phase := phaseOf(h.tr); phase != tt.wantPhase {
-				t.Fatalf("phase = %v, want %v", phase, tt.wantPhase)
+			{
+				phase := phaseOf(h.tr)
+				require.Equal(t, tt.wantPhase, phase, "phase = %v, want %v", phase, tt.wantPhase)
 			}
-			if after == nil || after.NextProbeAt == nil || !after.NextProbeAt.Equal(*before.NextProbeAt) {
-				t.Fatalf("next probe after Alt-Svc expiry = %+v, want %v", after, *before.NextProbeAt)
-			}
+			require.False(t, after == nil || after.NextProbeAt == nil || !after.NextProbeAt.Equal(*before.NextProbeAt), "next probe after Alt-Svc expiry = %+v, want %v", after, *before.NextProbeAt)
 		})
 	}
 }
@@ -556,13 +523,7 @@ func TestUpgradeStatsNextProbeAtSurvivesUpgradeCooldown(t *testing.T) {
 	h.tr.stateMu.Unlock()
 	h.tr.upgradeTick(at.Add(time.Second))
 	up := h.tr.Stats().H3Upgrade
-	if up == nil {
-		t.Fatal("upgrade stats missing")
-	}
-	if up.BlockedReason != "waiting for upgrade cooldown" {
-		t.Fatalf("blocked reason = %q, want waiting for upgrade cooldown", up.BlockedReason)
-	}
-	if up.NextProbeAt == nil || !up.NextProbeAt.Equal(want) {
-		t.Fatalf("next probe during upgrade cooldown = %v, want %v", up.NextProbeAt, want)
-	}
+	require.NotNil(t, up, "upgrade stats missing")
+	require.Equal(t, "waiting for upgrade cooldown", up.BlockedReason, "blocked reason = %q, want waiting for upgrade cooldown", up.BlockedReason)
+	require.False(t, up.NextProbeAt == nil || !up.NextProbeAt.Equal(want), "next probe during upgrade cooldown = %v, want %v", up.NextProbeAt, want)
 }

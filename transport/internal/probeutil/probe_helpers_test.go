@@ -10,18 +10,21 @@ import (
 
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/transport"
+	"github.com/stretchr/testify/require"
 )
 
 func TestPayloadTimeoutScalesWithMultiplier(t *testing.T) {
-	if got := PayloadTimeout(0); got != config.ProbeTimeout {
-		t.Fatalf("PayloadTimeout(0) = %v, want %v", got, config.ProbeTimeout)
+	{
+		got := PayloadTimeout(0)
+		require.Equal(t, config.ProbeTimeout, got, "PayloadTimeout(0) = %v, want %v", got, config.ProbeTimeout)
 	}
-	if got := PayloadTimeout(config.H3UpgradeProbeMultiplier); got != config.H3UpgradeProbeTimeout {
-		t.Fatalf("PayloadTimeout(%d) = %v, want config.H3UpgradeProbeTimeout=%v",
-			config.H3UpgradeProbeMultiplier, got, config.H3UpgradeProbeTimeout)
+	{
+		got := PayloadTimeout(config.H3UpgradeProbeMultiplier)
+		require.Equal(t, config.H3UpgradeProbeTimeout, got, "PayloadTimeout(%d) = %v, want config.H3UpgradeProbeTimeout=%v", config.H3UpgradeProbeMultiplier, got, config.H3UpgradeProbeTimeout)
 	}
-	if got := PayloadTimeout(config.ProbeMaxMultiplier + 10); got != testMaxPayloadTimeout() {
-		t.Fatalf("PayloadTimeout(over max) = %v, want clamped %v", got, testMaxPayloadTimeout())
+	{
+		got := PayloadTimeout(config.ProbeMaxMultiplier + 10)
+		require.Equal(t, testMaxPayloadTimeout(), got, "PayloadTimeout(over max) = %v, want clamped %v", got, testMaxPayloadTimeout())
 	}
 }
 
@@ -30,26 +33,22 @@ func testMaxPayloadTimeout() time.Duration {
 }
 
 func TestEndpointAndOpenRequestShareMultiplierContract(t *testing.T) {
-	if got := EndpointWithMultiplier("/v3/probe", 4); got != "/v3/probe?mult=4" {
-		t.Fatalf("endpoint = %q", got)
+	{
+		got := EndpointWithMultiplier("/v3/probe", 4)
+		require.Equal(t, "/v3/probe?mult=4", got, "endpoint = %q", got)
 	}
-	if got := EndpointWithMultiplier("/v3/probe?x=1", 1); got != "/v3/probe?x=1&mult=1" {
-		t.Fatalf("endpoint with existing query = %q", got)
+	{
+		got := EndpointWithMultiplier("/v3/probe?x=1", 1)
+		require.Equal(t, "/v3/probe?x=1&mult=1", got, "endpoint with existing query = %q", got)
 	}
 	req := OpenRequest("/v3/probe", "token", config.H3UpgradeProbeMultiplier)
-	if req.Endpoint != "/v3/probe?mult=4" || req.Salt != "token" || !req.Probe || !req.HighPriority || req.Target != "probe" {
-		t.Fatalf("OpenRequest = %+v", req)
-	}
+	require.False(t, req.Endpoint != "/v3/probe?mult=4" || req.Salt != "token" || !req.Probe || !req.HighPriority || req.Target != "probe", "OpenRequest = %+v", req)
 
 	httpReq, err := HTTPRequest(context.Background(), http.MethodHead, "https://example.com", "/v3/probe", "token", "UA")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if httpReq.Method != http.MethodHead || httpReq.URL.String() != "https://example.com/v3/probe" ||
+	require.NoError(t, err)
+	require.False(t, httpReq.Method != http.MethodHead || httpReq.URL.String() != "https://example.com/v3/probe" ||
 		httpReq.Header.Get(config.HeaderXES) != "token" || httpReq.Header.Get("Cache-Control") != "no-store" ||
-		httpReq.Header.Get("User-Agent") != "UA" {
-		t.Fatalf("HTTPRequest = %s %s headers=%v", httpReq.Method, httpReq.URL, httpReq.Header)
-	}
+		httpReq.Header.Get("User-Agent") != "UA", "HTTPRequest = %s %s headers=%v", httpReq.Method, httpReq.URL, httpReq.Header)
 }
 
 func TestClassifyError(t *testing.T) {
@@ -67,8 +66,9 @@ func TestClassifyError(t *testing.T) {
 		{"generic failure", errors.New("reset"), OutcomeFailed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := ClassifyError(tc.err); got != tc.want {
-				t.Fatalf("ClassifyError(%v) = %v, want %v", tc.err, got, tc.want)
+			{
+				got := ClassifyError(tc.err)
+				require.Equal(t, tc.want, got, "ClassifyError(%v) = %v, want %v", tc.err, got, tc.want)
 			}
 		})
 	}
@@ -80,16 +80,18 @@ func TestClassifyResponse(t *testing.T) {
 		Header:        http.Header{"Content-Type": []string{"application/octet-stream; charset=binary"}},
 		ContentLength: MinBodySize,
 	}
-	if got := ClassifyResponse(ok); got != ResponseOK {
-		t.Fatalf("ClassifyResponse(ok) = %v, want OK", got)
+	{
+		got := ClassifyResponse(ok)
+		require.Equal(t, ResponseOK, got, "ClassifyResponse(ok) = %v, want OK", got)
 	}
 	unsupported := &http.Response{
 		StatusCode:    http.StatusOK,
 		Header:        http.Header{"Content-Type": []string{"text/html"}},
 		ContentLength: MinBodySize,
 	}
-	if got := ClassifyResponse(unsupported); got != ResponseUnsupported {
-		t.Fatalf("ClassifyResponse(html) = %v, want Unsupported", got)
+	{
+		got := ClassifyResponse(unsupported)
+		require.Equal(t, ResponseUnsupported, got, "ClassifyResponse(html) = %v, want Unsupported", got)
 	}
 	for _, resp := range []*http.Response{
 		nil,
@@ -97,8 +99,9 @@ func TestClassifyResponse(t *testing.T) {
 		{StatusCode: http.StatusOK, Header: ok.Header, ContentLength: -1},
 		{StatusCode: http.StatusOK, Header: ok.Header, ContentLength: MaxBodySize + 1},
 	} {
-		if got := ClassifyResponse(resp); got != ResponseInconclusive {
-			t.Fatalf("ClassifyResponse(%+v) = %v, want Inconclusive", resp, got)
+		{
+			got := ClassifyResponse(resp)
+			require.Equal(t, ResponseInconclusive, got, "ClassifyResponse(%+v) = %v, want Inconclusive", resp, got)
 		}
 	}
 }
@@ -125,18 +128,22 @@ func TestReadPayloadMeasuresAfterFirstChunkAndHonorsContext(t *testing.T) {
 		calls++
 		first, firstAt = n, at
 	})
-	if got.Err != io.EOF || got.Total != 40 || !got.Timed || got.First != 8 || calls != 1 || !got.FirstAt.Equal(firstAt) || first != 8 {
-		t.Fatalf("ReadPayload = %+v, first=%d firstAt=%v calls=%d", got, first, firstAt, calls)
-	}
-	if speed := got.Goodput(firstAt.Add(time.Second)); speed != 32 {
-		t.Fatalf("Goodput = %v, want 32 (exclude first 8-byte chunk)", speed)
+	require.ErrorIs(t, got.Err, io.EOF, "ReadPayload = %+v, want io.EOF after the payload", got)
+	require.EqualValues(t, 40, got.Total, "ReadPayload = %+v, want total 40", got)
+	require.True(t, got.Timed, "ReadPayload = %+v, want Timed", got)
+	require.EqualValues(t, 8, got.First, "ReadPayload = %+v, want first chunk 8", got)
+	require.Equal(t, 1, calls, "ReadPayload = %+v, onFirst calls = %d, want 1", got, calls)
+	require.True(t, got.FirstAt.Equal(firstAt), "ReadPayload = %+v, FirstAt = %v, want %v", got, got.FirstAt, firstAt)
+	require.EqualValues(t, 8, first, "ReadPayload = %+v, onFirst first = %d, want 8", got, first)
+	{
+		speed := got.Goodput(firstAt.Add(time.Second))
+		require.InDelta(t, 32, speed, 1e-9, "Goodput = %v, want 32 (exclude first 8-byte chunk)", speed)
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	reader = &chunkReader{chunks: [][]byte{make([]byte, 8), make([]byte, 20)}}
 	got = ReadPayload(ctx, reader, func(int64, time.Time) { cancel() })
-	if !errors.Is(got.Err, context.Canceled) || got.Total != 8 {
-		t.Fatalf("ReadPayload after cancel = %+v, want context.Canceled after first chunk", got)
-	}
+	require.ErrorIs(t, got.Err, context.Canceled, "ReadPayload after cancel = %+v, want context.Canceled after first chunk", got)
+	require.EqualValues(t, 8, got.Total, "ReadPayload after cancel = %+v, want Total 8 after first chunk", got)
 }

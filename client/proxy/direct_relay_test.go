@@ -5,15 +5,16 @@ import (
 	"net"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // tcpPair 建立一对全新的本地 TCP 连接（客户端侧 + 被接受的服务器侧）并返回两端。
 func tcpPair(t *testing.T) (client, server net.Conn) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
+	require.NoError(t, err, "listen")
 	defer ln.Close() //nolint:errcheck
 
 	accepted := make(chan net.Conn, 1)
@@ -26,16 +27,14 @@ func tcpPair(t *testing.T) (client, server net.Conn) {
 	}()
 
 	client, err = net.Dial("tcp", ln.Addr().String())
-	if err != nil {
-		t.Fatalf("dial: %v", err)
-	}
+	require.NoError(t, err, "dial")
 	t.Cleanup(func() { client.Close() }) //nolint:errcheck
 
 	select {
 	case server = <-accepted:
 	case <-time.After(2 * time.Second):
 		client.Close() //nolint:errcheck
-		t.Fatal("accept timed out")
+		require.Fail(t, "accept timed out")
 	}
 	t.Cleanup(func() { server.Close() }) //nolint:errcheck
 	return client, server
@@ -59,18 +58,16 @@ func TestRelayTCPIdleTimeoutClosesBoth(t *testing.T) {
 	const idle = 100 * time.Millisecond
 	start := time.Now()
 	relayTCP(client, server, idle)
-	if elapsed := time.Since(start); elapsed < idle {
-		t.Fatalf("relay returned after %v, want >= %v idle", elapsed, idle)
+	{
+		elapsed := time.Since(start)
+		require.GreaterOrEqual(t, elapsed, idle, "relay returned after %v, want >= %v idle", elapsed, idle)
 	}
-	if elapsed := time.Since(start); elapsed > 5*time.Second {
-		t.Fatalf("relay took %v, want ~%v", elapsed, idle)
+	{
+		elapsed := time.Since(start)
+		require.LessOrEqual(t, elapsed, 5*time.Second, "relay took %v, want ~%v", elapsed, idle)
 	}
-	if !connClosed(t, client) {
-		t.Error("client connection still open after idle timeout")
-	}
-	if !connClosed(t, server) {
-		t.Error("server connection still open after idle timeout")
-	}
+	assert.True(t, connClosed(t, client), "client connection still open after idle timeout")
+	assert.True(t, connClosed(t, server), "server connection still open after idle timeout")
 }
 
 // TestRelayTCPHalfCloseAndCompletion 用两对真实 TCP 连接验证直连中继的半关闭：
@@ -87,54 +84,54 @@ func TestRelayTCPHalfCloseAndCompletion(t *testing.T) {
 
 	// 应用发送其负载并半关闭写侧：中继必须把 FIN 转发给远端（CloseWrite），
 	// 同时保持"远端 -> 应用"方向存活。
-	if _, err := app.Write([]byte("hello")); err != nil {
-		t.Fatalf("app write: %v", err)
+	{
+		_, err := app.Write([]byte("hello"))
+		require.NoError(t, err, "app write")
 	}
-	if err := app.(*net.TCPConn).CloseWrite(); err != nil {
-		t.Fatalf("app CloseWrite: %v", err)
+	{
+		err := app.(*net.TCPConn).CloseWrite()
+		require.NoError(t, err, "app CloseWrite")
 	}
 
 	buf := make([]byte, 5)
-	if _, err := io.ReadFull(remote, buf); err != nil {
-		t.Fatalf("remote read payload: %v", err)
+	{
+		_, err := io.ReadFull(remote, buf)
+		require.NoError(t, err, "remote read payload")
 	}
-	if string(buf) != "hello" {
-		t.Fatalf("remote got %q, want %q", buf, "hello")
-	}
+	require.Equal(t, "hello", string(buf), "remote got %q, want %q", buf, "hello")
 	// 应用的 FIN 必须已到达远端：下一次读取应为 EOF。
-	if _, err := remote.Read(buf); err != io.EOF {
-		t.Fatalf("remote read after app FIN = %v, want io.EOF", err)
+	{
+		_, err := remote.Read(buf)
+		require.ErrorIs(t, err, io.EOF, "remote read after app FIN = %v, want io.EOF", err)
 	}
 
 	// 远端应答并半关闭；中继必须把负载和 FIN 送回应用。
-	if _, err := remote.Write([]byte("world")); err != nil {
-		t.Fatalf("remote write: %v", err)
+	{
+		_, err := remote.Write([]byte("world"))
+		require.NoError(t, err, "remote write")
 	}
-	if err := remote.(*net.TCPConn).CloseWrite(); err != nil {
-		t.Fatalf("remote CloseWrite: %v", err)
+	{
+		err := remote.(*net.TCPConn).CloseWrite()
+		require.NoError(t, err, "remote CloseWrite")
 	}
-	if _, err := io.ReadFull(app, buf); err != nil {
-		t.Fatalf("app read payload: %v", err)
+	{
+		_, err := io.ReadFull(app, buf)
+		require.NoError(t, err, "app read payload")
 	}
-	if string(buf) != "world" {
-		t.Fatalf("app got %q, want %q", buf, "world")
-	}
+	require.Equal(t, "world", string(buf), "app got %q, want %q", buf, "world")
 	// 远端的 FIN 必须已到达应用。
-	if _, err := app.Read(buf); err != io.EOF {
-		t.Fatalf("app read after remote FIN = %v, want io.EOF", err)
+	{
+		_, err := app.Read(buf)
+		require.ErrorIs(t, err, io.EOF, "app read after remote FIN = %v, want io.EOF", err)
 	}
 
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
-		t.Fatal("relay did not return after both directions completed")
+		require.Fail(t, "relay did not return after both directions completed")
 	}
 	// 中继已关闭代理侧的两个 socket；应用/远端两端在上面看到了各自的 FIN，
 	// 现在也已完全关闭。
-	if !connClosed(t, app) {
-		t.Error("app connection still open after relay completed")
-	}
-	if !connClosed(t, remote) {
-		t.Error("remote connection still open after relay completed")
-	}
+	assert.True(t, connClosed(t, app), "app connection still open after relay completed")
+	assert.True(t, connClosed(t, remote), "remote connection still open after relay completed")
 }

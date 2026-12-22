@@ -5,12 +5,12 @@ import (
 	"maps"
 	"reflect"
 	"slices"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/nange/easyss/v3/transport/diag"
+	"github.com/stretchr/testify/require"
 )
 
 func TestResetStartTime(t *testing.T) {
@@ -20,24 +20,17 @@ func TestResetStartTime(t *testing.T) {
 	after := time.Now()
 
 	snap := Collect()
-	if snap.StartTime.IsZero() {
-		t.Fatal("StartTime should not be zero after ResetStartTime")
-	}
-	if snap.StartTime.Before(before) || snap.StartTime.After(after) {
-		t.Fatalf("StartTime %v out of range [%v, %v]", snap.StartTime, before, after)
-	}
+	require.False(t, snap.StartTime.IsZero(), "StartTime should not be zero after ResetStartTime")
+	require.False(t, snap.StartTime.Before(before) || snap.StartTime.After(after), "StartTime %v out of range [%v, %v]", snap.StartTime, before, after)
 	// 只有序列化时才转时区；内存中的起点必须保留单调时钟读数。
-	if !strings.Contains(snap.StartTime.String(), " m=") {
-		t.Fatalf("StartTime lost its monotonic clock reading: %v", snap.StartTime)
-	}
-	if snap.UptimeSeconds < 0 {
-		t.Fatalf("UptimeSeconds should be >= 0, got %v", snap.UptimeSeconds)
-	}
+	require.Contains(t, snap.StartTime.String(), " m=", "StartTime lost its monotonic clock reading: %v", snap.StartTime)
+	require.GreaterOrEqual(t, snap.UptimeSeconds, float64(0), "UptimeSeconds should be >= 0, got %v", snap.UptimeSeconds)
 	// Uptime() 使用单调时钟重新计算 time.Since(StartTime)：它不可能为负，
 	// 也不可能小于快照中的运行时间（断言在 Collect 之后执行）。
 	// 粗粒度时钟可能得到 0，因此不要求严格为正。
-	if u := snap.Uptime(); u < 0 || u.Seconds() < snap.UptimeSeconds {
-		t.Fatalf("Uptime() %v inconsistent with UptimeSeconds %v", u, snap.UptimeSeconds)
+	{
+		u := snap.Uptime()
+		require.False(t, u < 0 || u.Seconds() < snap.UptimeSeconds, "Uptime() %v inconsistent with UptimeSeconds %v", u, snap.UptimeSeconds)
 	}
 }
 
@@ -46,15 +39,9 @@ func TestClearStartTime(t *testing.T) {
 	ClearStartTime()
 
 	snap := Collect()
-	if !snap.StartTime.IsZero() {
-		t.Fatalf("StartTime should be zero after ClearStartTime, got %v", snap.StartTime)
-	}
-	if snap.UptimeSeconds != 0 {
-		t.Fatalf("UptimeSeconds should be 0 after ClearStartTime, got %v", snap.UptimeSeconds)
-	}
-	if snap.Uptime() != 0 {
-		t.Fatalf("Uptime() should be 0 after ClearStartTime, got %v", snap.Uptime())
-	}
+	require.True(t, snap.StartTime.IsZero(), "StartTime should be zero after ClearStartTime, got %v", snap.StartTime)
+	require.Zero(t, snap.UptimeSeconds, "UptimeSeconds should be 0 after ClearStartTime, got %v", snap.UptimeSeconds)
+	require.Zero(t, snap.Uptime(), "Uptime() should be 0 after ClearStartTime, got %v", snap.Uptime())
 }
 
 // 以 UTC 起始时间模拟 Android 等 time.Local 为 UTC 的平台：内存中的 StartTime 保持原时区
@@ -66,25 +53,21 @@ func TestSnapshotStartTimeUsesChinaTimezone(t *testing.T) {
 	t.Cleanup(func() { g.startTime.Store(prev) })
 
 	snap := Collect()
-	if !snap.StartTime.Equal(start) {
-		t.Fatalf("StartTime = %v, want same instant %v", snap.StartTime, start)
-	}
-	if snap.StartTime.Location() != time.UTC {
-		t.Fatalf("StartTime location = %v, want original UTC preserved for Uptime", snap.StartTime.Location())
-	}
+	require.True(t, snap.StartTime.Equal(start), "StartTime = %v, want same instant %v", snap.StartTime, start)
+	require.Same(t, time.UTC, snap.StartTime.Location(), "StartTime location = %v, want original UTC preserved for Uptime", snap.StartTime.Location())
 
 	raw, err := json.Marshal(snap)
-	if err != nil {
-		t.Fatalf("marshal snapshot: %v", err)
-	}
+	require.NoError(t, err, "marshal snapshot")
 	var decoded struct {
 		StartTime string `json:"start_time"`
 	}
-	if err := json.Unmarshal(raw, &decoded); err != nil {
-		t.Fatalf("unmarshal snapshot: %v", err)
+	{
+		err := json.Unmarshal(raw, &decoded)
+		require.NoError(t, err, "unmarshal snapshot")
 	}
-	if want := "2026-12-18T20:00:00.000000123+08:00"; decoded.StartTime != want {
-		t.Fatalf("start_time = %q, want %q", decoded.StartTime, want)
+	{
+		want := "2026-12-18T20:00:00.000000123+08:00"
+		require.Equal(t, want, decoded.StartTime, "start_time = %q, want %q", decoded.StartTime, want)
 	}
 }
 
@@ -94,15 +77,17 @@ func TestCounterTableCoversEveryAtomicField(t *testing.T) {
 	registered := make(map[uintptr]string, len(counters)+2)
 	for i, c := range counters {
 		addr := reflect.ValueOf(c.ptr).Pointer()
-		if prev, dup := registered[addr]; dup {
-			t.Fatalf("counters[%d] repeats the counter registered by %s", i, prev)
+		{
+			prev, dup := registered[addr]
+			require.False(t, dup, "counters[%d] repeats the counter registered by %s", i, prev)
 		}
 		registered[addr] = "counters"
 	}
 	for _, c := range derivedCounters {
 		addr := reflect.ValueOf(c.ptr).Pointer()
-		if prev, dup := registered[addr]; dup {
-			t.Fatalf("derived counter repeats the counter registered by %s", prev)
+		{
+			prev, dup := registered[addr]
+			require.False(t, dup, "derived counter repeats the counter registered by %s", prev)
 		}
 		registered[addr] = "derivedCounters"
 	}
@@ -117,16 +102,16 @@ func TestCounterTableCoversEveryAtomicField(t *testing.T) {
 		atomicFields++
 		name := rv.Type().Field(i).Name
 		addr := f.Addr().Pointer()
-		if _, ok := registered[addr]; !ok {
-			t.Fatalf("atomic counter %s is missing from counters", name)
+		{
+			_, ok := registered[addr]
+			require.True(t, ok, "atomic counter %s is missing from counters", name)
 		}
 		delete(registered, addr)
 	}
-	if len(registered) != 0 {
-		t.Fatalf("%d registered counters do not belong to stats", len(registered))
-	}
-	if want := len(counters) + len(derivedCounters); atomicFields != want {
-		t.Fatalf("stats has %d atomic counters, tables register %d", atomicFields, want)
+	require.Empty(t, registered, "%d registered counters do not belong to stats", len(registered))
+	{
+		want := len(counters) + len(derivedCounters)
+		require.Equal(t, want, atomicFields, "stats has %d atomic counters, tables register %d", atomicFields, want)
 	}
 }
 
@@ -137,8 +122,9 @@ func TestCounterTableTargetsEverySnapshotField(t *testing.T) {
 	targets := make(map[uintptr]int, len(counters))
 	for i, c := range counters {
 		addr := reflect.ValueOf(c.dst(&snap)).Pointer()
-		if prev, dup := targets[addr]; dup {
-			t.Fatalf("counters[%d] and counters[%d] write the same snapshot field", prev, i)
+		{
+			prev, dup := targets[addr]
+			require.False(t, dup, "counters[%d] and counters[%d] write the same snapshot field", prev, i)
 		}
 		targets[addr] = i
 	}
@@ -150,9 +136,7 @@ func TestCounterTableTargetsEverySnapshotField(t *testing.T) {
 		}
 	})
 	// RTTEWMA 由 RecordRTT 在 mutex 下维护，不是原子计数器。
-	if len(uncovered) != 1 || uncovered[0] != "RTTStats.RTTEWMA" {
-		t.Fatalf("snapshot int64 fields without a counter: %v", uncovered)
-	}
+	require.False(t, len(uncovered) != 1 || uncovered[0] != "RTTStats.RTTEWMA", "snapshot int64 fields without a counter: %v", uncovered)
 }
 
 func walkInt64Fields(v reflect.Value, prefix string, fn func(string, uintptr)) {
@@ -187,30 +171,27 @@ func TestCountersRoundTrip(t *testing.T) {
 
 	snap := Collect()
 	for i, c := range counters {
-		if got := *c.dst(&snap); got != int64(i+1) {
-			t.Fatalf("counters[%d]: snapshot value = %d, want %d", i, got, i+1)
+		{
+			got := *c.dst(&snap)
+			require.Equal(t, int64(i+1), got, "counters[%d]: snapshot value = %d, want %d", i, got, i+1)
 		}
 	}
-	if snap.PeakUploadSpeedHuman != "1.0 MB/s" || snap.PeakDownloadSpeedHuman != "2.0 MB/s" {
-		t.Fatalf("peak speed human strings = %q, %q", snap.PeakUploadSpeedHuman, snap.PeakDownloadSpeedHuman)
-	}
-	if want := int64(100 * time.Millisecond); snap.RTTEWMA != want {
-		t.Fatalf("RTTEWMA = %d, want %d", snap.RTTEWMA, want)
+	require.False(t, snap.PeakUploadSpeedHuman != "1.0 MB/s" || snap.PeakDownloadSpeedHuman != "2.0 MB/s", "peak speed human strings = %q, %q", snap.PeakUploadSpeedHuman, snap.PeakDownloadSpeedHuman)
+	{
+		want := int64(100 * time.Millisecond)
+		require.Equal(t, want, snap.RTTEWMA, "RTTEWMA = %d, want %d", snap.RTTEWMA, want)
 	}
 
 	ResetCounters()
 	snap = Collect()
 	for i, c := range counters {
-		if got := *c.dst(&snap); got != 0 {
-			t.Fatalf("counters[%d] not reset: %d", i, got)
+		{
+			got := *c.dst(&snap)
+			require.Zero(t, got, "counters[%d] not reset: %d", i, got)
 		}
 	}
-	if snap.RTTEWMA != 0 {
-		t.Fatalf("RTTEWMA not reset: %d", snap.RTTEWMA)
-	}
-	if snap.PeakUploadSpeedHuman != "0 B/s" || snap.PeakDownloadSpeedHuman != "0 B/s" {
-		t.Fatalf("peak speed not reset: %q, %q", snap.PeakUploadSpeedHuman, snap.PeakDownloadSpeedHuman)
-	}
+	require.Zero(t, snap.RTTEWMA, "RTTEWMA not reset: %d", snap.RTTEWMA)
+	require.False(t, snap.PeakUploadSpeedHuman != "0 B/s" || snap.PeakDownloadSpeedHuman != "0 B/s", "peak speed not reset: %q, %q", snap.PeakUploadSpeedHuman, snap.PeakDownloadSpeedHuman)
 }
 
 func TestSlotProbeCountersSplitByMethod(t *testing.T) {
@@ -222,10 +203,7 @@ func TestSlotProbeCountersSplitByMethod(t *testing.T) {
 	RecordSlotProbeHead()
 
 	snap := Collect()
-	if snap.SlotProbes != 3 || snap.SlotProbeGet != 2 || snap.SlotProbeHead != 1 {
-		t.Fatalf("slot probes total/get/head = %d/%d/%d, want 3/2/1",
-			snap.SlotProbes, snap.SlotProbeGet, snap.SlotProbeHead)
-	}
+	require.False(t, snap.SlotProbes != 3 || snap.SlotProbeGet != 2 || snap.SlotProbeHead != 1, "slot probes total/get/head = %d/%d/%d, want 3/2/1", snap.SlotProbes, snap.SlotProbeGet, snap.SlotProbeHead)
 }
 
 // TestSnapshotJSONKeys 锁住 /stats 的对外键集合：分段只是代码组织方式，任何键名增删改
@@ -251,12 +229,11 @@ func TestSnapshotJSONKeys(t *testing.T) {
 	snap.GrowEvents = []diag.GrowEvent{{Pool: "bulk", Live: 1, Endpoint: "bulk", Target: "example.com:443"}}
 
 	raw, err := json.Marshal(snap)
-	if err != nil {
-		t.Fatalf("marshal snapshot: %v", err)
-	}
+	require.NoError(t, err, "marshal snapshot")
 	var decoded map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &decoded); err != nil {
-		t.Fatalf("unmarshal snapshot: %v", err)
+	{
+		err := json.Unmarshal(raw, &decoded)
+		require.NoError(t, err, "unmarshal snapshot")
 	}
 
 	got := slices.Sorted(maps.Keys(decoded))
@@ -330,9 +307,7 @@ func TestSnapshotJSONKeys(t *testing.T) {
 	}
 	slices.Sort(want)
 
-	if !slices.Equal(got, want) {
-		t.Fatalf("snapshot JSON keys changed:\n got: %v\nwant: %v", got, want)
-	}
+	require.True(t, slices.Equal(got, want), "snapshot JSON keys changed:\n got: %v\nwant: %v", got, want)
 }
 
 // TestCollectConcurrentWithReset 让 Collect 与并发的会话重置一起运行；
@@ -359,21 +334,15 @@ func TestCollectConcurrentWithReset(t *testing.T) {
 func TestStreamMeterStartsLoopLazily(t *testing.T) {
 	m := NewStreamMeter("test", "example.com:80")
 	defer m.Close()
-	if m.loopStarted.Load() {
-		t.Fatal("构造时不应启动观察 goroutine")
-	}
+	require.False(t, m.loopStarted.Load(), "构造时不应启动观察 goroutine")
 
 	// 累计到阈值以下：仍然不应启动。
 	m.Add(int(stallThreshold)-1, "read_target")
-	if m.loopStarted.Load() {
-		t.Fatalf("未越过阈值 (%d) 就不应启动观察 goroutine", stallThreshold)
-	}
+	require.False(t, m.loopStarted.Load(), "未越过阈值 (%d) 就不应启动观察 goroutine", stallThreshold)
 
 	// 越过阈值：此时才启动。
 	m.Add(1, "read_target")
-	if !m.loopStarted.Load() {
-		t.Fatal("越过阈值后应启动观察 goroutine")
-	}
+	require.True(t, m.loopStarted.Load(), "越过阈值后应启动观察 goroutine")
 }
 
 // TestStreamMeterCloseBeforeThreshold 守住从未启动观察 goroutine 时 Close 不能阻塞：
@@ -391,7 +360,7 @@ func TestStreamMeterCloseBeforeThreshold(t *testing.T) {
 	select {
 	case <-done:
 	case <-time.After(2 * time.Second):
-		t.Fatal("未启动观察 goroutine 时 Close 不应阻塞")
+		require.Fail(t, "未启动观察 goroutine 时 Close 不应阻塞")
 	}
 }
 
@@ -412,7 +381,8 @@ func TestStreamMeterBytesCountsAllAdds(t *testing.T) {
 	m.Add(100, "read_target")
 	m.Add(0, "read_target")
 	m.Add(-5, "read_target")
-	if got := m.Bytes(); got != 100 {
-		t.Fatalf("Bytes() = %d, want 100（只累计正数）", got)
+	{
+		got := m.Bytes()
+		require.Equal(t, int64(100), got, "Bytes() = %d, want 100（只累计正数）", got)
 	}
 }

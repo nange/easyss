@@ -20,6 +20,7 @@ type resolveCache struct {
 	resolve func(context.Context, string) ([]netip.Addr, error)
 	ttl     time.Duration
 	max     int
+	now     func() time.Time
 
 	mu      sync.Mutex
 	entries map[string]resolveEntry
@@ -36,6 +37,7 @@ func newResolveCache(resolve func(context.Context, string) ([]netip.Addr, error)
 		resolve: resolve,
 		ttl:     ttl,
 		max:     resolveCacheMax,
+		now:     time.Now,
 		entries: make(map[string]resolveEntry),
 	}
 }
@@ -76,7 +78,7 @@ func (c *resolveCache) load(key string) ([]netip.Addr, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	entry, ok := c.entries[key]
-	if !ok || time.Now().After(entry.expires) {
+	if !ok || c.now().After(entry.expires) {
 		return nil, false
 	}
 	return entry.addrs, true
@@ -88,13 +90,13 @@ func (c *resolveCache) store(key string, addrs []netip.Addr) {
 	if len(c.entries) >= c.max {
 		c.evictLocked()
 	}
-	c.entries[key] = resolveEntry{addrs: addrs, expires: time.Now().Add(c.ttl)}
+	c.entries[key] = resolveEntry{addrs: addrs, expires: c.now().Add(c.ttl)}
 }
 
 // evictLocked 先清掉过期条目，仍满时淘汰最早到期的一条：过期结果不该把还能用的挤掉，
 // 也不需要为命中率引入 LRU 或后台清扫 goroutine。
 func (c *resolveCache) evictLocked() {
-	now := time.Now()
+	now := c.now()
 	var oldestKey string
 	var oldest time.Time
 	for k, entry := range c.entries {

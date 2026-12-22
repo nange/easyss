@@ -3,6 +3,8 @@ package util
 import (
 	"slices"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
 )
 
 func TestSubDomains(t *testing.T) {
@@ -21,8 +23,9 @@ func TestSubDomains(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.domain, func(t *testing.T) {
-			if got := SubDomains(tt.domain); !slices.Equal(got, tt.want) {
-				t.Errorf("SubDomains(%q) = %v, want %v", tt.domain, got, tt.want)
+			{
+				got := SubDomains(tt.domain)
+				assert.True(t, slices.Equal(got, tt.want), "SubDomains(%q) = %v, want %v", tt.domain, got, tt.want)
 			}
 		})
 	}

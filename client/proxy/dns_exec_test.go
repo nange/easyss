@@ -11,6 +11,8 @@ import (
 	easydns "github.com/nange/easyss/v3/client/dns"
 	"github.com/nange/easyss/v3/client/router"
 	"github.com/nange/easyss/v3/protocol"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // 本文件守护"DNS 执行器只有一份"：同一条查询无论从 UDP 还是 TCP 前端进来，
@@ -37,9 +39,7 @@ func TestProxiedPostProcessingIsShared(t *testing.T) {
 				ipv6Rule = router.IPV6RuleDisable
 			}
 			rt, err := router.New(router.Config{ProxyRule: router.ProxyRuleAuto, IPV6Rule: ipv6Rule})
-			if err != nil {
-				t.Fatalf("router.New: %v", err)
-			}
+			require.NoError(t, err, "router.New")
 
 			d := &dnsInterceptor{router: rt, cache: easydns.NewCache("")}
 
@@ -59,46 +59,36 @@ func TestProxiedPostProcessingIsShared(t *testing.T) {
 				})
 			}
 			raw, err := resp.Pack()
-			if err != nil {
-				t.Fatalf("pack: %v", err)
-			}
+			require.NoError(t, err, "pack")
 
 			// UDP 前端路径：拿到原始字节，后处理由 postProcessProxied 完成。
 			udpBytes := d.postProcessProxied(raw, "src", "dst")
 			udpMsg := new(dns.Msg)
-			if err := udpMsg.Unpack(udpBytes); err != nil {
-				t.Fatalf("unpack udp result: %v", err)
+			{
+				err := udpMsg.Unpack(udpBytes)
+				require.NoError(t, err, "unpack udp result")
 			}
 
 			// TCP 前端路径：拿到消息对象，后处理由 finishProxied 完成。
 			tcpMsg := new(dns.Msg)
-			if err := tcpMsg.Unpack(raw); err != nil {
-				t.Fatalf("unpack raw: %v", err)
+			{
+				err := tcpMsg.Unpack(raw)
+				require.NoError(t, err, "unpack raw")
 			}
 			d.finishProxied(tcpMsg, "example.com", "src", "dst")
 
-			if len(udpMsg.Answer) != tt.wantAnswerCount {
-				t.Errorf("udp answers = %d, want %d", len(udpMsg.Answer), tt.wantAnswerCount)
-			}
-			if len(tcpMsg.Answer) != tt.wantAnswerCount {
-				t.Errorf("tcp answers = %d, want %d", len(tcpMsg.Answer), tt.wantAnswerCount)
-			}
+			assert.Len(t, udpMsg.Answer, tt.wantAnswerCount, "udp answers = %d, want %d", len(udpMsg.Answer), tt.wantAnswerCount)
+			assert.Len(t, tcpMsg.Answer, tt.wantAnswerCount, "tcp answers = %d, want %d", len(tcpMsg.Answer), tt.wantAnswerCount)
 
 			// 正应答必须缓存且反映剥离后的结果；AAAA 被策略剥离后 Answer 为空，
 			// 属于 NODATA，没有 SOA 时按否定缓存策略不写入（否则会留下数小时的负条目）。
 			cached := d.cache.Get("example.com.", dns.TypeToString[tt.qtype], false)
 			if tt.wantAnswerCount == 0 {
-				if cached != nil {
-					t.Errorf("stripped AAAA answer should not be cached, got %d answers", len(cached.Answer))
-				}
+				assert.Nil(t, cached, "stripped AAAA answer should not be cached")
 				return
 			}
-			if cached == nil {
-				t.Fatal("answer was not cached")
-			}
-			if len(cached.Answer) != tt.wantAnswerCount {
-				t.Errorf("cached answers = %d, want %d", len(cached.Answer), tt.wantAnswerCount)
-			}
+			require.NotNil(t, cached, "answer was not cached")
+			assert.Len(t, cached.Answer, tt.wantAnswerCount, "cached answers = %d, want %d", len(cached.Answer), tt.wantAnswerCount)
 		})
 	}
 }
@@ -110,16 +100,10 @@ func TestPrepareProxiedClampsEDNS0(t *testing.T) {
 		msg := new(dns.Msg)
 		msg.SetQuestion("example.com.", dns.TypeA)
 		raw, err := msg.Pack()
-		if err != nil {
-			t.Fatalf("pack: %v", err)
-		}
+		require.NoError(t, err, "pack")
 		got, err := prepareProxied(msg, raw)
-		if err != nil {
-			t.Fatalf("prepareProxied: %v", err)
-		}
-		if len(got) != len(raw) || &got[0] != &raw[0] {
-			t.Error("raw payload should be reused verbatim when no clamping is needed")
-		}
+		require.NoError(t, err, "prepareProxied")
+		assert.False(t, len(got) != len(raw) || &got[0] != &raw[0], "raw payload should be reused verbatim when no clamping is needed")
 	})
 
 	t.Run("声明超大 EDNS0 时钳制并重打包", func(t *testing.T) {
@@ -128,35 +112,28 @@ func TestPrepareProxiedClampsEDNS0(t *testing.T) {
 		msg.SetEdns0(65535, false)
 
 		got, err := prepareProxied(msg, nil)
-		if err != nil {
-			t.Fatalf("prepareProxied: %v", err)
-		}
+		require.NoError(t, err, "prepareProxied")
 		unpacked := new(dns.Msg)
-		if err := unpacked.Unpack(got); err != nil {
-			t.Fatalf("unpack: %v", err)
+		{
+			err := unpacked.Unpack(got)
+			require.NoError(t, err, "unpack")
 		}
 		opt := unpacked.IsEdns0()
-		if opt == nil {
-			t.Fatal("EDNS0 option was dropped instead of clamped")
-		}
-		if opt.UDPSize() > protocol.MaxUDPDataSize {
-			t.Errorf("advertised UDP size = %d, want <= %d", opt.UDPSize(), protocol.MaxUDPDataSize)
-		}
+		require.NotNil(t, opt, "EDNS0 option was dropped instead of clamped")
+		assert.LessOrEqual(t, opt.UDPSize(), uint16(protocol.MaxUDPDataSize), "advertised UDP size = %d, want <= %d", opt.UDPSize(), protocol.MaxUDPDataSize)
 	})
 }
 
 // TestExecuteSyncBlockAndCacheHit 固定同步分支里两条不应触碰网络的路径。
 func TestExecuteSyncBlockAndCacheHit(t *testing.T) {
 	rt, err := router.New(router.Config{ProxyRule: router.ProxyRuleAuto, IPV6Rule: router.IPV6RuleDisable})
-	if err != nil {
-		t.Fatalf("router.New: %v", err)
-	}
+	require.NoError(t, err, "router.New")
 	d := &dnsInterceptor{
 		router: rt,
 		cache:  easydns.NewCache(""),
 		// 任何网络访问都应让测试失败。
 		dial: func(context.Context, string, string) (net.Conn, error) {
-			t.Error("executeSync must not dial for block/cache-hit actions")
+			assert.Fail(t, "executeSync must not dial for block/cache-hit actions")
 			return nil, net.ErrClosed
 		},
 	}
@@ -166,28 +143,21 @@ func TestExecuteSyncBlockAndCacheHit(t *testing.T) {
 	query.Id = 0x7777
 
 	resp, err := d.executeSync(dnsExchange{plan: dnsPlan{action: dnsActionBlock, domain: "blocked.example"}, src: "src", dst: "dst"}, query, "")
-	if err != nil {
-		t.Fatalf("executeSync(block): %v", err)
-	}
-	if !resp.Response || len(resp.Answer) != 0 {
-		t.Errorf("blocked reply = %+v, want a response with no answers", resp)
-	}
+	require.NoError(t, err, "executeSync(block)")
+	assert.False(t, !resp.Response || len(resp.Answer) != 0, "blocked reply = %+v, want a response with no answers", resp)
 
 	cached := new(dns.Msg)
 	cached.SetReply(query)
 	resp, err = d.executeSync(dnsExchange{
 		plan: dnsPlan{action: dnsActionCacheHit, cached: cached}, src: "src", dst: "dst",
 	}, query, "")
-	if err != nil {
-		t.Fatalf("executeSync(cache-hit): %v", err)
-	}
-	if resp != cached {
-		t.Error("cache-hit must return the cached message as-is")
-	}
+	require.NoError(t, err, "executeSync(cache-hit)")
+	assert.Same(t, cached, resp, "cache-hit must return the cached message as-is")
 
 	// proxy 动作不是同步分支：必须是显式的错误，而不是静默返回 nil。
-	if _, err := d.executeSync(dnsExchange{plan: dnsPlan{action: dnsActionProxy}}, query, ""); err == nil {
-		t.Error("executeSync(proxy) must report that the action is handled by the frontend")
+	{
+		_, err := d.executeSync(dnsExchange{plan: dnsPlan{action: dnsActionProxy}}, query, "")
+		require.Error(t, err, "executeSync(proxy) must report that the action is handled by the frontend")
 	}
 }
 
@@ -201,9 +171,7 @@ func TestDirectBranchIsShared(t *testing.T) {
 	t.Cleanup(func() { clientconfig.DirectDNSServers = oldDNS })
 
 	rt, err := router.New(router.Config{ProxyRule: router.ProxyRuleAuto, IPV6Rule: router.IPV6RuleDisable})
-	if err != nil {
-		t.Fatalf("router.New: %v", err)
-	}
+	require.NoError(t, err, "router.New")
 
 	d := &dnsInterceptor{
 		router: rt,
@@ -221,21 +189,14 @@ func TestDirectBranchIsShared(t *testing.T) {
 
 	plan := dnsPlan{action: dnsActionDirect, domain: "direct.example.com", qtype: "A"}
 	resp, err := d.executeSync(dnsExchange{plan: plan, src: "src", dst: responder}, query, responder)
-	if err != nil {
-		t.Fatalf("executeSync(direct): %v", err)
-	}
-	if resp.Id != query.Id {
-		t.Errorf("reply Id = %#x, want %#x", resp.Id, query.Id)
-	}
+	require.NoError(t, err, "executeSync(direct)")
+	assert.Equal(t, query.Id, resp.Id, "reply Id = %#x, want %#x", resp.Id, query.Id)
 
 	cached := d.cache.Get("direct.example.com.", "A", true)
-	if cached == nil {
-		t.Fatal("direct answer was not cached")
-	}
-	if len(cached.Answer) != 1 {
-		t.Fatalf("cached answers = %d, want 1", len(cached.Answer))
-	}
-	if a, ok := cached.Answer[0].(*dns.A); !ok || a.A.String() != "9.9.9.9" {
-		t.Errorf("cached answer = %v, want 9.9.9.9", cached.Answer[0])
+	require.NotNil(t, cached, "direct answer was not cached")
+	require.Len(t, cached.Answer, 1, "cached answers = %d, want 1", len(cached.Answer))
+	{
+		a, ok := cached.Answer[0].(*dns.A)
+		assert.False(t, !ok || a.A.String() != "9.9.9.9", "cached answer = %v, want 9.9.9.9", cached.Answer[0])
 	}
 }

@@ -307,7 +307,7 @@ func TestDecryptedReaderReturnsAllFramesInRecord(t *testing.T) {
 		got, err := dr.ReadFrame()
 		require.NoError(t, err)
 		require.Equal(t, want.Type, got.Type)
-		require.Equal(t, len(want.Payload), len(got.Payload))
+		require.Len(t, got.Payload, len(want.Payload))
 		if len(want.Payload) > 0 {
 			require.Equal(t, want.Payload, got.Payload)
 		}

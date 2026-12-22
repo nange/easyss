@@ -20,6 +20,8 @@ import (
 	"github.com/nange/easyss/v3/crypto"
 	"github.com/nange/easyss/v3/protocol"
 	"github.com/nange/easyss/v3/transport"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // testMasterKey 必须与 newTestStreamHandler 中使用的会话主密钥一致，测试才能
@@ -48,9 +50,7 @@ func newTCPDNSTestServer(t *testing.T, rt *router.Router, tr transport.Transport
 			DNSResp:    5 * time.Second,
 		},
 	})
-	if err != nil {
-		t.Fatalf("NewSocks5Server: %v", err)
-	}
+	require.NoError(t, err, "NewSocks5Server")
 	return srv
 }
 
@@ -59,9 +59,7 @@ func newTCPDNSTestServer(t *testing.T, rt *router.Router, tr transport.Transport
 func serveTCPDNSHandler(t *testing.T, srv *Socks5Server, target string) (net.Conn, *bufio.Reader) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen handler conn: %v", err)
-	}
+	require.NoError(t, err, "listen handler conn")
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -75,9 +73,7 @@ func serveTCPDNSHandler(t *testing.T, srv *Socks5Server, target string) (net.Con
 	}()
 
 	client, err := net.Dial("tcp", ln.Addr().String())
-	if err != nil {
-		t.Fatalf("dial handler conn: %v", err)
-	}
+	require.NoError(t, err, "dial handler conn")
 	t.Cleanup(func() { <-done })
 	t.Cleanup(func() { client.Close() }) //nolint:errcheck
 	t.Cleanup(func() { ln.Close() })     //nolint:errcheck
@@ -107,13 +103,6 @@ func newFakeEncryptedUpstream() *fakeEncryptedUpstream {
 		dataReady: make(chan struct{}),
 		closed:    make(chan struct{}),
 	}
-}
-
-// writtenLen 返回客户端已写入 c2s 方向的字节数（用于等待引导记录落盘）。
-func (f *fakeEncryptedUpstream) writtenLen() int {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return len(f.written)
 }
 
 func (f *fakeEncryptedUpstream) markDataReady() {
@@ -178,9 +167,10 @@ func (f *fakeEncryptedUpstream) Close() error {
 func (f *fakeEncryptedUpstream) serve(salt []byte, masterKey []byte, responder func(*dns.Msg) *dns.Msg) error {
 	// 客户端在引导记录写出之前不会去读应答（Receive 紧随 Open 之后），因此这里
 	// 必须等到引导记录（含 DNS 查询）真正落盘，否则应答会先于引导记录被读走。
-	deadline := time.Now().Add(3 * time.Second)
-	for f.writtenLen() == 0 && time.Now().Before(deadline) {
-		time.Sleep(2 * time.Millisecond)
+	select {
+	case <-f.dataReady:
+	case <-time.After(3 * time.Second):
+		return errors.New("bootstrap record never arrived")
 	}
 	f.mu.Lock()
 	bootstrap := append([]byte(nil), f.written...)
@@ -239,15 +229,12 @@ func (f *fakeEncryptedUpstream) serve(salt []byte, masterKey []byte, responder f
 func readSocks5Reply(t *testing.T, r *bufio.Reader) {
 	t.Helper()
 	var hdr [4]byte
-	if _, err := io.ReadFull(r, hdr[:]); err != nil {
-		t.Fatalf("read socks5 reply header: %v", err)
+	{
+		_, err := io.ReadFull(r, hdr[:])
+		require.NoError(t, err, "read socks5 reply header")
 	}
-	if hdr[0] != 0x05 {
-		t.Fatalf("socks5 version = %d, want 5", hdr[0])
-	}
-	if hdr[1] != 0x00 {
-		t.Fatalf("socks5 reply code = %d, want 0", hdr[1])
-	}
+	require.Equal(t, byte(0x05), hdr[0], "socks5 version = %d, want 5", hdr[0])
+	require.Equal(t, byte(0x00), hdr[1], "socks5 reply code = %d, want 0", hdr[1])
 	var addrLen int
 	switch hdr[3] {
 	case 0x01:
@@ -256,15 +243,17 @@ func readSocks5Reply(t *testing.T, r *bufio.Reader) {
 		addrLen = 16
 	case 0x03:
 		var l [1]byte
-		if _, err := io.ReadFull(r, l[:]); err != nil {
-			t.Fatalf("read domain length: %v", err)
+		{
+			_, err := io.ReadFull(r, l[:])
+			require.NoError(t, err, "read domain length")
 		}
 		addrLen = int(l[0])
 	default:
-		t.Fatalf("unknown atyp %d in socks5 reply", hdr[3])
+		require.Failf(t, "unknown atyp in socks5 reply", "atyp=%d", hdr[3])
 	}
-	if _, err := io.ReadFull(r, make([]byte, addrLen+2)); err != nil {
-		t.Fatalf("read socks5 reply address: %v", err)
+	{
+		_, err := io.ReadFull(r, make([]byte, addrLen+2))
+		require.NoError(t, err, "read socks5 reply address")
 	}
 }
 
@@ -278,12 +267,14 @@ const socks5ReplyTimeout = 2 * time.Second
 // 推迟到读到首条报文之后，规范客户端与它会互等，直到 streamIdleTimeout 才降级。
 func awaitSocks5Reply(t *testing.T, client net.Conn, br *bufio.Reader) {
 	t.Helper()
-	if err := client.SetReadDeadline(time.Now().Add(socks5ReplyTimeout)); err != nil {
-		t.Fatalf("set read deadline: %v", err)
+	{
+		err := client.SetReadDeadline(time.Now().Add(socks5ReplyTimeout))
+		require.NoError(t, err, "set read deadline")
 	}
 	readSocks5Reply(t, br)
-	if err := client.SetReadDeadline(time.Time{}); err != nil {
-		t.Fatalf("clear read deadline: %v", err)
+	{
+		err := client.SetReadDeadline(time.Time{})
+		require.NoError(t, err, "clear read deadline")
 	}
 }
 
@@ -297,26 +288,24 @@ func TestTCPDNSMessageFraming(t *testing.T) {
 		q := new(dns.Msg)
 		q.SetQuestion("framing.example.com.", dns.TypeA)
 		if err := writeTCPDNSMessage(server, q); err != nil {
-			t.Errorf("write: %v", err)
+			assert.NoError(t, err, "write")
 		}
 	}()
 
 	server.SetReadDeadline(time.Now().Add(2 * time.Second)) //nolint:errcheck
 	msg, err := readTCPDNSMessage(bufio.NewReader(client), nil)
-	if err != nil {
-		t.Fatalf("read round-trip: %v", err)
-	}
-	if len(msg.Question) != 1 || msg.Question[0].Name != "framing.example.com." {
-		t.Errorf("question = %v, want framing.example.com.", msg.Question)
-	}
+	require.NoError(t, err, "read round-trip")
+	assert.False(t, len(msg.Question) != 1 || msg.Question[0].Name != "framing.example.com.", "question = %v, want framing.example.com.", msg.Question)
 
 	// 零长度：拒绝。
-	if _, err := readTCPDNSMessage(bufio.NewReader(&bytesReader{data: []byte{0, 0}}), nil); err == nil {
-		t.Error("zero-length message accepted, want error")
+	{
+		_, err := readTCPDNSMessage(bufio.NewReader(&bytesReader{data: []byte{0, 0}}), nil)
+		require.Error(t, err, "zero-length message accepted, want error")
 	}
 	// 超长：拒绝。
-	if _, err := readTCPDNSMessage(bufio.NewReader(&bytesReader{data: []byte{0xff, 0xff}}), nil); err == nil {
-		t.Error("oversized length accepted, want error")
+	{
+		_, err := readTCPDNSMessage(bufio.NewReader(&bytesReader{data: []byte{0xff, 0xff}}), nil)
+		require.Error(t, err, "oversized length accepted, want error")
 	}
 }
 
@@ -345,9 +334,7 @@ func TestHandleTCPDNSDirect(t *testing.T) {
 	t.Cleanup(func() { clientconfig.DirectDNSServers = oldDNS })
 
 	rt, err := router.New(router.Config{ProxyRule: router.ProxyRuleAuto, IPV6Rule: router.IPV6RuleDisable})
-	if err != nil {
-		t.Fatalf("router.New: %v", err)
-	}
+	require.NoError(t, err, "router.New")
 	rt.AddDirectDomain("direct.example.com")
 
 	srv := newTCPDNSTestServer(t, rt, &mockTransport{})
@@ -357,34 +344,24 @@ func TestHandleTCPDNSDirect(t *testing.T) {
 	q.SetQuestion("direct.example.com.", dns.TypeA)
 	q.Id = 0x1234
 	awaitSocks5Reply(t, client, br)
-	if err := writeTCPDNSMessage(client, q); err != nil {
-		t.Fatalf("write query: %v", err)
+	{
+		err := writeTCPDNSMessage(client, q)
+		require.NoError(t, err, "write query")
 	}
 
 	resp, err := readTCPDNSMessage(br, nil)
-	if err != nil {
-		t.Fatalf("read response: %v", err)
-	}
-	if resp.Id != 0x1234 {
-		t.Errorf("response id = %#x, want %#x", resp.Id, 0x1234)
-	}
-	if resp.Rcode != dns.RcodeSuccess {
-		t.Fatalf("rcode = %d, want NOERROR (requested resolver must be dialed)", resp.Rcode)
-	}
-	if len(resp.Answer) != 1 {
-		t.Fatalf("answers = %d, want 1", len(resp.Answer))
-	}
+	require.NoError(t, err, "read response")
+	assert.Equal(t, uint16(0x1234), resp.Id, "response id = %#x, want %#x", resp.Id, 0x1234)
+	require.Equal(t, dns.RcodeSuccess, resp.Rcode, "rcode = %d, want NOERROR (requested resolver must be dialed)", resp.Rcode)
+	require.Len(t, resp.Answer, 1, "answers = %d, want 1", len(resp.Answer))
 	a, ok := resp.Answer[0].(*dns.A)
-	if !ok {
-		t.Fatalf("answer type = %T, want *dns.A", resp.Answer[0])
-	}
-	if a.A.String() != "1.2.3.4" {
-		t.Errorf("answer = %s, want 1.2.3.4", a.A.String())
-	}
+	require.True(t, ok, "answer type = %T, want *dns.A", resp.Answer[0])
+	assert.Equal(t, "1.2.3.4", a.A.String(), "answer = %s, want 1.2.3.4", a.A.String())
 
 	// 结果应写入直连缓存。
-	if cached := srv.dns.cache.Get("direct.example.com.", "A", true); cached == nil {
-		t.Error("direct answer not cached")
+	{
+		cached := srv.dns.cache.Get("direct.example.com.", "A", true)
+		assert.NotNil(t, cached, "direct answer not cached")
 	}
 }
 
@@ -398,9 +375,7 @@ func TestHandleTCPDNSDirectFallsBackToBuiltinList(t *testing.T) {
 	t.Cleanup(func() { clientconfig.DirectDNSServers = oldDNS })
 
 	rt, err := router.New(router.Config{ProxyRule: router.ProxyRuleAuto, IPV6Rule: router.IPV6RuleDisable})
-	if err != nil {
-		t.Fatalf("router.New: %v", err)
-	}
+	require.NoError(t, err, "router.New")
 	rt.AddDirectDomain("direct.example.com")
 
 	srv := newTCPDNSTestServer(t, rt, &mockTransport{})
@@ -409,28 +384,21 @@ func TestHandleTCPDNSDirectFallsBackToBuiltinList(t *testing.T) {
 	q := new(dns.Msg)
 	q.SetQuestion("direct.example.com.", dns.TypeA)
 	awaitSocks5Reply(t, client, br)
-	if err := writeTCPDNSMessage(client, q); err != nil {
-		t.Fatalf("write query: %v", err)
+	{
+		err := writeTCPDNSMessage(client, q)
+		require.NoError(t, err, "write query")
 	}
 
 	resp, err := readTCPDNSMessage(br, nil)
-	if err != nil {
-		t.Fatalf("read response: %v", err)
-	}
-	if len(resp.Answer) != 1 {
-		t.Fatalf("answers = %d, want 1 (builtin list fallback)", len(resp.Answer))
-	}
+	require.NoError(t, err, "read response")
+	require.Len(t, resp.Answer, 1, "answers = %d, want 1 (builtin list fallback)", len(resp.Answer))
 	a, ok := resp.Answer[0].(*dns.A)
-	if !ok || a.A.String() != "5.6.7.8" {
-		t.Fatalf("answer = %v, want 5.6.7.8", resp.Answer[0])
-	}
+	require.False(t, !ok || a.A.String() != "5.6.7.8", "answer = %v, want 5.6.7.8", resp.Answer[0])
 }
 
 func TestHandleTCPDNSBlock(t *testing.T) {
 	rt, err := router.New(router.Config{ProxyRule: router.ProxyRuleAutoBlock, IPV6Rule: router.IPV6RuleDisable})
-	if err != nil {
-		t.Fatalf("router.New: %v", err)
-	}
+	require.NoError(t, err, "router.New")
 
 	srv := newTCPDNSTestServer(t, rt, &mockTransport{})
 	client, br := serveTCPDNSHandler(t, srv, "223.5.5.5:53")
@@ -439,36 +407,29 @@ func TestHandleTCPDNSBlock(t *testing.T) {
 	q.SetQuestion("adsensecamp.com.", dns.TypeA)
 	q.Id = 0x1111
 	awaitSocks5Reply(t, client, br)
-	if err := writeTCPDNSMessage(client, q); err != nil {
-		t.Fatalf("write query: %v", err)
+	{
+		err := writeTCPDNSMessage(client, q)
+		require.NoError(t, err, "write query")
 	}
 
 	resp, err := readTCPDNSMessage(br, nil)
-	if err != nil {
-		t.Fatalf("read response: %v", err)
-	}
-	if resp.Id != 0x1111 {
-		t.Errorf("response id = %#x, want %#x", resp.Id, 0x1111)
-	}
+	require.NoError(t, err, "read response")
+	assert.Equal(t, uint16(0x1111), resp.Id, "response id = %#x, want %#x", resp.Id, 0x1111)
 	// 屏蔽语义与 UDP 路径保持一致：NOERROR + 空答案（而不是 REFUSED），
 	// 否则部分 stub resolver 会绕过负缓存反复重试同一域名。
-	if resp.Rcode != dns.RcodeSuccess {
-		t.Errorf("rcode = %d, want NOERROR", resp.Rcode)
-	}
-	if len(resp.Answer) != 0 {
-		t.Errorf("answers = %d, want 0", len(resp.Answer))
-	}
-	if !resp.Response {
-		t.Error("blocked reply must have the response bit set")
-	}
+	assert.Equal(t, dns.RcodeSuccess, resp.Rcode, "rcode = %d, want NOERROR", resp.Rcode)
+	assert.Empty(t, resp.Answer, "answers = %d, want 0", len(resp.Answer))
+	assert.True(t, resp.Response, "blocked reply must have the response bit set")
 }
 
 // upstreamTransport 记录最近一次 Open 请求里的 salt，使测试能构造出与服务端
 // 完全一致的加密密钥；承载应答的流由调用方通过 newTCPDNSProxyServer 传入。
 type upstreamTransport struct {
 	*mockTransport
-	mu   sync.Mutex
-	salt []byte
+	mu        sync.Mutex
+	salt      []byte
+	saltReady chan struct{}
+	saltOnce  sync.Once
 }
 
 func (u *upstreamTransport) Open(ctx context.Context, req transport.OpenRequest) (transport.Stream, error) {
@@ -479,6 +440,9 @@ func (u *upstreamTransport) Open(ctx context.Context, req transport.OpenRequest)
 	u.mu.Lock()
 	u.salt = raw
 	u.mu.Unlock()
+	if u.saltReady != nil {
+		u.saltOnce.Do(func() { close(u.saltReady) })
+	}
 	return u.mockTransport.Open(ctx, req)
 }
 
@@ -493,11 +457,12 @@ func (u *upstreamTransport) saltOf() []byte {
 // 收到 Open 后即可取到 salt。
 func newTCPDNSProxyServer(t *testing.T, rt *router.Router, stream transport.Stream) (*Socks5Server, *upstreamTransport) {
 	t.Helper()
-	tr := &upstreamTransport{mockTransport: &mockTransport{streams: []transport.Stream{stream}}}
-	srv := newTCPDNSTestServer(t, rt, tr)
-	if srv.directDialContext == nil {
-		t.Fatal("directDialContext must be set by the constructor")
+	tr := &upstreamTransport{
+		mockTransport: &mockTransport{streams: []transport.Stream{stream}},
+		saltReady:     make(chan struct{}),
 	}
+	srv := newTCPDNSTestServer(t, rt, tr)
+	require.NotNil(t, srv.directDialContext, "directDialContext must be set by the constructor")
 	srv.directDialContext = func(context.Context, string, string) (net.Conn, error) {
 		return nil, errors.New("direct dial must not be used on the proxy path")
 	}
@@ -509,9 +474,7 @@ func newTCPDNSProxyServer(t *testing.T, rt *router.Router, stream transport.Stre
 // 沉默 → SERVFAIL 的失败路径）。
 func TestHandleTCPDNSProxySuccess(t *testing.T) {
 	rt, err := router.New(router.Config{ProxyRule: router.ProxyRuleAuto, IPV6Rule: router.IPV6RuleDisable})
-	if err != nil {
-		t.Fatalf("router.New: %v", err)
-	}
+	require.NoError(t, err, "router.New")
 	rt.AddProxyDomain("proxy.example.com")
 
 	stream := newFakeEncryptedUpstream()
@@ -521,8 +484,11 @@ func TestHandleTCPDNSProxySuccess(t *testing.T) {
 	serveErr := make(chan error, 1)
 	go func() {
 		// salt 要等 Open 被调用后才有值，这里让它先就绪。
-		for i := 0; i < 200 && tr.saltOf() == nil; i++ {
-			time.Sleep(5 * time.Millisecond)
+		select {
+		case <-tr.saltReady:
+		case <-time.After(time.Second):
+			serveErr <- errors.New("transport never opened a stream")
+			return
 		}
 		salt := tr.saltOf()
 		if salt == nil {
@@ -544,34 +510,26 @@ func TestHandleTCPDNSProxySuccess(t *testing.T) {
 	q.SetQuestion("proxy.example.com.", dns.TypeA)
 	q.Id = 0x3333
 	awaitSocks5Reply(t, client, br)
-	if err := writeTCPDNSMessage(client, q); err != nil {
-		t.Fatalf("write query: %v", err)
+	{
+		err := writeTCPDNSMessage(client, q)
+		require.NoError(t, err, "write query")
 	}
 
 	select {
 	case err := <-serveErr:
-		if err != nil {
-			t.Fatalf("fake upstream: %v", err)
-		}
+		require.NoError(t, err, "fake upstream")
 	case <-time.After(3 * time.Second):
-		t.Fatal("fake upstream never served the query")
+		require.Fail(t, "fake upstream never served the query")
 	}
 	resp, err := readTCPDNSMessage(br, nil)
-	if err != nil {
-		t.Fatalf("read response: %v", err)
-	}
-	if resp.Id != 0x3333 || resp.Rcode != dns.RcodeSuccess {
-		t.Fatalf("response id = %#x rcode = %d, want id 0x3333 NOERROR", resp.Id, resp.Rcode)
-	}
-	if len(resp.Answer) != 1 {
-		t.Fatalf("answers = %d, want 1", len(resp.Answer))
-	}
+	require.NoError(t, err, "read response")
+	require.False(t, resp.Id != 0x3333 || resp.Rcode != dns.RcodeSuccess, "response id = %#x rcode = %d, want id 0x3333 NOERROR", resp.Id, resp.Rcode)
+	require.Len(t, resp.Answer, 1, "answers = %d, want 1", len(resp.Answer))
 	a, ok := resp.Answer[0].(*dns.A)
-	if !ok || a.A.String() != "9.9.9.9" {
-		t.Fatalf("answer = %v, want 9.9.9.9", resp.Answer[0])
-	}
-	if cached := srv.dns.cache.Get("proxy.example.com.", "A", false); cached == nil {
-		t.Error("proxied answer not cached")
+	require.False(t, !ok || a.A.String() != "9.9.9.9", "answer = %v, want 9.9.9.9", resp.Answer[0])
+	{
+		cached := srv.dns.cache.Get("proxy.example.com.", "A", false)
+		assert.NotNil(t, cached, "proxied answer not cached")
 	}
 
 	// 隧道里必须是裸 DNS 报文：TCP DNS 的两字节长度前缀在 `readFirstTCPDNS` 里已剥掉，
@@ -580,34 +538,25 @@ func TestHandleTCPDNSProxySuccess(t *testing.T) {
 	payload := append([]byte(nil), stream.firstPayload...)
 	stream.mu.Unlock()
 	packed, err := q.Pack()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(payload, packed) {
-		t.Fatalf("tunnel payload = % x, want exactly msg.Pack() = % x", payload, packed)
-	}
+	require.NoError(t, err)
+	require.Equal(t, packed, payload, "tunnel payload = % x, want exactly msg.Pack() = % x", payload, packed)
 	decoded := new(dns.Msg)
-	if err := decoded.Unpack(payload); err != nil {
-		t.Fatalf("the tunnel payload must be a bare DNS message: %v", err)
+	{
+		err := decoded.Unpack(payload)
+		require.NoError(t, err, "the tunnel payload must be a bare DNS message")
 	}
-	if len(decoded.Question) != 1 || decoded.Question[0].Name != "proxy.example.com." {
-		t.Fatalf("question = %v, want proxy.example.com.", decoded.Question)
-	}
+	require.False(t, len(decoded.Question) != 1 || decoded.Question[0].Name != "proxy.example.com.", "question = %v, want proxy.example.com.", decoded.Question)
 }
 
 // TestHandleTCPDNSFallbackNonDNSDirectCrossPath 守住首条报文不是 DNS 查询时的回退：
 // 连接必须完整交回 routeTCP，而不是留下一个从未应答的 SOCKS5 连接。
 func TestHandleTCPDNSFallbackNonDNSDirectCrossPath(t *testing.T) {
 	rt, err := router.New(router.Config{ProxyRule: router.ProxyRuleAuto, IPV6Rule: router.IPV6RuleDisable})
-	if err != nil {
-		t.Fatalf("router.New: %v", err)
-	}
+	require.NoError(t, err, "router.New")
 	rt.AddDirectDomain("direct.example.com")
 
 	upstreamLn, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen upstream: %v", err)
-	}
+	require.NoError(t, err, "listen upstream")
 	t.Cleanup(func() { upstreamLn.Close() }) //nolint:errcheck
 	got := make(chan string, 1)
 	go func() {
@@ -632,8 +581,9 @@ func TestHandleTCPDNSFallbackNonDNSDirectCrossPath(t *testing.T) {
 	awaitSocks5Reply(t, client, br)
 
 	// "hello" 的前两字节被当作长度字段后读不满 → 首条报文解析失败 → 回退中继。
-	if _, err := client.Write([]byte("hello")); err != nil {
-		t.Fatalf("write non-dns bytes: %v", err)
+	{
+		_, err := client.Write([]byte("hello"))
+		require.NoError(t, err, "write non-dns bytes")
 	}
 	if tc, ok := client.(*net.TCPConn); ok {
 		_ = tc.CloseWrite()
@@ -641,19 +591,15 @@ func TestHandleTCPDNSFallbackNonDNSDirectCrossPath(t *testing.T) {
 
 	select {
 	case s := <-got:
-		if s != "hello" {
-			t.Errorf("upstream received %q, want %q", s, "hello")
-		}
+		assert.Equal(t, "hello", s, "upstream received %q, want %q", s, "hello")
 	case <-time.After(5 * time.Second):
-		t.Fatal("upstream did not receive relayed bytes")
+		require.Fail(t, "upstream did not receive relayed bytes")
 	}
 }
 
 func TestHandleTCPDNSProxyUpstreamFailure(t *testing.T) {
 	rt, err := router.New(router.Config{ProxyRule: router.ProxyRuleAuto, IPV6Rule: router.IPV6RuleDisable})
-	if err != nil {
-		t.Fatalf("router.New: %v", err)
-	}
+	require.NoError(t, err, "router.New")
 	rt.AddProxyDomain("proxy.example.com")
 
 	tr := &mockTransport{}
@@ -664,36 +610,28 @@ func TestHandleTCPDNSProxyUpstreamFailure(t *testing.T) {
 	q.SetQuestion("proxy.example.com.", dns.TypeA)
 	q.Id = 0x2222
 	awaitSocks5Reply(t, client, br)
-	if err := writeTCPDNSMessage(client, q); err != nil {
-		t.Fatalf("write query: %v", err)
+	{
+		err := writeTCPDNSMessage(client, q)
+		require.NoError(t, err, "write query")
 	}
 
 	resp, err := readTCPDNSMessage(br, nil)
-	if err != nil {
-		t.Fatalf("read response: %v", err)
-	}
-	if resp.Id != 0x2222 {
-		t.Errorf("response id = %#x, want %#x", resp.Id, 0x2222)
-	}
-	if resp.Rcode != dns.RcodeServerFailure {
-		t.Errorf("rcode = %d, want SERVFAIL (mock upstream silent)", resp.Rcode)
-	}
-	if got := tr.openCalls(); got != 1 {
-		t.Errorf("transport open calls = %d, want 1 (proxied query must open a tunnel exchange)", got)
+	require.NoError(t, err, "read response")
+	assert.Equal(t, uint16(0x2222), resp.Id, "response id = %#x, want %#x", resp.Id, 0x2222)
+	assert.Equal(t, dns.RcodeServerFailure, resp.Rcode, "rcode = %d, want SERVFAIL (mock upstream silent)", resp.Rcode)
+	{
+		got := tr.openCalls()
+		assert.Equal(t, 1, got, "transport open calls = %d, want 1 (proxied query must open a tunnel exchange)", got)
 	}
 }
 
 func TestHandleTCPDNSFallbackNonDNS(t *testing.T) {
 	rt, err := router.New(router.Config{ProxyRule: router.ProxyRuleAuto, IPV6Rule: router.IPV6RuleDisable})
-	if err != nil {
-		t.Fatalf("router.New: %v", err)
-	}
+	require.NoError(t, err, "router.New")
 
 	// 本地 TCP 目标：验证回退中继把非 DNS 字节原样送达（而非丢弃或泄漏到隧道外）。
 	targetLn, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen target: %v", err)
-	}
+	require.NoError(t, err, "listen target")
 	t.Cleanup(func() { targetLn.Close() }) //nolint:errcheck
 	got := make(chan string, 1)
 	go func() {
@@ -716,8 +654,9 @@ func TestHandleTCPDNSFallbackNonDNS(t *testing.T) {
 
 	// "he" 会被当作长度字段（0x6865 = 26725），后续字节读不满 → 首条报文解析失败
 	// → 回退普通中继，且不丢已读字节。
-	if _, err := client.Write([]byte("hello")); err != nil {
-		t.Fatalf("write non-dns bytes: %v", err)
+	{
+		_, err := client.Write([]byte("hello"))
+		require.NoError(t, err, "write non-dns bytes")
 	}
 	if tc, ok := client.(*net.TCPConn); ok {
 		_ = tc.CloseWrite()
@@ -725,11 +664,9 @@ func TestHandleTCPDNSFallbackNonDNS(t *testing.T) {
 
 	select {
 	case s := <-got:
-		if s != "hello" {
-			t.Errorf("target received %q, want %q", s, "hello")
-		}
+		assert.Equal(t, "hello", s, "target received %q, want %q", s, "hello")
 	case <-time.After(5 * time.Second):
-		t.Fatal("target did not receive relayed bytes")
+		require.Fail(t, "target did not receive relayed bytes")
 	}
 }
 
@@ -740,9 +677,7 @@ func TestHandleTCPDNSMultipleQueries(t *testing.T) {
 	t.Cleanup(func() { clientconfig.DirectDNSServers = oldDNS })
 
 	rt, err := router.New(router.Config{ProxyRule: router.ProxyRuleAuto, IPV6Rule: router.IPV6RuleDisable})
-	if err != nil {
-		t.Fatalf("router.New: %v", err)
-	}
+	require.NoError(t, err, "router.New")
 	rt.AddDirectDomain("direct.example.com")
 	rt.AddProxyDomain("proxy.example.com")
 
@@ -754,55 +689,44 @@ func TestHandleTCPDNSMultipleQueries(t *testing.T) {
 	q1.SetQuestion("direct.example.com.", dns.TypeA)
 	q1.Id = 1
 	awaitSocks5Reply(t, client, br)
-	if err := writeTCPDNSMessage(client, q1); err != nil {
-		t.Fatalf("write query 1: %v", err)
+	{
+		err := writeTCPDNSMessage(client, q1)
+		require.NoError(t, err, "write query 1")
 	}
 	r1, err := readTCPDNSMessage(br, nil)
-	if err != nil {
-		t.Fatalf("read response 1: %v", err)
-	}
-	if r1.Id != 1 || len(r1.Answer) != 1 {
-		t.Fatalf("response 1 = id %d, %d answers; want id 1, 1 answer", r1.Id, len(r1.Answer))
-	}
+	require.NoError(t, err, "read response 1")
+	require.False(t, r1.Id != 1 || len(r1.Answer) != 1, "response 1 = id %d, %d answers; want id 1, 1 answer", r1.Id, len(r1.Answer))
 
 	// 第二条：代理（mock 上游沉默 → SERVFAIL）。
 	q2 := new(dns.Msg)
 	q2.SetQuestion("proxy.example.com.", dns.TypeA)
 	q2.Id = 2
-	if err := writeTCPDNSMessage(client, q2); err != nil {
-		t.Fatalf("write query 2: %v", err)
+	{
+		err := writeTCPDNSMessage(client, q2)
+		require.NoError(t, err, "write query 2")
 	}
 	r2, err := readTCPDNSMessage(br, nil)
-	if err != nil {
-		t.Fatalf("read response 2: %v", err)
-	}
-	if r2.Id != 2 || r2.Rcode != dns.RcodeServerFailure {
-		t.Fatalf("response 2 = id %d, rcode %d; want id 2, SERVFAIL", r2.Id, r2.Rcode)
-	}
+	require.NoError(t, err, "read response 2")
+	require.False(t, r2.Id != 2 || r2.Rcode != dns.RcodeServerFailure, "response 2 = id %d, rcode %d; want id 2, SERVFAIL", r2.Id, r2.Rcode)
 
 	// 第三条：同一连接上命中第一条的直连缓存。
 	q3 := new(dns.Msg)
 	q3.SetQuestion("direct.example.com.", dns.TypeA)
 	q3.Id = 3
-	if err := writeTCPDNSMessage(client, q3); err != nil {
-		t.Fatalf("write query 3: %v", err)
+	{
+		err := writeTCPDNSMessage(client, q3)
+		require.NoError(t, err, "write query 3")
 	}
 	r3, err := readTCPDNSMessage(br, nil)
-	if err != nil {
-		t.Fatalf("read response 3: %v", err)
-	}
-	if r3.Id != 3 || len(r3.Answer) != 1 {
-		t.Fatalf("response 3 = id %d, %d answers; want id 3, 1 answer (cache hit)", r3.Id, len(r3.Answer))
-	}
+	require.NoError(t, err, "read response 3")
+	require.False(t, r3.Id != 3 || len(r3.Answer) != 1, "response 3 = id %d, %d answers; want id 3, 1 answer (cache hit)", r3.Id, len(r3.Answer))
 }
 
 // TestHandleTCPDNSProxyExchangeRecreatedAfterFailure 守住失效交换的清理：失败后残留的
 // 已关闭交换必须移出会话池，否则该连接后续代理查询永远 SERVFAIL。
 func TestHandleTCPDNSProxyExchangeRecreatedAfterFailure(t *testing.T) {
 	rt, err := router.New(router.Config{ProxyRule: router.ProxyRuleAuto, IPV6Rule: router.IPV6RuleDisable})
-	if err != nil {
-		t.Fatalf("router.New: %v", err)
-	}
+	require.NoError(t, err, "router.New")
 	rt.AddProxyDomain("proxy.example.com")
 
 	tr := &mockTransport{}
@@ -814,33 +738,28 @@ func TestHandleTCPDNSProxyExchangeRecreatedAfterFailure(t *testing.T) {
 	q1.SetQuestion("proxy.example.com.", dns.TypeA)
 	q1.Id = 1
 	awaitSocks5Reply(t, client, br)
-	if err := writeTCPDNSMessage(client, q1); err != nil {
-		t.Fatalf("write query 1: %v", err)
+	{
+		err := writeTCPDNSMessage(client, q1)
+		require.NoError(t, err, "write query 1")
 	}
 	r1, err := readTCPDNSMessage(br, nil)
-	if err != nil {
-		t.Fatalf("read response 1: %v", err)
-	}
-	if r1.Rcode != dns.RcodeServerFailure {
-		t.Fatalf("response 1 rcode = %d, want SERVFAIL", r1.Rcode)
-	}
+	require.NoError(t, err, "read response 1")
+	require.Equal(t, dns.RcodeServerFailure, r1.Rcode, "response 1 rcode = %d, want SERVFAIL", r1.Rcode)
 
 	// 第二条代理查询：必须重建新交换并再次走代理路径，仍回 SERVFAIL。
 	q2 := new(dns.Msg)
 	q2.SetQuestion("proxy.example.com.", dns.TypeA)
 	q2.Id = 2
-	if err := writeTCPDNSMessage(client, q2); err != nil {
-		t.Fatalf("write query 2: %v", err)
+	{
+		err := writeTCPDNSMessage(client, q2)
+		require.NoError(t, err, "write query 2")
 	}
 	r2, err := readTCPDNSMessage(br, nil)
-	if err != nil {
-		t.Fatalf("read response 2: %v", err)
-	}
-	if r2.Id != 2 || r2.Rcode != dns.RcodeServerFailure {
-		t.Fatalf("response 2 = id %d, rcode %d; want id 2, SERVFAIL", r2.Id, r2.Rcode)
-	}
-	if got := tr.openCalls(); got != 2 {
-		t.Errorf("transport open calls = %d, want 2 (stale exchange must be invalidated and rebuilt)", got)
+	require.NoError(t, err, "read response 2")
+	require.False(t, r2.Id != 2 || r2.Rcode != dns.RcodeServerFailure, "response 2 = id %d, rcode %d; want id 2, SERVFAIL", r2.Id, r2.Rcode)
+	{
+		got := tr.openCalls()
+		assert.Equal(t, 2, got, "transport open calls = %d, want 2 (stale exchange must be invalidated and rebuilt)", got)
 	}
 }
 
@@ -848,9 +767,7 @@ func TestHandleTCPDNSProxyExchangeRecreatedAfterFailure(t *testing.T) {
 // SOCKS5 应答前不发送任何字节，把应答推迟到读到首条 DNS 报文之后就会双方互等。
 func TestHandleTCPDNSRepliesBeforeAnyQueryArrives(t *testing.T) {
 	rt, err := router.New(router.Config{ProxyRule: router.ProxyRuleAutoBlock, IPV6Rule: router.IPV6RuleDisable})
-	if err != nil {
-		t.Fatalf("router.New: %v", err)
-	}
+	require.NoError(t, err, "router.New")
 
 	srv := newTCPDNSTestServer(t, rt, &mockTransport{})
 	client, br := serveTCPDNSHandler(t, srv, "223.5.5.5:53")
@@ -862,16 +779,13 @@ func TestHandleTCPDNSRepliesBeforeAnyQueryArrives(t *testing.T) {
 	q := new(dns.Msg)
 	q.SetQuestion("adsensecamp.com.", dns.TypeA)
 	q.Id = 0x7777
-	if err := writeTCPDNSMessage(client, q); err != nil {
-		t.Fatalf("write query: %v", err)
+	{
+		err := writeTCPDNSMessage(client, q)
+		require.NoError(t, err, "write query")
 	}
 	resp, err := readTCPDNSMessage(br, nil)
-	if err != nil {
-		t.Fatalf("read response: %v", err)
-	}
-	if resp.Id != 0x7777 || !resp.Response {
-		t.Fatalf("response id = %#x response bit = %v, want the blocked answer for 0x7777", resp.Id, resp.Response)
-	}
+	require.NoError(t, err, "read response")
+	require.False(t, resp.Id != 0x7777 || !resp.Response, "response id = %#x response bit = %v, want the blocked answer for 0x7777", resp.Id, resp.Response)
 }
 
 // TestHandleTCPDNSFallbackRepliesExactlyOnce 覆盖应答先行带来的新不变量：回退路径
@@ -879,16 +793,12 @@ func TestHandleTCPDNSRepliesBeforeAnyQueryArrives(t *testing.T) {
 // 的应答会被客户端当成中继数据，污染整条流。
 func TestHandleTCPDNSFallbackRepliesExactlyOnce(t *testing.T) {
 	rt, err := router.New(router.Config{ProxyRule: router.ProxyRuleAuto, IPV6Rule: router.IPV6RuleDisable})
-	if err != nil {
-		t.Fatalf("router.New: %v", err)
-	}
+	require.NoError(t, err, "router.New")
 
 	// 本地 TCP 目标（LAN → 直连）：只读取、不回写，因此应答之后客户端再收到任何
 	// 字节都只能来自多写的应答。
 	targetLn, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen target: %v", err)
-	}
+	require.NoError(t, err, "listen target")
 	t.Cleanup(func() { targetLn.Close() }) //nolint:errcheck
 	got := make(chan string, 1)
 	go func() {
@@ -907,8 +817,9 @@ func TestHandleTCPDNSFallbackRepliesExactlyOnce(t *testing.T) {
 	awaitSocks5Reply(t, client, br)
 
 	// "hello" 的前两字节被当作长度字段后读不满 → 首条报文解析失败 → 回退中继。
-	if _, err := client.Write([]byte("hello")); err != nil {
-		t.Fatalf("write non-dns bytes: %v", err)
+	{
+		_, err := client.Write([]byte("hello"))
+		require.NoError(t, err, "write non-dns bytes")
 	}
 	if tc, ok := client.(*net.TCPConn); ok {
 		_ = tc.CloseWrite()
@@ -916,25 +827,20 @@ func TestHandleTCPDNSFallbackRepliesExactlyOnce(t *testing.T) {
 
 	select {
 	case s := <-got:
-		if s != "hello" {
-			t.Errorf("target received %q, want %q", s, "hello")
-		}
+		assert.Equal(t, "hello", s, "target received %q, want %q", s, "hello")
 	case <-time.After(5 * time.Second):
-		t.Fatal("target did not receive relayed bytes")
+		require.Fail(t, "target did not receive relayed bytes")
 	}
 
 	// 应答之后不该再有任何字节：目标不回写，所以这里只能读到 EOF 或超时。
-	if err := client.SetReadDeadline(time.Now().Add(300 * time.Millisecond)); err != nil {
-		t.Fatalf("set read deadline: %v", err)
+	{
+		err := client.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+		require.NoError(t, err, "set read deadline")
 	}
 	buf := make([]byte, 32)
 	n, err := br.Read(buf)
-	if n > 0 {
-		t.Fatalf("client received %d unexpected bytes after the single socks5 reply: %q", n, buf[:n])
-	}
-	if err == nil {
-		t.Fatal("expected EOF or a read timeout after the single socks5 reply")
-	}
+	require.LessOrEqual(t, n, 0, "client received %d unexpected bytes after the single socks5 reply: %q", n, buf[:n])
+	require.Error(t, err, "expected EOF or a read timeout after the single socks5 reply")
 }
 
 // TestHandleTCPDNSRejectedAfterReplyCloses 覆盖"已应答后无法再拒绝"：回退路径遇到
@@ -942,33 +848,29 @@ func TestHandleTCPDNSFallbackRepliesExactlyOnce(t *testing.T) {
 // 失败应答——那个应答同样会被客户端当成中继数据。
 func TestHandleTCPDNSRejectedAfterReplyCloses(t *testing.T) {
 	rt, err := router.New(router.Config{ProxyRule: router.ProxyRuleAuto, IPV6Rule: router.IPV6RuleDisable})
-	if err != nil {
-		t.Fatalf("router.New: %v", err)
-	}
+	require.NoError(t, err, "router.New")
 
 	srv := newTCPDNSTestServer(t, rt, &mockTransport{})
 	client, br := serveTCPDNSHandler(t, srv, "[::1]:53")
 	awaitSocks5Reply(t, client, br)
 
 	// 非 DNS 首报文 → 回退 routeTCP → IPv6 门禁拒绝（已应答，因此只关闭）。
-	if _, err := client.Write([]byte("hello")); err != nil {
-		t.Fatalf("write non-dns bytes: %v", err)
+	{
+		_, err := client.Write([]byte("hello"))
+		require.NoError(t, err, "write non-dns bytes")
 	}
 	if tc, ok := client.(*net.TCPConn); ok {
 		_ = tc.CloseWrite()
 	}
 
-	if err := client.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
-		t.Fatalf("set read deadline: %v", err)
+	{
+		err := client.SetReadDeadline(time.Now().Add(2 * time.Second))
+		require.NoError(t, err, "set read deadline")
 	}
 	buf := make([]byte, 32)
 	n, err := br.Read(buf)
-	if n > 0 {
-		t.Fatalf("client received %d unexpected bytes: a second socks5 reply would be read as relayed data", n)
-	}
-	if !errors.Is(err, io.EOF) {
-		t.Fatalf("read error = %v, want EOF (the connection must be closed, not left hanging)", err)
-	}
+	require.LessOrEqual(t, n, 0, "client received %d unexpected bytes: a second socks5 reply would be read as relayed data", n)
+	require.ErrorIs(t, err, io.EOF, "read error = %v, want EOF (the connection must be closed, not left hanging)", err)
 }
 
 // TestHandleTCPDNSProxyTimeoutInvalidatesExchange 覆盖超时后的交换作废：等待应答
@@ -977,9 +879,7 @@ func TestHandleTCPDNSProxyTimeoutInvalidatesExchange(t *testing.T) {
 	const queries = 3
 
 	rt, err := router.New(router.Config{ProxyRule: router.ProxyRuleAuto, IPV6Rule: router.IPV6RuleDisable})
-	if err != nil {
-		t.Fatalf("router.New: %v", err)
-	}
+	require.NoError(t, err, "router.New")
 	rt.AddProxyDomain("proxy.example.com")
 
 	streams := make([]transport.Stream, queries)
@@ -997,19 +897,17 @@ func TestHandleTCPDNSProxyTimeoutInvalidatesExchange(t *testing.T) {
 		q := new(dns.Msg)
 		q.SetQuestion("proxy.example.com.", dns.TypeA)
 		q.Id = uint16(0x3300 + i)
-		if err := writeTCPDNSMessage(client, q); err != nil {
-			t.Fatalf("query #%d: write: %v", i, err)
+		{
+			err := writeTCPDNSMessage(client, q)
+			require.NoError(t, err, "query #%d: write", i)
 		}
 		resp, err := readTCPDNSMessage(br, nil)
-		if err != nil {
-			t.Fatalf("query #%d: read response: %v", i, err)
-		}
-		if resp.Rcode != dns.RcodeServerFailure {
-			t.Errorf("query #%d: rcode = %d, want SERVFAIL", i, resp.Rcode)
-		}
+		require.NoError(t, err, "query #%d: read response", i)
+		assert.Equal(t, dns.RcodeServerFailure, resp.Rcode, "query #%d: rcode = %d, want SERVFAIL", i, resp.Rcode)
 	}
 
-	if got := tr.openCalls(); got != queries {
-		t.Errorf("transport open calls = %d, want %d (every timeout must invalidate the exchange)", got, queries)
+	{
+		got := tr.openCalls()
+		assert.Equal(t, queries, got, "transport open calls = %d, want %d (every timeout must invalidate the exchange)", got, queries)
 	}
 }

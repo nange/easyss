@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"io"
-	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/nange/easyss/v3/transport"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 var errLocalSendFault = errors.New(windowsSendBufferErr)
@@ -39,25 +41,28 @@ func TestOpenAndBootstrap_LocalSendFaultRetiresAndBacksOff(t *testing.T) {
 
 	start := time.Now()
 	bs, err := h.openAndBootstrap(context.Background(), testTCPRequest("example.com:443"))
-	if err != nil {
-		t.Fatalf("expected success after the fault window, got: %v", err)
-	}
+	require.NoError(t, err, "expected success after the fault window, got")
 	defer bs.stream.Close() //nolint:errcheck
 
-	if elapsed := time.Since(start); elapsed < 15*time.Millisecond {
-		t.Errorf("retried after %v, want the fault window to be waited out", elapsed)
+	{
+		elapsed := time.Since(start)
+		assert.GreaterOrEqual(t, elapsed, 15*time.Millisecond, "retried after %v, want the fault window to be waited out", elapsed)
 	}
-	if got := tr.openCalls(); got != 2 {
-		t.Errorf("Open calls = %d, want 2", got)
+	{
+		got := tr.openCalls()
+		assert.Equal(t, 2, got, "Open calls = %d, want 2", got)
 	}
-	if got := tr.closeIdleCalls(); got != 0 {
-		t.Errorf("CloseIdle calls = %d, want 0 (per-generation retire is enough)", got)
+	{
+		got := tr.closeIdleCalls()
+		assert.Equal(t, 0, got, "CloseIdle calls = %d, want 0 (per-generation retire is enough)", got)
 	}
-	if _, _, invalidates, closes := first.counters(); invalidates != 0 || closes != 1 {
-		t.Errorf("first stream: invalidates=%d closes=%d, want 0/1 (local send exhaustion is not a confirmed dead connection)", invalidates, closes)
+	{
+		_, _, invalidates, closes := first.counters()
+		assert.False(t, invalidates != 0 || closes != 1, "first stream: invalidates=%d closes=%d, want 0/1 (local send exhaustion is not a confirmed dead connection)", invalidates, closes)
 	}
-	if got := first.retireCount(); got != 1 {
-		t.Errorf("first stream retires = %d, want 1", got)
+	{
+		got := first.retireCount()
+		assert.Equal(t, 1, got, "first stream retires = %d, want 1", got)
 	}
 	assertPathEvents(t, first, 1, 0)
 }
@@ -69,13 +74,12 @@ func TestOpenAndBootstrap_LocalSendFaultFallsBackToCloseIdle(t *testing.T) {
 	h := newSendFaultTestHandler(tr, 5*time.Millisecond)
 
 	bs, err := h.openAndBootstrap(context.Background(), testTCPRequest("example.com:443"))
-	if err != nil {
-		t.Fatalf("expected success after retry, got: %v", err)
-	}
+	require.NoError(t, err, "expected success after retry, got")
 	defer bs.stream.Close() //nolint:errcheck
 
-	if got := tr.closeIdleCalls(); got != 1 {
-		t.Errorf("CloseIdle calls = %d, want 1 (fallback when the stream only has default invalidation)", got)
+	{
+		got := tr.closeIdleCalls()
+		assert.Equal(t, 1, got, "CloseIdle calls = %d, want 1 (fallback when the stream only has default invalidation)", got)
 	}
 }
 
@@ -87,19 +91,20 @@ func TestOpenAndBootstrap_RetireNoOpFallsBackToCloseIdle(t *testing.T) {
 	h := newSendFaultTestHandler(tr, 5*time.Millisecond)
 
 	bs, err := h.openAndBootstrap(context.Background(), testTCPRequest("example.com:443"))
-	if err != nil {
-		t.Fatalf("expected success after retry, got: %v", err)
-	}
+	require.NoError(t, err, "expected success after retry, got")
 	defer bs.stream.Close() //nolint:errcheck
 
-	if got := tr.closeIdleCalls(); got != 1 {
-		t.Fatalf("CloseIdle calls = %d, want 1 when RetireConn reports no-op", got)
+	{
+		got := tr.closeIdleCalls()
+		require.Equal(t, 1, got, "CloseIdle calls = %d, want 1 when RetireConn reports no-op", got)
 	}
-	if _, _, invalidates, closes := first.counters(); invalidates != 0 || closes != 1 {
-		t.Fatalf("first stream: invalidates=%d closes=%d, want 0/1", invalidates, closes)
+	{
+		_, _, invalidates, closes := first.counters()
+		require.False(t, invalidates != 0 || closes != 1, "first stream: invalidates=%d closes=%d, want 0/1", invalidates, closes)
 	}
-	if got := first.retireCount(); got != 1 {
-		t.Fatalf("first stream retires = %d, want 1", got)
+	{
+		got := first.retireCount()
+		require.Equal(t, 1, got, "first stream retires = %d, want 1", got)
 	}
 	assertPathEvents(t, first, 0, 0)
 }
@@ -114,17 +119,15 @@ func TestOpenAndBootstrap_LocalSendFaultStopsAfterOneRetry(t *testing.T) {
 	h := newSendFaultTestHandler(tr, 5*time.Millisecond)
 
 	_, err := h.openAndBootstrap(context.Background(), testTCPRequest("example.com:443"))
-	if err == nil {
-		t.Fatal("expected an error, got nil")
+	require.Error(t, err, "expected an error, got nil")
+	require.ErrorContains(t, err, "write handshake", "error = %v, want it to wrap the write failure", err)
+	{
+		got := tr.openCalls()
+		assert.Equal(t, 1+sendFaultRetries, got, "Open calls = %d, want %d (one retry, not the full budget)", got, 1+sendFaultRetries)
 	}
-	if !strings.Contains(err.Error(), "write handshake") {
-		t.Errorf("error = %v, want it to wrap the write failure", err)
-	}
-	if got := tr.openCalls(); got != 1+sendFaultRetries {
-		t.Errorf("Open calls = %d, want %d (one retry, not the full budget)", got, 1+sendFaultRetries)
-	}
-	if got := tr.closeIdleCalls(); got != 0 {
-		t.Errorf("CloseIdle calls = %d, want 0", got)
+	{
+		got := tr.closeIdleCalls()
+		assert.Equal(t, 0, got, "CloseIdle calls = %d, want 0", got)
 	}
 }
 
@@ -136,48 +139,49 @@ func TestOpenAndBootstrap_WaitsOutSharedFaultWindow(t *testing.T) {
 
 	start := time.Now()
 	bs, err := h.openAndBootstrap(context.Background(), testTCPRequest("example.com:443"))
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	require.NoError(t, err, "unexpected error")
 	defer bs.stream.Close() //nolint:errcheck
 
-	if elapsed := time.Since(start); elapsed < 25*time.Millisecond {
-		t.Errorf("opened after %v, want >= ~30ms (shared fault window)", elapsed)
+	{
+		elapsed := time.Since(start)
+		assert.GreaterOrEqual(t, elapsed, 25*time.Millisecond, "opened after %v, want >= ~30ms (shared fault window)", elapsed)
 	}
-	if got := tr.openCalls(); got != 1 {
-		t.Errorf("Open calls = %d, want 1", got)
+	{
+		got := tr.openCalls()
+		assert.Equal(t, 1, got, "Open calls = %d, want 1", got)
 	}
 }
 
 // 有流写成功（clear）之后，正在等窗口的流应当立刻放行，而不是等满整窗。
 func TestOpenAndBootstrap_RecoveryReleasesWaitingStream(t *testing.T) {
-	tr := &mockTransport{streams: []transport.Stream{&mockStream{}}}
-	h := newSendFaultTestHandler(tr, time.Second)
-	h.sendFault.arm()
+	synctest.Test(t, func(t *testing.T) {
+		tr := &mockTransport{streams: []transport.Stream{&mockStream{}}}
+		h := newSendFaultTestHandler(tr, time.Second)
+		h.sendFault.arm()
 
-	done := make(chan error, 1)
-	go func() {
-		bs, err := h.openAndBootstrap(context.Background(), testTCPRequest("example.com:443"))
-		if err == nil {
-			bs.stream.Close() //nolint:errcheck
+		done := make(chan error, 1)
+		go func() {
+			bs, err := h.openAndBootstrap(context.Background(), testTCPRequest("example.com:443"))
+			if err == nil {
+				bs.stream.Close() //nolint:errcheck
+			}
+			done <- err
+		}()
+
+		synctest.Wait() // 流已经在等熔断窗
+		h.sendFault.clear()
+
+		select {
+		case err := <-done:
+			require.NoError(t, err, "unexpected error")
+		case <-time.After(500 * time.Millisecond):
+			require.Fail(t, "clear() did not release the waiting stream")
 		}
-		done <- err
-	}()
-
-	time.Sleep(50 * time.Millisecond)
-	h.sendFault.clear()
-
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
+		{
+			got := tr.openCalls()
+			assert.Equal(t, 1, got, "Open calls = %d, want 1", got)
 		}
-	case <-time.After(500 * time.Millisecond):
-		t.Fatal("clear() did not release the waiting stream")
-	}
-	if got := tr.openCalls(); got != 1 {
-		t.Errorf("Open calls = %d, want 1", got)
-	}
+	})
 }
 
 func TestOpenAndBootstrap_FaultWaitHonorsContext(t *testing.T) {
@@ -188,11 +192,10 @@ func TestOpenAndBootstrap_FaultWaitHonorsContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	_, err := h.openAndBootstrap(ctx, testTCPRequest("example.com:443"))
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("error = %v, want context.Canceled", err)
-	}
-	if got := tr.openCalls(); got != 0 {
-		t.Errorf("Open calls = %d, want 0 while waiting out the fault window", got)
+	require.ErrorIs(t, err, context.Canceled, "error = %v, want context.Canceled", err)
+	{
+		got := tr.openCalls()
+		assert.Equal(t, 0, got, "Open calls = %d, want 0 while waiting out the fault window", got)
 	}
 }
 
@@ -205,13 +208,12 @@ func TestOpenAndBootstrap_UnclassifiedWriteErrorKeepsGlobalFallback(t *testing.T
 	h := newTestStreamHandler(tr)
 
 	bs, err := h.openAndBootstrap(context.Background(), testTCPRequest("example.com:443"))
-	if err != nil {
-		t.Fatalf("expected success after retry, got: %v", err)
-	}
+	require.NoError(t, err, "expected success after retry, got")
 	defer bs.stream.Close() //nolint:errcheck
 
-	if got := tr.closeIdleCalls(); got != 1 {
-		t.Errorf("CloseIdle calls = %d, want 1 (unchanged fallback for unclassified write errors)", got)
+	{
+		got := tr.closeIdleCalls()
+		assert.Equal(t, 1, got, "CloseIdle calls = %d, want 1 (unchanged fallback for unclassified write errors)", got)
 	}
 }
 
@@ -287,9 +289,7 @@ func runBootstrapBurst(t *testing.T, h *StreamHandler, tr *sendFaultBurstTranspo
 	wg.Wait()
 	close(errs)
 	for err := range errs {
-		if err != nil {
-			t.Fatalf("expected every stream to recover, got: %v", err)
-		}
+		require.NoError(t, err, "expected every stream to recover, got")
 	}
 	return time.Since(start)
 }
@@ -303,11 +303,13 @@ func TestOpenAndBootstrap_ConcurrentLocalSendFaultSharesOneWindow(t *testing.T) 
 
 	runBootstrapBurst(t, h, tr, streams)
 
-	if opens, _ := tr.counts(); opens != 2*streams {
-		t.Errorf("Open calls = %d, want %d (one retry per stream, not the full budget)", opens, 2*streams)
+	{
+		opens, _ := tr.counts()
+		assert.Equal(t, 2*streams, opens, "Open calls = %d, want %d (one retry per stream, not the full budget)", opens, 2*streams)
 	}
-	if _, closeIdles := tr.counts(); closeIdles != 0 {
-		t.Errorf("CloseIdle calls = %d, want 0", closeIdles)
+	{
+		_, closeIdles := tr.counts()
+		assert.Equal(t, 0, closeIdles, "CloseIdle calls = %d, want 0", closeIdles)
 	}
 }
 
@@ -320,11 +322,10 @@ func TestOpenAndBootstrap_ConcurrentLocalSendFaultExtendsWindow(t *testing.T) {
 
 	elapsed := runBootstrapBurst(t, h, tr, streams)
 
-	if elapsed < 150*time.Millisecond {
-		t.Errorf("burst recovered after %v, want the window extended past the first tier", elapsed)
-	}
-	if opens, _ := tr.counts(); opens != 2*streams {
-		t.Errorf("Open calls = %d, want %d", opens, 2*streams)
+	assert.GreaterOrEqual(t, elapsed, 150*time.Millisecond, "burst recovered after %v, want the window extended past the first tier", elapsed)
+	{
+		opens, _ := tr.counts()
+		assert.Equal(t, 2*streams, opens, "Open calls = %d, want %d", opens, 2*streams)
 	}
 }
 
@@ -411,10 +412,9 @@ func TestOpenAndBootstrap_SendFaultOutlastsShortOutage(t *testing.T) {
 			failed++
 		}
 	}
-	if failed != 0 {
-		t.Fatalf("%d/%d streams failed across a %v outage, want all to recover", failed, streams, outage)
-	}
-	if got := tr.openCount(); got != 2*streams {
-		t.Errorf("Open calls = %d, want %d (one retry per stream)", got, 2*streams)
+	require.Equal(t, 0, failed, "%d/%d streams failed across a %v outage, want all to recover", failed, streams, outage)
+	{
+		got := tr.openCount()
+		assert.Equal(t, 2*streams, got, "Open calls = %d, want %d (one retry per stream)", got, 2*streams)
 	}
 }

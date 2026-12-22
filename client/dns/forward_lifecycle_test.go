@@ -1,10 +1,11 @@
 package dns
 
 import (
-	"errors"
 	"net"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 // forwardLifecycleBudget 是"关闭/启动必须在预算内返回"的上限：把"永久挂住"
@@ -19,27 +20,14 @@ func (s *ForwardServer) heldSocket() net.PacketConn {
 	return s.pc
 }
 
-// waitForHeldSocket 等待 Start 登记好监听 socket。
-func waitForHeldSocket(s *ForwardServer) bool {
-	deadline := time.Now().Add(forwardLifecycleBudget)
-	for {
-		if s.heldSocket() != nil {
-			return true
-		}
-		if !time.Now().Before(deadline) {
-			return false
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-}
-
 // TestForwardServerShutdownBeforeStartRefusesLateStart 守住该时序：迟到的 Start 必须关掉
 // 刚绑定的 socket 并返回 net.ErrClosed，否则 53 端口被自己占着，runner.Run 再也绑不上。
 func TestForwardServerShutdownBeforeStartRefusesLateStart(t *testing.T) {
 	srv := NewForwardServer("127.0.0.1:0", false, alwaysTunActive)
 
-	if err := srv.Shutdown(); err != nil {
-		t.Fatalf("Shutdown before Start: %v", err)
+	{
+		err := srv.Shutdown()
+		require.NoError(t, err, "Shutdown before Start")
 	}
 
 	startDone := make(chan error, 1)
@@ -47,15 +35,13 @@ func TestForwardServerShutdownBeforeStartRefusesLateStart(t *testing.T) {
 
 	select {
 	case err := <-startDone:
-		if !errors.Is(err, net.ErrClosed) {
-			t.Fatalf("Start after Shutdown: got %v, want %v", err, net.ErrClosed)
-		}
+		require.ErrorIs(t, err, net.ErrClosed, "Start after Shutdown: got %v, want %v", err, net.ErrClosed)
 	case <-time.After(forwardLifecycleBudget):
-		t.Fatal("Start after Shutdown kept serving (a listening socket was leaked)")
+		require.FailNow(t, "Start after Shutdown kept serving (a listening socket was leaked)")
 	}
 
 	if pc := srv.heldSocket(); pc != nil {
-		t.Fatalf("Start after Shutdown registered a listening socket on %s", pc.LocalAddr())
+		require.FailNowf(t, "Start after Shutdown registered a listening socket", "%s", pc.LocalAddr())
 	}
 }
 
@@ -71,19 +57,19 @@ func TestForwardServerShutdownRacingStartReleasesSocket(t *testing.T) {
 			startDone <- struct{}{}
 		}()
 
-		if err := srv.Shutdown(); err != nil {
-			t.Fatalf("iteration #%d: Shutdown: %v", i, err)
+		{
+			err := srv.Shutdown()
+			require.NoError(t, err, "iteration #%d: Shutdown", i)
 		}
 
 		if pc := srv.heldSocket(); pc != nil {
-			t.Fatalf("iteration #%d: server still holds a listening socket on %s after Shutdown",
-				i, pc.LocalAddr())
+			require.FailNowf(t, "server still holds a listening socket after Shutdown", "iteration #%d: %s", i, pc.LocalAddr())
 		}
 
 		select {
 		case <-startDone:
 		case <-time.After(forwardLifecycleBudget):
-			t.Fatalf("iteration #%d: Start did not return after Shutdown", i)
+			require.FailNowf(t, "Start did not return after Shutdown", "iteration #%d", i)
 		}
 	}
 }
@@ -99,24 +85,38 @@ func TestForwardServerShutdownIsIdempotent(t *testing.T) {
 
 	// 等 Start 登记 socket：此后它可能已经进入服务循环，也可能还没有——两种
 	// 时序下 Shutdown 的契约相同（见 Shutdown 的说明）。
-	if !waitForHeldSocket(srv) {
+	var (
+		startErr      error
+		startReturned bool
+	)
+	require.Eventually(t, func() bool {
+		if srv.heldSocket() != nil {
+			return true
+		}
 		select {
 		case err := <-startDone:
-			t.Fatalf("forward server never registered its socket: Start returned %v", err)
-		case <-time.After(time.Second):
-			t.Fatal("forward server never registered its socket")
+			startErr = err
+			startReturned = true
+			return true
+		default:
+			return false
 		}
+	}, forwardLifecycleBudget, 10*time.Millisecond, "forward server never registered its socket")
+	if startReturned {
+		require.FailNowf(t, "forward server never registered its socket", "Start returned %v", startErr)
 	}
 
-	if err := srv.Shutdown(); err != nil {
-		t.Fatalf("first Shutdown: %v", err)
+	{
+		err := srv.Shutdown()
+		require.NoError(t, err, "first Shutdown")
 	}
 	if pc := srv.heldSocket(); pc != nil {
-		t.Fatalf("server still holds a listening socket on %s after Shutdown", pc.LocalAddr())
+		require.FailNowf(t, "server still holds a listening socket after Shutdown", "%s", pc.LocalAddr())
 	}
 
-	if err := srv.Shutdown(); err != nil {
-		t.Fatalf("second Shutdown: %v", err)
+	{
+		err := srv.Shutdown()
+		require.NoError(t, err, "second Shutdown")
 	}
 
 	select {
@@ -124,6 +124,6 @@ func TestForwardServerShutdownIsIdempotent(t *testing.T) {
 		// 只固定"有界返回"：Shutdown 先到还是 serve 循环先起，决定 Start 返回 nil 还是 net.ErrClosed。
 		_ = err
 	case <-time.After(forwardLifecycleBudget):
-		t.Fatal("Start did not return after Shutdown")
+		require.FailNow(t, "Start did not return after Shutdown")
 	}
 }

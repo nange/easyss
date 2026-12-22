@@ -18,6 +18,8 @@ import (
 	"github.com/nange/easyss/v3/log"
 	"github.com/nange/easyss/v3/stats"
 	"github.com/nange/easyss/v3/transport"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // slowRTTRecorder 捕获包级日志器的记录，用于断言慢路径 RTT 的可见性。
@@ -72,17 +74,14 @@ func (h *slowRTTRecorder) withMessage(msg string) []slog.Record {
 }
 
 // waitForWarn 等待首条 Warn 记录（异步落定的样本由 RoundTrip 的 goroutine 记录）。
-func (h *slowRTTRecorder) waitForWarn(timeout time.Duration) []slog.Record {
-	deadline := time.Now().Add(timeout)
-	for {
-		if warns := h.at(slog.LevelWarn); len(warns) > 0 {
-			return warns
-		}
-		if time.Now().After(deadline) {
-			return nil
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+func (h *slowRTTRecorder) waitForWarn(t *testing.T, timeout time.Duration) []slog.Record {
+	t.Helper()
+	var warns []slog.Record
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		warns = h.at(slog.LevelWarn)
+		assert.NotEmpty(c, warns, "expected at least one Warn record")
+	}, timeout, 5*time.Millisecond, "timed out waiting for a Warn record")
+	return warns
 }
 
 // captureSlowRTTLogs 把包级日志器换成记录器，并在用例结束时恢复。
@@ -108,17 +107,11 @@ func attrsOf(r slog.Record) map[string]string {
 // assertSlowRTTWarn 断言这条记录就是一条越界的路径 RTT 慢样本日志。
 func assertSlowRTTWarn(t *testing.T, r slog.Record) map[string]string {
 	t.Helper()
-	if r.Message != msgSlowRTTSample {
-		t.Fatalf("message = %q, want %q", r.Message, msgSlowRTTSample)
-	}
+	require.Equal(t, msgSlowRTTSample, r.Message, "message = %q, want %q", r.Message, msgSlowRTTSample)
 	attrs := attrsOf(r)
 	d, err := time.ParseDuration(attrs["rtt"])
-	if err != nil {
-		t.Fatalf("rtt = %q, want a parseable duration (err %v)", attrs["rtt"], err)
-	}
-	if d < config.SlowRTTWarnThreshold {
-		t.Fatalf("rtt = %v, want >= %v", d, config.SlowRTTWarnThreshold)
-	}
+	require.NoError(t, err, "rtt = %q, want a parseable duration (err %v)", attrs["rtt"], err)
+	require.GreaterOrEqual(t, d, config.SlowRTTWarnThreshold, "rtt = %v, want >= %v", d, config.SlowRTTWarnThreshold)
 	return attrs
 }
 
@@ -132,8 +125,13 @@ func (l *slowRTTLogLimiter) loggedCount() int {
 
 // submitSlowSamples 向限流器提交 n 条越界样本，target 形如 example-i.com:443。
 func submitSlowSamples(lim *slowRTTLogLimiter, n int) {
+	submitSlowSamplesAt(lim, time.Now(), n)
+}
+
+// submitSlowSamplesAt 在给定时刻提交 n 条越界样本，供假时钟窗口用例使用。
+func submitSlowSamplesAt(lim *slowRTTLogLimiter, at time.Time, n int) {
 	for i := range n {
-		lim.log(600*time.Millisecond+time.Duration(i)*time.Millisecond, slowRTTSample{
+		lim.logAt(at, 600*time.Millisecond+time.Duration(i)*time.Millisecond, slowRTTSample{
 			source:   slowRTTSourceStream,
 			endpoint: config.EndpointTCP,
 			target:   "example-" + strconv.Itoa(i) + ".com:443",
@@ -164,37 +162,26 @@ func TestLogSlowPathRTTOnSlowStreamSample(t *testing.T) {
 		resp: &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(""))},
 	})
 
-	warns := rec.waitForWarn(time.Second)
-	if len(warns) != 1 {
-		t.Fatalf("got %d Warn records, want exactly 1: %v", len(warns), warns)
-	}
-	if got := lim.loggedCount(); got != 1 {
-		t.Fatalf("limiter logged %d samples, want 1: the stream must report through the transport limiter", got)
+	warns := rec.waitForWarn(t, time.Second)
+	require.Len(t, warns, 1, "got %d Warn records, want exactly 1: %v", len(warns), warns)
+	{
+		got := lim.loggedCount()
+		require.Equal(t, 1, got, "limiter logged %d samples, want 1: the stream must report through the transport limiter", got)
 	}
 	attrs := assertSlowRTTWarn(t, warns[0])
-	if attrs["origin"] != slowRTTSourceStream {
-		t.Errorf("origin = %q, want %q", attrs["origin"], slowRTTSourceStream)
+	assert.Equal(t, slowRTTSourceStream, attrs["origin"], "origin = %q, want %q", attrs["origin"], slowRTTSourceStream)
+	assert.Equal(t, config.EndpointTCP, attrs["endpoint"], "endpoint = %q, want %q", attrs["endpoint"], config.EndpointTCP)
+	assert.Equal(t, "tcp", attrs["proto"], "proto = %q, want tcp", attrs["proto"])
+	assert.Equal(t, "example.com:443", attrs["target"], "target = %q, want example.com:443", attrs["target"])
+	assert.Equal(t, "3", attrs["slot"], "slot = %q, want 3", attrs["slot"])
+	assert.Equal(t, "0", attrs["active_streams"], "active_streams = %q, want 0 for a bare test slot", attrs["active_streams"])
+	{
+		_, ok := attrs["slot_state"]
+		assert.True(t, ok, "slot_state is missing from the slow sample record")
 	}
-	if attrs["endpoint"] != config.EndpointTCP {
-		t.Errorf("endpoint = %q, want %q", attrs["endpoint"], config.EndpointTCP)
-	}
-	if attrs["proto"] != "tcp" {
-		t.Errorf("proto = %q, want tcp", attrs["proto"])
-	}
-	if attrs["target"] != "example.com:443" {
-		t.Errorf("target = %q, want example.com:443", attrs["target"])
-	}
-	if attrs["slot"] != "3" {
-		t.Errorf("slot = %q, want 3", attrs["slot"])
-	}
-	if attrs["active_streams"] != "0" {
-		t.Errorf("active_streams = %q, want 0 for a bare test slot", attrs["active_streams"])
-	}
-	if _, ok := attrs["slot_state"]; !ok {
-		t.Error("slot_state is missing from the slow sample record")
-	}
-	if got := stats.Collect().RTTCount; got != 1 {
-		t.Errorf("RTTCount = %d, want 1: a slow sample must still feed the EWMA", got)
+	{
+		got := stats.Collect().RTTCount
+		assert.Equal(t, int64(1), got, "RTTCount = %d, want 1: a slow sample must still feed the EWMA", got)
 	}
 }
 
@@ -215,11 +202,13 @@ func TestLogSlowPathRTTSilentOnFastSample(t *testing.T) {
 		resp: &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(""))},
 	})
 
-	if warns := rec.at(slog.LevelWarn); len(warns) != 0 {
-		t.Fatalf("a fast sample produced %d Warn records, want 0: %v", len(warns), warns)
+	{
+		warns := rec.at(slog.LevelWarn)
+		require.Empty(t, warns, "a fast sample produced %d Warn records, want 0: %v", len(warns), warns)
 	}
-	if got := stats.Collect().RTTCount; got != 1 {
-		t.Fatalf("RTTCount = %d, want 1", got)
+	{
+		got := stats.Collect().RTTCount
+		require.Equal(t, int64(1), got, "RTTCount = %d, want 1", got)
 	}
 }
 
@@ -239,13 +228,12 @@ func TestLogSlowPathRTTWithoutSlotOrLimiter(t *testing.T) {
 		resp: &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(""))},
 	})
 
-	warns := rec.waitForWarn(time.Second)
-	if len(warns) != 1 {
-		t.Fatalf("got %d Warn records, want 1", len(warns))
-	}
+	warns := rec.waitForWarn(t, time.Second)
+	require.Len(t, warns, 1, "got %d Warn records, want 1", len(warns))
 	attrs := assertSlowRTTWarn(t, warns[0])
-	if _, ok := attrs["slot"]; ok {
-		t.Errorf("slot = %q, want the attribute to be omitted for a nil slot", attrs["slot"])
+	{
+		_, ok := attrs["slot"]
+		assert.False(t, ok, "slot = %q, want the attribute to be omitted for a nil slot", attrs["slot"])
 	}
 }
 
@@ -258,6 +246,7 @@ func newSlowProbeServer(t *testing.T, bodyDelay time.Duration) string {
 		w.Header().Set("Content-Length", strconv.Itoa(testProbePayloadSize))
 		w.WriteHeader(http.StatusOK)
 		_ = http.NewResponseController(w).Flush()
+		// 刻意的慢 peer 延迟：路径 RTT 必须包含首块等待，不能靠改基准同步掉。
 		time.Sleep(bodyDelay)
 		_, _ = w.Write(make([]byte, testProbePayloadSize))
 	}))
@@ -279,32 +268,25 @@ func TestLogSlowPathRTTOnSlowProbe(t *testing.T) {
 
 	stats.ResetCounters()
 	speed, verdict := prober.probe(context.Background(), newProbeSlot())
-	if verdict != probeFast {
-		t.Fatalf("verdict = %v, want probeFast (speed %v)", verdict, speed)
-	}
+	require.Equal(t, probeFast, verdict, "verdict = %v, want probeFast (speed %v)", verdict, speed)
 
-	warns := rec.waitForWarn(time.Second)
-	if len(warns) != 1 {
-		t.Fatalf("got %d Warn records, want exactly 1: %v", len(warns), warns)
-	}
-	if got := lim.loggedCount(); got != 1 {
-		t.Fatalf("limiter logged %d samples, want 1: the probe must report through the transport limiter", got)
+	warns := rec.waitForWarn(t, time.Second)
+	require.Len(t, warns, 1, "got %d Warn records, want exactly 1: %v", len(warns), warns)
+	{
+		got := lim.loggedCount()
+		require.Equal(t, 1, got, "limiter logged %d samples, want 1: the probe must report through the transport limiter", got)
 	}
 	attrs := assertSlowRTTWarn(t, warns[0])
-	if attrs["origin"] != slowRTTSourceProbe {
-		t.Errorf("origin = %q, want %q", attrs["origin"], slowRTTSourceProbe)
+	assert.Equal(t, slowRTTSourceProbe, attrs["origin"], "origin = %q, want %q", attrs["origin"], slowRTTSourceProbe)
+	assert.Equal(t, config.EndpointProbe, attrs["endpoint"], "endpoint = %q, want %q", attrs["endpoint"], config.EndpointProbe)
+	assert.Equal(t, "probe", attrs["proto"], "proto = %q, want probe", attrs["proto"])
+	{
+		_, ok := attrs["target"]
+		assert.False(t, ok, "target = %q, want the attribute to be omitted for a probe", attrs["target"])
 	}
-	if attrs["endpoint"] != config.EndpointProbe {
-		t.Errorf("endpoint = %q, want %q", attrs["endpoint"], config.EndpointProbe)
-	}
-	if attrs["proto"] != "probe" {
-		t.Errorf("proto = %q, want probe", attrs["proto"])
-	}
-	if _, ok := attrs["target"]; ok {
-		t.Errorf("target = %q, want the attribute to be omitted for a probe", attrs["target"])
-	}
-	if got := stats.Collect().RTTCount; got != 1 {
-		t.Errorf("RTTCount = %d, want 1", got)
+	{
+		got := stats.Collect().RTTCount
+		assert.Equal(t, int64(1), got, "RTTCount = %d, want 1", got)
 	}
 }
 
@@ -339,9 +321,7 @@ func TestSlowPathRTTLogLineRendersWithRealHandler(t *testing.T) {
 		"target=example.com:443",
 		"slot=1",
 	} {
-		if !strings.Contains(line, want) {
-			t.Errorf("rendered log line is missing %q:\n%s", want, line)
-		}
+		assert.Contains(t, line, want, "rendered log line is missing %q:\n%s", want, line)
 	}
 }
 
@@ -350,6 +330,7 @@ func TestSlowPathRTTLogLineRendersWithRealHandler(t *testing.T) {
 func newSlowHeaderServer(t *testing.T, headerDelay time.Duration) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// 刻意的慢响应头：为端到端慢路径 RTT 日志制造真实的计时样本。
 		time.Sleep(headerDelay)
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.WriteHeader(http.StatusOK)
@@ -376,9 +357,7 @@ func TestHTTP2Transport_SlowBootstrapLogsRequestIdentity(t *testing.T) {
 		Factory:   realFactory{tlsCfg: &tls.Config{InsecureSkipVerify: true}},
 		Timeouts:  config.Timeouts{Base: 5 * time.Second},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	t.Cleanup(func() { _ = tr.Close() })
 
 	stats.ResetCounters()
@@ -388,50 +367,37 @@ func TestHTTP2Transport_SlowBootstrapLogsRequestIdentity(t *testing.T) {
 		HighPriority: true,
 		Target:       "slow.example.com:443",
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	defer stream.Close() //nolint:errcheck
 
 	// 代理层在冲刷引导记录后打戳，此刻服务端还在延迟响应头。
 	stream.MarkBootstrapSent()
 
-	warns := rec.waitForWarn(3 * time.Second)
-	if len(warns) != 1 {
-		t.Fatalf("got %d Warn records, want exactly 1: %v", len(warns), warns)
-	}
+	warns := rec.waitForWarn(t, 3*time.Second)
+	require.Len(t, warns, 1, "got %d Warn records, want exactly 1: %v", len(warns), warns)
 	attrs := assertSlowRTTWarn(t, warns[0])
-	if attrs["target"] != "slow.example.com:443" {
-		t.Errorf("target = %q, want slow.example.com:443: the record must name the request", attrs["target"])
-	}
-	if attrs["endpoint"] != config.EndpointTCP || attrs["proto"] != "tcp" {
-		t.Errorf("endpoint/proto = %q/%q, want %s/tcp", attrs["endpoint"], attrs["proto"], config.EndpointTCP)
-	}
-	if attrs["origin"] != slowRTTSourceStream {
-		t.Errorf("origin = %q, want %q", attrs["origin"], slowRTTSourceStream)
-	}
+	assert.Equal(t, "slow.example.com:443", attrs["target"], "target = %q, want slow.example.com:443: the record must name the request", attrs["target"])
+	assert.False(t, attrs["endpoint"] != config.EndpointTCP || attrs["proto"] != "tcp", "endpoint/proto = %q/%q, want %s/tcp", attrs["endpoint"], attrs["proto"], config.EndpointTCP)
+	assert.Equal(t, slowRTTSourceStream, attrs["origin"], "origin = %q, want %q", attrs["origin"], slowRTTSourceStream)
 	// 影子检查：慢样本必须来自这次往返，而不是别处（槽位属性只在实际采样点补齐）。
-	if _, ok := attrs["slot"]; !ok {
-		t.Error("slot is missing: the record must say which connection carried the round trip")
+	{
+		_, ok := attrs["slot"]
+		assert.True(t, ok, "slot is missing: the record must say which connection carried the round trip")
 	}
-	if got := stats.Collect().RTTCount; got != 1 {
-		t.Fatalf("RTTCount = %d, want 1", got)
+	{
+		got := stats.Collect().RTTCount
+		require.Equal(t, int64(1), got, "RTTCount = %d, want 1", got)
 	}
 
 	// New -> Open -> 流：整条链路上必须是同一个限流器实例，否则请求侧的样本
 	// 不受配额约束（限流就只覆盖了探测路径），健康循环的兜底冲刷也交代不了它们。
 	h2, ok := tr.(*poolTransport)
-	if !ok {
-		t.Fatal("New must return *poolTransport")
-	}
-	if h2.slowRTT == nil {
-		t.Fatal("New did not configure the slow RTT limiter")
-	}
-	if h2Sched(t, h2).health.slowRTT != h2.slowRTT {
-		t.Error("the health loop holds a different limiter: its window flush would never report these samples")
-	}
-	if got := h2.slowRTT.loggedCount(); got != 1 {
-		t.Errorf("limiter logged %d samples, want 1: the stream must report through the transport limiter", got)
+	require.True(t, ok, "New must return *poolTransport")
+	require.NotNil(t, h2.slowRTT, "New did not configure the slow RTT limiter")
+	assert.Same(t, h2.slowRTT, h2Sched(t, h2).health.slowRTT, "the health loop holds a different limiter: its window flush would never report these samples")
+	{
+		got := h2.slowRTT.loggedCount()
+		assert.Equal(t, 1, got, "limiter logged %d samples, want 1: the stream must report through the transport limiter", got)
 	}
 
 	t.Run("healthy round trip stays silent", func(t *testing.T) {
@@ -441,9 +407,7 @@ func TestHTTP2Transport_SlowBootstrapLogsRequestIdentity(t *testing.T) {
 			Factory:   realFactory{tlsCfg: &tls.Config{InsecureSkipVerify: true}},
 			Timeouts:  config.Timeouts{Base: 5 * time.Second},
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		t.Cleanup(func() { _ = fastTr.Close() })
 
 		fastStream, err := fastTr.Open(context.Background(), transport.OpenRequest{
@@ -452,18 +416,18 @@ func TestHTTP2Transport_SlowBootstrapLogsRequestIdentity(t *testing.T) {
 			HighPriority: false,
 			Target:       "1.1.1.1:53",
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		defer fastStream.Close() //nolint:errcheck
 
 		fastStream.MarkBootstrapSent()
 		// Read 在结果落定后才返回，因此它返回时样本已经记录完毕。
-		if _, err := io.ReadAll(fastStream); err != nil {
-			t.Fatal(err)
+		{
+			_, err := io.ReadAll(fastStream)
+			require.NoError(t, err)
 		}
-		if warns := rec.at(slog.LevelWarn); len(warns) != 1 {
-			t.Fatalf("healthy round trip changed the Warn count to %d, want it to stay 1: %v", len(warns), warns)
+		{
+			warns := rec.at(slog.LevelWarn)
+			require.Len(t, warns, 1, "healthy round trip changed the Warn count to %d, want it to stay 1: %v", len(warns), warns)
 		}
 	})
 }
@@ -482,41 +446,31 @@ func TestSlowRTTLogLimiterQuotaAndFlushSummary(t *testing.T) {
 		slot:     &transportSlot{idx: 9},
 	})
 
-	if got := len(rec.withMessage(msgSlowRTTSample)); got != 2 {
-		t.Fatalf("got %d sample records, want 2 (the window quota): %v", got, rec.at(slog.LevelWarn))
+	{
+		got := len(rec.withMessage(msgSlowRTTSample))
+		require.Equal(t, 2, got, "got %d sample records, want 2 (the window quota): %v", got, rec.at(slog.LevelWarn))
 	}
-	if got := len(rec.withMessage(msgSlowRTTSummary)); got != 0 {
-		t.Fatalf("got %d summary records before the window ended, want 0", got)
+	{
+		got := len(rec.withMessage(msgSlowRTTSummary))
+		require.Equal(t, 0, got, "got %d summary records before the window ended, want 0", got)
 	}
 
 	lim.flushDue(time.Now().Add(2 * time.Minute))
 
 	summaries := rec.withMessage(msgSlowRTTSummary)
-	if len(summaries) != 1 {
-		t.Fatalf("got %d summary records after the window ended, want 1: %v", len(summaries), rec.at(slog.LevelWarn))
-	}
+	require.Len(t, summaries, 1, "got %d summary records after the window ended, want 1: %v", len(summaries), rec.at(slog.LevelWarn))
 	attrs := attrsOf(summaries[0])
-	if attrs["suppressed"] != "4" {
-		t.Errorf("suppressed = %q, want 4", attrs["suppressed"])
-	}
-	if attrs["worst_rtt"] != "1.8s" {
-		t.Errorf("worst_rtt = %q, want 1.8s", attrs["worst_rtt"])
-	}
-	if attrs["worst_target"] != "slowest.example.com:443" {
-		t.Errorf("worst_target = %q, want slowest.example.com:443", attrs["worst_target"])
-	}
-	if attrs["worst_endpoint"] != config.EndpointTCP || attrs["worst_origin"] != slowRTTSourceStream {
-		t.Errorf("worst_endpoint/worst_origin = %q/%q, want %s/%s",
-			attrs["worst_endpoint"], attrs["worst_origin"], config.EndpointTCP, slowRTTSourceStream)
-	}
-	if attrs["window"] != "1m0s" {
-		t.Errorf("window = %q, want 1m0s", attrs["window"])
-	}
+	assert.Equal(t, "4", attrs["suppressed"], "suppressed = %q, want 4", attrs["suppressed"])
+	assert.Equal(t, "1.8s", attrs["worst_rtt"], "worst_rtt = %q, want 1.8s", attrs["worst_rtt"])
+	assert.Equal(t, "slowest.example.com:443", attrs["worst_target"], "worst_target = %q, want slowest.example.com:443", attrs["worst_target"])
+	assert.False(t, attrs["worst_endpoint"] != config.EndpointTCP || attrs["worst_origin"] != slowRTTSourceStream, "worst_endpoint/worst_origin = %q/%q, want %s/%s", attrs["worst_endpoint"], attrs["worst_origin"], config.EndpointTCP, slowRTTSourceStream)
+	assert.Equal(t, "1m0s", attrs["window"], "window = %q, want 1m0s", attrs["window"])
 
 	// 已经交代过的窗口不会重复汇总。
 	lim.flushDue(time.Now().Add(4 * time.Minute))
-	if got := len(rec.withMessage(msgSlowRTTSummary)); got != 1 {
-		t.Fatalf("got %d summary records after a second flush, want 1", got)
+	{
+		got := len(rec.withMessage(msgSlowRTTSummary))
+		require.Equal(t, 1, got, "got %d summary records after a second flush, want 1", got)
 	}
 }
 
@@ -524,13 +478,13 @@ func TestSlowRTTLogLimiterQuotaAndFlushSummary(t *testing.T) {
 // 窗口结束后到达的下一条样本先交代上一窗口被压掉的样本，再打印自己。
 func TestSlowRTTLogLimiterSummaryRidesNextWindow(t *testing.T) {
 	rec := captureSlowRTTLogs(t)
-	// 窗口取得足够小以便在用例里真的过期，又不至于让"提交三条样本"跨窗口。
+	// 窗口用假时钟推进：三条样本落在同一窗口，下一条样本到来时上一窗口正好过期。
 	const window = 200 * time.Millisecond
 	lim := &slowRTTLogLimiter{window: window, quota: 1}
 
-	submitSlowSamples(lim, 3) // 1 条打印 + 2 条被压掉
-	time.Sleep(window + 50*time.Millisecond)
-	lim.log(700*time.Millisecond, slowRTTSample{
+	base := time.Unix(0, 0)
+	submitSlowSamplesAt(lim, base, 3) // 1 条打印 + 2 条被压掉
+	lim.logAt(base.Add(window+time.Millisecond), 700*time.Millisecond, slowRTTSample{
 		source:   slowRTTSourceStream,
 		endpoint: config.EndpointUDP,
 		target:   "after.example.com:443",
@@ -538,23 +492,17 @@ func TestSlowRTTLogLimiterSummaryRidesNextWindow(t *testing.T) {
 	})
 
 	warns := rec.at(slog.LevelWarn)
-	if len(warns) != 3 {
-		t.Fatalf("got %d Warn records, want 3 (sample + summary + sample): %v", len(warns), warns)
+	require.Len(t, warns, 3, "got %d Warn records, want 3 (sample + summary + sample): %v", len(warns), warns)
+	require.Equal(t, msgSlowRTTSample, warns[0].Message, "first record = %q, want a sample", warns[0].Message)
+	require.Equal(t, msgSlowRTTSummary, warns[1].Message, "second record = %q, want the previous window's summary before the new sample", warns[1].Message)
+	{
+		attrs := attrsOf(warns[1])
+		assert.Equal(t, "2", attrs["suppressed"], "suppressed = %q, want 2", attrs["suppressed"])
 	}
-	if warns[0].Message != msgSlowRTTSample {
-		t.Fatalf("first record = %q, want a sample", warns[0].Message)
-	}
-	if warns[1].Message != msgSlowRTTSummary {
-		t.Fatalf("second record = %q, want the previous window's summary before the new sample", warns[1].Message)
-	}
-	if attrs := attrsOf(warns[1]); attrs["suppressed"] != "2" {
-		t.Errorf("suppressed = %q, want 2", attrs["suppressed"])
-	}
-	if warns[2].Message != msgSlowRTTSample {
-		t.Fatalf("third record = %q, want the new window's sample", warns[2].Message)
-	}
-	if attrs := attrsOf(warns[2]); attrs["target"] != "after.example.com:443" {
-		t.Errorf("target = %q, want after.example.com:443", attrs["target"])
+	require.Equal(t, msgSlowRTTSample, warns[2].Message, "third record = %q, want the new window's sample", warns[2].Message)
+	{
+		attrs := attrsOf(warns[2])
+		assert.Equal(t, "after.example.com:443", attrs["target"], "target = %q, want after.example.com:443", attrs["target"])
 	}
 }
 
@@ -574,10 +522,12 @@ func TestSlowRTTLogLimiterFastSamplesDoNotSpendQuota(t *testing.T) {
 	}
 	submitSlowSamples(lim, 2)
 
-	if got := len(rec.at(slog.LevelWarn)); got != 2 {
-		t.Fatalf("got %d Warn records, want 2 (only the slow samples): %v", got, rec.at(slog.LevelWarn))
+	{
+		got := len(rec.at(slog.LevelWarn))
+		require.Equal(t, 2, got, "got %d Warn records, want 2 (only the slow samples): %v", got, rec.at(slog.LevelWarn))
 	}
-	if got := lim.loggedCount(); got != 2 {
-		t.Fatalf("limiter logged %d samples, want 2: fast samples must not spend the quota", got)
+	{
+		got := lim.loggedCount()
+		require.Equal(t, 2, got, "limiter logged %d samples, want 2: fast samples must not spend the quota", got)
 	}
 }

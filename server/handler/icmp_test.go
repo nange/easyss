@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/nange/easyss/v3/util"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"golang.org/x/net/icmp"
 	"golang.org/x/net/ipv4"
 )
@@ -26,8 +28,9 @@ func TestLanHostOf(t *testing.T) {
 		{"", ""},
 	}
 	for _, tt := range tests {
-		if got := lanHostOf(tt.in); got != tt.want {
-			t.Errorf("lanHostOf(%q) = %q, want %q", tt.in, got, tt.want)
+		{
+			got := lanHostOf(tt.in)
+			assert.Equal(t, tt.want, got, "lanHostOf(%q) = %q, want %q", tt.in, got, tt.want)
 		}
 	}
 }
@@ -36,14 +39,10 @@ func TestLanHostOf(t *testing.T) {
 // 必须原样传给 util.IsLANIP，否则解析到 LAN 主机的 DNS 重绑定名称就会绕过防护。
 func TestLanHostOfSSRFGuard(t *testing.T) {
 	for _, lan := range []string{"127.0.0.1", "10.0.0.1", "100.64.0.1", "fe80::1"} {
-		if !util.IsLANIP(lanHostOf(lan)) {
-			t.Errorf("lan host %q must be rejected by the SSRF guard", lan)
-		}
+		assert.True(t, util.IsLANIP(lanHostOf(lan)), "lan host %q must be rejected by the SSRF guard", lan)
 	}
 	for _, pub := range []string{"8.8.8.8", "1.1.1.1:53", "2001:4860:4860::8888"} {
-		if util.IsLANIP(lanHostOf(pub)) {
-			t.Errorf("public host %q must pass the SSRF guard", pub)
-		}
+		assert.False(t, util.IsLANIP(lanHostOf(pub)), "public host %q must pass the SSRF guard", pub)
 	}
 }
 
@@ -68,12 +67,9 @@ func TestICMPFirstReadBufSize(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			got := icmpFirstReadBufSize(make([]byte, tt.payload))
-			if got != tt.want {
-				t.Fatalf("icmpFirstReadBufSize(%d) = %d, want %d", tt.payload, got, tt.want)
-			}
-			if got < icmpMinReadBufSize || got > icmpMaxReadBufSize {
-				t.Fatalf("size %d 超出 [%d, %d]", got, icmpMinReadBufSize, icmpMaxReadBufSize)
-			}
+			require.Equal(t, tt.want, got, "icmpFirstReadBufSize(%d) = %d, want %d", tt.payload, got, tt.want)
+			require.GreaterOrEqual(t, got, icmpMinReadBufSize, "size %d 超出 [%d, %d]", got, icmpMinReadBufSize, icmpMaxReadBufSize)
+			require.LessOrEqual(t, got, icmpMaxReadBufSize, "size %d 超出 [%d, %d]", got, icmpMinReadBufSize, icmpMaxReadBufSize)
 		})
 	}
 }
@@ -114,23 +110,13 @@ func TestICMPExchangeRewritesEchoID(t *testing.T) {
 
 	reqBuf := make([]byte, 1500)
 	n, err := serverConn.Read(reqBuf)
-	if err != nil {
-		t.Fatalf("read echo request: %v", err)
-	}
+	require.NoError(t, err, "read echo request")
 	reqMsg, err := icmp.ParseMessage(1, reqBuf[:n])
-	if err != nil {
-		t.Fatalf("parse echo request: %v", err)
-	}
+	require.NoError(t, err, "parse echo request")
 	reqEcho, ok := reqMsg.Body.(*icmp.Echo)
-	if !ok {
-		t.Fatalf("echo request body = %T", reqMsg.Body)
-	}
-	if reqEcho.ID == sentID {
-		t.Fatalf("server must rewrite the client-chosen echo id %#x", sentID)
-	}
-	if reqEcho.Seq != sentSeq {
-		t.Fatalf("seq = %d, want %d", reqEcho.Seq, sentSeq)
-	}
+	require.True(t, ok, "echo request body = %T", reqMsg.Body)
+	require.NotEqual(t, sentID, reqEcho.ID, "server must rewrite the client-chosen echo id %#x", sentID)
+	require.Equal(t, sentSeq, reqEcho.Seq, "seq = %d, want %d", reqEcho.Seq, sentSeq)
 
 	writeReply := func(id int, data string) {
 		t.Helper()
@@ -138,11 +124,10 @@ func TestICMPExchangeRewritesEchoID(t *testing.T) {
 			Type: ipv4.ICMPTypeEchoReply,
 			Body: &icmp.Echo{ID: id, Seq: sentSeq, Data: []byte(data)},
 		}).Marshal(nil)
-		if merr != nil {
-			t.Fatalf("marshal echo reply: %v", merr)
-		}
-		if _, werr := serverConn.Write(reply); werr != nil {
-			t.Fatalf("write echo reply: %v", werr)
+		require.NoError(t, merr, "marshal echo reply")
+		{
+			_, werr := serverConn.Write(reply)
+			require.NoError(t, werr, "write echo reply")
 		}
 	}
 
@@ -153,19 +138,20 @@ func TestICMPExchangeRewritesEchoID(t *testing.T) {
 
 	select {
 	case got := <-done:
-		if got.err != nil {
-			t.Fatalf("icmpExchange: %v", got.err)
+		require.NoError(t, got.err, "icmpExchange")
+		{
+			id := binary.BigEndian.Uint16(got.reply[0:2])
+			require.Equal(t, uint16(sentID), id, "reply id = %#x, want the client id %#x", id, sentID)
 		}
-		if id := binary.BigEndian.Uint16(got.reply[0:2]); id != sentID {
-			t.Fatalf("reply id = %#x, want the client id %#x", id, sentID)
+		{
+			seq := binary.BigEndian.Uint16(got.reply[2:4])
+			require.Equal(t, uint16(sentSeq), seq, "reply seq = %d, want %d", seq, sentSeq)
 		}
-		if seq := binary.BigEndian.Uint16(got.reply[2:4]); seq != sentSeq {
-			t.Fatalf("reply seq = %d, want %d", seq, sentSeq)
-		}
-		if data := string(got.reply[4:]); data != "client-payload" {
-			t.Fatalf("reply payload = %q: another session's reply was accepted", data)
+		{
+			data := string(got.reply[4:])
+			require.Equal(t, "client-payload", data, "reply payload = %q: another session's reply was accepted", data)
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("icmpExchange did not return")
+		require.FailNow(t, "icmpExchange did not return")
 	}
 }

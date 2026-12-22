@@ -6,13 +6,13 @@ import (
 	"fmt"
 	"io"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestDeliveryOutcomeZeroValueIsSentUnknown(t *testing.T) {
 	var zero DeliveryOutcome
-	if zero != DeliverySentUnknown {
-		t.Fatalf("zero DeliveryOutcome = %d, want DeliverySentUnknown (%d)", zero, DeliverySentUnknown)
-	}
+	require.Equal(t, DeliverySentUnknown, zero, "zero DeliveryOutcome = %d, want DeliverySentUnknown (%d)", zero, DeliverySentUnknown)
 }
 
 func TestClassifyDelivery(t *testing.T) {
@@ -47,8 +47,9 @@ func TestClassifyDelivery(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := ClassifyDelivery(tt.err, tt.confirmedDead); got != tt.want {
-				t.Fatalf("ClassifyDelivery(%v, %v) = %d, want %d", tt.err, tt.confirmedDead, got, tt.want)
+			{
+				got := ClassifyDelivery(tt.err, tt.confirmedDead)
+				require.Equal(t, tt.want, got, "ClassifyDelivery(%v, %v) = %d, want %d", tt.err, tt.confirmedDead, got, tt.want)
 			}
 		})
 	}

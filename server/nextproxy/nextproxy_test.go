@@ -4,64 +4,46 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/nange/easyss/v3/rule"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestNew(t *testing.T) {
 	t.Run("正常 URL", func(t *testing.T) {
 		np, err := New("socks5://proxy.example.com:1080", true, true)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
+		require.NoError(t, err, "unexpected error")
+		require.NotNil(t, np, "expected non-nil NextProxy")
+		{
+			got := np.Host()
+			assert.Equal(t, "proxy.example.com:1080", got, "Host = %q", got)
 		}
-		if np == nil {
-			t.Fatal("expected non-nil NextProxy")
-		}
-		if got := np.Host(); got != "proxy.example.com:1080" {
-			t.Errorf("Host = %q", got)
-		}
-		if !np.EnableUDP() {
-			t.Error("EnableUDP should be true")
-		}
+		assert.True(t, np.EnableUDP(), "EnableUDP should be true")
 	})
 
 	t.Run("空 URL 返回 nil", func(t *testing.T) {
 		np, err := New("", false, false)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if np != nil {
-			t.Error("expected nil for empty URL")
-		}
+		require.NoError(t, err, "unexpected error")
+		assert.Nil(t, np, "expected nil for empty URL")
 	})
 
 	t.Run("无效 URL 返回错误", func(t *testing.T) {
 		_, err := New("://invalid", false, false)
-		if err == nil {
-			t.Error("expected error for invalid URL")
-		}
+		require.Error(t, err, "expected error for invalid URL")
 	})
 
 	t.Run("不支持的 scheme 返回错误", func(t *testing.T) {
 		_, err := New("http://proxy.example.com:8080", false, false)
-		if err == nil || !strings.Contains(err.Error(), "unsupported next proxy scheme") {
-			t.Fatalf("expected unsupported scheme error, got %v", err)
-		}
+		require.ErrorContains(t, err, "unsupported next proxy scheme", "expected unsupported scheme error, got %v", err)
 	})
 
 	t.Run("SOCKS5 URL", func(t *testing.T) {
 		np, err := New("socks5://user:pass@proxy.example.com:1080", true, false)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if np.url.Scheme != "socks5" {
-			t.Errorf("scheme = %q", np.url.Scheme)
-		}
-		if np.url.Host != "proxy.example.com:1080" {
-			t.Errorf("host = %q", np.url.Host)
-		}
+		require.NoError(t, err, "unexpected error")
+		assert.Equal(t, "socks5", np.url.Scheme, "scheme = %q", np.url.Scheme)
+		assert.Equal(t, "proxy.example.com:1080", np.url.Host, "host = %q", np.url.Host)
 	})
 }
 
@@ -70,9 +52,7 @@ func TestNew(t *testing.T) {
 func newTestProxy(t *testing.T, lines ...string) *NextProxy {
 	t.Helper()
 	set, errs := rule.ParseLines(lines)
-	if len(errs) != 0 {
-		t.Fatalf("parse rules: %v", errs)
-	}
+	require.Empty(t, errs, "parse rules: %v", errs)
 	np := &NextProxy{}
 	np.rules.Store(set)
 	return np
@@ -88,101 +68,63 @@ func newEmptyTestProxy() *NextProxy {
 func TestShouldProxy(t *testing.T) {
 	t.Run("nil receiver", func(t *testing.T) {
 		var np *NextProxy
-		if np.ShouldProxy("example.com") {
-			t.Error("nil receiver should return false")
-		}
+		assert.False(t, np.ShouldProxy("example.com"), "nil receiver should return false")
 	})
 
 	t.Run("allHost=true", func(t *testing.T) {
 		np := &NextProxy{allHost: true}
-		if !np.ShouldProxy("any-host.com") {
-			t.Error("allHost should proxy everything")
-		}
+		assert.True(t, np.ShouldProxy("any-host.com"), "allHost should proxy everything")
 	})
 
 	t.Run("IP 精确匹配", func(t *testing.T) {
 		np := newTestProxy(t, "10.0.0.1")
-		if !np.ShouldProxy("10.0.0.1") {
-			t.Error("should proxy matching IP")
-		}
-		if np.ShouldProxy("10.0.0.2") {
-			t.Error("should not proxy non-matching IP")
-		}
+		assert.True(t, np.ShouldProxy("10.0.0.1"), "should proxy matching IP")
+		assert.False(t, np.ShouldProxy("10.0.0.2"), "should not proxy non-matching IP")
 	})
 
 	t.Run("CIDR 匹配", func(t *testing.T) {
 		np := newTestProxy(t, "192.168.0.0/16")
-		if !np.ShouldProxy("192.168.1.1") {
-			t.Error("should proxy CIDR-matching IP")
-		}
-		if np.ShouldProxy("10.0.0.1") {
-			t.Error("should not proxy non-CIDR-matching IP")
-		}
+		assert.True(t, np.ShouldProxy("192.168.1.1"), "should proxy CIDR-matching IP")
+		assert.False(t, np.ShouldProxy("10.0.0.1"), "should not proxy non-CIDR-matching IP")
 	})
 
 	t.Run("域名匹配", func(t *testing.T) {
 		np := newTestProxy(t, "example.com")
-		if !np.ShouldProxy("example.com") {
-			t.Error("should proxy matching domain")
-		}
-		if np.ShouldProxy("other.com") {
-			t.Error("should not proxy non-matching domain")
-		}
+		assert.True(t, np.ShouldProxy("example.com"), "should proxy matching domain")
+		assert.False(t, np.ShouldProxy("other.com"), "should not proxy non-matching domain")
 	})
 
 	t.Run("子域名匹配", func(t *testing.T) {
 		np := newTestProxy(t, "example.com")
-		if !np.ShouldProxy("www.example.com") {
-			t.Error("should proxy subdomain")
-		}
-		if !np.ShouldProxy("api.example.com") {
-			t.Error("should proxy subdomain")
-		}
-		if np.ShouldProxy("not-example.com") {
-			t.Error("should not proxy unrelated domain")
-		}
+		assert.True(t, np.ShouldProxy("www.example.com"), "should proxy subdomain")
+		assert.True(t, np.ShouldProxy("api.example.com"), "should proxy subdomain")
+		assert.False(t, np.ShouldProxy("not-example.com"), "should not proxy unrelated domain")
 	})
 
 	t.Run("带端口的 host", func(t *testing.T) {
 		np := newTestProxy(t, "10.0.0.1", "example.com")
-		if !np.ShouldProxy("10.0.0.1:8080") {
-			t.Error("should proxy IP:port")
-		}
-		if !np.ShouldProxy("example.com:443") {
-			t.Error("should proxy domain:port")
-		}
+		assert.True(t, np.ShouldProxy("10.0.0.1:8080"), "should proxy IP:port")
+		assert.True(t, np.ShouldProxy("example.com:443"), "should proxy domain:port")
 	})
 
 	t.Run("glob 模式匹配", func(t *testing.T) {
 		np := newTestProxy(t, "*google*")
-		if !np.ShouldProxy("www.google.com") {
-			t.Error("should proxy glob-matching domain")
-		}
-		if !np.ShouldProxy("googleapis.com") {
-			t.Error("should proxy glob-matching domain")
-		}
-		if np.ShouldProxy("facebook.com") {
-			t.Error("should not proxy non-matching domain")
-		}
+		assert.True(t, np.ShouldProxy("www.google.com"), "should proxy glob-matching domain")
+		assert.True(t, np.ShouldProxy("googleapis.com"), "should proxy glob-matching domain")
+		assert.False(t, np.ShouldProxy("facebook.com"), "should not proxy non-matching domain")
 	})
 
 	t.Run("regexp 模式匹配", func(t *testing.T) {
 		np := newTestProxy(t, `regexp:^.*\.youtube\..*$`)
-		if !np.ShouldProxy("www.youtube.com") {
-			t.Error("should proxy regexp-matching domain")
-		}
-		if np.ShouldProxy("youtube-not.com") {
-			t.Error("should not proxy non-matching domain")
-		}
+		assert.True(t, np.ShouldProxy("www.youtube.com"), "should proxy regexp-matching domain")
+		assert.False(t, np.ShouldProxy("youtube-not.com"), "should not proxy non-matching domain")
 	})
 
 	// 大小写不敏感：DNS 名本身不区分大小写，规则匹配必须与之一致。
 	t.Run("大小写不敏感", func(t *testing.T) {
 		np := newTestProxy(t, "Example.COM", "*Google*")
 		for _, host := range []string{"example.com", "EXAMPLE.COM", "www.Google.com"} {
-			if !np.ShouldProxy(host) {
-				t.Errorf("ShouldProxy(%q) = false, want true", host)
-			}
+			assert.True(t, np.ShouldProxy(host), "ShouldProxy(%q) = false, want true", host)
 		}
 	})
 }
@@ -190,18 +132,18 @@ func TestShouldProxy(t *testing.T) {
 func TestHost(t *testing.T) {
 	t.Run("nil receiver", func(t *testing.T) {
 		var np *NextProxy
-		if got := np.Host(); got != "" {
-			t.Errorf("expected empty, got %q", got)
+		{
+			got := np.Host()
+			assert.Empty(t, got, "expected empty, got %q", got)
 		}
 	})
 
 	t.Run("正常返回", func(t *testing.T) {
 		np, err := New("socks5://proxy.example.com:1080", false, false)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got := np.Host(); got != "proxy.example.com:1080" {
-			t.Errorf("Host = %q", got)
+		require.NoError(t, err)
+		{
+			got := np.Host()
+			assert.Equal(t, "proxy.example.com:1080", got, "Host = %q", got)
 		}
 	})
 }
@@ -209,19 +151,13 @@ func TestHost(t *testing.T) {
 func TestEnableUDP(t *testing.T) {
 	t.Run("nil receiver", func(t *testing.T) {
 		var np *NextProxy
-		if np.EnableUDP() {
-			t.Error("nil receiver should return false")
-		}
+		assert.False(t, np.EnableUDP(), "nil receiver should return false")
 	})
 
 	t.Run("正常返回", func(t *testing.T) {
 		np, err := New("socks5://proxy:1080", true, false)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !np.EnableUDP() {
-			t.Error("EnableUDP should be true")
-		}
+		require.NoError(t, err)
+		assert.True(t, np.EnableUDP(), "EnableUDP should be true")
 	})
 }
 
@@ -235,36 +171,24 @@ example.com
 *google*
 regexp:^.*\.youtube\..*$
 `
-	if err := os.WriteFile(file, []byte(content), 0o644); err != nil {
-		t.Fatal(err)
+	{
+		err := os.WriteFile(file, []byte(content), 0o644)
+		require.NoError(t, err)
 	}
 
 	np, err := New("socks5://proxy:1080", false, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := np.LoadProxyFile(file); err != nil {
-		t.Fatal(err)
+	require.NoError(t, err)
+	{
+		err := np.LoadProxyFile(file)
+		require.NoError(t, err)
 	}
 
-	if !np.ShouldProxy("10.0.0.1") {
-		t.Error("should proxy exact IP")
-	}
-	if !np.ShouldProxy("192.168.1.1") {
-		t.Error("should proxy CIDR")
-	}
-	if !np.ShouldProxy("example.com") {
-		t.Error("should proxy exact domain")
-	}
-	if !np.ShouldProxy("www.google.com") {
-		t.Error("should proxy glob-matching domain")
-	}
-	if !np.ShouldProxy("www.youtube.com") {
-		t.Error("should proxy regexp-matching domain")
-	}
-	if np.ShouldProxy("facebook.com") {
-		t.Error("should not proxy unrelated domain")
-	}
+	assert.True(t, np.ShouldProxy("10.0.0.1"), "should proxy exact IP")
+	assert.True(t, np.ShouldProxy("192.168.1.1"), "should proxy CIDR")
+	assert.True(t, np.ShouldProxy("example.com"), "should proxy exact domain")
+	assert.True(t, np.ShouldProxy("www.google.com"), "should proxy glob-matching domain")
+	assert.True(t, np.ShouldProxy("www.youtube.com"), "should proxy regexp-matching domain")
+	assert.False(t, np.ShouldProxy("facebook.com"), "should not proxy unrelated domain")
 }
 
 // TestLoadProxyFileCommentOnly 固定 next_proxy_file 的注释契约：只有注释与空行的文件是
@@ -272,75 +196,53 @@ regexp:^.*\.youtube\..*$
 func TestLoadProxyFileCommentOnly(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "next_proxy.txt")
 	content := "# 走下一级代理的域名\n\n   # example.com\n"
-	if err := os.WriteFile(file, []byte(content), 0o644); err != nil {
-		t.Fatal(err)
+	{
+		err := os.WriteFile(file, []byte(content), 0o644)
+		require.NoError(t, err)
 	}
 
 	np, err := New("socks5://proxy:1080", false, false)
-	if err != nil {
-		t.Fatal(err)
+	require.NoError(t, err)
+	{
+		err := np.LoadProxyFile(file)
+		require.NoError(t, err, "comments must not fail the load")
 	}
-	if err := np.LoadProxyFile(file); err != nil {
-		t.Fatalf("comments must not fail the load: %v", err)
-	}
-	if np.ShouldProxy("example.com") || np.ShouldProxy("# 走下一级代理的域名") {
-		t.Error("a comment-only file must not produce any proxy rule")
-	}
+	assert.False(t, np.ShouldProxy("example.com") || np.ShouldProxy("# 走下一级代理的域名"), "a comment-only file must not produce any proxy rule")
 }
 
 func TestIsCustomDomain(t *testing.T) {
 	t.Run("nil receiver", func(t *testing.T) {
 		var np *NextProxy
-		if np.IsCustomDomain("example.com") {
-			t.Error("nil receiver should return false")
-		}
+		assert.False(t, np.IsCustomDomain("example.com"), "nil receiver should return false")
 	})
 
 	t.Run("精确匹配", func(t *testing.T) {
 		np := newTestProxy(t, "example.com")
-		if !np.IsCustomDomain("example.com") {
-			t.Error("should match exact domain")
-		}
+		assert.True(t, np.IsCustomDomain("example.com"), "should match exact domain")
 	})
 
 	t.Run("子域名匹配", func(t *testing.T) {
 		np := newTestProxy(t, "example.com")
-		if !np.IsCustomDomain("www.example.com") {
-			t.Error("should match subdomain")
-		}
-		if !np.IsCustomDomain("api.example.com") {
-			t.Error("should match subdomain")
-		}
+		assert.True(t, np.IsCustomDomain("www.example.com"), "should match subdomain")
+		assert.True(t, np.IsCustomDomain("api.example.com"), "should match subdomain")
 	})
 
 	t.Run("不匹配", func(t *testing.T) {
 		np := newTestProxy(t, "example.com")
-		if np.IsCustomDomain("other.com") {
-			t.Error("should not match unrelated domain")
-		}
-		if np.IsCustomDomain("not-example.com") {
-			t.Error("should not match domain with different suffix")
-		}
+		assert.False(t, np.IsCustomDomain("other.com"), "should not match unrelated domain")
+		assert.False(t, np.IsCustomDomain("not-example.com"), "should not match domain with different suffix")
 	})
 
 	t.Run("glob 模式匹配", func(t *testing.T) {
 		np := newTestProxy(t, "*google*")
-		if !np.IsCustomDomain("www.google.com") {
-			t.Error("should match glob pattern")
-		}
-		if np.IsCustomDomain("facebook.com") {
-			t.Error("should not match unrelated domain")
-		}
+		assert.True(t, np.IsCustomDomain("www.google.com"), "should match glob pattern")
+		assert.False(t, np.IsCustomDomain("facebook.com"), "should not match unrelated domain")
 	})
 
 	t.Run("regexp 模式匹配", func(t *testing.T) {
 		np := newTestProxy(t, `regexp:^.*\.baidu\.com$`)
-		if !np.IsCustomDomain("www.baidu.com") {
-			t.Error("should match regexp pattern")
-		}
-		if np.IsCustomDomain("baidu.org") {
-			t.Error("should not match unrelated domain")
-		}
+		assert.True(t, np.IsCustomDomain("www.baidu.com"), "should match regexp pattern")
+		assert.False(t, np.IsCustomDomain("baidu.org"), "should not match unrelated domain")
 	})
 }
 
@@ -353,26 +255,23 @@ func TestAddIP(t *testing.T) {
 	t.Run("添加 IP", func(t *testing.T) {
 		np := newEmptyTestProxy()
 		np.AddIP("1.2.3.4")
-		if !np.ShouldProxy("1.2.3.4") {
-			t.Error("should proxy after AddIP")
-		}
+		assert.True(t, np.ShouldProxy("1.2.3.4"), "should proxy after AddIP")
 	})
 
 	t.Run("去重", func(t *testing.T) {
 		np := newEmptyTestProxy()
 		np.AddIP("1.2.3.4")
 		np.AddIP("1.2.3.4")
-		if got := np.rules.Load().Len(); got != 1 {
-			t.Errorf("expected 1 IP, got %d", got)
+		{
+			got := np.rules.Load().Len()
+			assert.Equal(t, 1, got, "expected 1 IP, got %d", got)
 		}
 	})
 
 	t.Run("IPv6", func(t *testing.T) {
 		np := newEmptyTestProxy()
 		np.AddIP("::1")
-		if !np.ShouldProxy("::1") {
-			t.Error("should proxy IPv6 after AddIP")
-		}
+		assert.True(t, np.ShouldProxy("::1"), "should proxy IPv6 after AddIP")
 	})
 
 	// 学习路径写入 IPv4-mapped 形式时必须与拨号目标的 IPv4 字面量匹配
@@ -380,9 +279,7 @@ func TestAddIP(t *testing.T) {
 	t.Run("IPv4-mapped 归一化", func(t *testing.T) {
 		np := newEmptyTestProxy()
 		np.AddIP("::ffff:1.2.3.4")
-		if !np.ShouldProxy("1.2.3.4") {
-			t.Error("IPv4-mapped learned IP should match the plain IPv4 target")
-		}
+		assert.True(t, np.ShouldProxy("1.2.3.4"), "IPv4-mapped learned IP should match the plain IPv4 target")
 	})
 
 	// 学习预算必须有界：超过 maxLearnedEntries 后不再增长。
@@ -391,8 +288,9 @@ func TestAddIP(t *testing.T) {
 		for i := range maxLearnedEntries + 10 {
 			np.AddIP(fmt.Sprintf("10.%d.%d.%d", i>>16&0xff, i>>8&0xff, i&0xff))
 		}
-		if got := np.learnedIPs; got != maxLearnedEntries {
-			t.Errorf("learnedIPs = %d, want %d", got, maxLearnedEntries)
+		{
+			got := np.learnedIPs
+			assert.Equal(t, maxLearnedEntries, got, "learnedIPs = %d, want %d", got, maxLearnedEntries)
 		}
 	})
 }
@@ -406,30 +304,25 @@ func TestAddDomain(t *testing.T) {
 	t.Run("添加域名", func(t *testing.T) {
 		np := newEmptyTestProxy()
 		np.AddDomain("cdn.example.com")
-		if !np.ShouldProxy("cdn.example.com") {
-			t.Error("should proxy after AddDomain")
-		}
+		assert.True(t, np.ShouldProxy("cdn.example.com"), "should proxy after AddDomain")
 		// 子域名匹配也应生效
-		if !np.ShouldProxy("www.cdn.example.com") {
-			t.Error("subdomain should also proxy after AddDomain")
-		}
+		assert.True(t, np.ShouldProxy("www.cdn.example.com"), "subdomain should also proxy after AddDomain")
 	})
 
 	t.Run("去重", func(t *testing.T) {
 		np := newEmptyTestProxy()
 		np.AddDomain("cdn.example.com")
 		np.AddDomain("cdn.example.com")
-		if got := np.rules.Load().Len(); got != 1 {
-			t.Errorf("expected 1 domain, got %d", got)
+		{
+			got := np.rules.Load().Len()
+			assert.Equal(t, 1, got, "expected 1 domain, got %d", got)
 		}
 	})
 
 	t.Run("大小写归一化", func(t *testing.T) {
 		np := newEmptyTestProxy()
 		np.AddDomain("CDN.Example.COM")
-		if !np.ShouldProxy("cdn.example.com") {
-			t.Error("learned domain should be normalized to lower case")
-		}
+		assert.True(t, np.ShouldProxy("cdn.example.com"), "learned domain should be normalized to lower case")
 	})
 }
 

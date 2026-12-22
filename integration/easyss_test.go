@@ -107,6 +107,7 @@ func fetchExternalURL(t *testing.T, client *http.Client) (body []byte, status in
 	for _, url := range testExternalURLs {
 		for attempt := range 2 {
 			if attempt > 0 {
+				// 真实外部网络的退避间隔：缩短会改变重试窗口，不能改成本地同步等待。
 				time.Sleep(2 * time.Second)
 			}
 			resp, err := client.Get(url)
@@ -126,7 +127,7 @@ func fetchExternalURL(t *testing.T, client *http.Client) (body []byte, status in
 			t.Logf("GET %s attempt %d: status=%d body=%d bytes", url, attempt+1, resp.StatusCode, len(body))
 		}
 	}
-	t.Fatal("all external URLs failed")
+	require.Fail(t, "all external URLs failed")
 	return nil, 0
 }
 
@@ -173,10 +174,7 @@ func reserveDualPortAt(t *testing.T, base, span, start int) (int, *portReservati
 	t.Helper()
 
 	port, r, err := scanDualPort(base, span, start)
-	if err != nil {
-		t.Fatalf("no loopback port free on both tcp and udp in [%d, %d), last error: %v",
-			base, base+span, err)
-	}
+	require.NoError(t, err, "no loopback port free on both tcp and udp in [%d, %d), last error", base, base+span)
 	t.Cleanup(func() { r.release() })
 	return port, r
 }
@@ -200,8 +198,8 @@ func reserveWindowOrKernel(t *testing.T, base, span, start int) (int, *portReser
 		t.Cleanup(func() { r.release() })
 		return port, r
 	}
-	t.Fatalf("no loopback port free on both tcp and udp in [%d, %d) nor from the kernel, last error: %v%s",
-		base, base+span, lastErr, excludedPortRanges())
+	require.Failf(t, "no loopback port free on both tcp and udp in window nor from the kernel",
+		"window [%d, %d), last error: %v%s", base, base+span, lastErr, excludedPortRanges())
 	return 0, nil
 }
 
@@ -287,6 +285,8 @@ func (r *portReservation) release() {
 func waitForReady(what, addr string, startErr <-chan error, timeout time.Duration, probe func(net.Conn) bool) error {
 	deadline := time.Now().Add(timeout)
 	var lastErr error
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
 	for {
 		select {
 		case err := <-startErr:
@@ -310,7 +310,11 @@ func waitForReady(what, addr string, startErr <-chan error, timeout time.Duratio
 		if time.Now().After(deadline) {
 			return fmt.Errorf("%s (%s) did not accept connections within %s: %w", what, addr, timeout, lastErr)
 		}
-		time.Sleep(20 * time.Millisecond)
+		select {
+		case err := <-startErr:
+			return fmt.Errorf("%s (%s) failed to start: %w", what, addr, err)
+		case <-ticker.C:
+		}
 	}
 }
 
@@ -373,6 +377,7 @@ func startTCPEchoServer(t *testing.T) (string, func()) {
 					if err != nil {
 						return
 					}
+					// 故意延迟回显：让客户端 CloseWrite 的 FIN 先到达目标，验证半关闭后反向仍可传输。
 					time.Sleep(100 * time.Millisecond)
 					if _, err := c.Write(buf[:nr]); err != nil {
 						return
@@ -439,7 +444,7 @@ func newTestHarnessWith(t *testing.T, opts harnessOptions) *testHarness {
 	httpPort, httpRes := reserveTCPPort(t)
 	// 三份预留同时保持监听，内核不可能复用同一端口；断言是廉价的防线。
 	require.True(t, serverPort != socksPort && serverPort != httpPort && socksPort != httpPort,
-		fmt.Sprintf("harness ports collided: server=%d socks=%d http=%d", serverPort, socksPort, httpPort))
+		"harness ports collided: server=%d socks=%d http=%d", serverPort, socksPort, httpPort)
 	h.serverAddr = loopbackAddr(serverPort)
 	h.socksAddr = loopbackAddr(socksPort)
 	h.httpAddr = loopbackAddr(httpPort)
@@ -728,7 +733,7 @@ func socks5HandshakeConnect(t *testing.T, socksAddr, target string) *net.TCPConn
 		require.NoError(t, err)
 		_, err = io.ReadFull(conn, make([]byte, int(ln[0])+2))
 	default:
-		t.Fatalf("unexpected bind atyp %d", hdr[3])
+		require.Failf(t, "unexpected bind atyp", "atyp=%d", hdr[3])
 	}
 	require.NoError(t, err)
 
@@ -780,7 +785,7 @@ func TestV3Integration_ConfigDefaults(t *testing.T) {
 	assert.Equal(t, cfg.Local.SocksPort, clone.Local.SocksPort)
 
 	assert.Nil(t, (&clientconfig.ClientConfig{}).DefaultServer())
-	assert.Equal(t, "", (&clientconfig.ClientConfig{}).ServerURL())
+	assert.Empty(t, (&clientconfig.ClientConfig{}).ServerURL())
 }
 
 func TestReserveSocks5PortHoldsTCPAndUDP(t *testing.T) {
@@ -812,13 +817,9 @@ func TestReserveSocks5PortSkipsBlockedCandidate(t *testing.T) {
 	port, r := reserveDualPortAt(t, socks5PortBase, socks5PortSpan, blocked)
 	t.Cleanup(func() { r.release() })
 
-	if port == blocked {
-		t.Fatalf("scanner returned the blocked candidate %d", blocked)
-	}
-	if port < socks5PortBase || port >= socks5PortBase+socks5PortSpan {
-		t.Errorf("scanner returned %d outside the candidate window [%d, %d)",
-			port, socks5PortBase, socks5PortBase+socks5PortSpan)
-	}
+	require.NotEqual(t, blocked, port, "scanner returned the blocked candidate %d", blocked)
+	assert.GreaterOrEqual(t, port, socks5PortBase, "scanner returned %d outside the candidate window [%d, %d)", port, socks5PortBase, socks5PortBase+socks5PortSpan)
+	assert.Less(t, port, socks5PortBase+socks5PortSpan, "scanner returned %d outside the candidate window [%d, %d)", port, socks5PortBase, socks5PortBase+socks5PortSpan)
 	_, err := net.Listen("tcp", loopbackAddr(port))
 	require.Error(t, err, "returned port must be held on the tcp side")
 	_, err = net.ListenPacket("udp", loopbackAddr(port))
@@ -836,7 +837,7 @@ func blockedSocks5Candidate(t *testing.T) (int, net.PacketConn) {
 			return port, pc
 		}
 	}
-	t.Fatal("no candidate port with a free udp side in the scan window")
+	require.Fail(t, "no candidate port with a free udp side in the scan window")
 	return 0, nil
 }
 

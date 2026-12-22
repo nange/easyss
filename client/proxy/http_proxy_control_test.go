@@ -7,6 +7,8 @@ import (
 
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/shaper"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // 控制端点（/tun、/stats）在 bind_all 时也不能暴露到网络上。
@@ -19,9 +21,7 @@ func TestControlEndpointsRejectNonLoopback(t *testing.T) {
 
 		s.ServeHTTP(w, r)
 
-		if w.Code != http.StatusForbidden {
-			t.Errorf("%s from a non-loopback peer = %d, want %d", path, w.Code, http.StatusForbidden)
-		}
+		assert.Equal(t, http.StatusForbidden, w.Code, "%s from a non-loopback peer = %d, want %d", path, w.Code, http.StatusForbidden)
 	}
 }
 
@@ -40,9 +40,7 @@ func TestStatsEndpointServedWithoutAuthFromLoopback(t *testing.T) {
 
 	s.ServeHTTP(w, r)
 
-	if w.Code != http.StatusOK {
-		t.Fatalf("loopback /stats without credentials = %d, want %d", w.Code, http.StatusOK)
-	}
+	require.Equal(t, http.StatusOK, w.Code, "loopback /stats without credentials = %d, want %d", w.Code, http.StatusOK)
 }
 
 func TestStatsEndpointServesLoopback(t *testing.T) {
@@ -57,11 +55,10 @@ func TestStatsEndpointServesLoopback(t *testing.T) {
 
 	s.ServeHTTP(w, r)
 
-	if w.Code != http.StatusOK {
-		t.Fatalf("loopback /stats = %d, want %d: %s", w.Code, http.StatusOK, w.Body.String())
-	}
-	if ct := w.Header().Get("Content-Type"); ct != "application/json" {
-		t.Fatalf("Content-Type = %q, want application/json", ct)
+	require.Equal(t, http.StatusOK, w.Code, "loopback /stats = %d, want %d: %s", w.Code, http.StatusOK, w.Body.String())
+	{
+		ct := w.Header().Get("Content-Type")
+		require.Equal(t, "application/json", ct, "Content-Type = %q, want application/json", ct)
 	}
 }
 
@@ -89,9 +86,7 @@ func TestControlEndpointsRejectForeignHost(t *testing.T) {
 
 			s.ServeHTTP(w, r)
 
-			if w.Code != http.StatusForbidden {
-				t.Fatalf("%s with Host %q = %d, want %d", tc.path, tc.host, w.Code, http.StatusForbidden)
-			}
+			require.Equal(t, http.StatusForbidden, w.Code, "%s with Host %q = %d, want %d", tc.path, tc.host, w.Code, http.StatusForbidden)
 		})
 	}
 }
@@ -123,9 +118,7 @@ func TestControlEndpointsAcceptLoopbackHost(t *testing.T) {
 
 			s.ServeHTTP(w, r)
 
-			if w.Code != tc.want {
-				t.Fatalf("%s with Host %q = %d, want %d", tc.path, tc.host, w.Code, tc.want)
-			}
+			require.Equal(t, tc.want, w.Code, "%s with Host %q = %d, want %d", tc.path, tc.host, w.Code, tc.want)
 		})
 	}
 }
@@ -150,9 +143,7 @@ func TestControlEndpointsFailClosedWithoutListenAddr(t *testing.T) {
 
 			s.ServeHTTP(w, r)
 
-			if w.Code != http.StatusForbidden {
-				t.Fatalf("listenAddr %q = %d, want %d", listenAddr, w.Code, http.StatusForbidden)
-			}
+			require.Equal(t, http.StatusForbidden, w.Code, "listenAddr %q = %d, want %d", listenAddr, w.Code, http.StatusForbidden)
 		})
 	}
 }
@@ -163,18 +154,20 @@ func TestNewHTTPProxyServerRequiresListenAddr(t *testing.T) {
 	t.Parallel()
 
 	for _, listenAddr := range []string{"", "127.0.0.1", ":5080", "::1"} {
-		if _, err := NewHTTPProxyServer(HTTPProxyOptions{
-			ListenAddr: listenAddr,
-			SocksAddr:  "127.0.0.1:4080",
-		}); err == nil {
-			t.Errorf("NewHTTPProxyServer(ListenAddr=%q) succeeded, want error", listenAddr)
+		{
+			_, err := NewHTTPProxyServer(HTTPProxyOptions{
+				ListenAddr: listenAddr,
+				SocksAddr:  "127.0.0.1:4080",
+			})
+			require.Error(t, err, "NewHTTPProxyServer(ListenAddr=%q) succeeded, want error", listenAddr)
 		}
 	}
 
-	if _, err := NewHTTPProxyServer(HTTPProxyOptions{
-		ListenAddr: "127.0.0.1:5080",
-		SocksAddr:  "127.0.0.1:4080",
-	}); err != nil {
-		t.Fatalf("NewHTTPProxyServer with a concrete address: %v", err)
+	{
+		_, err := NewHTTPProxyServer(HTTPProxyOptions{
+			ListenAddr: "127.0.0.1:5080",
+			SocksAddr:  "127.0.0.1:4080",
+		})
+		require.NoError(t, err, "NewHTTPProxyServer with a concrete address")
 	}
 }
