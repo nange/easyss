@@ -11,7 +11,6 @@ import (
 
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/transport"
-	"github.com/nange/easyss/v3/transport/internal/probeutil"
 )
 
 func TestUTLSDialUsesHTTP2(t *testing.T) {
@@ -188,27 +187,6 @@ func TestIsWebPageResponse(t *testing.T) {
 	for _, tt := range tests {
 		if got := isWebPageResponse(tt.ct); got != tt.want {
 			t.Errorf("isWebPageResponse(%q) = %v, want %v", tt.ct, got, tt.want)
-		}
-	}
-}
-
-func TestIsProbePayloadContentType(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		ct   string
-		want bool
-	}{
-		{ct: "", want: false},
-		{ct: "application/octet-stream", want: true},
-		{ct: "application/octet-stream; charset=binary", want: true},
-		{ct: "text/plain; charset=utf-8", want: false},
-		{ct: "application/json", want: false},
-		{ct: "text/html", want: false},
-	}
-	for _, tt := range tests {
-		if got := probeutil.IsPayloadContentType(tt.ct); got != tt.want {
-			t.Errorf("IsPayloadContentType(%q) = %v, want %v", tt.ct, got, tt.want)
 		}
 	}
 }

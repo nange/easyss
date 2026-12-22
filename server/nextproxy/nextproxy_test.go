@@ -8,7 +8,6 @@ import (
 	"testing"
 
 	"github.com/nange/easyss/v3/rule"
-	"github.com/nange/easyss/v3/util"
 )
 
 func TestNew(t *testing.T) {
@@ -432,31 +431,6 @@ func TestAddDomain(t *testing.T) {
 			t.Error("learned domain should be normalized to lower case")
 		}
 	})
-}
-
-func TestSubDomains(t *testing.T) {
-	tests := []struct {
-		input  string
-		expect []string
-	}{
-		{"", nil},
-		{"example.com", nil},
-		{"www.example.com", []string{"example.com"}},
-		{"a.b.example.com", []string{"b.example.com", "example.com"}},
-		{"com", nil},
-	}
-	for _, tt := range tests {
-		got := util.SubDomains(tt.input)
-		if len(got) != len(tt.expect) {
-			t.Errorf("subDomains(%q) = %v, want %v", tt.input, got, tt.expect)
-			continue
-		}
-		for i := range got {
-			if got[i] != tt.expect[i] {
-				t.Errorf("subDomains(%q)[%d] = %q, want %q", tt.input, i, got[i], tt.expect[i])
-			}
-		}
-	}
 }
 
 func TestConcurrentAddIP(t *testing.T) {

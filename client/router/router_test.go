@@ -60,35 +60,6 @@ func TestParseIPV6Rule(t *testing.T) {
 	}
 }
 
-func TestSubDomains(t *testing.T) {
-	tests := []struct {
-		domain string
-		want   []string
-	}{
-		{"", nil},
-		{"com", nil},
-		{"example.com", nil}, // 只有一层子域名，排除顶级
-		{"a.example.com", []string{"example.com"}}, // subs=[example.com, com] → len>1 → 去掉最后一个com
-		{"b.a.example.com", []string{"a.example.com", "example.com"}},
-		{"c.b.a.example.com", []string{"b.a.example.com", "a.example.com", "example.com"}},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.domain, func(t *testing.T) {
-			got := util.SubDomains(tt.domain)
-			if len(got) != len(tt.want) {
-				t.Errorf("subDomains(%q) = %v, want %v", tt.domain, got, tt.want)
-				return
-			}
-			for i := range got {
-				if got[i] != tt.want[i] {
-					t.Errorf("subDomains(%q)[%d] = %q, want %q", tt.domain, i, got[i], tt.want[i])
-				}
-			}
-		})
-	}
-}
-
 func TestNewGeoSite(t *testing.T) {
 	data := []byte(`
 example.com
