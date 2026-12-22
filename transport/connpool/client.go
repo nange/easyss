@@ -328,6 +328,8 @@ func (t *poolTransport) Open(ctx context.Context, req transport.OpenRequest) (tr
 			stats.RecordStreamClosed()
 		}
 		cancel()
+		// 释放本流占用的代 inflight：退役代的最后一个流离开后在这里回收旧池。
+		stream.finish()
 	})
 
 	stream = &poolStream{
@@ -389,12 +391,15 @@ func (t *poolTransport) Open(ctx context.Context, req transport.OpenRequest) (tr
 				}
 				break
 			}
+			stream.beginAttempt(gen)
 			resp, err = gen.pool.RoundTrip(httpReq)
 			// 槽位刚被空闲回收/健康循环换代时，请求在池入口即被拒绝，body 尚未被读取；
 			// 改投新一代重试，不能让已分配给流的槽位变成一次假的连接故障。
 			if err != nil && attempt < maxRetiredGenRetries && errors.Is(err, transport.ErrPoolRetired) && t.stopErr() == nil {
+				stream.afterRoundTrip(true)
 				continue
 			}
+			stream.afterRoundTrip(false)
 			break
 		}
 		// 拒绝的响应体是 fallback/错误页面而非加密记录，必须立即失败，否则记录
@@ -621,6 +626,17 @@ func (t *poolTransport) Close() error {
 			}
 			if cerr := gen.pool.Close(); cerr != nil && err == nil {
 				err = cerr
+			}
+			// 软/硬退役换下的旧代已不在槽位当前一代里，close 前要连同它们一起收走；仍有
+			// 流引用的退役代若在 Close 之后才排空，由最后一个流的 finish 再关一次（Pool.Close
+			// 必须幂等）。
+			for _, retired := range s.takeRetired() {
+				if retired.pool == nil {
+					continue
+				}
+				if cerr := retired.pool.Close(); cerr != nil && err == nil {
+					err = cerr
+				}
 			}
 		}
 		t.closeErr = err

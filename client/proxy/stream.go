@@ -211,6 +211,12 @@ func (h *StreamHandler) openAndBootstrap(ctx context.Context, req streamRequest)
 		if err := bootstrapWriter.WriteRecord(plaintext); err != nil {
 			stream.Close() //nolint:errcheck
 			lastErr = fmt.Errorf("write handshake: %w", err)
+			// 服务端在请求体写完前就明确拒绝（非 200，或 200 但回落网页）：错误里可能同时
+			// 带 io.ErrClosedPipe，但这是配置类拒绝，连接可达，既不是路径故障也不该换连接
+			// 重试；直接返回，保留给首读/上层分类。
+			if transport.IsHandshakeRejected(err) || transport.IsServerAnsweredWithPage(err) {
+				return nil, lastErr
+			}
 			// 传输层在请求进入服务端之前就退役了池/拨号入口：写失败由这次退役造成，请求
 			// 没有被送达，可以直接换新流重试；这不是路径故障，不得退役或判死连接。
 			if bootstrapNotDelivered(err) {

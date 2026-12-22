@@ -21,6 +21,14 @@ type slotTransport struct {
 	conn atomic.Pointer[Conn]
 	// 连接轮换基准时长，供迟到的拨号判断是否该重置轮换状态。
 	connLifetime time.Duration
+
+	// inflight 是仍绑定在这一代上的池流数：流提交 RoundTrip 前绑定，流结束或入口拒绝
+	// 改投新一代时解绑。退役代归零后回收旧池；Close 时兜底关闭尚未排空的退役代。
+	inflight atomic.Int64
+	// retired 表示本代已被换下、不再接收新流；由槽位的回收路径设置。
+	retired atomic.Bool
+	// drainedClosed 让"最后一个流离开"与退役方并发触发的排空回收只关闭一次旧池。
+	drainedClosed atomic.Bool
 }
 
 // transportSlot 承载一条连接，以及调度与连接生命周期所作用的状态。
@@ -36,6 +44,11 @@ type transportSlot struct {
 	// 并发的 RegisterConn 也不会再重置槽位的连接状态。
 	genMu  sync.Mutex
 	sealed bool
+
+	// retiredMu 保护 retiredPools：已被换下但仍可能有流引用或等待排空的代。调度器不再
+	// 持有它们，必须由槽位记着，否则旧池（尤其 h2）会脱离生命周期、等到空闲超时才回收。
+	retiredMu    sync.Mutex
+	retiredPools map[*slotTransport]struct{}
 
 	active      atomic.Int32
 	probeActive atomic.Int32 // 在飞探针流：占槽防回收/退役，但不计入业务 active
@@ -324,8 +337,11 @@ func (s *transportSlot) retireClaimedGeneration(gen *slotTransport, closeIdle bo
 	if s.gen.Load() == gen && s.advanceGenerationReset(gen) {
 		if gen.pool != nil {
 			gen.pool.RetireNewDials()
+			// closeIdle=false 来自适配器的连接关闭回调，不能在这里同步回收旧池（会重入
+			// net/http 的锁）；这种代已经没有可复用的连接，不需要登记排空回收。
 			if closeIdle {
 				gen.pool.CloseIdleConnections()
+				s.markGenRetired(gen)
 			}
 		}
 		return
@@ -365,8 +381,68 @@ func (s *transportSlot) retireConnForRetry(gen *slotTransport) bool {
 	// 改投新一代，不会落到旧连接上。
 	advanced := s.advanceGenerationReset(gen)
 	gen.pool.RetireNewDials()
+	if advanced || gen.retired.Load() {
+		s.markGenRetired(gen)
+	}
 	// 换代成功，或这一代此前已经被换掉：下一次 Open 都不会再用到它。
 	return advanced || s.gen.Load() != gen
+}
+
+// markGenRetired 把一代登记为已退役：记入槽位的退役代集合（供仍持有该代的流排空后
+// 回收，也供 Transport.Close 兜底），并在已无流时立刻回收旧池。
+func (s *transportSlot) markGenRetired(gen *slotTransport) {
+	if gen == nil || gen.pool == nil || gen.drainedClosed.Load() {
+		return
+	}
+	gen.retired.Store(true)
+	s.retiredMu.Lock()
+	if s.retiredPools == nil {
+		s.retiredPools = make(map[*slotTransport]struct{})
+	}
+	s.retiredPools[gen] = struct{}{}
+	s.retiredMu.Unlock()
+	gen.closeRetiredIfDrained()
+}
+
+func (s *transportSlot) forgetRetired(gen *slotTransport) {
+	s.retiredMu.Lock()
+	delete(s.retiredPools, gen)
+	s.retiredMu.Unlock()
+}
+
+// takeRetired 取出全部尚未回收的退役代并清空登记：Transport.Close 用它在关闭传输时
+// 一并关闭仍被流引用的旧池。仍在飞流的退役代之后由最后一个流的 finish 再调用池的
+// Close；Pool.Close 必须幂等。
+func (s *transportSlot) takeRetired() []*slotTransport {
+	s.retiredMu.Lock()
+	defer s.retiredMu.Unlock()
+	if len(s.retiredPools) == 0 {
+		return nil
+	}
+	out := make([]*slotTransport, 0, len(s.retiredPools))
+	for gen := range s.retiredPools {
+		out = append(out, gen)
+	}
+	s.retiredPools = nil
+	return out
+}
+
+// closeRetiredIfDrained 在退役代已无绑定流时回收旧池：h2 通过 CloseIdleConnections 收掉
+// 已空闲的旧连接，h3 则释放其 QUIC transport/socket。与换代方、最后一个流并发调用时由
+// drainedClosed 保证只执行一次。不在适配器关闭回调内同步调用（见 retireClaimedGeneration）。
+func (g *slotTransport) closeRetiredIfDrained() {
+	if g == nil || g.pool == nil || !g.retired.Load() || g.inflight.Load() != 0 {
+		return
+	}
+	if !g.drainedClosed.CompareAndSwap(false, true) {
+		return
+	}
+	if err := g.pool.Close(); err != nil {
+		log.Debug("[TRANSPORT] retired pool close failed", "err", err)
+	}
+	if g.slot != nil {
+		g.slot.forgetRetired(g)
+	}
 }
 
 // invalidatePool 是缺少连接身份时的兜底：只换代并封住这一代的拨号入口，旧池里的连接
@@ -381,6 +457,7 @@ func (s *transportSlot) invalidatePool(gen *slotTransport, reason string) bool {
 		return false
 	}
 	gen.pool.RetireNewDials()
+	s.markGenRetired(gen)
 	log.Info("[TRANSPORT] connection invalidated",
 		"slot", s.idx,
 		"active_streams", s.active.Load(),

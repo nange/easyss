@@ -38,11 +38,14 @@ func TestInvalidatePoolRetiresWithoutHardClosingGeneration(t *testing.T) {
 
 	s := &poolStream{slot: slot}
 	s.gen.Store(oldGen) // 流尚未拿到 GotConn 身份
+	// 本流仍在飞（RoundTrip 已返回、流尚未结束）：退役旧代时不能回收仍被它引用的旧池。
+	s.beginAttempt(oldGen)
+	s.afterRoundTrip(false)
 	if !s.InvalidateConn() {
 		t.Fatal("no-identity invalidation on a live pool must be handled")
 	}
 	if got := oldPool.closed.Load(); got != 0 {
-		t.Fatalf("old pool hard-closed %d times, want 0: in-flight streams on other conns must survive", got)
+		t.Fatalf("old pool hard-closed %d times while the stream was in flight, want 0", got)
 	}
 	if got := oldPool.retired.Load(); got != 1 {
 		t.Fatalf("old pool RetireNewDials calls = %d, want 1", got)
@@ -52,5 +55,14 @@ func TestInvalidatePoolRetiresWithoutHardClosingGeneration(t *testing.T) {
 	}
 	if !oldPool.ConnAlive() {
 		t.Fatal("retiring must not hard-close the live pool's connections")
+	}
+
+	// 最后一个流结束：排空后的旧池必须被回收。
+	s.finish()
+	if got := oldPool.closed.Load(); got != 1 {
+		t.Fatalf("old pool closes after the last stream finished = %d, want 1", got)
+	}
+	if oldPool.ConnAlive() {
+		t.Fatal("a drained retired pool must be closed")
 	}
 }

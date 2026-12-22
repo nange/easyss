@@ -24,7 +24,8 @@ type Pool interface {
 	// CloseIdleConnections 关掉池中的空闲连接，不打断承载活跃流的连接。
 	CloseIdleConnections()
 	// Close 关掉池持有的底层连接：net/http 无法按连接关闭承载活跃流的连接，
-	// 判死需要它立刻生效，所以单独要求这一能力。
+	// 判死需要它立刻生效，所以单独要求这一能力。实现必须幂等：退役代可能由排空回收
+	// 与 Transport.Close 先后各调用一次。
 	Close() error
 	// ConnAlive 报告这一代当前是否还有可用连接；它是没有精确流连接身份时的池粒度兜底。
 	// 连接身份由适配器经 IdentityConn 或 ConnResolver 回报给流。

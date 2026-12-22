@@ -26,7 +26,8 @@ func (p *retireTrackPool) RetireNewDials()       { p.retireNewDials.Add(1) }
 func (p *retireTrackPool) CloseIdleConnections() { p.closeIdle.Add(1) }
 func (p *retireTrackPool) Close() error          { p.closes.Add(1); return nil }
 
-// 软退役必须只换代并封住旧池的拨号入口：不关闭旧连接，也不调用只清理空闲的 API。
+// 软退役必须只换代并封住旧池的拨号入口：本流仍在飞时不关闭旧连接，等最后一个流结束
+// 后才回收旧池。
 func TestPoolStreamRetireConnAdvancesGenerationWithoutClosingConnection(t *testing.T) {
 	oldPool := &retireTrackPool{}
 	slot := &transportSlot{}
@@ -42,12 +43,15 @@ func TestPoolStreamRetireConnAdvancesGenerationWithoutClosingConnection(t *testi
 	s := &poolStream{slot: slot}
 	s.gen.Store(gen)
 	s.conn.Store(sc)
+	// 本流仍在飞（RoundTrip 已返回、流尚未结束）。
+	s.beginAttempt(gen)
+	s.afterRoundTrip(false)
 
 	if !s.RetireConn() {
 		t.Fatal("RetireConn = false, want true")
 	}
 	if got := conn.closes.Load(); got != 0 {
-		t.Fatalf("connection closes = %d, want 0 (soft retire must not close the old connection)", got)
+		t.Fatalf("connection closes = %d, want 0 (soft retire must not close the old connection while in flight)", got)
 	}
 	if slot.generation() == gen {
 		t.Fatal("the slot must move to a new generation so the retry opens a new connection")
@@ -62,7 +66,7 @@ func TestPoolStreamRetireConnAdvancesGenerationWithoutClosingConnection(t *testi
 		t.Fatalf("old pool CloseIdleConnections calls = %d, want 0", got)
 	}
 	if got := oldPool.closes.Load(); got != 0 {
-		t.Fatalf("old pool Close calls = %d, want 0", got)
+		t.Fatalf("old pool Close calls = %d, want 0 while the stream is in flight", got)
 	}
 
 	// 旧代上的流再次退役：不得顶掉新代，也不得关闭新代已经拨出的连接。
@@ -78,6 +82,18 @@ func TestPoolStreamRetireConnAdvancesGenerationWithoutClosingConnection(t *testi
 	}
 	if newGen.conn.Load() != newSC || newConn.closes.Load() != 0 {
 		t.Fatal("the replacement generation and its connection must stay untouched")
+	}
+	if got := oldPool.closes.Load(); got != 0 {
+		t.Fatalf("old pool Close calls = %d, want 0 before the last stream finishes", got)
+	}
+
+	// 最后一个流结束：旧池在排空后被回收，新代连接不受影响。
+	s.finish()
+	if got := oldPool.closes.Load(); got != 1 {
+		t.Fatalf("old pool closes after the last stream finished = %d, want 1", got)
+	}
+	if newConn.closes.Load() != 0 || slot.generation() != newGen || newGen.conn.Load() != newSC {
+		t.Fatal("closing the drained old pool must not touch the replacement generation")
 	}
 }
 

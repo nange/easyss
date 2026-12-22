@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"sync"
 	"testing"
 	"time"
@@ -622,6 +623,53 @@ func TestOpenAndBootstrap_WriteFailureFromRetiredPoolRetriesWithoutRetire(t *tes
 			}
 			if got := first.retireCount(); got != 0 {
 				t.Errorf("first stream retires = %d, want 0 (pool retirement is not a path failure)", got)
+			}
+			if _, _, invalidates, closes := first.counters(); invalidates != 0 || closes != 1 {
+				t.Errorf("first stream: invalidates=%d closes=%d, want 0/1", invalidates, closes)
+			}
+			if got := tr.closeIdleCalls(); got != 0 {
+				t.Errorf("CloseIdle calls = %d, want 0", got)
+			}
+		})
+	}
+}
+
+// TestOpenAndBootstrap_HandshakeRejectionDuringWriteIsTerminal 固定写阶段服务端明确拒绝：
+// 错误即使同时包裹 io.ErrClosedPipe，也不得当作路径故障重试、退役或判死连接。
+func TestOpenAndBootstrap_HandshakeRejectionDuringWriteIsTerminal(t *testing.T) {
+	tests := []struct {
+		name  string
+		err   error
+		match func(error) bool
+	}{
+		{
+			name:  "non-200 handshake rejected",
+			err:   &transport.HandshakeRejectedError{StatusCode: http.StatusForbidden, Status: "403 Forbidden"},
+			match: transport.IsHandshakeRejected,
+		},
+		{
+			name:  "200 answered with page",
+			err:   &transport.ServerAnsweredWithPageError{ContentType: "text/html"},
+			match: transport.IsServerAnsweredWithPage,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			first := &awaitableStream{}
+			first.writeErr = fmt.Errorf("%w: %w", io.ErrClosedPipe, tc.err)
+			second := &awaitableStream{}
+			tr := &mockTransport{streams: []transport.Stream{first, second}}
+			h := newTestStreamHandler(tr)
+
+			_, err := h.openAndBootstrap(context.Background(), testTCPRequest("example.com:443"))
+			if !tc.match(err) {
+				t.Fatalf("error = %v, want the server rejection preserved", err)
+			}
+			if got := tr.openCalls(); got != 1 {
+				t.Errorf("Open calls = %d, want 1 (a server rejection must not be retried)", got)
+			}
+			if got := first.retireCount(); got != 0 {
+				t.Errorf("first stream retires = %d, want 0 (a server rejection is not a path failure)", got)
 			}
 			if _, _, invalidates, closes := first.counters(); invalidates != 0 || closes != 1 {
 				t.Errorf("first stream: invalidates=%d closes=%d, want 0/1", invalidates, closes)

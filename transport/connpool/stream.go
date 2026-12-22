@@ -43,6 +43,12 @@ type poolStream struct {
 
 	// gen 是本流提交请求时所用的那一代连接，由发起 RoundTrip 的 goroutine 在提交前写入。
 	gen atomic.Pointer[slotTransport]
+	// genRefMu 保护 heldGen/ended/attemptActive：本流持有的那一代 inflight 计数必须等
+	// RoundTrip 与流结束都完成后才释放，这样退役代的旧池 Close 不会早于 net/http 的流清理。
+	genRefMu      sync.Mutex
+	heldGen       *slotTransport
+	ended         bool
+	attemptActive bool
 
 	// trace 由本流独占。适配器在写出请求之前回报身份（h2 经 IdentityConn，h3 经池按
 	// GotConn 的 LocalAddr 解析），因此这条流实际落在哪条连接上不靠猜。
@@ -362,6 +368,66 @@ func (s *poolStream) noteConn(info httptrace.GotConnInfo) {
 	}
 	if tok := resolver.ResolveConn(info.Conn); tok != nil {
 		s.conn.Store(tok)
+	}
+}
+
+// beginAttempt 在提交 RoundTrip 前把本流计入这一代的在飞数；流已结束则不计数。
+// 计数由 afterRoundTrip 在入口拒绝改投新一代或流已结束时释放，否则由 finish 在流结束时释放。
+func (s *poolStream) beginAttempt(gen *slotTransport) {
+	if gen == nil {
+		return
+	}
+	var old *slotTransport
+	s.genRefMu.Lock()
+	if s.ended {
+		s.genRefMu.Unlock()
+		return
+	}
+	if s.heldGen != gen {
+		old = s.heldGen
+		s.heldGen = gen
+		gen.inflight.Add(1)
+	}
+	s.attemptActive = true
+	s.genRefMu.Unlock()
+	if old != nil {
+		old.inflight.Add(-1)
+		old.closeRetiredIfDrained()
+	}
+}
+
+// afterRoundTrip 在 RoundTrip 返回后清除进行中标记：入口拒绝改投新一代（release=true）时
+// 立刻释放本代计数；流在 RoundTrip 期间已被调用方结束（ended）时也在这里补释放——最后
+// 一步必须发生在 RoundTrip 返回之后，旧池的 Close 才不会早于 net/http 对流/连接的清理。
+func (s *poolStream) afterRoundTrip(release bool) {
+	var gen *slotTransport
+	s.genRefMu.Lock()
+	s.attemptActive = false
+	if s.heldGen != nil && (release || s.ended) {
+		gen = s.heldGen
+		s.heldGen = nil
+	}
+	s.genRefMu.Unlock()
+	if gen != nil {
+		gen.inflight.Add(-1)
+		gen.closeRetiredIfDrained()
+	}
+}
+
+// finish 标记流已结束并释放它持有的代计数；若 RoundTrip 仍在进行，计数改由
+// afterRoundTrip 在它返回后释放。
+func (s *poolStream) finish() {
+	var gen *slotTransport
+	s.genRefMu.Lock()
+	s.ended = true
+	if !s.attemptActive && s.heldGen != nil {
+		gen = s.heldGen
+		s.heldGen = nil
+	}
+	s.genRefMu.Unlock()
+	if gen != nil {
+		gen.inflight.Add(-1)
+		gen.closeRetiredIfDrained()
 	}
 }
 
