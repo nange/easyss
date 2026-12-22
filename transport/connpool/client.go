@@ -470,6 +470,13 @@ func (t *poolTransport) reverifySlot(ctx context.Context, slot *transportSlot) {
 	defer slot.reverify.Store(false)
 
 	alive, known := t.liveness(verifyCtx, gen)
+	if verifyCtx.Err() != nil {
+		// 探测自身的预算到期不是连接失效的证据：本次没有结论，既不换代也不关连接。
+		log.Debug("[TRANSPORT] suspend reverify: probe budget exhausted, keeping connection",
+			"slot", slot.idx,
+			"active_streams", slot.active.Load())
+		return
+	}
 	if !known {
 		return
 	}
@@ -480,21 +487,23 @@ func (t *poolTransport) reverifySlot(ctx context.Context, slot *transportSlot) {
 			"active_streams", slot.active.Load())
 		return
 	}
-	if probed != nil && slot.invalidateConnIf(gen, probed, "suspend reverify failed") {
-		stats.RecordSuspendReverifyReplaced()
+	if probed == nil {
+		if slot.invalidatePool(gen, "suspend reverify failed") {
+			stats.RecordSuspendReverifyReplaced()
+		}
 		return
 	}
-	if probed == nil && slot.invalidatePool(gen, "suspend reverify failed") {
-		stats.RecordSuspendReverifyReplaced()
-		return
-	}
-	// 失效落空说明这一代已经不持有被探测的连接：池里拿不到能再预约一条流的连接时就会
-	// 重拨（流数到限、tooIdle、GOAWAY 后 MarkDead 都算，旧连接未必已死），新连接顶替了
-	// 身份并应答了这次 HEAD，槽位已经自愈，换代只会把这条好连接关掉。
-	if cur := gen.conn.Load(); cur != nil && cur != probed {
+	if gen.conn.Load() != probed {
+		// 复核期间 net/http 在同一代里重拨了一条并顶替了身份（流数到限、tooIdle、GOAWAY 后
+		// MarkDead 都会）：本轮 HEAD 未必跑在开始时的那条连接上，不硬关任何一条旧连接，
+		// 只清掉嫌疑，槽位已经由替代连接自愈。
 		log.Info("[TRANSPORT] suspend reverify: connection replaced during the probe",
 			"slot", slot.idx,
 			"active_streams", slot.active.Load())
+		return
+	}
+	if slot.invalidateConnIf(gen, probed, "suspend reverify failed") {
+		stats.RecordSuspendReverifyReplaced()
 	}
 }
 

@@ -31,6 +31,7 @@ func (*enabledCapabilityStream) AwaitResponse(context.Context) error {
 	return context.DeadlineExceeded
 }
 func (*enabledCapabilityStream) ConnAlive(context.Context) (bool, bool) { return true, true }
+func (*enabledCapabilityStream) RetireConn() bool                       { return true }
 func (*enabledCapabilityStream) InvalidateConn() bool                   { return true }
 
 // StreamBase 的默认值就是"不支持这些能力"时调用方原先观察到的语义。
@@ -48,6 +49,9 @@ func TestStreamBaseDefaults(t *testing.T) {
 	if stream.InvalidateConn() {
 		t.Fatal("default InvalidateConn = true, want false")
 	}
+	if stream.RetireConn() {
+		t.Fatal("default RetireConn = true, want false")
+	}
 	stream.MarkBootstrapSent() // no-op must not panic
 }
 
@@ -60,6 +64,9 @@ func TestEmbeddedStreamForwardsCapabilities(t *testing.T) {
 	}
 	if !wrapper.InvalidateConn() {
 		t.Fatal("embedded stream lost InvalidateConn")
+	}
+	if !wrapper.RetireConn() {
+		t.Fatal("embedded stream lost RetireConn")
 	}
 	if err := wrapper.AwaitResponse(context.Background()); err != context.DeadlineExceeded {
 		t.Fatalf("embedded stream lost AwaitResponse: %v", err)

@@ -27,6 +27,9 @@ type fakeStream struct {
 	aliveSet      bool
 	invalidateOK  bool
 	invalidateSet bool
+	retired       atomic.Int32
+	retireOK      bool
+	retireSet     bool
 }
 
 func (s *fakeStream) Read([]byte) (int, error) {
@@ -53,6 +56,14 @@ func (s *fakeStream) AwaitResponse(ctx context.Context) error {
 		}
 	}
 	return s.awaitErr
+}
+
+func (s *fakeStream) RetireConn() bool {
+	s.retired.Add(1)
+	if s.retireSet {
+		return s.retireOK
+	}
+	return true
 }
 
 func (s *fakeStream) InvalidateConn() bool {
@@ -193,6 +204,64 @@ func TestInvalidateSwitchesToH3(t *testing.T) {
 	}
 	if secondary.opened.Load() != 1 {
 		t.Fatalf("h3 opened %d times, want 1", secondary.opened.Load())
+	}
+}
+
+// 流级失败无法确证连接已死时调 RetireConn：只机制换代，不关闭底层连接；首个结果仍按
+// 原口径上报，下一次 Open 直接走 h3（否则软退役会让 h2 超时不再触发降级）。
+func TestRetireConnSwitchesToH3WithoutInvalidating(t *testing.T) {
+	primary := &fakeTransport{stream: &fakeStream{}}
+	secondary := &fakeTransport{}
+	tr := newTestTransport(primary, secondary, nil)
+
+	stream, err := tr.Open(context.Background(), transport.OpenRequest{})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if !stream.RetireConn() {
+		t.Fatal("RetireConn = false, want true")
+	}
+	if got := primary.stream.retired.Load(); got != 1 {
+		t.Fatalf("underlying RetireConn calls = %d, want 1", got)
+	}
+	if got := primary.stream.invalidated.Load(); got != 0 {
+		t.Fatalf("InvalidateConn calls = %d, want 0 (soft retire must not hard-close)", got)
+	}
+
+	before := primary.opened.Load()
+	if _, err := tr.Open(context.Background(), transport.OpenRequest{}); err != nil {
+		t.Fatalf("second Open: %v", err)
+	}
+	if primary.opened.Load() != before {
+		t.Fatal("h2 must not be retried once a stream retired its connection for retry")
+	}
+	if secondary.opened.Load() != 1 {
+		t.Fatalf("h3 opened %d times, want 1", secondary.opened.Load())
+	}
+}
+
+// RetireConn 失败（流未提交/传输层不支持）不得误报失败：h2 不能被判死。
+func TestRetireConnFalseDoesNotMarkH2Down(t *testing.T) {
+	stream := &fakeStream{retireSet: true, retireOK: false}
+	primary := &fakeTransport{stream: stream}
+	secondary := &fakeTransport{}
+	tr := newTestTransport(primary, secondary, nil)
+
+	opened, err := tr.Open(context.Background(), transport.OpenRequest{})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if opened.RetireConn() {
+		t.Fatal("RetireConn = true, want false")
+	}
+	if tr.h2Down.Load() {
+		t.Fatal("a no-op RetireConn must not mark h2 down")
+	}
+	if _, err := tr.Open(context.Background(), transport.OpenRequest{}); err != nil {
+		t.Fatalf("second Open: %v", err)
+	}
+	if primary.opened.Load() != 2 {
+		t.Fatalf("h2 opens = %d, want 2 (must stay on h2)", primary.opened.Load())
 	}
 }
 

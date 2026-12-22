@@ -519,6 +519,30 @@ func (s *transportSlot) retireClaimedGeneration(gen *slotTransport, closeIdle bo
 	s.maybeStartClose(gen)
 }
 
+// retireConnForRetry 退役本流提交时所用的那一代但不硬关连接：仍是当前代就换成新代并
+// 封住旧池的新拨号入口，旧连接由最后一个租约释放时统一关闭。返回 false 表示没有可退役
+// 的代（流尚未提交、槽位已封存或没有新代可换）。
+func (s *transportSlot) retireConnForRetry(gen *slotTransport) bool {
+	if gen == nil || gen.pool == nil {
+		return false
+	}
+	s.genMu.Lock()
+	old := s.replaceCurrentLocked(gen, true)
+	if old == nil {
+		s.adoptLocked(gen)
+		if s.gen.Load() != gen && gen.state == genActive {
+			gen.state = genRetiring
+		}
+	}
+	retired := old != nil || gen.state == genRetiring || gen.state == genClosing || gen.state == genClosed || s.gen.Load() != gen
+	s.genMu.Unlock()
+	s.retireDials(gen)
+	if retired {
+		s.maybeStartClose(gen)
+	}
+	return retired
+}
+
 // invalidateConnIf 按连接身份失效：expect 仍是当前身份时先换代再关闭；已被同代重拨顶替或
 // 属于旧代时只关闭 expect 自身，绝不碰当前代的新连接。同一令牌只由一个调用者认领。
 func (s *transportSlot) invalidateConnIf(gen *slotTransport, expect *Conn, reason string) bool {

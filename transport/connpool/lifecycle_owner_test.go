@@ -257,3 +257,80 @@ func TestTransportCloseCoversConcurrentRetirement(t *testing.T) {
 	}
 	_ = stream.Close()
 }
+
+// 软退役只换代并封住旧池拨号入口，不关闭仍被本流租约保护的连接；新流落到新代，
+// 旧流结束才回收旧池。重复退役旧代不得顶掉当前代，也不得重复调用 RetireNewDials。
+func TestRetireConnRetiresGenerationWithoutClosingLeasedPool(t *testing.T) {
+	f := &ownerFactory{}
+	tr := newOwnerTransport(t, f)
+	oldPool := f.pool(0)
+	stream, ps := openOwnerStream(t, tr)
+	oldGen := ps.gen.Load()
+
+	if !stream.RetireConn() {
+		t.Fatal("RetireConn = false, want true")
+	}
+	if ps.slot.generation() == oldGen {
+		t.Fatal("soft retire must advance the slot to a new generation")
+	}
+	if got := oldPool.retireDials.Load(); got != 1 {
+		t.Fatalf("old pool RetireNewDials = %d, want 1", got)
+	}
+	if got := oldPool.closes.Load(); got != 0 {
+		t.Fatalf("old pool closed %d times while the stream lease is active, want 0", got)
+	}
+
+	second, ps2 := openOwnerStream(t, tr)
+	newGen := ps2.gen.Load()
+	if newGen == nil || newGen == oldGen {
+		t.Fatalf("second stream generation = %p, want a generation after %p", newGen, oldGen)
+	}
+	if got := f.pool(1).closes.Load(); got != 0 {
+		t.Fatalf("replacement pool closed %d times before its stream finished, want 0", got)
+	}
+	// 旧流再次退役自己已经退役的代：仍报告 true，但不触碰当前代。
+	if !stream.RetireConn() {
+		t.Fatal("retiring an already retired generation must still report true")
+	}
+	if ps.slot.generation() != newGen {
+		t.Fatal("retiring an old generation replaced the current generation")
+	}
+	if got := oldPool.retireDials.Load(); got != 1 {
+		t.Fatalf("old pool RetireNewDials = %d after repeated retire, want 1", got)
+	}
+	if got := oldPool.closes.Load(); got != 0 {
+		t.Fatalf("old pool closed %d times before the last lease was released, want 0", got)
+	}
+
+	if err := stream.Close(); err != nil {
+		t.Fatalf("first stream.Close: %v", err)
+	}
+	waitFor(t, "old pool closed after last lease", func() bool { return oldPool.closes.Load() == 1 })
+	if got := f.pool(1).closes.Load(); got != 0 {
+		t.Fatalf("replacement pool closed %d times after old pool drained, want 0", got)
+	}
+	if err := second.Close(); err != nil {
+		t.Fatalf("second stream.Close: %v", err)
+	}
+	if err := tr.Close(); err != nil {
+		t.Fatalf("Transport.Close: %v", err)
+	}
+	if got := oldPool.closes.Load(); got != 1 {
+		t.Fatalf("old pool closed %d times after Transport.Close, want 1", got)
+	}
+}
+
+// 流尚未提交或没有可退役代时 RetireConn 必须返回 false，不能凭空换代。
+func TestPoolStreamRetireConnWithoutSubmissionIsNoop(t *testing.T) {
+	if (&poolStream{}).RetireConn() {
+		t.Fatal("a bare stream has nothing to retire")
+	}
+	slot := &transportSlot{}
+	s := &poolStream{slot: slot}
+	if s.RetireConn() {
+		t.Fatal("a stream that was never submitted must not retire the slot")
+	}
+	if slot.generation() != nil {
+		t.Fatal("the slot must stay untouched")
+	}
+}

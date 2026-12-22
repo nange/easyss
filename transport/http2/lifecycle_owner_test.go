@@ -401,3 +401,55 @@ func TestH2TransportCloseCancelsInFlightDial(t *testing.T) {
 	}
 	_ = stream.Close()
 }
+
+// RetireConn 只换代不关闭旧连接：旧代仍在飞的流必须收到完整响应，之后新流落到新代；
+// 旧代在最后一个流租约结束后才关闭。
+func TestH2RetireConnKeepsInflightStreamAndMovesNewStream(t *testing.T) {
+	srv := newH2OwnerServer(t)
+	tr, cf := newH2OwnerTransport(t, srv.srv.URL)
+	warmupH2OwnerTransport(t, tr)
+	first, conn1 := openBlockedH2Stream(t, tr, srv)
+	oldPool := cf.poolWithConns(1)
+	if oldPool == nil {
+		t.Fatal("blocked stream did not register a connection")
+	}
+	if !first.RetireConn() {
+		t.Fatal("RetireConn = false, want true")
+	}
+	if got := oldPool.closes.Load(); got != 0 {
+		t.Fatalf("old pool closed %d times while the in-flight stream was still active, want 0", got)
+	}
+	if srv.isClosed(conn1) {
+		t.Fatal("old connection closed while its stream was still active")
+	}
+
+	srv.unblock()
+	awaitCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	err := first.AwaitResponse(awaitCtx)
+	cancel()
+	if err != nil {
+		t.Fatalf("in-flight stream response after soft retire: %v", err)
+	}
+	body, err := io.ReadAll(first)
+	if err != nil {
+		t.Fatalf("read in-flight stream body after soft retire: %v", err)
+	}
+	if string(body) != "ok" {
+		t.Fatalf("in-flight stream body = %q, want %q", body, "ok")
+	}
+	_ = first.Close()
+	waitH2Owner(t, "old generation pool closed after its stream ended", func() bool { return oldPool.closes.Load() == 1 })
+
+	fresh := openOwnerH2Stream(t, tr)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	err = fresh.AwaitResponse(ctx)
+	cancel()
+	if err != nil {
+		t.Fatalf("new stream response on replacement generation: %v", err)
+	}
+	if _, err := io.ReadAll(fresh); err != nil {
+		t.Fatalf("new stream read: %v", err)
+	}
+	_ = fresh.Close()
+	waitH2Owner(t, "new stream used a replacement connection", func() bool { return cf.connCount() >= 1 })
+}

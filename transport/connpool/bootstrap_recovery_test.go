@@ -128,7 +128,7 @@ func TestHTTP2Stream_ConnAlive(t *testing.T) {
 		}
 	})
 
-	t.Run("timeout is dead", func(t *testing.T) {
+	t.Run("probe timeout is unknown", func(t *testing.T) {
 		release := make(chan struct{})
 		ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			<-release
@@ -143,8 +143,8 @@ func TestHTTP2Stream_ConnAlive(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 		defer cancel()
 		alive, ok := s.ConnAlive(ctx)
-		if !ok || alive {
-			t.Fatalf("ConnAlive = (%v, %v), want (false, true) after the probe timed out", alive, ok)
+		if ok || alive {
+			t.Fatalf("ConnAlive = (%v, %v), want (false, false) after the probe's own budget expired", alive, ok)
 		}
 	})
 
