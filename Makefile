@@ -44,7 +44,7 @@ WORKTREE_DIR := .agents/worktrees
 # 注意：本行只是 .PHONY 声明。不要把 `make .PHONY` 当作目标使用——那会把下面
 # 所有目标（format/lint/test/全部构建）当成前置目标跑一遍。CI 只调用明确的
 # build / verify / dist 目标。
-.PHONY: echo format lint test test-race test-headless test-race-headless verify clean worktree-clean \
+.PHONY: echo format lint test test-race test-headless test-race-headless test-race-lifecycle verify clean worktree-clean \
         easyss easyss-headless easyss-windows easyss-server easyss-server-windows \
         easyss-mac-app easyss-android-aar icons syso \
         build build-linux-amd64 build-linux-arm64 build-windows-amd64 build-windows-arm64 \
@@ -219,6 +219,10 @@ test:
 
 test-race:
 	$(GO) test -race -timeout 20m -v ./...
+
+# 生命周期模型测试带随机事件交错；在常规 race 覆盖外重复多轮，放大并发窗口。
+test-race-lifecycle:
+	$(GO) test -race -timeout 10m -count=5 -v -run '^TestSlotLifecycle' ./transport/connpool
 
 # headless (Android/无托盘) 下只有 cmd/easyss 子树的文件集随该标签变化，其余包
 # 完全相同，因此测试只跑 cmd/easyss/...；vet 用同一标签覆盖全部包的编译（含

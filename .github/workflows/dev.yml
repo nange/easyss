@@ -27,6 +27,9 @@ jobs:
       - name: Test (race)
         run: make test-race
 
+      - name: Test lifecycle model (race, repeated)
+        run: make test-race-lifecycle
+
       - name: Set up Java
         uses: actions/setup-java@v6
         with:
