@@ -78,9 +78,7 @@ func (s *h3Scheduler) CloseIdle() {
 
 	// 关连接不能持锁：Pool.CloseIdleConnections 会等传输层收尾。
 	for _, sl := range idle {
-		if p := sl.pool(); p != nil {
-			p.CloseIdleConnections()
-		}
+		sl.closeIdleConnections()
 	}
 
 	s.mu.Lock()

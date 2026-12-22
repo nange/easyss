@@ -294,16 +294,42 @@ func (s *transportSlot) adoptLocked(gen *slotTransport) {
 func (s *transportSlot) acquireGeneration() *slotTransport {
 	s.genMu.Lock()
 	defer s.genMu.Unlock()
-	if s.sealed {
+	gen := s.gen.Load()
+	if !s.acquireLeaseLocked(gen) {
 		return nil
 	}
-	gen := s.gen.Load()
-	if gen == nil || gen.state != genActive {
-		return nil
+	return gen
+}
+
+// acquireGenerationLease 让已经持有某代的调用方（例如挂起复核）领取该代租约；
+// 它只对仍是槽位当前活动代的代成功，已软退役的代不能再发起新的池请求。
+func (s *transportSlot) acquireGenerationLease(gen *slotTransport) bool {
+	s.genMu.Lock()
+	defer s.genMu.Unlock()
+	return s.acquireLeaseLocked(gen)
+}
+
+// acquireLeaseLocked 在 genMu 下校验并登记租约：封存、退役中或正在关闭的代不再发放。
+func (s *transportSlot) acquireLeaseLocked(gen *slotTransport) bool {
+	if s.sealed || gen == nil || s.gen.Load() != gen || gen.state != genActive {
+		return false
 	}
 	s.adoptLocked(gen)
 	gen.leases++
-	return gen
+	return true
+}
+
+// closeIdleConnections 用当前活动代的临时租约执行空闲回收，避免健康/调度路径
+// 直接操作可能同时被 owner 关闭的池。调用方仍负责先判断槽位是否适合回收。
+func (s *transportSlot) closeIdleConnections() {
+	gen := s.acquireGeneration()
+	if gen == nil {
+		return
+	}
+	defer s.releaseLease(gen)
+	if gen.pool != nil {
+		gen.pool.CloseIdleConnections()
+	}
 }
 
 // releaseLease 释放一个流租约；退役代归零后由这里认领关闭并交给 closeGen 执行。
@@ -535,10 +561,24 @@ func (s *transportSlot) retireClaimedLocked(gen *slotTransport) *slotTransport {
 // finishClaimedRetire 在锁外封住新拨号入口并按需启动租约归零后的关闭。
 func (s *transportSlot) finishClaimedRetire(gen, old *slotTransport, closeIdle bool) {
 	s.retireDials(gen)
-	if old != nil && closeIdle && gen.pool != nil {
-		gen.pool.CloseIdleConnections()
+	if old != nil && closeIdle {
+		s.closeIdleRetiring(gen)
 	}
 	s.maybeStartClose(gen)
+}
+
+// closeIdleRetiring 只在退役代尚未被认领关闭时加一个临时租约执行空闲回收；
+// 租约覆盖 Pool.CloseIdleConnections，防止最后一个流/探针租约释放时并发启动 Pool.Close。
+func (s *transportSlot) closeIdleRetiring(gen *slotTransport) {
+	s.genMu.Lock()
+	if gen == nil || gen.pool == nil || gen.state != genRetiring {
+		s.genMu.Unlock()
+		return
+	}
+	gen.leases++
+	s.genMu.Unlock()
+	defer s.releaseLease(gen)
+	gen.pool.CloseIdleConnections()
 }
 
 // retireConnForRetry 退役本流提交时所用的那一代但不硬关连接：仍是当前代就换成新代并

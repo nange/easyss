@@ -557,9 +557,7 @@ func (s *h2Scheduler) CloseIdle() {
 			if sl.inUse() {
 				continue
 			}
-			if p := sl.pool(); p != nil {
-				p.CloseIdleConnections()
-			}
+			sl.closeIdleConnections()
 		}
 	}
 	s.mu.RUnlock()

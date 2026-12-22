@@ -349,7 +349,9 @@ func TestSlotProberAliveWithoutConnectionCannotJudge(t *testing.T) {
 	prober := &slotProber{serverURL: ts.URL, token: token}
 
 	var dials atomic.Int32
-	gen := &slotTransport{pool: &realPool{t: &http.Transport{
+	slot := &transportSlot{}
+	gen := &slotTransport{slot: slot}
+	gen.pool = &realPool{t: &http.Transport{
 		TLSClientConfig:   &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // 测试服务器证书
 		ForceAttemptHTTP2: true,
 		MaxConnsPerHost:   1,
@@ -357,7 +359,8 @@ func TestSlotProberAliveWithoutConnectionCannotJudge(t *testing.T) {
 			dials.Add(1)
 			return (&net.Dialer{}).DialContext(ctx, network, addr)
 		},
-	}}}
+	}}
+	slot.gen.Store(gen)
 	// gen.conn 保持为空：这一代的连接已经不在了。
 
 	alive, ok := prober.alive(context.Background(), gen)
@@ -378,10 +381,13 @@ func TestSlotProberAliveWithoutConnectionCannotJudge(t *testing.T) {
 func TestSlotProberAliveEndedProbeContextIsUnknown(t *testing.T) {
 	ts, token := newProbeServer(t, testProbePayloadSize)
 	prober := &slotProber{serverURL: ts.URL, token: token}
-	gen := &slotTransport{pool: &realPool{t: &http.Transport{
+	slot := &transportSlot{}
+	gen := &slotTransport{slot: slot}
+	gen.pool = &realPool{t: &http.Transport{
 		TLSClientConfig:   &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // 测试服务器证书
 		ForceAttemptHTTP2: true,
-	}}}
+	}}
+	slot.gen.Store(gen)
 	gen.conn.Store(NewConn(&countingConn{}))
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -400,7 +406,8 @@ func TestSlotProberAliveCannotJudgeResponseFromAnotherConnection(t *testing.T) {
 	prober := &slotProber{serverURL: ts.URL, token: token}
 
 	var dials atomic.Int32
-	gen := &slotTransport{}
+	slot := &transportSlot{}
+	gen := &slotTransport{slot: slot}
 	gen.pool = &realPool{t: &http.Transport{
 		TLSClientConfig:   &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // 测试服务器证书
 		ForceAttemptHTTP2: true,
@@ -415,6 +422,7 @@ func TestSlotProberAliveCannotJudgeResponseFromAnotherConnection(t *testing.T) {
 			return c, err
 		},
 	}}
+	slot.gen.Store(gen)
 	gen.conn.Store(NewConn(&countingConn{}))
 
 	alive, ok := prober.alive(context.Background(), gen)
