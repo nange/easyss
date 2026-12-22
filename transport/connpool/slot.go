@@ -394,13 +394,17 @@ func (s *transportSlot) markGenRetired(gen *slotTransport) {
 	if gen == nil || gen.pool == nil || gen.drainedClosed.Load() {
 		return
 	}
-	gen.retired.Store(true)
 	s.retiredMu.Lock()
+	if gen.drainedClosed.Load() {
+		s.retiredMu.Unlock()
+		return
+	}
 	if s.retiredPools == nil {
 		s.retiredPools = make(map[*slotTransport]struct{})
 	}
 	s.retiredPools[gen] = struct{}{}
 	s.retiredMu.Unlock()
+	gen.retired.Store(true)
 	gen.closeRetiredIfDrained()
 }
 

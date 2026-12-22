@@ -213,3 +213,33 @@ func TestTransportCloseClosesSoftRetiredPool(t *testing.T) {
 	old.unblock()
 	_ = stream.Close()
 }
+
+// 最后一个流的排空回收与退役登记并发时，已关闭的代不能留在 retiredPools 里；
+// 否则每次竞态都会把旧池对象一直保留到 Transport.Close。
+func TestMarkGenRetiredConcurrentDrainDoesNotLeaveStaleRegistration(t *testing.T) {
+	for range 500 {
+		slot := &transportSlot{}
+		gen := &slotTransport{slot: slot, pool: &stubPool{}}
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			slot.markGenRetired(gen)
+		}()
+		go func() {
+			defer wg.Done()
+			for !gen.retired.Load() {
+			}
+			gen.closeRetiredIfDrained()
+		}()
+		wg.Wait()
+
+		slot.retiredMu.Lock()
+		_, stale := slot.retiredPools[gen]
+		slot.retiredMu.Unlock()
+		if stale {
+			t.Fatal("drained generation remained in retiredPools")
+		}
+	}
+}
