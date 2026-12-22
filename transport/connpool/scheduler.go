@@ -5,8 +5,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/nange/easyss/v3/log"
 )
 
 // Scheduler 决定"哪条流落到哪个槽位"，以及连接形状与连接健康策略。
@@ -20,8 +18,8 @@ type Scheduler interface {
 	AcquireProbe(highPriority bool) *transportSlot
 	// Grow 判定饱和后扩容一个槽位，返回池名与扩容后的存活槽位数；未扩容返回 ""、0。
 	Grow(highPriority bool) (pool string, live int32)
-	// CloseIdle 回收空闲连接、收缩空闲槽位；返回被换下的代，调用方必须在锁外关闭它们。
-	CloseIdle() (retired []*slotTransport)
+	// CloseIdle 回收空闲连接、收缩空闲槽位；被换下的代由槽位所有者负责关闭。
+	CloseIdle()
 	// Tick 是一个健康周期（config.HealthCheckInterval）。
 	Tick(now time.Time, interval time.Duration)
 	// OnSuspend 在识别到系统挂起后调用，返回被标记复核与被直接退役的槽位数。
@@ -53,15 +51,6 @@ type SchedStats struct {
 type LiveSlot struct {
 	Pool string
 	Slot *transportSlot
-}
-
-// closePools 关闭被换下的代：必须在调度锁外调用，Pool.Close 会等 socket 关闭。
-func closePools(retired []*slotTransport) {
-	for _, gen := range retired {
-		if err := gen.pool.Close(); err != nil {
-			log.Debug("[TRANSPORT] pool close failed", "err", err)
-		}
-	}
 }
 
 // armSuspects 把所有仍有连接信号的槽位标记为待复核。canReverify 为假时不标记：没有

@@ -43,6 +43,12 @@ type poolStream struct {
 
 	// gen 是本流提交请求时所用的那一代连接，由发起 RoundTrip 的 goroutine 在提交前写入。
 	gen atomic.Pointer[slotTransport]
+	// leaseMu 保护 heldGen/attemptActive/ended：租约覆盖 RoundTrip 与整条流的生命周期，
+	// 最后一步必须在 RoundTrip 返回且流结束后释放，旧池才不会在仍被引用时关闭。
+	leaseMu       sync.Mutex
+	heldGen       *slotTransport
+	attemptActive bool
+	ended         bool
 
 	// trace 由本流独占。适配器在写出请求之前回报身份（h2 经 IdentityConn，h3 经池按
 	// GotConn 的 LocalAddr 解析），因此这条流实际落在哪条连接上不靠猜。
@@ -316,14 +322,19 @@ func (s *poolStream) AwaitResponse(ctx context.Context) error {
 	}
 }
 
-// ok=false 表示无法判定：未配置探测令牌、尚未绑定连接身份，或 HEAD 只能落在同代的另一条
-// 连接上。探测只在流实际使用的连接仍是这一代当前连接、且探测期间身份未变时采信。
+// ok=false 表示无法判定：未配置探测令牌、尚未绑定连接身份，HEAD 只能落在同代的另一条
+// 连接上，或这一代已不是槽位当前活动代。探测只在流实际使用的连接仍是这一代当前连接、
+// 这一代仍是当前活动代且探测期间身份未变时采信。
 func (s *poolStream) ConnAlive(ctx context.Context) (alive, ok bool) {
 	if s.liveness == nil {
 		return false, false
 	}
 	gen := s.gen.Load()
 	if gen == nil {
+		return false, false
+	}
+	if s.slot == nil || !s.slot.isCurrentActive(gen) {
+		// 这一代已软退役：旧连接可能仍在承载其他租约流，不能拿它的探活结果做硬失效。
 		return false, false
 	}
 	conn := s.conn.Load()
@@ -334,8 +345,9 @@ func (s *poolStream) ConnAlive(ctx context.Context) (alive, ok bool) {
 		return false, false
 	}
 	alive, ok = s.liveness(ctx, gen)
-	if !ok || gen.conn.Load() != conn {
-		// 探测期间发生重拨：HEAD 可能落在替代连接上，不能把结果归因给本流。
+	if !ok || ctx.Err() != nil || gen.conn.Load() != conn || !s.slot.isCurrentActive(gen) {
+		// 探测期间发生重拨或探测预算到期：HEAD 可能落在替代连接上或没有结论，
+		// 不能把结果归因给本流所在的连接。
 		return false, false
 	}
 	return alive, ok
@@ -362,6 +374,58 @@ func (s *poolStream) noteConn(info httptrace.GotConnInfo) {
 	if tok := resolver.ResolveConn(info.Conn); tok != nil {
 		s.conn.Store(tok)
 	}
+}
+
+// beginAttempt 记录本次 RoundTrip 使用的租约。租约由槽位的 acquireGeneration 原子
+// 登记，这里只接管本流对它的释放责任。
+func (s *poolStream) beginAttempt(gen *slotTransport) {
+	s.leaseMu.Lock()
+	s.heldGen = gen
+	s.attemptActive = true
+	s.leaseMu.Unlock()
+}
+
+// endAttempt 在 RoundTrip 返回后结束本次尝试。入口拒绝（release=true）时立即归还
+// 租约给下一次尝试；否则保留到流结束，或若流已结束则在这里补释放。
+func (s *poolStream) endAttempt(release bool) {
+	var gen *slotTransport
+	s.leaseMu.Lock()
+	s.attemptActive = false
+	if s.heldGen != nil && (release || s.ended) {
+		gen = s.heldGen
+		s.heldGen = nil
+	}
+	s.leaseMu.Unlock()
+	if gen != nil {
+		gen.slot.releaseLease(gen)
+	}
+}
+
+// finish 标记流已结束并归还仍由本流持有的租约；RoundTrip 仍在进行时，释放延迟到
+// endAttempt，确保 HTTP 栈完成收尾前旧池不会被关闭。
+func (s *poolStream) finish() {
+	var gen *slotTransport
+	s.leaseMu.Lock()
+	s.ended = true
+	if !s.attemptActive && s.heldGen != nil {
+		gen = s.heldGen
+		s.heldGen = nil
+	}
+	s.leaseMu.Unlock()
+	if gen != nil {
+		gen.slot.releaseLease(gen)
+	}
+}
+
+// RetireConn 只退役本流提交时的那一代，不关闭任何连接：旧代不再接收新流或新拨号，
+// 本流的下一次 Open 落在新一代，旧连接上的其他在飞流继续运行。返回 false 表示流还没
+// 提交、槽位已封存或没有可换的新代，调用方需走兜底。
+func (s *poolStream) RetireConn() bool {
+	gen := s.gen.Load()
+	if s.slot == nil || gen == nil {
+		return false
+	}
+	return s.slot.retireConnForRetry(gen)
 }
 
 // 身份来自 GotConn，是本流最后一次尝试落到的连接：本流自己重试换到的连接会被关（那正是

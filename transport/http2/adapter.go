@@ -83,10 +83,15 @@ func (f *factory) NewPool(g connpool.Gen) connpool.Pool {
 }
 
 // dialGate 串行化旧池退役与收尾登记的临界区：退役之后不得再启动拨号，也不能把
-// 已经完成握手的连接登记回旧代。
+// 已经完成握手的连接登记回旧代。conns 记录仍由 net/http 持有的连接，Close 时需要
+// 越过 net/http 的异步流清理直接关闭它们。
 type dialGate struct {
-	mu      sync.Mutex
-	retired bool
+	mu         sync.Mutex
+	retired    bool
+	conns      map[*trackedConn]struct{}
+	dialCtx    context.Context
+	dialCancel context.CancelFunc
+	dials      sync.WaitGroup
 }
 
 func (g *dialGate) retire() {
@@ -101,13 +106,67 @@ func (g *dialGate) allowsDial() bool {
 	return !g.retired
 }
 
-func (g *dialGate) registerIfActive(gen connpool.Gen, conn *utls.UConn) (*connpool.Conn, bool) {
+// beginDial 登记一次进行中的拨号并返回关闭时会被取消的上下文。Add 与 Wait 由 g.mu
+// 和 retired 串行化：closeConnections 置 retired 后不会再有新的 Add。
+func (g *dialGate) beginDial() (context.Context, bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.retired {
+		return nil, false
+	}
+	if g.dialCtx == nil {
+		g.dialCtx, g.dialCancel = context.WithCancel(context.Background())
+	}
+	g.dials.Add(1)
+	return g.dialCtx, true
+}
+
+func (g *dialGate) registerIfActive(gen connpool.Gen, conn *utls.UConn) (*trackedConn, bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.retired || gen == nil {
 		return nil, false
 	}
-	return gen.RegisterConn(conn), true
+	tc := &trackedConn{Conn: conn, g: gen, tok: gen.RegisterConn(conn), gate: g}
+	if g.conns == nil {
+		g.conns = make(map[*trackedConn]struct{})
+	}
+	g.conns[tc] = struct{}{}
+	return tc, true
+}
+
+func (g *dialGate) forget(conn *trackedConn) {
+	g.mu.Lock()
+	delete(g.conns, conn)
+	g.mu.Unlock()
+}
+
+// closeConnections 先封住登记、取消并等待在途拨号，再关闭已登记的连接：net/http 仍可能
+// 把这些连接视为在飞，不能等它的空闲回收来触发断开。底层 Close 会经 Gen.Retire 回到
+// g.retire/forget，所以等待和关闭都在 g.mu 之外。
+func (g *dialGate) closeConnections() {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	g.retired = true
+	if g.dialCtx == nil {
+		g.dialCtx, g.dialCancel = context.WithCancel(context.Background())
+	}
+	cancel := g.dialCancel
+	g.mu.Unlock()
+	cancel()
+	g.dials.Wait()
+
+	g.mu.Lock()
+	conns := make([]*trackedConn, 0, len(g.conns))
+	for conn := range g.conns {
+		conns = append(conns, conn)
+	}
+	g.mu.Unlock()
+	for _, conn := range conns {
+		_ = conn.forceClose()
+	}
 }
 
 var (
@@ -141,8 +200,14 @@ func (p *netHTTPPool) RetireNewDials() {
 }
 
 func (p *netHTTPPool) CloseIdleConnections() { p.t.CloseIdleConnections() }
+
+// Close 直接关闭本池登记过的连接：net/http 的 CloseIdleConnections 依赖流完成异步清理，
+// 已取消或处于收尾窗口的旧流仍可能被它视为活跃，不能作为退役代/Transport.Close 的兜底。
 func (p *netHTTPPool) Close() error {
 	p.RetireNewDials()
+	if p.gate != nil {
+		p.gate.closeConnections()
+	}
 	p.t.CloseIdleConnections()
 	return nil
 }
@@ -190,12 +255,16 @@ func buildTransportWithGate(g connpool.Gen, gate *dialGate, utlsCfg *utls.Config
 		IdleConnTimeout:        timeouts.IdleConn,
 		MaxResponseHeaderBytes: config.HTTP2ClientMaxResponseHeaderBytes,
 		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			if !gate.allowsDial() {
+			baseCtx, ok := gate.beginDial()
+			if !ok {
 				return nil, errHTTP2DialRetired
 			}
+			defer gate.dials.Done()
 			// 拨号预算覆盖 TCP 建连与 TLS 握手：net/http 给自定义 DialTLSContext 的 ctx
-			// 从请求 ctx 脱离且没有 deadline，不能依赖它兜住握手。
+			// 从请求 ctx 脱离且没有 deadline，不能依赖它兜住握手。关闭池会取消 baseCtx。
 			dialCtx, cancel := context.WithTimeoutCause(ctx, timeouts.Dial, transport.ErrInternalDialTimeout)
+			stopCancel := context.AfterFunc(baseCtx, cancel)
+			defer stopCancel()
 			defer cancel()
 			internalTimeout := func(err error) error {
 				if errors.Is(context.Cause(dialCtx), transport.ErrInternalDialTimeout) {
@@ -226,12 +295,12 @@ func buildTransportWithGate(g connpool.Gen, gate *dialGate, utlsCfg *utls.Config
 				_ = uconn.Close()
 				return nil, fmt.Errorf("server negotiated %q, want h2", proto)
 			}
-			tok, ok := gate.registerIfActive(g, uconn)
+			tc, ok := gate.registerIfActive(g, uconn)
 			if !ok {
 				_ = uconn.Close()
 				return nil, errHTTP2DialRetired
 			}
-			return &trackedConn{Conn: uconn, g: g, tok: tok}, nil
+			return tc, nil
 		},
 	}
 	return tr
@@ -241,15 +310,31 @@ func buildTransportWithGate(g connpool.Gen, gate *dialGate, utlsCfg *utls.Config
 // 作废；清身份与换代走 CAS，因为 net/http 关闭的可能是一条早已被轮换掉的连接。
 type trackedConn struct {
 	net.Conn
-	g   connpool.Gen
-	tok *connpool.Conn
+	g    connpool.Gen
+	tok  *connpool.Conn
+	gate *dialGate
+
+	closeOnce sync.Once
+	closeErr  error
 }
 
 func (c *trackedConn) Close() error {
 	// 先换届再关：uTLS 的 Close 会先发 close_notify，对端不响应时最坏要等到写截止时间
 	// （5s）。这期间旧身份若还在，迟到的拨号会在同一代里再拨一条。
-	c.g.Retire(c.tok)
-	return c.Conn.Close()
+	c.closeOnce.Do(func() {
+		c.g.Retire(c.tok)
+		c.closeErr = c.Conn.Close()
+		if c.gate != nil {
+			c.gate.forget(c)
+		}
+	})
+	return c.closeErr
+}
+
+func (c *trackedConn) forceClose() error {
+	// 池已决定回收这条连接，不能让 close_notify 等对端配合到写截止时间。
+	_ = c.SetWriteDeadline(time.Now())
+	return c.Close()
 }
 
 // TransportConn 实现 connpool.IdentityConn：httptrace.GotConn 回报的连接经它映射回身份。

@@ -421,8 +421,8 @@ func (c *Client) listenPacketBound(network, addr string) (net.PacketConn, error)
 	return lc.ListenPacket(context.Background(), network, addr)
 }
 
-// serverUDPAddrs 返回服务端的 UDP 地址候选：预解析结果优先（DNS pinning），全部失败时
-// 返回单个需要系统解析的地址，由拨号阶段自己解析。
+// serverUDPAddrs 返回服务端的 UDP 地址候选：预解析结果优先（DNS pinning），没有可用
+// 预解析结果时按拨号 ctx 解析域名，让 Close 能取消在途解析。
 func (c *Client) serverUDPAddrs(ctx context.Context) ([]*net.UDPAddr, error) {
 	srv := c.cfg.DefaultServer()
 	if srv == nil {
@@ -445,11 +445,7 @@ func (c *Client) serverUDPAddrs(ctx context.Context) ([]*net.UDPAddr, error) {
 			return addrs, nil
 		}
 	}
-	ua, err := net.ResolveUDPAddr("udp", net.JoinHostPort(srv.Host, fmt.Sprint(port)))
-	if err != nil {
-		return nil, err
-	}
-	return []*net.UDPAddr{ua}, nil
+	return util.ResolveUDPAddrs(ctx, srv.Host, port)
 }
 
 // 有预解析地址时优先拨字面 IP（DNS pinning），TLS 校验仍用原域名；TUN 模式走绑定接口的拨号器。

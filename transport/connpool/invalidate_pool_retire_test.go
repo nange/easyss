@@ -36,8 +36,12 @@ func TestInvalidatePoolRetiresWithoutHardClosingGeneration(t *testing.T) {
 	oldGen := &slotTransport{slot: slot, pool: oldPool}
 	slot.gen.Store(oldGen)
 
+	if got := slot.acquireGeneration(); got != oldGen {
+		t.Fatalf("acquireGeneration = %p, want old generation %p", got, oldGen)
+	}
 	s := &poolStream{slot: slot}
 	s.gen.Store(oldGen) // 流尚未拿到 GotConn 身份
+	s.beginAttempt(oldGen)
 	if !s.InvalidateConn() {
 		t.Fatal("no-identity invalidation on a live pool must be handled")
 	}

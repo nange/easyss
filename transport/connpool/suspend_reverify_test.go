@@ -511,8 +511,8 @@ func TestReverifySlotDecisions(t *testing.T) {
 }
 
 // TestReverifySlotKeepsConnectionReplacedDuringProbe 固定"复核期间 net/http 自己换了连接"的
-// 结局：池里没有可复用的连接它才会重拨，而新连接刚应答了这次 HEAD，槽位已经自愈。此时
-// 复核失败只关闭它实际探测过的那条旧连接，不能换代，也不能关掉刚拨出来的好连接。
+// 结局：HEAD 的结论无法归因到开始时捕获的那条连接，此时既不硬关未被本次探测覆盖的旧连接
+// （它可能仍在承载其他在飞流），也不能把换代继续推给已经自愈的替代连接。
 func TestReverifySlotKeepsConnectionReplacedDuringProbe(t *testing.T) {
 	oldConn := &countingConn{}
 	slot, _ := newCountingSlot(oldConn)
@@ -525,15 +525,15 @@ func TestReverifySlotKeepsConnectionReplacedDuringProbe(t *testing.T) {
 		if g != gen {
 			t.Fatalf("liveness probed %p, want the generation reverifySlot captured", g)
 		}
-		// 模拟 DialTLSContext 的 Swap：旧连接被判不可复用，新连接应答了这次 HEAD。
+		// 模拟 DialTLSContext 的 Swap：旧连接被判不可复用，新连接顶替了身份。
 		replacementID = attachConn(slot, replacement)
 		return false, true
 	}}
 
 	tr.reverifySlot(context.Background(), slot)
 
-	if got := oldConn.closes.Load(); got != 1 {
-		t.Fatalf("old connection closed %d times, want 1", got)
+	if got := oldConn.closes.Load(); got != 0 {
+		t.Fatalf("old connection closed %d times, want 0: the probe verdict cannot be attributed after replacement", got)
 	}
 	if got := replacement.closes.Load(); got != 0 {
 		t.Fatalf("replacement connection closed %d times, want 0", got)
@@ -546,6 +546,33 @@ func TestReverifySlotKeepsConnectionReplacedDuringProbe(t *testing.T) {
 	}
 	if slot.reverify.Load() {
 		t.Fatal("the suspicion must be cleared")
+	}
+}
+
+// TestReverifySlotProbeTimeoutKeepsConnection 固定"探测自己的预算到期不是连接已死的证据"：
+// 即使注入的判活函数忽略 ctx 并返回不可达，复核也不能据此关闭仍承载在飞流的连接。
+func TestReverifySlotProbeTimeoutKeepsConnection(t *testing.T) {
+	conn := &countingConn{}
+	slot, _ := newCountingSlot(conn)
+	slot.reverify.Store(true)
+
+	tr := &poolTransport{
+		liveness: func(ctx context.Context, _ *slotTransport) (bool, bool) {
+			<-ctx.Done() // 探测直到自己的预算到期也没有结论
+			return false, true
+		},
+	}
+
+	tr.reverifySlot(context.Background(), slot)
+
+	if got := conn.closes.Load(); got != 0 {
+		t.Fatalf("closes = %d, want 0 when the probe budget expired", got)
+	}
+	if slot.connIdentity() == nil {
+		t.Fatal("an inconclusive probe must keep the connection identity")
+	}
+	if slot.reverify.Load() {
+		t.Fatal("the suspicion must be cleared after this round")
 	}
 }
 

@@ -108,9 +108,14 @@ type StreamCapabilities interface {
 	// ConnAlive 在本流所在连接上做存活探测：响应头迟到既可能是连接已死，也可能是服务端仍在
 	// 解析目标域名。ok=false 表示无法判定，调用方按原样返回超时错误。
 	ConnAlive(ctx context.Context) (alive, ok bool)
-	// InvalidateConn 强制关闭本流底层连接。http.Transport 只暴露 CloseIdleConnections，关不掉
-	// 承载活跃流的连接，判死重试因此需要按连接身份精确关闭。返回 false 表示没有实际失效任何
-	// 连接，调用方仍需走 CloseIdle 兜底。
+	// RetireConn 把本流提交时所用的连接代退役：若它仍是当前代就换到新一代并封住旧池的
+	// 新拨号入口，本流换新流重试会落到新一代；不关闭仍在承载其他流的旧连接。用于流级
+	// 超时、判活无结论、本机临时发送失败等未确证连接已死的恢复路径。返回 false 表示流
+	// 尚未提交或传输层没有连接代可退役，调用方仍需走 CloseIdle 兜底。
+	RetireConn() bool
+	// InvalidateConn 强制关闭本流底层连接：仅用于已确认连接不可用且该代仍是当前活动代的
+	// 路径；已软退役的代返回 false，调用方按 unknown/兜底处理。返回 false 表示没有实际
+	// 失效任何连接，调用方仍需走 CloseIdle 兜底。
 	InvalidateConn() bool
 }
 
@@ -130,6 +135,9 @@ func (StreamBase) AwaitResponse(context.Context) error { return nil }
 
 // ConnAlive 默认无法判定。
 func (StreamBase) ConnAlive(context.Context) (alive, ok bool) { return false, false }
+
+// RetireConn 默认没有可退役的连接代。
+func (StreamBase) RetireConn() bool { return false }
 
 // InvalidateConn 默认没有实际失效任何连接。
 func (StreamBase) InvalidateConn() bool { return false }

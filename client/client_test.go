@@ -68,6 +68,22 @@ func TestResolveServerIPV6IPServer(t *testing.T) {
 	assert.Equal(t, "", resolveServerIPV6(context.Background(), cfg))
 }
 
+// 预解析地址为空时 serverUDPAddrs 退回系统解析，同样必须受拨号 ctx 约束，
+// 否则 h3 Close 取消在途拨号后仍可能被 DNS 卡住。
+func TestServerUDPAddrsHonorsCanceledContext(t *testing.T) {
+	t.Parallel()
+
+	cfg := &clientconfig.ClientConfig{
+		Servers: []*clientconfig.ServerProfile{{Host: "localhost", Port: 443, Default: true}},
+	}
+	c := &Client{cfg: cfg}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if addrs, err := c.serverUDPAddrs(ctx); err == nil {
+		t.Fatalf("serverUDPAddrs returned %v for a canceled context, want an error", addrs)
+	}
+}
+
 func TestResolveServerIPV6BoundedByContext(t *testing.T) {
 	// 黑洞直连 DNS 服务器会让每次解析都失败；上下文截止时间必须约束整个解析过程，
 	// 而不是让每次查询 5 秒的超时拖慢启动。

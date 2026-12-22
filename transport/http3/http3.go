@@ -25,6 +25,7 @@ import (
 	"github.com/nange/easyss/v3/transport/diag"
 	"github.com/nange/easyss/v3/transport/http3/congestion"
 	"github.com/nange/easyss/v3/transport/internal/browser"
+	"github.com/nange/easyss/v3/util"
 )
 
 // Config 是 h3 适配器的输入：调度参数交给 connpool，这里只管 QUIC 与拨号。
@@ -204,8 +205,14 @@ type quicPool struct {
 	conns   map[*managedQuicConn]struct{}
 	connMgr *managedQuicConn
 	// closed 由 Close 置位：拨号与关闭是并发路径，握手收尾可能晚于 Close，装进来的
-	// socket 之后再也没人能关。
-	closed bool
+	// socket 之后再也没人能关。closeDone/closeErr 让并发 Close 等待同一关闭完成。
+	closed    bool
+	closeDone chan struct{}
+	closeErr  error
+	// dialCtx/dialCancel 取消在途拨号；dials 的 Add 与 Wait 由 p.mu 和 closed 串行化。
+	dialCtx    context.Context
+	dialCancel context.CancelFunc
+	dials      sync.WaitGroup
 	// retired 表示这一代已被槽位换代退役，或当前连接已结束；inflight 归零后残余连接必须关闭。
 	retired bool
 	// identityMu 串行化登记新连接与退役旧身份：两者都调用 connpool.Gen，先后顺序决定换代归属。
@@ -390,10 +397,22 @@ func (p *quicPool) RetireNewDials() {
 func (p *quicPool) Close() error {
 	p.mu.Lock()
 	if p.closed {
+		done := p.closeDone
 		p.mu.Unlock()
-		return nil
+		if done != nil {
+			<-done
+		}
+		p.mu.Lock()
+		err := p.closeErr
+		p.mu.Unlock()
+		return err
 	}
 	p.closed = true
+	p.closeDone = make(chan struct{})
+	if p.dialCtx == nil {
+		p.dialCtx, p.dialCancel = context.WithCancel(context.Background())
+	}
+	cancelDials := p.dialCancel
 	conns := make([]*managedQuicConn, 0, len(p.conns))
 	for m := range p.conns {
 		m.closing.Store(true)
@@ -404,6 +423,8 @@ func (p *quicPool) Close() error {
 	p.udp, p.pc, p.conn, p.cc = nil, nil, nil, nil
 	p.peerBPS = 0
 	p.mu.Unlock()
+	cancelDials()
+	p.dials.Wait()
 	err := p.tr.Close()
 	for _, m := range conns {
 		m.closeResources()
@@ -411,6 +432,11 @@ func (p *quicPool) Close() error {
 		m.retireLocked()
 		p.identityMu.Unlock()
 	}
+	p.mu.Lock()
+	p.closeErr = err
+	done := p.closeDone
+	p.mu.Unlock()
+	close(done)
 	return err
 }
 
@@ -525,9 +551,34 @@ func (p *quicPool) closeDrained() {
 	}
 }
 
+// beginDial 登记一次在途拨号并返回 Close 时会取消的上下文。Add 与 Wait 由 p.mu 和
+// closed 串行化：Close 置 closed 后不会再有新的 Add。
+func (p *quicPool) beginDial() (context.Context, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return nil, false
+	}
+	if p.dialCtx == nil {
+		p.dialCtx, p.dialCancel = context.WithCancel(context.Background())
+	}
+	p.dials.Add(1)
+	return p.dialCtx, true
+}
+
 // dial 是 http3.Transport 的拨号钩子：每个候选地址一个 UDP socket，失败立刻回收，
 // 保证 UDP 文件描述符不随重拨泄漏。
 func (p *quicPool) dial(ctx context.Context, addr string, tlsCfg *tls.Config, quicCfg *quic.Config) (*quic.Conn, error) {
+	baseCtx, ok := p.beginDial()
+	if !ok {
+		return nil, fmt.Errorf("%w: %w", transport.ErrDialRetired, net.ErrClosed)
+	}
+	defer p.dials.Done()
+	dialCtx, cancel := context.WithCancel(ctx)
+	stopCancel := context.AfterFunc(baseCtx, cancel)
+	defer stopCancel()
+	defer cancel()
+	ctx = dialCtx
 	addrs, err := p.serverAddrs(ctx)
 	if err != nil {
 		return nil, err
@@ -733,11 +784,7 @@ func (p *quicPool) serverAddrs(ctx context.Context) ([]*net.UDPAddr, error) {
 	if err != nil {
 		return nil, err
 	}
-	ua, err := net.ResolveUDPAddr("udp", net.JoinHostPort(u.Hostname(), strconv.Itoa(port)))
-	if err != nil {
-		return nil, err
-	}
-	return []*net.UDPAddr{ua}, nil
+	return util.ResolveUDPAddrs(ctx, u.Hostname(), port)
 }
 
 var (

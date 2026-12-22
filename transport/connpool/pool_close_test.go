@@ -57,8 +57,10 @@ func TestCloseIdleClosesPoolsOfShrunkSlots(t *testing.T) {
 	if live != 0 {
 		t.Fatalf("live slots = %d after shrinking every idle slot, want 0", live)
 	}
-	if got, want := f.closed.Load(), f.created.Load()-2; got != want {
-		// 换代会为每个槽位建一个新池，只有被换下的那批需要关闭。
+	// 换代会为每个槽位建一个新池，只有被换下的那批需要关闭；旧池的关闭是异步的。
+	want := f.created.Load() - 2
+	waitFor(t, "shrunk pools closed", func() bool { return f.closed.Load() >= want })
+	if got := f.closed.Load(); got != want {
 		t.Fatalf("closed pools after shrink = %d, want %d", got, want)
 	}
 }

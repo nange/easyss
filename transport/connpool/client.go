@@ -328,6 +328,7 @@ func (t *poolTransport) Open(ctx context.Context, req transport.OpenRequest) (tr
 			stats.RecordStreamClosed()
 		}
 		cancel()
+		stream.finish()
 	})
 
 	stream = &poolStream{
@@ -374,14 +375,7 @@ func (t *poolTransport) Open(ctx context.Context, req transport.OpenRequest) (tr
 		for attempt := 0; ; attempt++ {
 			// 池在提交这一刻取用；封存后的槽位不再接受新流，已通过入口检查的开流也不能
 			// 在 Close 开始后继续拨号。
-			gen := slot.sendableGeneration()
-			if gen != nil {
-				if serr := t.stopErr(); serr != nil {
-					err = serr
-					break
-				}
-			}
-			stream.gen.Store(gen)
+			gen := slot.acquireGeneration()
 			if gen == nil {
 				err = t.stopErr()
 				if err == nil {
@@ -389,12 +383,21 @@ func (t *poolTransport) Open(ctx context.Context, req transport.OpenRequest) (tr
 				}
 				break
 			}
+			if serr := t.stopErr(); serr != nil {
+				slot.releaseLease(gen)
+				err = serr
+				break
+			}
+			stream.gen.Store(gen)
+			stream.beginAttempt(gen)
 			resp, err = gen.pool.RoundTrip(httpReq)
 			// 槽位刚被空闲回收/健康循环换代时，请求在池入口即被拒绝，body 尚未被读取；
 			// 改投新一代重试，不能让已分配给流的槽位变成一次假的连接故障。
 			if err != nil && attempt < maxRetiredGenRetries && errors.Is(err, transport.ErrPoolRetired) && t.stopErr() == nil {
+				stream.endAttempt(true)
 				continue
 			}
+			stream.endAttempt(false)
 			break
 		}
 		// 拒绝的响应体是 fallback/错误页面而非加密记录，必须立即失败，否则记录
@@ -467,7 +470,20 @@ func (t *poolTransport) reverifySlot(ctx context.Context, slot *transportSlot) {
 	defer slot.reverify.Store(false)
 
 	alive, known := t.liveness(verifyCtx, gen)
+	if verifyCtx.Err() != nil {
+		// 探测自身的预算到期不是连接失效的证据：本次没有结论，既不换代也不关连接。
+		log.Debug("[TRANSPORT] suspend reverify: probe budget exhausted, keeping connection",
+			"slot", slot.idx,
+			"active_streams", slot.active.Load())
+		return
+	}
 	if !known {
+		return
+	}
+	if !slot.isCurrentActive(gen) {
+		log.Info("[TRANSPORT] suspend reverify: generation retired during the probe",
+			"slot", slot.idx,
+			"active_streams", slot.active.Load())
 		return
 	}
 	if alive {
@@ -477,21 +493,23 @@ func (t *poolTransport) reverifySlot(ctx context.Context, slot *transportSlot) {
 			"active_streams", slot.active.Load())
 		return
 	}
-	if probed != nil && slot.invalidateConnIf(gen, probed, "suspend reverify failed") {
-		stats.RecordSuspendReverifyReplaced()
+	if probed == nil {
+		if slot.invalidatePool(gen, "suspend reverify failed") {
+			stats.RecordSuspendReverifyReplaced()
+		}
 		return
 	}
-	if probed == nil && slot.invalidatePool(gen, "suspend reverify failed") {
-		stats.RecordSuspendReverifyReplaced()
-		return
-	}
-	// 失效落空说明这一代已经不持有被探测的连接：池里拿不到能再预约一条流的连接时就会
-	// 重拨（流数到限、tooIdle、GOAWAY 后 MarkDead 都算，旧连接未必已死），新连接顶替了
-	// 身份并应答了这次 HEAD，槽位已经自愈，换代只会把这条好连接关掉。
-	if cur := gen.conn.Load(); cur != nil && cur != probed {
+	if gen.conn.Load() != probed {
+		// 复核期间 net/http 在同一代里重拨了一条并顶替了身份（流数到限、tooIdle、GOAWAY 后
+		// MarkDead 都会）：本轮 HEAD 未必跑在开始时的那条连接上，不硬关任何一条旧连接，
+		// 只清掉嫌疑，槽位已经由替代连接自愈。
 		log.Info("[TRANSPORT] suspend reverify: connection replaced during the probe",
 			"slot", slot.idx,
 			"active_streams", slot.active.Load())
+		return
+	}
+	if slot.invalidateConnIf(gen, probed, "suspend reverify failed") {
+		stats.RecordSuspendReverifyReplaced()
 	}
 }
 
@@ -535,7 +553,7 @@ func (t *poolTransport) appendGrowEvent(ev diag.GrowEvent) {
 }
 
 func (t *poolTransport) CloseIdle() {
-	closePools(t.sched.CloseIdle())
+	t.sched.CloseIdle()
 }
 
 func (t *poolTransport) Stats() transport.TransportStats {
@@ -600,17 +618,14 @@ func (t *poolTransport) Close() error {
 			t.cancel()
 		}
 		// 必须遍历全部槽位而不是活跃区间：shrink/退役把槽位移出活跃区间后仍持有这一代的池。
-		// h3 的池带着 UDP socket 与 quic.Transport 的 goroutine，只有 Pool.Close 能回收它们
-		// （CloseIdleConnections 只关空闲连接）。seal 与换代在同一把锁下串行：封存前并发
-		// 换上的代会在这里被取到并关闭，封存后换代直接失败，不会再造出无人关闭的池。
+		// sealAll 与换代在同一把锁下串行，返回槽位拥有的全部未关闭代；closeGen 统一关闭
+		// 并等待并发已开始的关闭完成。
 		var err error
 		for _, s := range t.sched.Slots() {
-			gen := s.seal()
-			if gen == nil || gen.pool == nil {
-				continue
-			}
-			if cerr := gen.pool.Close(); cerr != nil && err == nil {
-				err = cerr
+			for _, gen := range s.sealAll() {
+				if cerr := s.closeGen(gen); cerr != nil && err == nil {
+					err = cerr
+				}
 			}
 		}
 		t.closeErr = err
