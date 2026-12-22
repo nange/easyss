@@ -669,9 +669,6 @@ func checkLifecycleSeed(t *testing.T, model *lifecycleModel, factory *modelFacto
 	if got := model.postCloseAcquires.Load(); got != lifecycleWorkers {
 		t.Fatalf("seed=%d post-close acquire checks = %d, want %d", model.seed, got, lifecycleWorkers)
 	}
-	if randomNormalCloses == 0 {
-		t.Fatalf("seed=%d random phase observed no lease-drain close before sealAll", model.seed)
-	}
 	pinnedSnap := pinnedPool.snapshot()
 	if !pinnedSnap.sealed || pinnedSnap.leases == 0 {
 		t.Fatalf("seed=%d pinned pool close snapshot = %+v, want forced close with the pinned lease live", model.seed, pinnedSnap)
@@ -695,6 +692,8 @@ func checkLifecycleSeed(t *testing.T, model *lifecycleModel, factory *modelFacto
 	if slot.acquireGenerationLease(pinned) {
 		t.Fatalf("seed=%d acquireGenerationLease granted a lease on closed generation %p", model.seed, pinned)
 	}
+	// 随机阶段的正常关闭数只作观测：调度可能让某个 worker 先推满时钟，不能据此判定违规；
+	// lease-drain 正常路径由 warmNormalDrain 和确定性边界用例保证。
 	t.Logf("seed=%d pools=%d normal=%d(random=%d) forced=%d(inFlightAtSeal=%d) forcedWithLease=%d idleCalls=%d retired=%d acquires=%d(nil=%d) leaseProbes(retired/held)=%d/%d retires=%d(true=%d) releases=%d",
 		model.seed, len(pools), normalCloses, randomNormalCloses, forcedSealed, res.closedGens-forcedSealed, forcedWithLease, idleCalls, len(retired),
 		model.acquireAttempts.Load(), model.acquireNil.Load(),
