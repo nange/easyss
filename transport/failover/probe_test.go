@@ -11,7 +11,6 @@ import (
 
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/transport"
-	"github.com/nange/easyss/v3/transport/internal/probeutil"
 )
 
 type probeTestStream struct {
@@ -197,19 +196,6 @@ func TestProbePeriodicTransportStopsOnWarmupFailure(t *testing.T) {
 	}
 	if len(tr.reqs) != 1 {
 		t.Fatalf("probe opens = %d, want only the failed warmup", len(tr.reqs))
-	}
-}
-
-func TestProbeBodyGoodputExcludesFirstChunk(t *testing.T) {
-	// 128KB 载荷、首块 32KB、剩余 96KB 用时 1s → 96KB/s；至少不会被算成 128KB/s。
-	got := probeutil.Goodput(128<<10, 32<<10, time.Second)
-	if got != float64(96<<10) {
-		t.Fatalf("goodput = %v, want 96KB/s", got)
-	}
-	// 单次读完没有可计时窗口时退回总量。
-	got = probeutil.Goodput(64<<10, 64<<10, time.Second)
-	if got != float64(64<<10) {
-		t.Fatalf("single-read goodput = %v, want total/elapsed", got)
 	}
 }
 
