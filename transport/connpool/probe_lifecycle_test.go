@@ -259,3 +259,51 @@ func TestCloseIdleConnectionsHoldsGenerationLease(t *testing.T) {
 	waitProbeLifecycleSignal(t, done, "CloseIdleConnections return")
 	waitFor(t, "retired idle pool closed after CloseIdleConnections returned", func() bool { return oldPool.closes.Load() == 1 })
 }
+
+// 硬失效换代后，owner 还会为退役代做一次 CloseIdleConnections。若外部最后一个租约在它
+// 返回前释放，必须先由这次空闲回收的临时租约挡住 Pool.Close，直到 CloseIdleConnections 返回。
+func TestRetiredIdleCloseHoldsLeaseUntilItReturns(t *testing.T) {
+	slot, _, oldPool := newLivenessRetireSlot(t)
+	oldGen := slot.generation()
+	token := oldGen.conn.Load()
+	oldPool.idleEntered = make(chan struct{})
+	oldPool.idleRelease = make(chan struct{})
+	releaseIdle := sync.OnceFunc(func() { close(oldPool.idleRelease) })
+	defer releaseIdle()
+	if lease := slot.acquireGeneration(); lease != oldGen {
+		t.Fatalf("acquired generation = %p, want %p", lease, oldGen)
+	}
+
+	invalidated := make(chan bool, 1)
+	go func() {
+		invalidated <- slot.invalidateConnIf(oldGen, token, "retire idle lease test")
+	}()
+	waitProbeLifecycleSignal(t, oldPool.idleEntered, "retire CloseIdleConnections")
+
+	// 外部最后一个租约释放到 0：此时仍在 CloseIdleConnections 内，不得启动 Pool.Close。
+	slot.releaseLease(oldGen)
+	slot.genMu.Lock()
+	leases := oldGen.leases
+	state := oldGen.state
+	slot.genMu.Unlock()
+	if leases != 1 {
+		t.Fatalf("generation leases = %d while retire CloseIdleConnections is in flight, want 1 (close-idle lease)", leases)
+	}
+	if state != genRetiring {
+		t.Fatalf("generation state = %v while retire CloseIdleConnections is in flight, want genRetiring", state)
+	}
+	if got := oldPool.closes.Load(); got != 0 {
+		t.Fatalf("pool closed %d times while retire CloseIdleConnections is in flight, want 0", got)
+	}
+
+	releaseIdle()
+	select {
+	case ok := <-invalidated:
+		if !ok {
+			t.Fatal("invalidateConnIf returned false, want the generation to be invalidated")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("invalidateConnIf did not return after CloseIdleConnections was released")
+	}
+	waitFor(t, "retired pool closed after retire CloseIdleConnections returned", func() bool { return oldPool.closes.Load() == 1 })
+}

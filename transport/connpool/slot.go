@@ -561,10 +561,24 @@ func (s *transportSlot) retireClaimedLocked(gen *slotTransport) *slotTransport {
 // finishClaimedRetire 在锁外封住新拨号入口并按需启动租约归零后的关闭。
 func (s *transportSlot) finishClaimedRetire(gen, old *slotTransport, closeIdle bool) {
 	s.retireDials(gen)
-	if old != nil && closeIdle && gen.pool != nil {
-		gen.pool.CloseIdleConnections()
+	if old != nil && closeIdle {
+		s.closeIdleRetiring(gen)
 	}
 	s.maybeStartClose(gen)
+}
+
+// closeIdleRetiring 只在退役代尚未被认领关闭时加一个临时租约执行空闲回收；
+// 租约覆盖 Pool.CloseIdleConnections，防止最后一个流/探针租约释放时并发启动 Pool.Close。
+func (s *transportSlot) closeIdleRetiring(gen *slotTransport) {
+	s.genMu.Lock()
+	if gen == nil || gen.pool == nil || gen.state != genRetiring {
+		s.genMu.Unlock()
+		return
+	}
+	gen.leases++
+	s.genMu.Unlock()
+	defer s.releaseLease(gen)
+	gen.pool.CloseIdleConnections()
 }
 
 // retireConnForRetry 退役本流提交时所用的那一代但不硬关连接：仍是当前代就换成新代并
