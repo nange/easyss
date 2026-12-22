@@ -37,9 +37,9 @@ type slotProber struct {
 	slowRTT *slowRTTLogLimiter
 }
 
-// alive 在指定那一代连接上发起 HEAD /v3/probe，用一个 RTT 回答这条连接还能不能往返。拿到任何
-// 响应（含 429、fallback 页面）都算活着；RoundTrip 报错或响应来自同代另拨的一条连接时判死，
-// 这一代已无连接时返回 ok=false。
+// alive 在指定那一代连接上发起 HEAD /v3/probe，用一个 RTT 回答这条连接还能不能往返。
+// 拿到响应且探测前后身份一致才算活着；RoundTrip 真报错才算判死。探测自身的预算到期
+// （ctx 已结束）或同代身份被顶替/无法归属时返回 ok=false：既不能证活，也不能判死。
 func (p *slotProber) alive(ctx context.Context, gen *slotTransport) (alive, ok bool) {
 	if gen == nil || gen.pool == nil {
 		return false, false
@@ -62,13 +62,18 @@ func (p *slotProber) alive(ctx context.Context, gen *slotTransport) (alive, ok b
 			// 这一代已被换代退役，HEAD 没有发出：不能据此断定连接已死。
 			return false, false
 		}
+		if ctx.Err() != nil {
+			// 探测自身预算到期带来的错误不是连接失效的证据。
+			return false, false
+		}
 		return false, true
 	}
 	_ = resp.Body.Close()
 	// 这一代的连接已不可用时，net/http 会在同一张池里再拨一条（ErrNoCachedConn 路径，
-	// MaxConnsPerHost=1 挡不住）：身份在探测前后变化就不能把响应算到原连接上。
+	// MaxConnsPerHost=1 挡不住）：身份在探测前后变化就不能把响应归到原连接上。响应
+	// 来自身份已变的另一条连接既不能证明原连接活着，也不能证明它已死。
 	if gen.conn.Load() != conn {
-		return false, true
+		return false, false
 	}
 	return true, true
 }

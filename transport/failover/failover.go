@@ -51,7 +51,8 @@ type probeRoundModeKey struct{}
 //
 // Open 绝不等响应头。响应头依赖调用方写出 bootstrap 记录，而 bootstrap 只能在 Open 返回
 // 之后写——在 Open 里等会与协议本身死锁（服务端读完首记录才提交 200）。判死因此放在流的
-// 失效信号上：代理层确认连接已死时调 InvalidateConn，这里据此切换到 h3。
+// 失效信号上：代理层确认连接已死时调 InvalidateConn，流级失败未能确证连接已死时调
+// RetireConn（只退役换代、不关旧连接）；两者都据此触发降级切换 h3，或消费 h3 的恢复结果。
 type Transport struct {
 	cfg Config
 
@@ -747,14 +748,17 @@ func (t *Transport) ServerAddr() string {
 	return ""
 }
 
-// watchStream 把底层流的失效信号转成降级判定：引擎在判死时调 InvalidateConn，读写错误里
-// 带 transport.ErrConnRetired 说明这一代连接已作废。两种都只发生一次（由 failover 侧 CAS）。
+// watchStream 把底层流的失效信号转成降级判定：引擎在确认连接已死时调 InvalidateConn，
+// 在无法确证连接已死、只需换连接重试时调 RetireConn；两者都消费首个真实结果（由 failover
+// 侧 CAS/one-shot 保证只上报一次）。读写错误里带 transport.ErrConnRetired 说明这一代连接
+// 已作废。
 type watchStream struct {
 	transport.Stream
 	// callerCtx 是 Open 时的调用方上下文：只有它已结束时，写错误里的 context 取消/超时
 	// 才是调用方收尾；否则是传输内部超时（如 http2 dialCtx），必须按路径故障处理。
 	callerCtx context.Context
-	// onDead 由失效信号触发（InvalidateConn / ErrConnRetired）；nil 表示这一侧没有降级动作。
+	// onDead 由失效信号触发（InvalidateConn / RetireConn / ErrConnRetired）；nil 表示这一侧
+	// 没有降级动作。
 	onDead func(error)
 	// onWriteError 只在 h2 侧设置，且只在 bootstrap 记录写出去之前生效：那时还写不进去，
 	// 说明这一代连接根本建不起来；bootstrap 之后写失败属于流级收尾（目标先关、服务端
@@ -878,6 +882,20 @@ func (s *watchStream) ConnAlive(ctx context.Context) (alive, ok bool) {
 	// 慢成功要清掉旧失败，死连接要计入救援/升级负反馈。
 	s.reportRescue(alive)
 	return alive, ok
+}
+
+// RetireConn 转发底层的软退役：本流的下一次 Open 换到新一代连接，旧连接上的其他在飞流
+// 不受影响；同时仍按原口径向 failover 上报这一首个结果，使 h2→h3 切换/救援负反馈不因
+// 不再硬关连接而丢失。底层无法退役时返回 false，不产生任何上报。
+func (s *watchStream) RetireConn() bool {
+	if !s.Stream.RetireConn() {
+		return false
+	}
+	if s.onDead != nil {
+		s.onDead(errRetiredForRetry)
+	}
+	s.reportRescue(false)
+	return true
 }
 
 func (s *watchStream) InvalidateConn() bool {

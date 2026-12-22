@@ -354,6 +354,21 @@ func (s *transportSlot) invalidateConnIf(gen *slotTransport, expect *Conn, reaso
 	return true
 }
 
+// retireConnForRetry 把本流提交的那一代退役给重试用：若它仍是当前代就换到新一代并
+// 封住旧池的拨号入口，让下一次 Open 不会再用它；绝不关闭底层连接，旧连接上仍在飞的
+// 流继续运行，各自结束后由连接层排空（h3）或旧池空闲超时（h2）回收。
+func (s *transportSlot) retireConnForRetry(gen *slotTransport) bool {
+	if gen == nil || gen.pool == nil {
+		return false
+	}
+	// 先换代再封旧池入口，与硬失效同序：代已换掉后滑入的 RoundTrip 会在入口被拒并
+	// 改投新一代，不会落到旧连接上。
+	advanced := s.advanceGenerationReset(gen)
+	gen.pool.RetireNewDials()
+	// 换代成功，或这一代此前已经被换掉：下一次 Open 都不会再用到它。
+	return advanced || s.gen.Load() != gen
+}
+
 // invalidatePool 是缺少连接身份时的兜底：只换代并封住这一代的拨号入口，旧池里的连接
 // 按各自的在飞流排空回收。不能硬关整代——同代可能并存多条连接（h3 重拨），关整池会
 // 打断其它流正在使用的健康连接。

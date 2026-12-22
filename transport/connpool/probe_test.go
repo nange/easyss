@@ -404,9 +404,28 @@ func TestSlotProberAliveWithoutConnectionCannotJudge(t *testing.T) {
 	}
 }
 
+// 探测自己的 ctx 已结束不是连接已死的证据：即使池的 RoundTrip 返回错误，也只能报无法判定。
+func TestSlotProberAliveEndedProbeContextIsUnknown(t *testing.T) {
+	ts, token := newProbeServer(t, testProbePayloadSize)
+	prober := &slotProber{serverURL: ts.URL, token: token}
+	gen := &slotTransport{pool: &realPool{t: &http.Transport{
+		TLSClientConfig:   &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // 测试服务器证书
+		ForceAttemptHTTP2: true,
+	}}}
+	gen.conn.Store(NewConn(&countingConn{}))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	alive, ok := prober.alive(ctx, gen)
+	if ok || alive {
+		t.Fatalf("alive = (%v, %v), want (false, false) after the probe ctx ended", alive, ok)
+	}
+}
+
 // 判活只能相信被探测的那条连接：这一代的连接已不可用时，net/http 会让同一张池再拨一条
-// （ErrNoCachedConn 路径，MaxConnsPerHost=1 挡不住），HEAD 由新连接应答时必须报"不通"。
-func TestSlotProberAliveRejectsResponseFromAnotherConnection(t *testing.T) {
+// （ErrNoCachedConn 路径，MaxConnsPerHost=1 挡不住），HEAD 由新连接应答时既不能证明原
+// 连接活着，也不能证明它已死，只能报"无法判定"。
+func TestSlotProberAliveCannotJudgeResponseFromAnotherConnection(t *testing.T) {
 	ts, token := newProbeServer(t, testProbePayloadSize)
 	prober := &slotProber{serverURL: ts.URL, token: token}
 
@@ -429,8 +448,8 @@ func TestSlotProberAliveRejectsResponseFromAnotherConnection(t *testing.T) {
 	gen.conn.Store(NewConn(&countingConn{}))
 
 	alive, ok := prober.alive(context.Background(), gen)
-	if !ok || alive {
-		t.Fatalf("alive = (%v, %v), want (false, true) when another connection answered", alive, ok)
+	if ok || alive {
+		t.Fatalf("alive = (%v, %v), want (false, false) when another connection answered", alive, ok)
 	}
 	if got := dials.Load(); got != 1 {
 		t.Fatalf("dials = %d, want 1", got)

@@ -30,8 +30,9 @@ func failingBootstrapStream() *awaitableStream {
 	return s
 }
 
-// 本机发不出去时按代失效并退避：不再整池 CloseIdle，重拨排在熔断窗之后。
-func TestOpenAndBootstrap_LocalSendFaultInvalidatesAndBacksOff(t *testing.T) {
+// 本机发不出去时只软退役并退避：换连接重试、旧连接不关，也不再整池 CloseIdle，
+// 重拨排在熔断窗之后。
+func TestOpenAndBootstrap_LocalSendFaultRetiresAndBacksOff(t *testing.T) {
 	first := failingBootstrapStream()
 	tr := &mockTransport{streams: []transport.Stream{first, &awaitableStream{}}}
 	h := newSendFaultTestHandler(tr, 20*time.Millisecond)
@@ -50,10 +51,13 @@ func TestOpenAndBootstrap_LocalSendFaultInvalidatesAndBacksOff(t *testing.T) {
 		t.Errorf("Open calls = %d, want 2", got)
 	}
 	if got := tr.closeIdleCalls(); got != 0 {
-		t.Errorf("CloseIdle calls = %d, want 0 (per-generation invalidation is enough)", got)
+		t.Errorf("CloseIdle calls = %d, want 0 (per-generation retire is enough)", got)
 	}
-	if _, _, invalidates, closes := first.counters(); invalidates != 1 || closes != 1 {
-		t.Errorf("first stream: invalidates=%d closes=%d, want 1/1", invalidates, closes)
+	if _, _, invalidates, closes := first.counters(); invalidates != 0 || closes != 1 {
+		t.Errorf("first stream: invalidates=%d closes=%d, want 0/1 (local send exhaustion is not a confirmed dead connection)", invalidates, closes)
+	}
+	if got := first.retireCount(); got != 1 {
+		t.Errorf("first stream retires = %d, want 1", got)
 	}
 }
 
@@ -74,10 +78,10 @@ func TestOpenAndBootstrap_LocalSendFaultFallsBackToCloseIdle(t *testing.T) {
 	}
 }
 
-// 按代失效返回 false（连接已换代或没有对象）时，同样必须走全局回收兜底。
-func TestOpenAndBootstrap_InvalidateNoOpFallsBackToCloseIdle(t *testing.T) {
+// 按代退役返回 false（连接已换代或没有对象）时，同样必须走全局回收兜底。
+func TestOpenAndBootstrap_RetireNoOpFallsBackToCloseIdle(t *testing.T) {
 	first := failingBootstrapStream()
-	first.invalidateFails = true
+	first.retireFails = true
 	tr := &mockTransport{streams: []transport.Stream{first, &awaitableStream{}}}
 	h := newSendFaultTestHandler(tr, 5*time.Millisecond)
 
@@ -88,10 +92,13 @@ func TestOpenAndBootstrap_InvalidateNoOpFallsBackToCloseIdle(t *testing.T) {
 	defer bs.stream.Close() //nolint:errcheck
 
 	if got := tr.closeIdleCalls(); got != 1 {
-		t.Fatalf("CloseIdle calls = %d, want 1 when InvalidateConn reports no-op", got)
+		t.Fatalf("CloseIdle calls = %d, want 1 when RetireConn reports no-op", got)
 	}
-	if _, _, invalidates, closes := first.counters(); invalidates != 1 || closes != 1 {
-		t.Fatalf("first stream: invalidates=%d closes=%d, want 1/1", invalidates, closes)
+	if _, _, invalidates, closes := first.counters(); invalidates != 0 || closes != 1 {
+		t.Fatalf("first stream: invalidates=%d closes=%d, want 0/1", invalidates, closes)
+	}
+	if got := first.retireCount(); got != 1 {
+		t.Fatalf("first stream retires = %d, want 1", got)
 	}
 }
 

@@ -334,8 +334,9 @@ func (s *poolStream) ConnAlive(ctx context.Context) (alive, ok bool) {
 		return false, false
 	}
 	alive, ok = s.liveness(ctx, gen)
-	if !ok || gen.conn.Load() != conn {
-		// 探测期间发生重拨：HEAD 可能落在替代连接上，不能把结果归因给本流。
+	if !ok || ctx.Err() != nil || gen.conn.Load() != conn {
+		// 探测期间发生重拨或探测预算到期：HEAD 可能落在替代连接上或没有结论，
+		// 不能把结果归因给本流所在的连接。
 		return false, false
 	}
 	return alive, ok
@@ -362,6 +363,17 @@ func (s *poolStream) noteConn(info httptrace.GotConnInfo) {
 	if tok := resolver.ResolveConn(info.Conn); tok != nil {
 		s.conn.Store(tok)
 	}
+}
+
+// RetireConn 只退役本流提交时的那一代，不关闭任何连接：旧代不再接收新流或新拨号，
+// 本流的下一次 Open 落在新一代，旧连接上的其他在飞流继续运行。返回 false 表示流还没
+// 提交、槽位已封存或没有可换的新代，调用方需走兜底。
+func (s *poolStream) RetireConn() bool {
+	gen := s.gen.Load()
+	if s.slot == nil || gen == nil {
+		return false
+	}
+	return s.slot.retireConnForRetry(gen)
 }
 
 // 身份来自 GotConn，是本流最后一次尝试落到的连接：本流自己重试换到的连接会被关（那正是
