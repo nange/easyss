@@ -322,14 +322,19 @@ func (s *poolStream) AwaitResponse(ctx context.Context) error {
 	}
 }
 
-// ok=false 表示无法判定：未配置探测令牌、尚未绑定连接身份，或 HEAD 只能落在同代的另一条
-// 连接上。探测只在流实际使用的连接仍是这一代当前连接、且探测期间身份未变时采信。
+// ok=false 表示无法判定：未配置探测令牌、尚未绑定连接身份，HEAD 只能落在同代的另一条
+// 连接上，或这一代已不是槽位当前活动代。探测只在流实际使用的连接仍是这一代当前连接、
+// 这一代仍是当前活动代且探测期间身份未变时采信。
 func (s *poolStream) ConnAlive(ctx context.Context) (alive, ok bool) {
 	if s.liveness == nil {
 		return false, false
 	}
 	gen := s.gen.Load()
 	if gen == nil {
+		return false, false
+	}
+	if s.slot == nil || !s.slot.isCurrentActive(gen) {
+		// 这一代已软退役：旧连接可能仍在承载其他租约流，不能拿它的探活结果做硬失效。
 		return false, false
 	}
 	conn := s.conn.Load()
@@ -340,7 +345,7 @@ func (s *poolStream) ConnAlive(ctx context.Context) (alive, ok bool) {
 		return false, false
 	}
 	alive, ok = s.liveness(ctx, gen)
-	if !ok || ctx.Err() != nil || gen.conn.Load() != conn {
+	if !ok || ctx.Err() != nil || gen.conn.Load() != conn || !s.slot.isCurrentActive(gen) {
 		// 探测期间发生重拨或探测预算到期：HEAD 可能落在替代连接上或没有结论，
 		// 不能把结果归因给本流所在的连接。
 		return false, false

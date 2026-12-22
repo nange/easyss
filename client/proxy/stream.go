@@ -312,12 +312,19 @@ func (h *StreamHandler) openAndBootstrap(ctx context.Context, req streamRequest)
 		// bootstrap 记录已写成功，请求可能已被服务端接收并处理（首个用户载荷与握手合并
 		// 在同一条记录里）。其余失败一律只结束本流，不自动重放载荷；连接仍按判活结论
 		// 治理：确证死才硬关，其余软退役让后续新流换连接，不关闭仍承载其他在飞流的旧连接。
+		var handled bool
 		if connDead {
-			_ = invalidateDeadStream(stream)
+			handled = invalidateDeadStream(stream)
 		} else {
-			_ = retireStreamForRetry(stream)
+			handled = retireStreamForRetry(stream)
 		}
 		_ = stream.Close()
+		// 能力方法返回 false 表示没有实际治理连接：按 StreamCapabilities 契约等 RoundTrip
+		// 收敛后全局 CloseIdle，否则可疑连接会被后续流复用。
+		if !handled {
+			settleDeadStream(stream)
+			h.transport.CloseIdle()
+		}
 		if attempt < bootstrapMaxAttempts {
 			log.Debug("[STREAM] bootstrap failed after its record was written, not retrying to avoid replay",
 				"attempt", attempt, "target", req.target, "err", lastErr)

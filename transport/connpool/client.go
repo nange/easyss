@@ -480,6 +480,12 @@ func (t *poolTransport) reverifySlot(ctx context.Context, slot *transportSlot) {
 	if !known {
 		return
 	}
+	if !slot.isCurrentActive(gen) {
+		log.Info("[TRANSPORT] suspend reverify: generation retired during the probe",
+			"slot", slot.idx,
+			"active_streams", slot.active.Load())
+		return
+	}
 	if alive {
 		stats.RecordSuspendReverifyAlive()
 		log.Debug("[TRANSPORT] suspend reverify: connection still usable",

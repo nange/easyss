@@ -25,6 +25,7 @@ import (
 	"github.com/nange/easyss/v3/transport/diag"
 	"github.com/nange/easyss/v3/transport/http3/congestion"
 	"github.com/nange/easyss/v3/transport/internal/browser"
+	"github.com/nange/easyss/v3/util"
 )
 
 // Config 是 h3 适配器的输入：调度参数交给 connpool，这里只管 QUIC 与拨号。
@@ -783,11 +784,7 @@ func (p *quicPool) serverAddrs(ctx context.Context) ([]*net.UDPAddr, error) {
 	if err != nil {
 		return nil, err
 	}
-	ua, err := net.ResolveUDPAddr("udp", net.JoinHostPort(u.Hostname(), strconv.Itoa(port)))
-	if err != nil {
-		return nil, err
-	}
-	return []*net.UDPAddr{ua}, nil
+	return util.ResolveUDPAddrs(ctx, u.Hostname(), port)
 }
 
 var (

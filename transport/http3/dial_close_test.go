@@ -63,6 +63,17 @@ func TestCloseCancelsAndWaitsInFlightDial(t *testing.T) {
 	}
 }
 
+// 默认解析路径也必须受拨号 ctx 约束：Close 取消拨号时，不能还留在不受 ctx 影响的
+// 系统解析里，否则等待在途拨号的 Close 会被无限拖住。
+func TestServerAddrsHonorsCanceledDialContext(t *testing.T) {
+	p := &quicPool{cfg: Config{ServerURL: "https://localhost:443"}}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if addrs, err := p.serverAddrs(ctx); err == nil {
+		t.Fatalf("serverAddrs returned %v for a canceled dial context, want an error", addrs)
+	}
+}
+
 // 第一次 Close 被在途拨号拖住时，并发的第二次 Close 不能先返回，否则调用方会误以为
 // 资源已经释放。
 func TestConcurrentCloseWaitsForFirstClose(t *testing.T) {

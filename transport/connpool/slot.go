@@ -244,6 +244,17 @@ func (s *transportSlot) generation() *slotTransport {
 	return s.gen.Load()
 }
 
+// isCurrentActive 报告一代是否仍是槽位的当前代且尚未退役。调用方据此排除复核、
+// 判活等异步结论被归因到已软退役的代；需要与失效动作一起原子判断时用 invalidateConnIf。
+func (s *transportSlot) isCurrentActive(gen *slotTransport) bool {
+	if gen == nil {
+		return false
+	}
+	s.genMu.Lock()
+	defer s.genMu.Unlock()
+	return s.gen.Load() == gen && gen.state == genActive
+}
+
 // pool 返回当前一代的连接池；换代是整体替换，因此每次都要读，不能缓存。
 func (s *transportSlot) pool() Pool {
 	if gen := s.gen.Load(); gen != nil {
@@ -504,6 +515,13 @@ func (s *transportSlot) retireClaimedGeneration(gen *slotTransport, closeIdle bo
 		return
 	}
 	s.genMu.Lock()
+	old := s.retireClaimedLocked(gen)
+	s.genMu.Unlock()
+	s.finishClaimedRetire(gen, old, closeIdle)
+}
+
+// retireClaimedLocked 必须在已持 genMu 且连接身份已认领后调用，返回被换下的代。
+func (s *transportSlot) retireClaimedLocked(gen *slotTransport) *slotTransport {
 	old := s.replaceCurrentLocked(gen, true)
 	if old == nil {
 		s.adoptLocked(gen)
@@ -511,7 +529,11 @@ func (s *transportSlot) retireClaimedGeneration(gen *slotTransport, closeIdle bo
 			gen.state = genRetiring
 		}
 	}
-	s.genMu.Unlock()
+	return old
+}
+
+// finishClaimedRetire 在锁外封住新拨号入口并按需启动租约归零后的关闭。
+func (s *transportSlot) finishClaimedRetire(gen, old *slotTransport, closeIdle bool) {
 	s.retireDials(gen)
 	if old != nil && closeIdle && gen.pool != nil {
 		gen.pool.CloseIdleConnections()
@@ -543,17 +565,30 @@ func (s *transportSlot) retireConnForRetry(gen *slotTransport) bool {
 	return retired
 }
 
-// invalidateConnIf 按连接身份失效：expect 仍是当前身份时先换代再关闭；已被同代重拨顶替或
-// 属于旧代时只关闭 expect 自身，绝不碰当前代的新连接。同一令牌只由一个调用者认领。
+// invalidateConnIf 按连接身份失效：只对仍是槽位当前活动代的连接执行；expect 是当前身份时
+// 先换代再关闭，已被同代重拨顶替时只关闭 expect 自身，绝不碰替代连接。已退役代返回 false，
+// 同一令牌只由一个调用者认领。
 func (s *transportSlot) invalidateConnIf(gen *slotTransport, expect *Conn, reason string) bool {
-	if gen == nil || expect == nil || !expect.claimInvalidation() {
+	if gen == nil || expect == nil {
 		return false
 	}
-	sc, ok := s.retireConn(gen, expect)
-	if !ok {
-		sc = expect
+	s.genMu.Lock()
+	// 软退役已经是旧代唯一的关闭路径：对退役代判死只能丢弃结论。身份认领与活动代校验
+	// 必须在同一临界区完成，否则 RetireConn 可以在这两步之间把旧代换走。
+	if s.gen.Load() != gen || gen.state != genActive || !expect.claimInvalidation() {
+		s.genMu.Unlock()
+		return false
 	}
-	_ = sc.Close()
+	sc := s.takeConnLocked(gen, expect)
+	if sc == nil {
+		s.genMu.Unlock()
+		_ = expect.Close()
+	} else {
+		old := s.retireClaimedLocked(gen)
+		s.genMu.Unlock()
+		s.finishClaimedRetire(gen, old, true)
+		_ = sc.Close()
+	}
 	log.Info("[TRANSPORT] connection invalidated",
 		"slot", s.idx,
 		"active_streams", s.active.Load(),

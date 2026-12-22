@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"strconv"
 	"time"
 )
 
@@ -72,6 +73,23 @@ func ResolveHostIPs(ctx context.Context, addr string) ([]netip.Addr, error) {
 	}
 	if len(addrs) == 0 {
 		return nil, fmt.Errorf("no addresses for %s", host)
+	}
+	return addrs, nil
+}
+
+// ResolveUDPAddrs 按 ctx 解析主机的全部 IP 并组装 UDP 地址，供 Close 需要打断
+// 在途解析的 UDP 传输使用；系统 net.ResolveUDPAddr 不接收上下文。
+func ResolveUDPAddrs(ctx context.Context, host string, port int) ([]*net.UDPAddr, error) {
+	if port < 1 || port > 65535 {
+		return nil, fmt.Errorf("invalid UDP port %d", port)
+	}
+	ips, err := ResolveHostIPs(ctx, net.JoinHostPort(host, strconv.Itoa(port)))
+	if err != nil {
+		return nil, err
+	}
+	addrs := make([]*net.UDPAddr, 0, len(ips))
+	for _, ip := range ips {
+		addrs = append(addrs, net.UDPAddrFromAddrPort(netip.AddrPortFrom(ip, uint16(port))))
 	}
 	return addrs, nil
 }

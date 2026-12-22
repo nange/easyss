@@ -113,8 +113,9 @@ type StreamCapabilities interface {
 	// 超时、判活无结论、本机临时发送失败等未确证连接已死的恢复路径。返回 false 表示流
 	// 尚未提交或传输层没有连接代可退役，调用方仍需走 CloseIdle 兜底。
 	RetireConn() bool
-	// InvalidateConn 强制关闭本流底层连接：仅用于已确认连接不可用的路径（例如同连接判活
-	// 明确失败）。返回 false 表示没有实际失效任何连接，调用方仍需走 CloseIdle 兜底。
+	// InvalidateConn 强制关闭本流底层连接：仅用于已确认连接不可用且该代仍是当前活动代的
+	// 路径；已软退役的代返回 false，调用方按 unknown/兜底处理。返回 false 表示没有实际
+	// 失效任何连接，调用方仍需走 CloseIdle 兜底。
 	InvalidateConn() bool
 }
 

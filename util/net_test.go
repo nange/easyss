@@ -212,6 +212,41 @@ func TestResolveHostIPs(t *testing.T) {
 	})
 }
 
+// ResolveUDPAddrs 必须保留字面地址的 zone，并把 ctx 传给域名解析：Close 取消拨号时
+// 解析要能被同时打断，不能像 net.ResolveUDPAddr 那样忽略 ctx。
+func TestResolveUDPAddrs(t *testing.T) {
+	ctx := context.Background()
+
+	addrs, err := ResolveUDPAddrs(ctx, "127.0.0.1", 443)
+	require.NoError(t, err)
+	require.Len(t, addrs, 1)
+	assert.Equal(t, "127.0.0.1:443", addrs[0].String())
+
+	addrs, err = ResolveUDPAddrs(ctx, "fe80::1%eth0", 53)
+	require.NoError(t, err)
+	require.Len(t, addrs, 1)
+	assert.Equal(t, "[fe80::1%eth0]:53", addrs[0].String())
+
+	addrs, err = ResolveUDPAddrs(ctx, "localhost", 80)
+	require.NoError(t, err)
+	require.NotEmpty(t, addrs)
+	for _, addr := range addrs {
+		assert.Equal(t, 80, addr.Port)
+	}
+
+	for _, port := range []int{0, 65536} {
+		if _, err := ResolveUDPAddrs(ctx, "127.0.0.1", port); err == nil {
+			t.Errorf("ResolveUDPAddrs accepted invalid port %d", port)
+		}
+	}
+
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if addrs, err := ResolveUDPAddrs(canceled, "localhost", 80); err == nil {
+		t.Fatalf("canceled context resolved %v, want a context error", addrs)
+	}
+}
+
 // TestFirstLANAddr 覆盖「任一路径为 LAN 即拒绝」的判定，包括带 zone 的链路本地
 // 地址（net.ParseIP 无法解析带 zone 的地址，必须先剥掉否则会漏判）。
 func TestFirstLANAddr(t *testing.T) {

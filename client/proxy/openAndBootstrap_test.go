@@ -258,6 +258,92 @@ func TestOpenAndBootstrap_TransportErrorAfterWriteDoesNotRetry(t *testing.T) {
 	}
 }
 
+// bootstrap 已写成功后，流仍使用默认（不支持）的退役能力：必须按 StreamCapabilities
+// 契约关闭本流、等 RoundTrip 收敛，再全局 CloseIdle，不能让可疑连接留在池里。
+func TestOpenAndBootstrap_PostWriteFailureFallsBackWithDefaultCapabilities(t *testing.T) {
+	first := &awaiterStream{}
+	tr := &mockTransport{streams: []transport.Stream{first}}
+	tr.onCloseIdle = func() {
+		if got := first.awaits(); got < 2 {
+			t.Errorf("CloseIdle ran before the failed stream settled (awaits=%d)", got)
+		}
+	}
+	h := newTestStreamHandler(tr)
+
+	_, err := h.openAndBootstrap(context.Background(), testTCPRequest("example.com:443"))
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded, got: %v", err)
+	}
+	if tr.openCalls() != 1 {
+		t.Errorf("Open calls = %d, want 1 (a written bootstrap must not be replayed)", tr.openCalls())
+	}
+	if got := tr.closeIdleCalls(); got != 1 {
+		t.Errorf("CloseIdle calls = %d, want 1 fallback for a transport without retire", got)
+	}
+	if got := first.awaits(); got != 2 {
+		t.Errorf("await calls = %d, want 2 (response wait plus settle)", got)
+	}
+}
+
+// 失效/软退役方法返回 false 时同样没有真正治理连接，必须补上收敛与全局回收。
+func TestOpenAndBootstrap_PostWriteFailureFallsBackWhenCapabilityFails(t *testing.T) {
+	tests := []struct {
+		name            string
+		stream          func() *awaitableStream
+		wantInvalidates int
+		wantRetires     int
+	}{
+		{
+			name: "invalidate fails",
+			stream: func() *awaitableStream {
+				return &awaitableStream{await: alwaysDeadline, alive: false, aliveKnown: true, invalidateFails: true}
+			},
+			wantInvalidates: 1,
+			wantRetires:     0,
+		},
+		{
+			name: "retire fails",
+			stream: func() *awaitableStream {
+				return &awaitableStream{await: alwaysDeadline, retireFails: true}
+			},
+			wantInvalidates: 0,
+			wantRetires:     1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			first := tt.stream()
+			tr := &mockTransport{streams: []transport.Stream{first}}
+			tr.onCloseIdle = func() {
+				await, _, _, closes := first.counters()
+				if await < 2 || closes != 1 {
+					t.Errorf("CloseIdle ran before the failed stream settled and closed (await=%d closes=%d)", await, closes)
+				}
+			}
+			h := newTestStreamHandler(tr)
+
+			_, err := h.openAndBootstrap(context.Background(), testTCPRequest("example.com:443"))
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("expected context.DeadlineExceeded, got: %v", err)
+			}
+			if tr.openCalls() != 1 {
+				t.Errorf("Open calls = %d, want 1 (a written bootstrap must not be replayed)", tr.openCalls())
+			}
+			if await, alive, invalidates, closes := first.counters(); await != 2 || alive != 1 || invalidates != tt.wantInvalidates || closes != 1 {
+				t.Errorf("await=%d alive=%d invalidates=%d closes=%d, want 2/1/%d/1",
+					await, alive, invalidates, closes, tt.wantInvalidates)
+			}
+			if got := first.retireCount(); got != tt.wantRetires {
+				t.Errorf("retires = %d, want %d", got, tt.wantRetires)
+			}
+			if got := tr.closeIdleCalls(); got != 1 {
+				t.Errorf("CloseIdle calls = %d, want 1 fallback", got)
+			}
+		})
+	}
+}
+
 // TestOpenAndBootstrap_RetiredErrorRetriesUntilBudgetExhausted 验证未送达错误仍按重试预算
 // 逐次重试，预算耗尽后把最后一次错误交给应用。
 func TestOpenAndBootstrap_RetiredErrorRetriesUntilBudgetExhausted(t *testing.T) {
