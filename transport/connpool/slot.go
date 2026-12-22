@@ -431,9 +431,9 @@ func (s *transportSlot) takeRetired() []*slotTransport {
 	return out
 }
 
-// closeRetiredIfDrained 在退役代已无绑定流时回收旧池：h2 通过 CloseIdleConnections 收掉
-// 已空闲的旧连接，h3 则释放其 QUIC transport/socket。与换代方、最后一个流并发调用时由
-// drainedClosed 保证只执行一次。不在适配器关闭回调内同步调用（见 retireClaimedGeneration）。
+// closeRetiredIfDrained 在退役代已无绑定流时回收旧池：h2 直接关闭池登记的自有连接（不能
+// 依赖 net/http 尚未完成的流清理），h3 释放其 QUIC transport/socket。与换代方、最后一个流
+// 并发调用时由 drainedClosed 保证只执行一次；不在适配器关闭回调内同步调用。
 func (g *slotTransport) closeRetiredIfDrained() {
 	if g == nil || g.pool == nil || !g.retired.Load() || g.inflight.Load() != 0 {
 		return
