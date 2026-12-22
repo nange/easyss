@@ -370,16 +370,25 @@ func (h *StreamHandler) awaitBootstrapResponse(ctx context.Context, stream trans
 	return err, known && !alive
 }
 
-// 判死重试必须换连接，而 CloseIdleConnections 关不掉承载活跃流的连接。返回 false 表示
-// 传输层不支持按代失效，调用方只能退回全局 CloseIdle。
+// 判死重试必须换连接，而 CloseIdleConnections 关不掉承载活跃流的连接。底层失效成功后才
+// 显式上报 PathDead；返回 false 表示传输层不支持按代失效，调用方只能退回全局 CloseIdle。
 func invalidateDeadStream(stream transport.Stream) bool {
-	return stream.InvalidateConn()
+	if !stream.InvalidateConn() {
+		return false
+	}
+	stream.ReportPathEvent(transport.PathDead)
+	return true
 }
 
 // 无法确证连接已死时只软退役本流所在的连接代：新流会换连接，旧连接仍承载其他在飞流。
-// 返回 false 表示传输层不支持按代退役；需要换连接重试的写失败路径此时退回全局 CloseIdle。
+// 底层退役成功后才显式上报 PathUnresponsive；返回 false 表示不支持按代退役，调用方只能
+// 退回全局 CloseIdle。
 func retireStreamForRetry(stream transport.Stream) bool {
-	return stream.RetireConn()
+	if !stream.RetireConn() {
+		return false
+	}
+	stream.ReportPathEvent(transport.PathUnresponsive)
+	return true
 }
 
 // 等已关闭的流的 RoundTrip 收敛：没有按代退役/失效能力时，只有这时 CloseIdle 才能丢掉

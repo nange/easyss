@@ -59,6 +59,7 @@ func TestOpenAndBootstrap_LocalSendFaultRetiresAndBacksOff(t *testing.T) {
 	if got := first.retireCount(); got != 1 {
 		t.Errorf("first stream retires = %d, want 1", got)
 	}
+	assertPathEvents(t, first, 1, 0)
 }
 
 // 传输层不支持按代失效时退回全局回收：否则这次重拨会拿回同一条死连接。
@@ -100,6 +101,7 @@ func TestOpenAndBootstrap_RetireNoOpFallsBackToCloseIdle(t *testing.T) {
 	if got := first.retireCount(); got != 1 {
 		t.Fatalf("first stream retires = %d, want 1", got)
 	}
+	assertPathEvents(t, first, 0, 0)
 }
 
 // 堵点在本机时第三次拨号不会更好：一次重试后就放弃，别把重试预算烧成 socket 风暴。

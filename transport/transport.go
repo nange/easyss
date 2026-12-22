@@ -93,6 +93,21 @@ type Stream interface {
 	StreamCapabilities
 }
 
+// PathEvent 是上层在生命周期动作成功后显式交给流包装层（failover）的路径结论；零值
+// PathEventUnknown 没有结论，消费方必须忽略。RetireConn/InvalidateConn 本身不再隐式上报。
+type PathEvent uint8
+
+const (
+	// PathEventUnknown 没有路径结论，消费方忽略。
+	PathEventUnknown PathEvent = iota
+	// PathHealthy 路径确认可用（如同连接判活成功）：清掉旧失败。
+	PathHealthy
+	// PathUnresponsive 连接无法确认存活，只软退役本代换连接重试：计入路径不可用。
+	PathUnresponsive
+	// PathDead 同连接判活确认连接不可用并已硬失效本代连接：计入路径死亡。
+	PathDead
+)
+
 // StreamCapabilities 是包装层必须一起转发的流级能力集合。把它纳入 Stream 让新增能力在
 // 编译期暴露给所有实现与包装层，调用方无需按方法集合做类型断言。
 type StreamCapabilities interface {
@@ -111,12 +126,15 @@ type StreamCapabilities interface {
 	ConnAlive(ctx context.Context) (alive, ok bool)
 	// RetireConn 把本流提交时所用的连接代退役：若它仍是当前代就换到新一代并封住旧池的
 	// 新拨号入口，本流换新流重试会落到新一代；不关闭仍在承载其他流的旧连接。用于
-	// DeliverySentUnknown 的恢复路径，返回 false（尚未提交/无代可退役）时仍需 CloseIdle 兜底。
+	// DeliverySentUnknown 的恢复路径；只治理连接、不隐式上报，返回 false 时仍需 CloseIdle 兜底。
 	RetireConn() bool
 	// InvalidateConn 强制关闭本流底层连接：仅用于 DeliveryConfirmedDead 且该代仍是当前
-	// 活动代的路径；已软退役的代返回 false，调用方按 unknown/兜底处理。返回 false 表示
-	// 没有实际失效任何连接，调用方仍需走 CloseIdle 兜底。
+	// 活动代的路径；已软退役的代返回 false，调用方按 unknown/兜底处理。只治理连接、不隐式
+	// 上报；返回 false 表示没有实际失效任何连接，调用方仍需走 CloseIdle 兜底。
 	InvalidateConn() bool
+	// ReportPathEvent 由上层在生命周期动作（退役/失效连接）成功后显式上报路径结论，交给
+	// 流包装层（failover）消费；RetireConn/InvalidateConn 本身不隐式上报，未知事件必须忽略。
+	ReportPathEvent(PathEvent)
 }
 
 // StreamBase 为不支持流级扩展能力的实现提供默认语义。嵌入它即可满足 StreamCapabilities；
@@ -141,6 +159,9 @@ func (StreamBase) RetireConn() bool { return false }
 
 // InvalidateConn 默认没有实际失效任何连接。
 func (StreamBase) InvalidateConn() bool { return false }
+
+// ReportPathEvent 默认忽略路径事件。
+func (StreamBase) ReportPathEvent(PathEvent) {}
 
 type OpenRequest struct {
 	Endpoint     string
