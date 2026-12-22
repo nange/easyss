@@ -73,11 +73,12 @@ type ServerAddrDescriber interface {
 var ErrConnRetired = errors.New("transport: connection retired")
 
 // ErrPoolRetired 表示连接池这一代已退役，请求在池入口即被拒绝：请求体尚未被读取，引擎
-// 可安全地改投新一代重试。它不是路径故障。
+// 可安全地改投新一代重试。ClassifyDelivery 将其归为 DeliveryNotSent，不是路径故障。
 var ErrPoolRetired = errors.New("transport: pool retired")
 
 // ErrDialRetired 表示拨号/收尾登记阶段遇到连接池换代被拒：HTTP 栈此时可能已关闭请求体，
-// 不能用原请求重试，但同样不是路径故障，应由上层换一条新流。
+// 不能用原请求重试，但同样不是路径故障，应由上层换一条新流。ClassifyDelivery 将其归为
+// DeliveryNotSent。
 var ErrDialRetired = errors.New("transport: pool retired during dial")
 
 // ErrInternalDialTimeout 标记传输层自己的拨号预算先于调用方上下文到期。
@@ -91,6 +92,21 @@ type Stream interface {
 	Close() error
 	StreamCapabilities
 }
+
+// PathEvent 是上层在生命周期动作成功后显式交给流包装层（failover）的路径结论；零值
+// PathEventUnknown 没有结论，消费方必须忽略。RetireConn/InvalidateConn 本身不再隐式上报。
+type PathEvent uint8
+
+const (
+	// PathEventUnknown 没有路径结论，消费方忽略。
+	PathEventUnknown PathEvent = iota
+	// PathHealthy 路径确认可用（如同连接判活成功）：清掉旧失败。
+	PathHealthy
+	// PathUnresponsive 连接无法确认存活，只软退役本代换连接重试：计入路径不可用。
+	PathUnresponsive
+	// PathDead 同连接判活确认连接不可用并已硬失效本代连接：计入路径死亡。
+	PathDead
+)
 
 // StreamCapabilities 是包装层必须一起转发的流级能力集合。把它纳入 Stream 让新增能力在
 // 编译期暴露给所有实现与包装层，调用方无需按方法集合做类型断言。
@@ -109,14 +125,16 @@ type StreamCapabilities interface {
 	// 解析目标域名。ok=false 表示无法判定，调用方按原样返回超时错误。
 	ConnAlive(ctx context.Context) (alive, ok bool)
 	// RetireConn 把本流提交时所用的连接代退役：若它仍是当前代就换到新一代并封住旧池的
-	// 新拨号入口，本流换新流重试会落到新一代；不关闭仍在承载其他流的旧连接。用于流级
-	// 超时、判活无结论、本机临时发送失败等未确证连接已死的恢复路径。返回 false 表示流
-	// 尚未提交或传输层没有连接代可退役，调用方仍需走 CloseIdle 兜底。
+	// 新拨号入口，本流换新流重试会落到新一代；不关闭仍在承载其他流的旧连接。用于
+	// DeliverySentUnknown 的恢复路径；只治理连接、不隐式上报，返回 false 时仍需 CloseIdle 兜底。
 	RetireConn() bool
-	// InvalidateConn 强制关闭本流底层连接：仅用于已确认连接不可用且该代仍是当前活动代的
-	// 路径；已软退役的代返回 false，调用方按 unknown/兜底处理。返回 false 表示没有实际
-	// 失效任何连接，调用方仍需走 CloseIdle 兜底。
+	// InvalidateConn 强制关闭本流底层连接：仅用于 DeliveryConfirmedDead 且该代仍是当前
+	// 活动代的路径；已软退役的代返回 false，调用方按 unknown/兜底处理。只治理连接、不隐式
+	// 上报；返回 false 表示没有实际失效任何连接，调用方仍需走 CloseIdle 兜底。
 	InvalidateConn() bool
+	// ReportPathEvent 由上层在生命周期动作（退役/失效连接）成功后显式上报路径结论，交给
+	// 流包装层（failover）消费；RetireConn/InvalidateConn 本身不隐式上报，未知事件必须忽略。
+	ReportPathEvent(PathEvent)
 }
 
 // StreamBase 为不支持流级扩展能力的实现提供默认语义。嵌入它即可满足 StreamCapabilities；
@@ -141,6 +159,9 @@ func (StreamBase) RetireConn() bool { return false }
 
 // InvalidateConn 默认没有实际失效任何连接。
 func (StreamBase) InvalidateConn() bool { return false }
+
+// ReportPathEvent 默认忽略路径事件。
+func (StreamBase) ReportPathEvent(PathEvent) {}
 
 type OpenRequest struct {
 	Endpoint     string

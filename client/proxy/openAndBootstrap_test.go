@@ -54,6 +54,7 @@ type awaitableStream struct {
 	invalidates int
 	retires     int
 	closes      int
+	pathEvents  []transport.PathEvent
 }
 
 func (s *awaitableStream) AwaitResponse(ctx context.Context) error {
@@ -88,6 +89,12 @@ func (s *awaitableStream) RetireConn() bool {
 	return !s.retireFails
 }
 
+func (s *awaitableStream) ReportPathEvent(event transport.PathEvent) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pathEvents = append(s.pathEvents, event)
+}
+
 func (s *awaitableStream) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -105,6 +112,38 @@ func (s *awaitableStream) retireCount() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.retires
+}
+
+func (s *awaitableStream) pathEventCount(event transport.PathEvent) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	count := 0
+	for _, got := range s.pathEvents {
+		if got == event {
+			count++
+		}
+	}
+	return count
+}
+
+func (s *awaitableStream) pathEventTotal() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.pathEvents)
+}
+
+// assertPathEvents 固定代理只在生命周期动作成功后显式上报一次对应路径事件，不产生其它事件。
+func assertPathEvents(t *testing.T, s *awaitableStream, wantUnresponsive, wantDead int) {
+	t.Helper()
+	if got := s.pathEventCount(transport.PathUnresponsive); got != wantUnresponsive {
+		t.Errorf("PathUnresponsive events = %d, want %d", got, wantUnresponsive)
+	}
+	if got := s.pathEventCount(transport.PathDead); got != wantDead {
+		t.Errorf("PathDead events = %d, want %d", got, wantDead)
+	}
+	if got := s.pathEventTotal(); got != wantUnresponsive+wantDead {
+		t.Errorf("path events total = %d, want %d", got, wantUnresponsive+wantDead)
+	}
 }
 
 var _ transport.Stream = (*awaitableStream)(nil)
@@ -134,6 +173,7 @@ func TestOpenAndBootstrap_DeadlineUnknownRetiresWithoutRetry(t *testing.T) {
 	if got := first.retireCount(); got != 1 {
 		t.Errorf("first stream retires = %d, want 1 (future streams must move to a new generation)", got)
 	}
+	assertPathEvents(t, first, 1, 0)
 	if got := tr.closeIdleCalls(); got != 0 {
 		t.Errorf("CloseIdle calls = %d, want 0 (per-generation retire is enough)", got)
 	}
@@ -161,24 +201,34 @@ func TestOpenAndBootstrap_DeadlineConfirmedDeadInvalidatesWithoutRetry(t *testin
 	if got := first.retireCount(); got != 0 {
 		t.Errorf("first stream retires = %d, want 0 after a confirmed-dead verdict", got)
 	}
+	assertPathEvents(t, first, 0, 1)
 	if got := tr.closeIdleCalls(); got != 0 {
 		t.Errorf("CloseIdle calls = %d, want 0", got)
 	}
 }
 
 // TestOpenAndBootstrap_NotDeliveredErrorRetriesOnFreshStream 固定唯一可重试的窗口：传输层
-// 在请求进入服务端之前就退役了池/拨号入口（ErrPoolRetired/ErrDialRetired），可以安全地
-// 换新流重试；这不是路径故障，不再退役或失效连接（池的退役流程已换好新一代）。
+// 在请求进入服务端之前就退役了池/拨号入口（ErrPoolRetired/ErrDialRetired），可以安全地换新流
+// 重试且不退役/失效连接；未送达的证据优先于判活结论，即使同时 confirmedDead 也不判死。
 func TestOpenAndBootstrap_NotDeliveredErrorRetriesOnFreshStream(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		err  error
+		name       string
+		err        error
+		alive      bool
+		aliveKnown bool
+		wantAlive  int
 	}{
 		{name: "pool retired at entry", err: fmt.Errorf("round trip: %w", transport.ErrPoolRetired)},
 		{name: "dial retired", err: fmt.Errorf("round trip: %w", transport.ErrDialRetired)},
+		{
+			name:       "not sent wins over confirmed dead",
+			err:        fmt.Errorf("%w: %w", context.DeadlineExceeded, transport.ErrPoolRetired),
+			aliveKnown: true,
+			wantAlive:  1,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			first := &awaitableStream{await: func(context.Context) error { return tc.err }}
+			first := &awaitableStream{await: func(context.Context) error { return tc.err }, alive: tc.alive, aliveKnown: tc.aliveKnown}
 			second := &awaitableStream{}
 			tr := &mockTransport{streams: []transport.Stream{first, second}}
 			h := newTestStreamHandler(tr)
@@ -192,12 +242,14 @@ func TestOpenAndBootstrap_NotDeliveredErrorRetriesOnFreshStream(t *testing.T) {
 			if tr.openCalls() != 2 {
 				t.Errorf("Open calls = %d, want 2 (a request proven not delivered may retry)", tr.openCalls())
 			}
-			if await, alive, invalidates, closes := first.counters(); await != 1 || alive != 0 || invalidates != 0 || closes != 1 {
-				t.Errorf("first stream: await=%d alive=%d invalidates=%d closes=%d, want 1/0/0/1", await, alive, invalidates, closes)
+			if await, alive, invalidates, closes := first.counters(); await != 1 || alive != tc.wantAlive || invalidates != 0 || closes != 1 {
+				t.Errorf("first stream: await=%d alive=%d invalidates=%d closes=%d, want 1/%d/0/1",
+					await, alive, invalidates, closes, tc.wantAlive)
 			}
 			if got := first.retireCount(); got != 0 {
 				t.Errorf("first stream retires = %d, want 0 (pool/dial retirement is not a path failure)", got)
 			}
+			assertPathEvents(t, first, 0, 0)
 			if got := tr.closeIdleCalls(); got != 0 {
 				t.Errorf("CloseIdle calls = %d, want 0", got)
 			}
@@ -253,6 +305,7 @@ func TestOpenAndBootstrap_TransportErrorAfterWriteDoesNotRetry(t *testing.T) {
 	if got := first.retireCount(); got != 1 {
 		t.Errorf("first stream retires = %d, want 1", got)
 	}
+	assertPathEvents(t, first, 1, 0)
 	if got := tr.closeIdleCalls(); got != 0 {
 		t.Errorf("CloseIdle calls = %d, want 0", got)
 	}
@@ -337,6 +390,7 @@ func TestOpenAndBootstrap_PostWriteFailureFallsBackWhenCapabilityFails(t *testin
 			if got := first.retireCount(); got != tt.wantRetires {
 				t.Errorf("retires = %d, want %d", got, tt.wantRetires)
 			}
+			assertPathEvents(t, first, 0, 0)
 			if got := tr.closeIdleCalls(); got != 1 {
 				t.Errorf("CloseIdle calls = %d, want 1 fallback", got)
 			}
@@ -371,6 +425,7 @@ func TestOpenAndBootstrap_RetiredErrorRetriesUntilBudgetExhausted(t *testing.T) 
 		if got := first.retireCount(); got != 0 {
 			t.Errorf("stream %d retires = %d, want 0", i, got)
 		}
+		assertPathEvents(t, first, 0, 0)
 	}
 }
 
@@ -402,6 +457,7 @@ func TestOpenAndBootstrap_ContextCanceledNoRetry(t *testing.T) {
 	if got := first.retireCount(); got != 0 {
 		t.Errorf("first stream retires = %d, want 0 after cancellation", got)
 	}
+	assertPathEvents(t, first, 0, 0)
 }
 
 // TestOpenAndBootstrap_ResponseReadyNoRetry 验证"响应已就绪"（含服务端拒绝）不触发
@@ -428,9 +484,9 @@ func TestOpenAndBootstrap_ResponseReadyNoRetry(t *testing.T) {
 	}
 }
 
-// TestOpenAndBootstrap_ServerPageFailsWithoutRetry 固定"200 返回网页"的快速失败：
-// 配置类拒绝不会因为换连接而改变，重试只会白费三次握手并把健康连接判死。
-func TestOpenAndBootstrap_ServerPageFailsWithoutRetry(t *testing.T) {
+// TestOpenAndBootstrap_ServerPageFailsWithoutRetire 固定 200 返回网页的快速失败：非 200
+// 拒绝按 AwaitResponse 契约返回 nil、留给首读分类；这里只覆盖假页面的路径。
+func TestOpenAndBootstrap_ServerPageFailsWithoutRetire(t *testing.T) {
 	first := &awaitableStream{await: func(context.Context) error {
 		return &transport.ServerAnsweredWithPageError{ContentType: "text/html"}
 	}}
@@ -439,16 +495,20 @@ func TestOpenAndBootstrap_ServerPageFailsWithoutRetry(t *testing.T) {
 
 	_, err := h.openAndBootstrap(context.Background(), testTCPRequest("example.com:443"))
 	if !transport.IsServerAnsweredWithPage(err) {
-		t.Fatalf("expected ServerAnsweredWithPageError, got: %v", err)
+		t.Fatalf("error = %v, want ServerAnsweredWithPageError preserved", err)
 	}
 	if got := tr.openCalls(); got != 1 {
-		t.Errorf("Open calls = %d, want 1 (a page response is not a network failure)", got)
+		t.Errorf("Open calls = %d, want 1 (a server rejection is not a network failure)", got)
 	}
 	if _, _, invalidates, closes := first.counters(); invalidates != 0 || closes != 1 {
 		t.Errorf("first stream: invalidates=%d closes=%d, want 0/1", invalidates, closes)
 	}
 	if got := first.retireCount(); got != 0 {
-		t.Errorf("first stream retires = %d, want 0 for a page response", got)
+		t.Errorf("first stream retires = %d, want 0 for a server rejection", got)
+	}
+	assertPathEvents(t, first, 0, 0)
+	if got := tr.closeIdleCalls(); got != 0 {
+		t.Errorf("CloseIdle calls = %d, want 0 (a rejection must not discard the pool)", got)
 	}
 }
 
@@ -673,6 +733,7 @@ func TestOpenAndBootstrap_WriteFailureRetiresGenerationWithoutClosingConnection(
 	if got := first.retireCount(); got != 1 {
 		t.Errorf("first stream retires = %d, want 1", got)
 	}
+	assertPathEvents(t, first, 1, 0)
 	if _, _, invalidates, _ := first.counters(); invalidates != 0 {
 		t.Errorf("first stream invalidates = %d, want 0 (a stream-level write error is not a confirmed dead connection)", invalidates)
 	}
@@ -710,6 +771,7 @@ func TestOpenAndBootstrap_WriteFailureFromRetiredPoolRetriesWithoutRetire(t *tes
 			if got := first.retireCount(); got != 0 {
 				t.Errorf("first stream retires = %d, want 0 (pool retirement is not a path failure)", got)
 			}
+			assertPathEvents(t, first, 0, 0)
 			if _, _, invalidates, closes := first.counters(); invalidates != 0 || closes != 1 {
 				t.Errorf("first stream: invalidates=%d closes=%d, want 0/1", invalidates, closes)
 			}
@@ -757,6 +819,7 @@ func TestOpenAndBootstrap_HandshakeRejectionDuringWriteIsTerminal(t *testing.T) 
 			if got := first.retireCount(); got != 0 {
 				t.Errorf("first stream retires = %d, want 0 (a server rejection is not a path failure)", got)
 			}
+			assertPathEvents(t, first, 0, 0)
 			if _, _, invalidates, closes := first.counters(); invalidates != 0 || closes != 1 {
 				t.Errorf("first stream: invalidates=%d closes=%d, want 0/1", invalidates, closes)
 			}
@@ -764,6 +827,35 @@ func TestOpenAndBootstrap_HandshakeRejectionDuringWriteIsTerminal(t *testing.T) 
 				t.Errorf("CloseIdle calls = %d, want 0", got)
 			}
 		})
+	}
+}
+
+// TestOpenAndBootstrap_WriteRejectionOutranksNotSent 固定写失败分支的分类优先级：错误同时
+// 包裹服务端拒绝与未送达哨兵时，拒绝优先，直接返回，不重试、不退役、不判死连接。
+func TestOpenAndBootstrap_WriteRejectionOutranksNotSent(t *testing.T) {
+	rejection := &transport.HandshakeRejectedError{StatusCode: http.StatusForbidden, Status: "403 Forbidden"}
+	first := &awaitableStream{}
+	first.writeErr = fmt.Errorf("%w: %w: %w", io.ErrClosedPipe, transport.ErrDialRetired, rejection)
+	second := &awaitableStream{}
+	tr := &mockTransport{streams: []transport.Stream{first, second}}
+	h := newTestStreamHandler(tr)
+
+	_, err := h.openAndBootstrap(context.Background(), testTCPRequest("example.com:443"))
+	if !transport.IsHandshakeRejected(err) {
+		t.Fatalf("error = %v, want the server rejection preserved", err)
+	}
+	if got := tr.openCalls(); got != 1 {
+		t.Errorf("Open calls = %d, want 1 (a server rejection must not be retried)", got)
+	}
+	if got := first.retireCount(); got != 0 {
+		t.Errorf("first stream retires = %d, want 0 (a server rejection is not a path failure)", got)
+	}
+	assertPathEvents(t, first, 0, 0)
+	if _, _, invalidates, closes := first.counters(); invalidates != 0 || closes != 1 {
+		t.Errorf("first stream: invalidates=%d closes=%d, want 0/1", invalidates, closes)
+	}
+	if got := tr.closeIdleCalls(); got != 0 {
+		t.Errorf("CloseIdle calls = %d, want 0", got)
 	}
 }
 

@@ -156,12 +156,12 @@ func TestConnAliveReportsRescueResult(t *testing.T) {
 	if got := tr.h3Failures.Load(); got != 1 {
 		t.Fatalf("h3Failures after ConnAlive(false) = %d, want 1", got)
 	}
-	// 第二次失败由 InvalidateConn 实际失效成功补报，合计达到阈值后进入救援冷却。
+	// 第二次失败由代理在 InvalidateConn 成功后显式上报 PathDead 补报，合计达到阈值后进入救援冷却。
 	stream, err := tr.Open(context.Background(), transport.OpenRequest{})
 	if err != nil {
 		t.Fatalf("rescue Open: %v", err)
 	}
-	if !stream.InvalidateConn() {
+	if !proxyInvalidateConn(stream) {
 		t.Fatal("fake inner invalidator should succeed")
 	}
 	if !tr.h3CoolingDown() {
@@ -201,8 +201,8 @@ func TestConnAliveReportsRescueResult(t *testing.T) {
 	}
 }
 
-// 升级/救援流的等待窗口超时后，若 ConnAlive 无法判定，最终 InvalidateConn 真正失效成功
-// 时要补报失败；slow-success 的 ConnAlive(true) 会清掉旧失败，且只上报一次结论。
+// 升级/救援流的等待窗口超时后，若 ConnAlive 无法判定，最终由代理在 InvalidateConn 成功后
+// 显式上报 PathDead 补报失败；slow-success 的 ConnAlive(true) 会清掉旧失败，且只上报一次结论。
 func TestConnAliveAndInvalidateFeedUpgradeStreamState(t *testing.T) {
 	h := newUpgradeHarness(t)
 	h.startUpgraded(t, time.Now())
@@ -235,7 +235,7 @@ func TestConnAliveAndInvalidateFeedUpgradeStreamState(t *testing.T) {
 		t.Fatalf("one-shot violated: upgradeFailStreak = %d, want 0", got)
 	}
 
-	// 未知的 ConnAlive 不下结论；随后 InvalidateConn 失效成功补报失败。
+	// 未知的 ConnAlive 不下结论；随后代理在 InvalidateConn 成功后显式上报 PathDead 补报失败。
 	h.secondary.stream = &fakeStream{aliveSet: true, aliveKnown: false}
 	unknown, err := h.tr.Open(context.Background(), transport.OpenRequest{})
 	if err != nil {
@@ -247,21 +247,21 @@ func TestConnAliveAndInvalidateFeedUpgradeStreamState(t *testing.T) {
 	if got := h.tr.upgradeFailStreak; got != 0 {
 		t.Fatalf("unknown ConnAlive must not report, got streak %d", got)
 	}
-	if !unknown.InvalidateConn() {
+	if !proxyInvalidateConn(unknown) {
 		t.Fatal("fake inner invalidator should succeed")
 	}
 	if got := h.tr.upgradeFailStreak; got != 1 {
-		t.Fatalf("InvalidateConn success must report failure once, streak = %d", got)
+		t.Fatalf("PathDead after InvalidateConn success must report failure once, streak = %d", got)
 	}
-	if !unknown.InvalidateConn() {
+	if !proxyInvalidateConn(unknown) {
 		t.Fatal("second invalidate should still be delegated")
 	}
 	if got := h.tr.upgradeFailStreak; got != 1 {
-		t.Fatalf("InvalidateConn must stay one-shot, streak = %d", got)
+		t.Fatalf("path events must stay one-shot, streak = %d", got)
 	}
 }
 
-// 升级流两次 InvalidateConn 成功补报失败达到阈值后必须请求 urgent 故障归因探针。
+// 升级流两次 InvalidateConn 成功并由代理显式上报 PathDead 达到阈值后必须请求 urgent 故障归因探针。
 func TestInvalidateConnFailuresRequestUrgentProbe(t *testing.T) {
 	h := newUpgradeHarness(t)
 	h.startUpgraded(t, time.Now())
@@ -272,7 +272,7 @@ func TestInvalidateConnFailuresRequestUrgentProbe(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Open: %v", err)
 		}
-		if !stream.InvalidateConn() {
+		if !proxyInvalidateConn(stream) {
 			t.Fatal("fake inner invalidator should succeed")
 		}
 	}
@@ -346,7 +346,7 @@ func TestBootstrapAwaitDeadlineDependsOnWaitContext(t *testing.T) {
 	})
 }
 
-// h2 恢复后，恢复前打开的旧 watchStream 迟到的 InvalidateConn / ErrConnRetired 不能再把
+// h2 恢复后，恢复前打开的旧 watchStream 迟到的 PathDead 事件 / ErrConnRetired 不能再把
 // 新代 h2 判死；新代流自己的失效信号仍然有效。
 func TestStaleH2StreamSignalsIgnoredAfterRecovery(t *testing.T) {
 	primary := &fakeTransport{}
@@ -362,9 +362,11 @@ func TestStaleH2StreamSignalsIgnoredAfterRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open s2: %v", err)
 	}
-	s1.InvalidateConn()
+	if !proxyInvalidateConn(s1) {
+		t.Fatal("current-generation invalidation must succeed")
+	}
 	if !tr.h2Down.Load() {
-		t.Fatal("current-generation invalidation must mark h2 down")
+		t.Fatal("current-generation PathDead must mark h2 down")
 	}
 	gen := tr.h2DownGen.Load()
 	if !tr.finishH2Recovery(gen) {
@@ -374,10 +376,10 @@ func TestStaleH2StreamSignalsIgnoredAfterRecovery(t *testing.T) {
 		t.Fatal("h2 should be recovered")
 	}
 
-	// 旧代流 S2 的迟到失效：InvalidateConn 与 ErrConnRetired 都不能重新判死。
-	s2.InvalidateConn()
+	// 旧代流 S2 的迟到失效：PathDead 与 ErrConnRetired 都不能重新判死。
+	proxyInvalidateConn(s2)
 	if tr.h2Down.Load() {
-		t.Fatal("a pre-recovery watchStream must not re-mark recovered h2 down via InvalidateConn")
+		t.Fatal("a pre-recovery watchStream must not re-mark recovered h2 down via PathDead")
 	}
 	primary.stream.readErr = transport.ErrConnRetired
 	if _, err := s2.Read(make([]byte, 4)); !errors.Is(err, transport.ErrConnRetired) {
@@ -644,7 +646,7 @@ func TestUrgentProbeUpdatesProbeStats(t *testing.T) {
 	}
 }
 
-// inner 只有默认失效实现时 watchStream.InvalidateConn 没有真正失效任何连接，不能判死传输。
+// inner 只有默认失效实现时 InvalidateConn 没有真正失效任何连接，代理不会上报 PathDead，不能判死传输。
 type plainOnlyStream struct {
 	transport.StreamBase
 }
@@ -673,9 +675,34 @@ func TestInvalidateConnWithoutInnerSupportDoesNotMarkH2Down(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	stream.InvalidateConn()
+	if proxyInvalidateConn(stream) {
+		t.Fatal("proxy invalidate without inner support = true, want false")
+	}
 	if tr.h2Down.Load() {
 		t.Fatal("InvalidateConn without inner support must not mark h2 down")
+	}
+}
+
+// PathUnresponsive 同样把升级流计入一次负面结果，且与后续事件 one-shot。
+func TestPathUnresponsiveFeedsUpgradeStreamState(t *testing.T) {
+	h := newUpgradeHarness(t)
+	h.startUpgraded(t, time.Now())
+	h.secondary.stream = &fakeStream{}
+	stream, err := h.tr.Open(context.Background(), transport.OpenRequest{})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if !proxyRetireConn(stream) {
+		t.Fatal("fake inner retire should succeed")
+	}
+	if got := h.tr.upgradeFailStreak; got != 1 {
+		t.Fatalf("PathUnresponsive after RetireConn success must report failure once, streak = %d", got)
+	}
+	if !proxyInvalidateConn(stream) {
+		t.Fatal("second lifecycle action should still be delegated")
+	}
+	if got := h.tr.upgradeFailStreak; got != 1 {
+		t.Fatalf("upgrade path events must stay one-shot, streak = %d", got)
 	}
 }
 

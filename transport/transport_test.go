@@ -20,6 +20,7 @@ type forwardingCapabilityStream struct {
 
 type enabledCapabilityStream struct {
 	StreamBase
+	lastEvent PathEvent
 }
 
 func (*enabledCapabilityStream) Read([]byte) (int, error)    { return 0, nil }
@@ -33,6 +34,7 @@ func (*enabledCapabilityStream) AwaitResponse(context.Context) error {
 func (*enabledCapabilityStream) ConnAlive(context.Context) (bool, bool) { return true, true }
 func (*enabledCapabilityStream) RetireConn() bool                       { return true }
 func (*enabledCapabilityStream) InvalidateConn() bool                   { return true }
+func (s *enabledCapabilityStream) ReportPathEvent(event PathEvent)      { s.lastEvent = event }
 
 // StreamBase 的默认值就是"不支持这些能力"时调用方原先观察到的语义。
 func TestStreamBaseDefaults(t *testing.T) {
@@ -52,12 +54,21 @@ func TestStreamBaseDefaults(t *testing.T) {
 	if stream.RetireConn() {
 		t.Fatal("default RetireConn = true, want false")
 	}
-	stream.MarkBootstrapSent() // no-op must not panic
+	stream.ReportPathEvent(PathDead) // default no-op must not panic
+	stream.MarkBootstrapSent()       // no-op must not panic
+}
+
+// PathEvent 的零值是"没有结论"，消费方必须忽略。
+func TestPathEventZeroValueIsUnknown(t *testing.T) {
+	var zero PathEvent
+	if zero != PathEventUnknown {
+		t.Fatalf("zero PathEvent = %d, want PathEventUnknown (%d)", zero, PathEventUnknown)
+	}
 }
 
 // 包装层嵌入内层 Stream 后，未覆写的能力自动转发，不必逐个实现可选接口。
 func TestEmbeddedStreamForwardsCapabilities(t *testing.T) {
-	var inner Stream = &enabledCapabilityStream{}
+	inner := &enabledCapabilityStream{}
 	var wrapper Stream = &forwardingCapabilityStream{Stream: inner}
 	if !wrapper.SlotDraining() {
 		t.Fatal("embedded stream lost SlotDraining")
@@ -67,6 +78,10 @@ func TestEmbeddedStreamForwardsCapabilities(t *testing.T) {
 	}
 	if !wrapper.RetireConn() {
 		t.Fatal("embedded stream lost RetireConn")
+	}
+	wrapper.ReportPathEvent(PathDead)
+	if inner.lastEvent != PathDead {
+		t.Fatalf("embedded stream lost ReportPathEvent: got %d, want PathDead (%d)", inner.lastEvent, PathDead)
 	}
 	if err := wrapper.AwaitResponse(context.Background()); err != context.DeadlineExceeded {
 		t.Fatalf("embedded stream lost AwaitResponse: %v", err)

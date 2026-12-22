@@ -211,15 +211,16 @@ func (h *StreamHandler) openAndBootstrap(ctx context.Context, req streamRequest)
 		if err := bootstrapWriter.WriteRecord(plaintext); err != nil {
 			stream.Close() //nolint:errcheck
 			lastErr = fmt.Errorf("write handshake: %w", err)
-			// 服务端在请求体写完前就明确拒绝（非 200，或 200 但回落网页）：错误里可能同时
-			// 带 io.ErrClosedPipe，但这是配置类拒绝，连接可达，既不是路径故障也不该换连接
-			// 重试；直接返回，保留给首读/上层分类。
-			if transport.IsHandshakeRejected(err) || transport.IsServerAnsweredWithPage(err) {
+			outcome := transport.ClassifyDelivery(err, false)
+			switch outcome {
+			case transport.DeliveryRejected:
+				// 服务端在请求体写完前就明确拒绝（非 200，或 200 但回落网页）：错误里可能同时
+				// 带 io.ErrClosedPipe，但这是配置类拒绝，连接可达，既不是路径故障也不该换连接
+				// 重试；直接返回，保留给首读/上层分类。
 				return nil, lastErr
-			}
-			// 传输层在请求进入服务端之前就退役了池/拨号入口：写失败由这次退役造成，请求
-			// 没有被送达，可以直接换新流重试；这不是路径故障，不得退役或判死连接。
-			if bootstrapNotDelivered(err) {
+			case transport.DeliveryNotSent:
+				// 传输层在请求进入服务端之前就退役了池/拨号入口：写失败由这次退役造成，请求
+				// 没有被送达，可以直接换新流重试；这不是路径故障，不得退役或判死连接。
 				if attempt < bootstrapMaxAttempts {
 					log.Debug("[STREAM] bootstrap write failed because the pool was retired, retrying on a new connection",
 						"attempt", attempt, "target", req.target, "err", err)
@@ -227,6 +228,9 @@ func (h *StreamHandler) openAndBootstrap(ctx context.Context, req streamRequest)
 				}
 				return nil, lastErr
 			}
+			// 写失败没有同连接判活结论，其余情况都是 DeliverySentUnknown；记录尚未写成功，
+			// 下面沿用既有本机发送错误的重试策略，只软退役本代，不硬关仍承载其他在飞流的旧连接。
+
 			// 本机发不出去（10055/ENOBUFS）只是流级写失败，不是连接已死的证据：只退役本流
 			// 所在的连接代让重试换新连接，旧连接上其他在飞流继续；整池 CloseIdle 会把同一
 			// 次抖动里其他还活着的空闲槽位一起换掉，而每次重拨都要再造一个 UDP socket。
@@ -281,11 +285,11 @@ func (h *StreamHandler) openAndBootstrap(ctx context.Context, req streamRequest)
 			return &bootstrapSession{stream: stream, sk: sk, salt: salt}, nil
 		}
 		lastErr = err
+		outcome := transport.ClassifyDelivery(err, connDead)
 
-		// 服务端已明确拒绝（200 但返回网页而非隧道流）：换连接与重试都不会改变
-		// 结论，还会把健康连接判死并放大成连接池抖动。非 200 由传输层当成"结果
-		// 已就绪"返回 nil，仍在首读分类时上报。
-		if transport.IsServerAnsweredWithPage(err) {
+		// 服务端以 200 返回网页而非隧道流（非 200 已在 AwaitResponse 就绪、留给首读分类）：
+		// 换连接与重试都不会改变结论，还会把健康连接判死；直接返回，不退役连接。
+		if outcome == transport.DeliveryRejected {
 			_ = stream.Close()
 			return nil, err
 		}
@@ -299,7 +303,7 @@ func (h *StreamHandler) openAndBootstrap(ctx context.Context, req streamRequest)
 
 		// 传输层在请求进入服务端之前就退役了连接池/拨号入口：请求没有送达，可以换新流
 		// 重试；这不是路径故障，failover 已被告知忽略，池的退役流程也已换好新一代。
-		if bootstrapNotDelivered(err) {
+		if outcome == transport.DeliveryNotSent {
 			_ = stream.Close()
 			if attempt < bootstrapMaxAttempts {
 				log.Debug("[STREAM] bootstrap was not delivered, retrying on a new connection",
@@ -310,10 +314,10 @@ func (h *StreamHandler) openAndBootstrap(ctx context.Context, req streamRequest)
 		}
 
 		// bootstrap 记录已写成功，请求可能已被服务端接收并处理（首个用户载荷与握手合并
-		// 在同一条记录里）。其余失败一律只结束本流，不自动重放载荷；连接仍按判活结论
+		// 在同一条记录里）。其余失败一律只结束本流，不自动重放载荷；连接仍按送达结论
 		// 治理：确证死才硬关，其余软退役让后续新流换连接，不关闭仍承载其他在飞流的旧连接。
 		var handled bool
-		if connDead {
+		if outcome == transport.DeliveryConfirmedDead {
 			handled = invalidateDeadStream(stream)
 		} else {
 			handled = retireStreamForRetry(stream)
@@ -344,7 +348,7 @@ func (h *StreamHandler) awaitBootstrapResponse(ctx context.Context, stream trans
 	cancel()
 
 	if err == nil {
-		// 响应已就绪：成功，或服务端拒绝（非 200 已被传输层转成 HandshakeRejectedError）。
+		// 响应已就绪：成功，或非 200 拒绝（由后续首读给出 HandshakeRejectedError）。
 		return nil, false
 	}
 	if ctx.Err() != nil {
@@ -366,24 +370,25 @@ func (h *StreamHandler) awaitBootstrapResponse(ctx context.Context, stream trans
 	return err, known && !alive
 }
 
-// 判死重试必须换连接，而 CloseIdleConnections 关不掉承载活跃流的连接。返回 false 表示
-// 传输层不支持按代失效，调用方只能退回全局 CloseIdle。
+// 判死重试必须换连接，而 CloseIdleConnections 关不掉承载活跃流的连接。底层失效成功后才
+// 显式上报 PathDead；返回 false 表示传输层不支持按代失效，调用方只能退回全局 CloseIdle。
 func invalidateDeadStream(stream transport.Stream) bool {
-	return stream.InvalidateConn()
+	if !stream.InvalidateConn() {
+		return false
+	}
+	stream.ReportPathEvent(transport.PathDead)
+	return true
 }
 
 // 无法确证连接已死时只软退役本流所在的连接代：新流会换连接，旧连接仍承载其他在飞流。
-// 返回 false 表示传输层不支持按代退役；需要换连接重试的写失败路径此时退回全局 CloseIdle。
+// 底层退役成功后才显式上报 PathUnresponsive；返回 false 表示不支持按代退役，调用方只能
+// 退回全局 CloseIdle。
 func retireStreamForRetry(stream transport.Stream) bool {
-	return stream.RetireConn()
-}
-
-// bootstrapNotDelivered 报告 bootstrap 已写成功后的错误能否安全地换新流重试：传输层在
-// 请求进入服务端之前就退役了连接池/拨号入口（池入口拒绝或拨号/收尾登记被拒）才证明
-// 载荷没有被送达。其余错误（超时、连接断开、判活结论）都可能发生在服务端处理之后，重放
-// 会重复投递已经合并进 bootstrap 记录的首个用户载荷。
-func bootstrapNotDelivered(err error) bool {
-	return errors.Is(err, transport.ErrPoolRetired) || errors.Is(err, transport.ErrDialRetired)
+	if !stream.RetireConn() {
+		return false
+	}
+	stream.ReportPathEvent(transport.PathUnresponsive)
+	return true
 }
 
 // 等已关闭的流的 RoundTrip 收敛：没有按代退役/失效能力时，只有这时 CloseIdle 才能丢掉
@@ -694,8 +699,9 @@ func isTransientStreamError(err error) bool {
 		transport.IsServerAnsweredWithPage(err) {
 		return true
 	}
-	if errors.Is(err, transport.ErrConnRetired) || errors.Is(err, transport.ErrPoolRetired) ||
-		errors.Is(err, transport.ErrDialRetired) || isLocalSendResourceError(err) {
+	if errors.Is(err, transport.ErrConnRetired) ||
+		transport.ClassifyDelivery(err, false) == transport.DeliveryNotSent ||
+		isLocalSendResourceError(err) {
 		return true
 	}
 	if err == nil {

@@ -51,7 +51,7 @@ type probeRoundModeKey struct{}
 //
 // Open 绝不等响应头。响应头依赖调用方写出 bootstrap 记录，而 bootstrap 只能在 Open 返回
 // 之后写——在 Open 里等会与协议本身死锁（服务端读完首记录才提交 200）。判死因此放在流的
-// 失效信号上：代理层确认连接已死时调 InvalidateConn，这里据此切换到 h3。
+// 路径事件上：代理层确认连接已死并成功失效连接后显式上报 PathDead，这里据此切换到 h3。
 type Transport struct {
 	cfg Config
 
@@ -329,7 +329,7 @@ func (t *Transport) markH2Down(cause error) {
 }
 
 // markH2DownForGen 只接受属于 gen 这一代的失效信号：h2 恢复后，旧代流迟到的
-// InvalidateConn/ErrConnRetired 不能把新代重新判死。
+// 路径事件/ErrConnRetired 不能把新代重新判死。
 func (t *Transport) markH2DownForGen(gen uint64, cause error) {
 	t.h2DownMu.Lock()
 	if t.h2Down.Load() || t.h2DownGen.Load() != gen {
@@ -747,16 +747,16 @@ func (t *Transport) ServerAddr() string {
 	return ""
 }
 
-// watchStream 把底层流的失效信号转成降级判定：引擎在确认连接已死时调 InvalidateConn，
-// 在无法确证连接已死、只需换连接重试时调 RetireConn；两者都消费首个真实结果。读写错误里
-// 带 transport.ErrConnRetired 说明这一代连接已作废。
+// watchStream 把底层流的错误信号与代理层显式上报的路径事件转成降级判定：生命周期动作
+// 成功后由代理通过 ReportPathEvent 上报 PathUnresponsive/PathDead，读写错误里带
+// transport.ErrConnRetired 说明这一代连接已作废。
 type watchStream struct {
 	transport.Stream
 	// callerCtx 是 Open 时的调用方上下文：只有它已结束时，写错误里的 context 取消/超时
 	// 才是调用方收尾；否则是传输内部超时（如 http2 dialCtx），必须按路径故障处理。
 	callerCtx context.Context
-	// onDead 由失效信号触发（InvalidateConn / RetireConn / ErrConnRetired）；nil 表示这一侧
-	// 没有降级动作。
+	// onDead 由路径事件（PathUnresponsive / PathDead）或 ErrConnRetired 读错误触发；nil
+	// 表示这一侧没有降级动作。
 	onDead func(error)
 	// onWriteError 只在 h2 侧设置，且只在 bootstrap 记录写出去之前生效：那时还写不进去，
 	// 说明这一代连接根本建不起来；bootstrap 之后写失败属于流级收尾（目标先关、服务端
@@ -783,7 +783,7 @@ func (s *watchStream) Write(p []byte) (int, error) {
 		// 服务端明确拒绝不是传输层失败：原样返回交给代理层分类。判死会永久关掉这条传输，
 		// 而恢复探测打的是同一个服务端，拒绝的原因不会自己消失。
 		if transport.IsHandshakeRejected(err) || transport.IsServerAnsweredWithPage(err) {
-			s.reportRescue(true)
+			s.ReportPathEvent(transport.PathHealthy)
 			return n, err
 		}
 		if s.onWriteError != nil {
@@ -847,14 +847,14 @@ func (s *watchStream) AwaitResponse(ctx context.Context) error {
 	switch {
 	case err == nil || transport.IsServerAnsweredWithPage(err):
 		// 拿到任何响应都证明救援通路可用：网页应答是配置问题，不是传输问题。
-		s.reportRescue(true)
+		s.ReportPathEvent(transport.PathHealthy)
 	case errors.Is(err, transport.ErrPoolRetired) || errors.Is(err, transport.ErrDialRetired):
 		// 连接池换代把未发出的请求拒之门外，不是路径结论；代理层会换新流重试，
 		// settleDeadStream 再次调用本方法时也不得据此上报负反馈。
 	case errors.Is(err, context.Canceled) || isContextDone(ctx):
 		// 调用方取消/超时（含 bootstrap 响应窗口到期）不是路径失败，与 Write 路径的
 		// isTeardown 口径一致。awaiter 自己返回的 DeadlineExceeded 仍按失败计；
-		// 等待窗口到期后的真实结论由随后 ConnAlive/InvalidateConn 的首个 known 结果上报。
+		// 等待窗口到期后的真实结论由随后 ConnAlive 的首个 known 结果或代理显式上报的路径事件给出。
 	case !transport.IsHandshakeRejected(err):
 		s.reportRescue(false)
 	}
@@ -873,7 +873,7 @@ func (s *watchStream) ConnAlive(ctx context.Context) (alive, ok bool) {
 	alive, ok = s.Stream.ConnAlive(ctx)
 	if !ok || ctx.Err() != nil {
 		// 探测 ctx 已结束（调用方超时或判活预算到期）不是已知结论，不上报失败；
-		// 真实失效由 InvalidateConn 成功时补报。
+		// 结论由后续退役/失效动作成功后的 PathUnresponsive/PathDead 事件补报。
 		return false, false
 	}
 	// bootstrap 等待窗口到期后，调用方会问同连接是否存活：这是首个真实结论，
@@ -882,34 +882,25 @@ func (s *watchStream) ConnAlive(ctx context.Context) (alive, ok bool) {
 	return alive, ok
 }
 
-// RetireConn 转发底层的软退役：本流的下一次 Open 换到新一代连接，旧连接上的其他在飞流
-// 不受影响；同时仍按原口径向 failover 上报这一首个结果，使 h2→h3 切换/救援负反馈不因
-// 不再硬关连接而丢失。底层无法退役时返回 false，不产生任何上报。
-// 这是保持既有降级策略的过渡：后续由传输层统一产出类型化路径事件后，上报不再挂在
-// 生命周期方法上。
-func (s *watchStream) RetireConn() bool {
-	if !s.Stream.RetireConn() {
-		return false
+// ReportPathEvent 消费代理层在生命周期动作成功后显式上报的路径结论：路径死亡或无法
+// 确认存活时驱动降级/救援负反馈，路径健康时清掉旧失败；未知事件忽略。
+func (s *watchStream) ReportPathEvent(event transport.PathEvent) {
+	switch event {
+	case transport.PathHealthy:
+		s.reportRescue(true)
+	case transport.PathUnresponsive:
+		if s.onDead != nil {
+			s.onDead(errRetiredForRetry)
+		}
+		s.reportRescue(false)
+	case transport.PathDead:
+		if s.onDead != nil {
+			s.onDead(errInvalidated)
+		}
+		// 等待窗口与 ConnAlive 都没能给出结论、最终由判死重试收尾时，失效本身证明这条
+		// 路径拿不到响应。reported 保证与 ConnAlive/AwaitResponse 的首个结论 one-shot。
+		s.reportRescue(false)
 	}
-	if s.onDead != nil {
-		s.onDead(errRetiredForRetry)
-	}
-	s.reportRescue(false)
-	return true
-}
-
-func (s *watchStream) InvalidateConn() bool {
-	// 底层流无法按代失效时没有真正采取任何动作，不能据此判死整条传输。
-	if !s.Stream.InvalidateConn() {
-		return false
-	}
-	if s.onDead != nil {
-		s.onDead(errInvalidated)
-	}
-	// 等待窗口与 ConnAlive 都没能给出结论、最终由判死重试收尾时，失效本身证明这条
-	// 路径拿不到响应。reported 保证与 ConnAlive/AwaitResponse 的首个结论 one-shot。
-	s.reportRescue(false)
-	return true
 }
 
 func (s *watchStream) MarkBootstrapSent() {

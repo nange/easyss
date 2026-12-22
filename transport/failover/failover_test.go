@@ -125,6 +125,24 @@ func newTestTransport(primary, secondary *fakeTransport, backoff []time.Duration
 	})
 }
 
+// proxyInvalidateConn 模拟代理层：仅当底层失效动作真正成功后才显式上报 PathDead。
+func proxyInvalidateConn(stream transport.Stream) bool {
+	if !stream.InvalidateConn() {
+		return false
+	}
+	stream.ReportPathEvent(transport.PathDead)
+	return true
+}
+
+// proxyRetireConn 模拟代理层：仅当底层软退役真正成功后才显式上报 PathUnresponsive。
+func proxyRetireConn(stream transport.Stream) bool {
+	if !stream.RetireConn() {
+		return false
+	}
+	stream.ReportPathEvent(transport.PathUnresponsive)
+	return true
+}
+
 // Close 与惰性构造竞态时，已经进入 BuildSecondary 的 h3 传输仍会被 Close 收走；之后的构造请求直接失败。
 func TestCloseClosesSecondaryBuiltDuringShutdown(t *testing.T) {
 	primary := &fakeTransport{}
@@ -183,7 +201,7 @@ func TestOpenDoesNotWaitForResponse(t *testing.T) {
 	_ = stream.Close()
 }
 
-// 代理层判定连接已死时调 InvalidateConn：下一次 Open 必须直接走 h3，且不再碰 h2。
+// 代理层判定连接已死、失效成功并显式上报 PathDead：下一次 Open 必须直接走 h3，且不再碰 h2。
 func TestInvalidateSwitchesToH3(t *testing.T) {
 	primary := &fakeTransport{}
 	secondary := &fakeTransport{}
@@ -193,7 +211,9 @@ func TestInvalidateSwitchesToH3(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	stream.InvalidateConn()
+	if !proxyInvalidateConn(stream) {
+		t.Fatal("proxy invalidate should succeed")
+	}
 
 	before := primary.opened.Load()
 	if _, err := tr.Open(context.Background(), transport.OpenRequest{}); err != nil {
@@ -207,8 +227,8 @@ func TestInvalidateSwitchesToH3(t *testing.T) {
 	}
 }
 
-// 流级失败无法确证连接已死时调 RetireConn：只机制换代，不关闭底层连接；首个结果仍按
-// 原口径上报，下一次 Open 直接走 h3（否则软退役会让 h2 超时不再触发降级）。
+// 流级失败无法确证连接已死时，代理层软退役本代并显式上报 PathUnresponsive：只机制换代，
+// 不关闭底层连接；下一次 Open 直接走 h3（否则软退役会让 h2 超时不再触发降级）。
 func TestRetireConnSwitchesToH3WithoutInvalidating(t *testing.T) {
 	primary := &fakeTransport{stream: &fakeStream{}}
 	secondary := &fakeTransport{}
@@ -218,8 +238,8 @@ func TestRetireConnSwitchesToH3WithoutInvalidating(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	if !stream.RetireConn() {
-		t.Fatal("RetireConn = false, want true")
+	if !proxyRetireConn(stream) {
+		t.Fatal("proxy retire should succeed")
 	}
 	if got := primary.stream.retired.Load(); got != 1 {
 		t.Fatalf("underlying RetireConn calls = %d, want 1", got)
@@ -240,7 +260,7 @@ func TestRetireConnSwitchesToH3WithoutInvalidating(t *testing.T) {
 	}
 }
 
-// RetireConn 失败（流未提交/传输层不支持）不得误报失败：h2 不能被判死。
+// RetireConn 失败（流未提交/传输层不支持）时代理不上报路径事件：h2 不能被判死。
 func TestRetireConnFalseDoesNotMarkH2Down(t *testing.T) {
 	stream := &fakeStream{retireSet: true, retireOK: false}
 	primary := &fakeTransport{stream: stream}
@@ -251,8 +271,8 @@ func TestRetireConnFalseDoesNotMarkH2Down(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	if opened.RetireConn() {
-		t.Fatal("RetireConn = true, want false")
+	if proxyRetireConn(opened) {
+		t.Fatal("proxy retire = true, want false")
 	}
 	if tr.h2Down.Load() {
 		t.Fatal("a no-op RetireConn must not mark h2 down")
@@ -262,6 +282,178 @@ func TestRetireConnFalseDoesNotMarkH2Down(t *testing.T) {
 	}
 	if primary.opened.Load() != 2 {
 		t.Fatalf("h2 opens = %d, want 2 (must stay on h2)", primary.opened.Load())
+	}
+}
+
+// 单独调用 RetireConn/InvalidateConn 只治理连接，不再隐式触发降级；代理显式上报路径事件才降级。
+func TestLifecycleMethodsAloneDoNotDegrade(t *testing.T) {
+	tests := []struct {
+		name  string
+		apply func(transport.Stream) bool
+		event transport.PathEvent
+	}{
+		{name: "retire", apply: func(s transport.Stream) bool { return s.RetireConn() }, event: transport.PathUnresponsive},
+		{name: "invalidate", apply: func(s transport.Stream) bool { return s.InvalidateConn() }, event: transport.PathDead},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			primary := &fakeTransport{}
+			secondary := &fakeTransport{}
+			tr := newTestTransport(primary, secondary, []time.Duration{time.Hour})
+			t.Cleanup(func() { _ = tr.Close() })
+
+			stream, err := tr.Open(context.Background(), transport.OpenRequest{})
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			if !tc.apply(stream) {
+				t.Fatalf("%s lifecycle action = false, want true", tc.name)
+			}
+			if tr.h2Down.Load() {
+				t.Fatalf("%s alone must not mark h2 down", tc.name)
+			}
+			before := primary.opened.Load()
+			if _, err := tr.Open(context.Background(), transport.OpenRequest{}); err != nil {
+				t.Fatalf("second Open: %v", err)
+			}
+			if primary.opened.Load() != before+1 || secondary.opened.Load() != 0 {
+				t.Fatalf("%s alone must stay on h2: primary=%d secondary=%d", tc.name, primary.opened.Load(), secondary.opened.Load())
+			}
+
+			stream.ReportPathEvent(tc.event)
+			if !tr.h2Down.Load() {
+				t.Fatalf("explicit %v must mark h2 down", tc.event)
+			}
+			if _, err := tr.Open(context.Background(), transport.OpenRequest{}); err != nil {
+				t.Fatalf("rescue Open: %v", err)
+			}
+			if secondary.opened.Load() != 1 {
+				t.Fatalf("h3 opened %d times, want 1 after %v", secondary.opened.Load(), tc.event)
+			}
+		})
+	}
+}
+
+// ReportPathEvent 的映射：健康只报成功；不可用/死亡分别携带既有原因并报负面结果；未知值忽略。
+func TestReportPathEventMapping(t *testing.T) {
+	tests := []struct {
+		name       string
+		event      transport.PathEvent
+		wantDead   error
+		wantRescue []bool
+	}{
+		{name: "healthy", event: transport.PathHealthy, wantRescue: []bool{true}},
+		{name: "unresponsive", event: transport.PathUnresponsive, wantDead: errRetiredForRetry, wantRescue: []bool{false}},
+		{name: "dead", event: transport.PathDead, wantDead: errInvalidated, wantRescue: []bool{false}},
+		{name: "unknown", event: transport.PathEventUnknown},
+		{name: "unrecognized", event: transport.PathEvent(99)},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var deadCalls []error
+			var rescueCalls []bool
+			stream := &watchStream{
+				Stream:   &fakeStream{},
+				onDead:   func(err error) { deadCalls = append(deadCalls, err) },
+				onRescue: func(ok bool) { rescueCalls = append(rescueCalls, ok) },
+			}
+			stream.ReportPathEvent(tc.event)
+			if tc.wantDead == nil {
+				if len(deadCalls) != 0 {
+					t.Fatalf("onDead calls = %v, want none", deadCalls)
+				}
+			} else if len(deadCalls) != 1 || deadCalls[0] != tc.wantDead {
+				t.Fatalf("onDead calls = %v, want [%v]", deadCalls, tc.wantDead)
+			}
+			if len(rescueCalls) != len(tc.wantRescue) {
+				t.Fatalf("onRescue calls = %v, want %v", rescueCalls, tc.wantRescue)
+			}
+			for i := range rescueCalls {
+				if rescueCalls[i] != tc.wantRescue[i] {
+					t.Fatalf("onRescue calls = %v, want %v", rescueCalls, tc.wantRescue)
+				}
+			}
+		})
+	}
+}
+
+// h3 流没有 onDead：PathUnresponsive/PathDead 不得对 nil 回调求值，仍消费一次救援负反馈。
+func TestReportPathEventWithoutOnDeadIsSafe(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		event transport.PathEvent
+	}{
+		{name: "unresponsive", event: transport.PathUnresponsive},
+		{name: "dead", event: transport.PathDead},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var rescueCalls []bool
+			stream := &watchStream{
+				Stream:   &fakeStream{},
+				onRescue: func(ok bool) { rescueCalls = append(rescueCalls, ok) },
+			}
+			stream.ReportPathEvent(tc.event)
+			if len(rescueCalls) != 1 || rescueCalls[0] {
+				t.Fatalf("onRescue calls = %v, want [false]", rescueCalls)
+			}
+		})
+	}
+}
+
+// PathHealthy 给 h3 救援流上报成功，清掉此前累计的失败。
+func TestReportPathEventHealthyClearsH3Failures(t *testing.T) {
+	primary := &fakeTransport{openErr: errors.New("tcp blocked")}
+	secondary := &fakeTransport{stream: &fakeStream{}}
+	tr := newTestTransport(primary, secondary, []time.Duration{time.Hour})
+	t.Cleanup(func() { _ = tr.Close() })
+	if _, err := tr.Open(context.Background(), transport.OpenRequest{}); err == nil {
+		t.Fatal("expected the h2 open error")
+	}
+	tr.h3Failures.Store(1)
+	stream, err := tr.Open(context.Background(), transport.OpenRequest{})
+	if err != nil {
+		t.Fatalf("rescue Open: %v", err)
+	}
+	stream.ReportPathEvent(transport.PathHealthy)
+	if got := tr.h3Failures.Load(); got != 0 {
+		t.Fatalf("h3Failures after PathHealthy = %d, want 0", got)
+	}
+}
+
+// PathUnresponsive/PathDead 都会给 h3 救援流记一次负面结果，且同一条流只消费首个结论。
+func TestReportPathEventNegativeIsOneShotForH3(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		event transport.PathEvent
+	}{
+		{name: "unresponsive", event: transport.PathUnresponsive},
+		{name: "dead", event: transport.PathDead},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			primary := &fakeTransport{openErr: errors.New("tcp blocked")}
+			secondary := &fakeTransport{stream: &fakeStream{}}
+			tr := newTestTransport(primary, secondary, []time.Duration{time.Hour})
+			t.Cleanup(func() { _ = tr.Close() })
+			if _, err := tr.Open(context.Background(), transport.OpenRequest{}); err == nil {
+				t.Fatal("expected the h2 open error")
+			}
+			stream, err := tr.Open(context.Background(), transport.OpenRequest{})
+			if err != nil {
+				t.Fatalf("rescue Open: %v", err)
+			}
+			stream.ReportPathEvent(tc.event)
+			if got := tr.h3Failures.Load(); got != 1 {
+				t.Fatalf("h3Failures after %v = %d, want 1", tc.event, got)
+			}
+			stream.ReportPathEvent(tc.event)
+			stream.ReportPathEvent(transport.PathHealthy)
+			if got := tr.h3Failures.Load(); got != 1 {
+				t.Fatalf("h3 negative feedback must be one-shot: h3Failures = %d, want 1", got)
+			}
+			if tr.h3CoolingDown() {
+				t.Fatal("one negative result must not arm the h3 rescue cooldown")
+			}
+		})
 	}
 }
 
@@ -282,7 +474,9 @@ func TestStatsCarriesH3Congestion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	stream.InvalidateConn()
+	if !proxyInvalidateConn(stream) {
+		t.Fatal("proxy invalidate should succeed")
+	}
 	if _, err := tr.Open(context.Background(), transport.OpenRequest{}); err != nil {
 		t.Fatalf("second Open: %v", err)
 	}
@@ -404,9 +598,11 @@ func TestRecoverySwitchesBack(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	stream.InvalidateConn()
+	if !proxyInvalidateConn(stream) {
+		t.Fatal("proxy invalidate should succeed")
+	}
 	if !tr.h2Down.Load() {
-		t.Fatal("h2 must be marked down after InvalidateConn")
+		t.Fatal("h2 must be marked down after PathDead")
 	}
 
 	deadline := time.Now().Add(3 * time.Second)
@@ -496,7 +692,9 @@ func TestH3StreamDeathDoesNotDisableH3(t *testing.T) {
 	if err != nil {
 		t.Fatalf("rescue Open: %v", err)
 	}
-	stream.InvalidateConn()
+	if !proxyInvalidateConn(stream) {
+		t.Fatal("proxy invalidate should succeed")
+	}
 
 	if tr.h3Unsupported.Load() {
 		t.Fatal("a dead QUIC connection must not disable h3 for the process")
@@ -544,7 +742,9 @@ func TestRecoveryStopsOnClose(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	stream.InvalidateConn()
+	if !proxyInvalidateConn(stream) {
+		t.Fatal("proxy invalidate should succeed")
+	}
 
 	// 先确认探测确实在跑，否则"Close 后不再增加"没有意义。
 	deadline := time.Now().Add(2 * time.Second)
