@@ -41,9 +41,10 @@ type slotProber struct {
 // 拿到响应且探测前后身份一致才算活着；RoundTrip 真报错才算判死。探测自身的预算到期
 // （ctx 已结束）或同代身份被顶替/无法归属时返回 ok=false：既不能证活，也不能判死。
 func (p *slotProber) alive(ctx context.Context, gen *slotTransport) (alive, ok bool) {
-	if gen == nil || gen.pool == nil {
+	if gen == nil || gen.pool == nil || gen.slot == nil || !gen.slot.acquireGenerationLease(gen) {
 		return false, false
 	}
+	defer gen.slot.releaseLease(gen)
 	// 没有登记连接身份时，退化为池粒度的活连接信号。
 	conn := gen.conn.Load()
 	if conn == nil && !gen.pool.ConnAlive() {
@@ -88,12 +89,17 @@ func (p *slotProber) probe(ctx context.Context, slot *transportSlot) (float64, p
 		return 0, probeInconclusive
 	}
 
-	// 发起前与 alive 同一条不变量：这一代已无连接时不得白拨一条——那会得出关于另一条连接的
-	// 吞吐结论，连接还会滞留在无人引用的池里。探测期间身份变了，结论由 probeSlot 丢弃。
-	gen := slot.generation()
-	if gen == nil || gen.pool == nil {
+	// 租约覆盖 RoundTrip 与响应体读取；探测期间这一代即使被软退役，也要等探测结束才回收。
+	gen := slot.acquireGeneration()
+	if gen == nil {
 		return 0, probeInconclusive
 	}
+	defer slot.releaseLease(gen)
+	if gen.pool == nil {
+		return 0, probeInconclusive
+	}
+	// 这一代已无连接时不得白拨一条——那会得出关于另一条连接的吞吐结论，连接还会滞留在
+	// 无人引用的池里。探测期间身份变了，结论由 probeSlot 丢弃。
 	if gen.conn.Load() == nil && !gen.pool.ConnAlive() {
 		return 0, probeInconclusive
 	}

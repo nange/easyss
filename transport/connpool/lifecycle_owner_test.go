@@ -25,6 +25,10 @@ type ownerPool struct {
 	retireEntered chan struct{}
 	retireRelease chan struct{}
 	retireOnce    sync.Once
+
+	idleEntered chan struct{}
+	idleRelease chan struct{}
+	idleOnce    sync.Once
 }
 
 func (p *ownerPool) RoundTrip(*http.Request) (*http.Response, error) {
@@ -43,7 +47,12 @@ func (p *ownerPool) RetireNewDials() {
 	}
 }
 
-func (p *ownerPool) CloseIdleConnections() {}
+func (p *ownerPool) CloseIdleConnections() {
+	if p.idleEntered != nil {
+		p.idleOnce.Do(func() { close(p.idleEntered) })
+		<-p.idleRelease
+	}
+}
 
 func (p *ownerPool) Close() error {
 	p.closes.Add(1)

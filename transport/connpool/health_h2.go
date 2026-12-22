@@ -283,9 +283,7 @@ func (lc *h2Health) probeSlot(idx int, s *transportSlot, now time.Time) {
 func (lc *h2Health) evaluateRotation(idx int, s *transportSlot) {
 	if s.expiring.Load() {
 		if !s.inUse() {
-			if p := s.pool(); p != nil {
-				p.CloseIdleConnections()
-			}
+			s.closeIdleConnections()
 			s.expiring.Store(false)
 			// 清零截止时间与字节数，否则 rotationDue 会因旧连接的状态每周期反复触发。
 			s.expireAt.Store(0)
@@ -306,9 +304,7 @@ func (lc *h2Health) rotationDue(s *transportSlot, now time.Time) bool {
 }
 
 func (lc *h2Health) retire(idx int, s *transportSlot) {
-	if p := s.pool(); p != nil {
-		p.CloseIdleConnections()
-	}
+	s.closeIdleConnections()
 	if !lc.sched.retireSlot(s) {
 		return
 	}
