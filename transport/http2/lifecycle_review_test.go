@@ -94,7 +94,6 @@ func (g *retiredTestGen) RegisterConn(c io.Closer) *connpool.Conn {
 	return connpool.NewConn(c)
 }
 func (g *retiredTestGen) Retire(*connpool.Conn) {}
-func (g *retiredTestGen) Pool() connpool.Pool   { return nil }
 
 // 旧池退役后必须拒绝新的 RoundTrip 与已经排队的拨号，不能继续把新连接登记到旧代。
 func TestRetiredHTTP2PoolRejectsNewRoundTripsAndDials(t *testing.T) {

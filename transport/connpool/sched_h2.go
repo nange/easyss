@@ -434,8 +434,9 @@ func (s *h2Scheduler) growTarget(pool *slotPool) (*slotPool, int32) {
 	return nil, 0
 }
 
-// 退役两个池的所有空闲槽位并换掉它们的代；换下的代由槽位所有者关闭。调用方必须持有 s.mu。
-func (s *h2Scheduler) shrinkIdleLocked() {
+// 退役两个池的所有空闲槽位并换掉它们的代，返回锁外待收尾的旧代。调用方必须持有 s.mu。
+func (s *h2Scheduler) shrinkIdleLocked() []*slotTransport {
+	var retired []*slotTransport
 	for _, pool := range []*slotPool{s.priority, s.bulk} {
 		for {
 			sl, ok := pool.removeIdleLocked()
@@ -443,10 +444,13 @@ func (s *h2Scheduler) shrinkIdleLocked() {
 				break
 			}
 			if gen := sl.generation(); gen != nil {
-				sl.advanceGeneration(gen)
+				if old := sl.swapGeneration(gen, false); old != nil {
+					retired = append(retired, old)
+				}
 			}
 		}
 	}
+	return retired
 }
 
 func (p *slotPool) removeIdleLocked() (*transportSlot, bool) {
@@ -495,17 +499,21 @@ func (s *h2Scheduler) removeLocked(sl *transportSlot) bool {
 	return false
 }
 
-// retireSlot 在同一个写锁临界区内移除空闲槽位并换掉这一代，返回是否移除成功。
-// 移除与换代之间若释放锁，并发的 Grow 会把同一个槽位重新激活，新流就会落到随后被淘汰的旧代上。
+// retireSlot 在同一个写锁临界区内移除空闲槽位并换掉这一代，锁外收尾旧代。返回值是
+// 是否移除成功；移除与换代之间若释放锁，并发的 Grow 会把同一个槽位重新激活，
+// 新流就会落到随后被淘汰的旧代上。
 func (s *h2Scheduler) retireSlot(sl *transportSlot) bool {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if sl.inUse() || !s.removeLocked(sl) {
+		s.mu.Unlock()
 		return false
 	}
+	var old *slotTransport
 	if cur := sl.generation(); cur != nil {
-		sl.advanceGenerationReset(cur)
+		old = sl.swapGeneration(cur, true)
 	}
+	s.mu.Unlock()
+	sl.finalizeRetired(old)
 	return true
 }
 
@@ -547,8 +555,9 @@ func (s *h2Scheduler) Grow(highPriority bool) (string, int32) {
 
 // CloseIdle 实现 Scheduler：关闭空闲连接并收缩空闲槽位。
 func (s *h2Scheduler) CloseIdle() {
-	// 槽位数组由 shrink/retire 在写锁下交换修改，必须持读锁遍历。
+	// 槽位数组由 shrink/retire 在写锁下交换修改，必须先持读锁拷贝候选，再在锁外关闭。
 	s.mu.RLock()
+	var idle []*transportSlot
 	for _, pool := range []*slotPool{s.priority, s.bulk} {
 		for _, sl := range pool.slots {
 			// 空闲回收只处理既无业务流也无探针的槽位：h3 只认响应头是否回来就判空闲，
@@ -557,14 +566,19 @@ func (s *h2Scheduler) CloseIdle() {
 			if sl.inUse() {
 				continue
 			}
-			sl.closeIdleConnections()
+			idle = append(idle, sl)
 		}
 	}
 	s.mu.RUnlock()
 
+	for _, sl := range idle {
+		sl.closeIdleConnections()
+	}
+
 	s.mu.Lock()
-	s.shrinkIdleLocked()
+	retired := s.shrinkIdleLocked()
 	s.mu.Unlock()
+	finalizeRetired(retired)
 }
 
 // Tick 实现 Scheduler。

@@ -356,7 +356,7 @@ func TestH3OnlySlotRotatesInPlace(t *testing.T) {
 	first.expiring.Store(true)
 
 	before := f.closed()
-	sched.drainLocked()
+	finalizeRetired(sched.drainLocked())
 
 	require.Equal(t, 1, sched.live, "live slots = %d after draining the only slot, want 1", sched.live)
 	assert.False(t, first.expiring.Load(), "the slot must leave expiring once rotated in place")

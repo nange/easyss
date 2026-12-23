@@ -8,7 +8,7 @@ import (
 // rotator 是"这条连接用多久该换"的共享判定：时间预算与字节预算，任一到期即换。
 type rotator struct {
 	connLifetime time.Duration
-	// connMaxBytes 为 0 表示不吃字节预算（h3 只按时间轮换）。
+	// connMaxBytes 为 0 表示不启用字节预算。
 	connMaxBytes int64
 }
 
