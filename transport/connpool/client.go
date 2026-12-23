@@ -293,13 +293,10 @@ func (t *poolTransport) Open(ctx context.Context, req transport.OpenRequest) (tr
 	parentCtx := ctx
 	ctx, cancel := context.WithCancel(parentCtx)
 
-	// AfterFunc 只注册回调，不像每流一个 goroutine 那样常驻；流的 done 会 stop 它们。
-	stopTransportCancel := context.AfterFunc(t.ctx, cancel)
-	stopParentCancel := context.AfterFunc(parentCtx, cancel)
-
 	pr, pw := io.Pipe()
 
 	var stream *poolStream
+	var stopTransportCancel, stopParentCancel func() bool
 	doneOnce := sync.OnceFunc(func() {
 		stopTransportCancel()
 		stopParentCancel()
@@ -318,6 +315,7 @@ func (t *poolTransport) Open(ctx context.Context, req transport.OpenRequest) (tr
 		cancel:     cancel,
 		done:       doneOnce,
 		slot:       slot,
+		parentCtx:  parentCtx,
 		probe:      req.Probe,
 		liveness:   t.liveness,
 		onResponse: t.onResponse,
@@ -330,6 +328,13 @@ func (t *poolTransport) Open(ctx context.Context, req transport.OpenRequest) (tr
 	// 身份由适配器在写出请求前经 GotConn 回报；没有它，失效只能按"这一代的当前连接"猜，
 	// 同代重拨出的新连接会被连带关掉。
 	stream.trace.GotConn = stream.noteConn
+
+	// AfterFunc 只注册回调，不像每流一个 goroutine 那样常驻；流的 done 会 stop 它们。
+	stopTransportCancel = context.AfterFunc(t.ctx, cancel)
+	stopParentCancel = context.AfterFunc(parentCtx, func() {
+		stream.localStop.Store(true)
+		cancel()
+	})
 
 	url := t.serverURL + req.Endpoint
 	httpReq, err := http.NewRequestWithContext(

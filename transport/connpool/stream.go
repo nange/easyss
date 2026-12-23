@@ -26,6 +26,10 @@ type poolStream struct {
 	cancel context.CancelFunc
 	done   func()
 	slot   *transportSlot
+	// parentCtx 是调用方上下文；done 只会取消派生上下文，不会误报调用方已结束。
+	parentCtx context.Context
+	// localStop 记录 Close 或父上下文结束，done 因普通 I/O 错误取消流时不会置位。
+	localStop atomic.Bool
 
 	// respReady 在 RoundTrip 结果落定后关闭：Read 与 AwaitResponse 都等它，但只有 Read 消费响应体。
 	respReady chan struct{}
@@ -172,6 +176,11 @@ func (s *poolStream) MarkBootstrapSent() {
 	s.bootstrapSentAt.Store(time.Now().UnixNano())
 }
 
+// locallyStopped 必须在 done 前调用：它区分本地收尾与连接本身产生的 I/O 错误。
+func (s *poolStream) locallyStopped() bool {
+	return s.localStop.Load() || (s.parentCtx != nil && s.parentCtx.Err() != nil)
+}
+
 func (s *poolStream) Read(p []byte) (int, error) {
 	// Close 会取消请求，使 RoundTrip 返回并落定结果。
 	if s.respReady != nil {
@@ -188,8 +197,12 @@ func (s *poolStream) Read(p []byte) (int, error) {
 	s.mu.Unlock()
 
 	if r == nil {
+		locallyStopped := s.locallyStopped()
 		s.done()
 		if respErr != nil {
+			if locallyStopped {
+				return 0, respErr
+			}
 			return 0, s.wrapRetired(respErr)
 		}
 		return 0, io.EOF
@@ -200,8 +213,11 @@ func (s *poolStream) Read(p []byte) (int, error) {
 		s.trackRead(n)
 	}
 	if err != nil {
+		locallyStopped := s.locallyStopped()
 		s.done()
-		err = s.wrapRetired(err)
+		if !locallyStopped {
+			err = s.wrapRetired(err)
+		}
 	}
 	return n, err
 }
@@ -212,12 +228,20 @@ func (s *poolStream) Write(p []byte) (int, error) {
 		s.trackWrite(n)
 	}
 	if err != nil {
+		locallyStopped := s.locallyStopped()
 		s.done()
 		if errors.Is(err, io.ErrClosedPipe) {
 			if rtErr := s.awaitRoundTripErr(); rtErr != nil {
 				// 同时包裹两个错误，调用方仍能匹配 io.ErrClosedPipe 做重试决策。
-				return n, s.wrapRetired(fmt.Errorf("%w: %w", io.ErrClosedPipe, rtErr))
+				err = fmt.Errorf("%w: %w", io.ErrClosedPipe, rtErr)
+				if locallyStopped {
+					return n, err
+				}
+				return n, s.wrapRetired(err)
 			}
+		}
+		if locallyStopped {
+			return n, err
 		}
 		return n, s.wrapRetired(err)
 	}
@@ -303,6 +327,9 @@ func (s *poolStream) deliver(res roundTripResult) {
 func (s *poolStream) roundTripErr() error {
 	s.rtErrMu.Lock()
 	defer s.rtErrMu.Unlock()
+	if s.localStop.Load() || (s.parentCtx != nil && s.parentCtx.Err() != nil) {
+		return s.rtErr
+	}
 	return s.wrapRetired(s.rtErr)
 }
 
@@ -465,6 +492,7 @@ func (s *poolStream) CloseWrite() error {
 }
 
 func (s *poolStream) Close() error {
+	s.localStop.Store(true)
 	defer s.done()
 	s.cancel()
 	_ = s.w.Close()
