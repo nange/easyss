@@ -680,7 +680,9 @@ func TestHandleTCPDNSMultipleQueries(t *testing.T) {
 	rt.AddProxyDomain("proxy.example.com")
 
 	srv := newTCPDNSTestServer(t, rt, &mockTransport{})
-	client, br := serveTCPDNSHandler(t, srv, "223.5.5.5:53")
+	// target 必须不可拨（0.0.0.0 是未指定地址）：直连分支会把"客户端请求的解析器"前置到
+	// 内置列表并发查询、取首个成功应答，换成真实公共 DNS 就让首条断言取决于两者谁先到。
+	client, br := serveTCPDNSHandler(t, srv, "0.0.0.0:53")
 
 	// 第一条：直连解析。
 	q1 := new(dns.Msg)
@@ -693,7 +695,10 @@ func TestHandleTCPDNSMultipleQueries(t *testing.T) {
 	}
 	r1, err := readTCPDNSMessage(br, nil)
 	require.NoError(t, err, "read response 1")
-	require.False(t, r1.Id != 1 || len(r1.Answer) != 1, "response 1 = id %d, %d answers; want id 1, 1 answer", r1.Id, len(r1.Answer))
+	require.False(t, r1.Id != 1 || r1.Rcode != dns.RcodeSuccess, "response 1 = id %d, rcode %d; want id 1, NOERROR", r1.Id, r1.Rcode)
+	require.Len(t, r1.Answer, 1, "response 1 answers = %d, want 1 (builtin list fallback)", len(r1.Answer))
+	a1, ok := r1.Answer[0].(*dns.A)
+	require.False(t, !ok || a1.A.String() != "1.2.3.4", "response 1 answer = %v, want 1.2.3.4", r1.Answer[0])
 
 	// 第二条：代理（mock 上游沉默 → SERVFAIL）。
 	q2 := new(dns.Msg)
