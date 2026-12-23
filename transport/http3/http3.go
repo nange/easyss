@@ -131,6 +131,11 @@ type managedQuicConn struct {
 	// 不能被同代新连接上的长流拖住。closing 在回收前原子置位，拒绝再挂新请求。
 	inflight atomic.Int64
 	closing  atomic.Bool
+	// cc 与 peerBPS 归连接所有，避免旧连接的协商改到替代连接。peerMu 串行化同一连接
+	// 的协商去重与控制器写入，使 peerBPS 只用于日志去重且与 cc 的最终值一致。
+	cc      *congestion.Conn
+	peerMu  sync.Mutex
+	peerBPS uint64
 
 	closeOnce  sync.Once
 	retireOnce sync.Once
@@ -144,8 +149,7 @@ func (m *managedQuicConn) Close() error {
 		p.mu.Lock()
 		if p.connMgr == m {
 			p.connMgr = nil
-			p.udp, p.pc, p.conn, p.cc = nil, nil, nil, nil
-			p.peerBPS = 0
+			p.udp, p.pc, p.conn = nil, nil, nil
 			p.retired = true
 		}
 		p.mu.Unlock()
@@ -188,10 +192,6 @@ type quicPool struct {
 	udp  *quic.Transport
 	pc   net.PacketConn
 	conn *quic.Conn
-	// cc 挂在当前这一代连接上；重拨会换新控制器，旧连接关闭后不再被更新。
-	cc *congestion.Conn
-	// peerBPS 只为日志去重：同一协商值只在变化时记一条 Debug。
-	peerBPS uint64
 	// conns 保存这一代所有尚存活连接（包括已被新连接顶替但仍承载旧流的连接）。
 	conns   map[*managedQuicConn]struct{}
 	connMgr *managedQuicConn
@@ -262,6 +262,9 @@ func (p *quicPool) RoundTrip(req *http.Request) (*http.Response, error) {
 		release()
 		return resp, err
 	}
+	if bps, ok := congestion.ParseBPS(resp.Header.Get(congestion.HeaderTX)); ok {
+		tracker.applyPeerBPS(bps)
+	}
 	if resp.Body != nil {
 		resp.Body = &inflightBody{
 			ReadCloser: resp.Body,
@@ -270,9 +273,6 @@ func (p *quicPool) RoundTrip(req *http.Request) (*http.Response, error) {
 	} else {
 		stopCancel()
 		release()
-	}
-	if bps, ok := congestion.ParseBPS(resp.Header.Get(congestion.HeaderTX)); ok {
-		p.applyPeerBPS(bps)
 	}
 	return resp, nil
 }
@@ -318,20 +318,28 @@ func (t *requestConnTracker) release() {
 	t.pool.closeDrained()
 }
 
-func (p *quicPool) applyPeerBPS(bps uint64) {
-	p.mu.Lock()
-	cc := p.cc
-	changed := bps != p.peerBPS
-	if changed {
-		p.peerBPS = bps
+func (t *requestConnTracker) applyPeerBPS(bps uint64) {
+	t.mu.Lock()
+	m := t.conn
+	t.mu.Unlock()
+	m.applyPeerBPS(bps)
+}
+
+func (m *managedQuicConn) applyPeerBPS(bps uint64) {
+	if m == nil {
+		return
 	}
-	p.mu.Unlock()
-	if cc != nil {
-		cc.SetPeerBPS(bps)
+	m.peerMu.Lock()
+	if bps == m.peerBPS {
+		m.peerMu.Unlock()
+		return
 	}
-	if changed {
-		log.Debug("[TRANSPORT] h3 peer receive bandwidth", "bytes_per_sec", bps)
+	m.peerBPS = bps
+	if m.cc != nil {
+		m.cc.SetPeerBPS(bps)
 	}
+	m.peerMu.Unlock()
+	log.Debug("[TRANSPORT] h3 peer receive bandwidth", "bytes_per_sec", bps)
 }
 
 // inflightBody 把"这一代还有流在飞"持有到响应体结束：EOF、任何读错误与 Close 都算
@@ -405,8 +413,7 @@ func (p *quicPool) Close() error {
 	}
 	p.conns = nil
 	p.connMgr = nil
-	p.udp, p.pc, p.conn, p.cc = nil, nil, nil, nil
-	p.peerBPS = 0
+	p.udp, p.pc, p.conn = nil, nil, nil
 	p.mu.Unlock()
 	cancelDials()
 	p.dials.Wait()
@@ -432,16 +439,16 @@ func (p *quicPool) ConnAlive() bool {
 	return p.conn != nil && p.conn.Context().Err() == nil
 }
 
-// CongestionStats 实现 connpool.CongestionReporter：把当前连接的控制器快照映射成传输层
-// 统计类型。cc 会随关闭与重拨被替换，读之前必须先拿 p.mu。
+// CongestionStats 实现 connpool.CongestionReporter：只报告池当前连接自己的控制器；
+// 旧连接上的迟到响应只更新旧控制器，不会改变这里读取的 connMgr。
 func (p *quicPool) CongestionStats() (diag.CongestionStats, bool) {
 	p.mu.Lock()
-	cc := p.cc
+	m := p.connMgr
 	p.mu.Unlock()
-	if cc == nil {
+	if m == nil || m.cc == nil {
 		return diag.CongestionStats{}, false
 	}
-	s := cc.Snapshot()
+	s := m.cc.Snapshot()
 	return diag.CongestionStats{
 		Mode:          s.Mode,
 		Active:        s.Active,
@@ -491,8 +498,7 @@ func (p *quicPool) connEnded(m *managedQuicConn) {
 	m.closing.Store(true)
 	if p.connMgr == m {
 		p.connMgr = nil
-		p.udp, p.pc, p.conn, p.cc = nil, nil, nil, nil
-		p.peerBPS = 0
+		p.udp, p.pc, p.conn = nil, nil, nil
 		p.retired = true
 	}
 	p.mu.Unlock()
@@ -734,7 +740,7 @@ func (p *quicPool) install(qt *quic.Transport, pc net.PacketConn, conn *quic.Con
 	if conn != nil && conn.LocalAddr() != nil {
 		localAddr = conn.LocalAddr().String()
 	}
-	m := &managedQuicConn{pool: p, qt: qt, pc: pc, conn: conn, localAddr: localAddr}
+	m := &managedQuicConn{pool: p, qt: qt, pc: pc, conn: conn, localAddr: localAddr, cc: cc}
 	if p.g != nil {
 		m.tok = p.g.RegisterConn(m)
 	}
@@ -743,9 +749,7 @@ func (p *quicPool) install(qt *quic.Transport, pc net.PacketConn, conn *quic.Con
 	}
 	p.conns[m] = struct{}{}
 	p.connMgr = m
-	p.udp, p.pc, p.conn, p.cc = qt, pc, conn, cc
-	// 协商值按连接记：新连接协商到与上一条相同的值时，日志与快照都要重新出现。
-	p.peerBPS = 0
+	p.udp, p.pc, p.conn = qt, pc, conn
 	p.mu.Unlock()
 	p.identityMu.Unlock()
 	// 新连接成为当前身份后，已经没有自身在飞流的旧连接可以立即回收；仍有旧流的
