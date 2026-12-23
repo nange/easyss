@@ -77,7 +77,8 @@ type Config struct {
 	// IdleConn 是空闲连接阈值，ConnLifetime 是轮换前的最大存活时长。
 	// 零值只由 config.Timeouts.Normalize 填充。
 	Timeouts config.Timeouts
-	// ConnMaxBytes 是 h2 的字节轮换预算（0 表示默认值）；h3 只按时间轮换，不读它。
+	// ConnMaxBytes 是 h2 的字节轮换预算（0 表示默认值）；h3 的字节预算固定取
+	// config.HTTP3ConnMaxBytes，不读这个字段。
 	ConnMaxBytes int64
 	// ProbeToken 是 /v3/probe 的能力令牌（由主密钥派生）；为空则禁用主动探测。
 	ProbeToken string

@@ -151,14 +151,6 @@ func (g *slotTransport) Retire(expect *Conn) {
 	g.slot.retireGeneration(g, expect)
 }
 
-// Pool 实现 Gen。
-func (g *slotTransport) Pool() Pool {
-	if g == nil {
-		return nil
-	}
-	return g.pool
-}
-
 // resetRotation 把连接作用域的状态清回"无连接"基线。expireAt 必须清零而不是设新截止时间：
 // rotationDue 只在 expireAt > 0 时触发，否则每个周期都会重复轮换。
 func (s *transportSlot) resetRotation() {
@@ -375,17 +367,39 @@ func (s *transportSlot) replaceCurrentLocked(gen *slotTransport, reset bool) *sl
 	return gen
 }
 
-// replaceGeneration 由槽位自己完成换代、封拨号入口和旧代回收；调用方不再接收或关闭
-// 旧池。调度器与失效路径只通过它换代。
-func (s *transportSlot) replaceGeneration(gen *slotTransport, reset bool) bool {
+// swapGeneration 在 genMu 内只完成换代：把旧代封为 retiring 并安装新代，返回待收尾的
+// 旧代。旧代从此拿不到新租约；调用方须在调度锁外调用 finalizeRetiredGen 执行 Pool 调用。
+func (s *transportSlot) swapGeneration(gen *slotTransport, reset bool) *slotTransport {
 	s.genMu.Lock()
 	old := s.replaceCurrentLocked(gen, reset)
 	s.genMu.Unlock()
+	return old
+}
+
+// finalizeRetiredGen 封住旧代的新拨号入口并在租约归零时认领关闭；Pool 调用不在 genMu 内。
+func (s *transportSlot) finalizeRetiredGen(gen *slotTransport) {
+	if gen == nil {
+		return
+	}
+	s.retireDials(gen)
+	s.maybeStartClose(gen)
+}
+
+// finalizeRetired 批量收尾已换下的旧代，调用方不得持有调度锁。
+func finalizeRetired(gens []*slotTransport) {
+	for _, gen := range gens {
+		gen.slot.finalizeRetiredGen(gen)
+	}
+}
+
+// replaceGeneration 由槽位自己完成换代、封拨号入口和旧代回收；调用方不再接收或关闭
+// 旧池。非调度路径（失效/挂起回收）通过它换代。
+func (s *transportSlot) replaceGeneration(gen *slotTransport, reset bool) bool {
+	old := s.swapGeneration(gen, reset)
 	if old == nil {
 		return false
 	}
-	s.retireDials(old)
-	s.maybeStartClose(old)
+	s.finalizeRetiredGen(old)
 	return true
 }
 

@@ -108,8 +108,6 @@ type Gen interface {
 	RegisterConn(c io.Closer) *Conn
 	// Retire 在连接关闭时作废这一代；身份不匹配（这一代已被顶替）时什么也不做。
 	Retire(expect *Conn)
-	// Pool 返回这一代的连接池，供适配器在拨号后判断自己属于哪一代。
-	Pool() Pool
 }
 
 // IdentityConn 由适配器返回给 net/http 的连接实现：httptrace.GotConn 回报的 Conn 经它

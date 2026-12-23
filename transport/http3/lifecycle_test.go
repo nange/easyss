@@ -195,8 +195,6 @@ func (g *lifecycleRecordingGen) Retire(expect *connpool.Conn) {
 	g.mu.Unlock()
 }
 
-func (g *lifecycleRecordingGen) Pool() connpool.Pool { return nil }
-
 func (g *lifecycleRecordingGen) snapshot() (current *connpool.Conn, registered, retired []*connpool.Conn, advances int) {
 	g.mu.Lock()
 	defer g.mu.Unlock()

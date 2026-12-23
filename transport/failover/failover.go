@@ -687,22 +687,7 @@ func (t *Transport) Stats() transport.TransportStats {
 	if secondary == nil {
 		// h3 池是惰性创建的：还没建就仍是待命状态。判死与冷却必须在提前返回之前判，
 		// 否则它们恰好发生在池没建出来的时候（构建立即失败、救援先失败）会被遮成 standby。
-		switch {
-		case t.h3Unsupported.Load():
-			ts.H3State = diag.H3StateUnsupported
-		case t.h3CoolingDown():
-			ts.H3State = diag.H3StateCooling
-		case t.cfg.BuildSecondary == nil:
-			ts.H3State = diag.H3StateOff
-		case t.h2Down.Load():
-			ts.H3State = diag.H3StateActive
-		case phase == upgradeTrial:
-			ts.H3State = diag.H3StateTrial
-		case phase == upgradeUpgraded:
-			ts.H3State = diag.H3StateUpgraded
-		default:
-			ts.H3State = diag.H3StateStandby
-		}
+		ts.H3State = t.h3State(phase, false)
 		return ts
 	}
 	h3 := secondary.Stats()
@@ -724,21 +709,28 @@ func (t *Transport) Stats() transport.TransportStats {
 	if len(ts.GrowEvents) > transport.MaxGrowEvents {
 		ts.GrowEvents = ts.GrowEvents[:transport.MaxGrowEvents]
 	}
+	ts.H3State = t.h3State(phase, true)
+	return ts
+}
+
+// h3State 是 H3State 的唯一推导；hasSecondary 为假表示 h3 池尚未惰性建出。
+func (t *Transport) h3State(phase upgradePhase, hasSecondary bool) diag.H3State {
 	switch {
 	case t.h3Unsupported.Load():
-		ts.H3State = diag.H3StateUnsupported
+		return diag.H3StateUnsupported
 	case t.h3CoolingDown():
-		ts.H3State = diag.H3StateCooling
+		return diag.H3StateCooling
+	case !hasSecondary && t.cfg.BuildSecondary == nil:
+		return diag.H3StateOff
 	case t.h2Down.Load():
-		ts.H3State = diag.H3StateActive
+		return diag.H3StateActive
 	case phase == upgradeTrial:
-		ts.H3State = diag.H3StateTrial
+		return diag.H3StateTrial
 	case phase == upgradeUpgraded:
-		ts.H3State = diag.H3StateUpgraded
+		return diag.H3StateUpgraded
 	default:
-		ts.H3State = diag.H3StateStandby
+		return diag.H3StateStandby
 	}
-	return ts
 }
 
 // ServerAddr 实现 transport.ServerAddrDescriber：auto 的两条传输面向同一服务端，
