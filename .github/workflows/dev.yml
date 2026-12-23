@@ -20,6 +20,12 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version-file: 'go.mod'
+          # 重型 Linux 任务需要自己的缓存 key：默认 key 会被跑得更快的
+          # Test-Headless-Linux / CodeQL 抢先写入，缺少 lint 工具和交叉编译产物。
+          cache-dependency-path: |
+            go.mod
+            go.sum
+            Makefile
 
       - name: golangci-lint
         run: make lint
@@ -29,6 +35,22 @@ jobs:
 
       - name: Test lifecycle model (race, repeated)
         run: make test-race-lifecycle
+
+      # Linux amd64、Windows amd64/arm64、macOS arm64 已由测试矩阵编译覆盖；
+      # 这里只补未覆盖的 Linux arm64 与 Darwin amd64（含 app bundle 脚本）。
+      - name: Build (uncovered cross targets)
+        run: make build-linux-arm64 build-darwin-amd64
+
+  build-android-aar:
+    name: Build-Android-AAR
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: 'go.mod'
 
       - name: Set up Java
         uses: actions/setup-java@v6
@@ -42,9 +64,6 @@ jobs:
           go install golang.org/x/mobile/cmd/gomobile golang.org/x/mobile/cmd/gobind
           export PATH="$(go env GOPATH)/bin:$PATH"
           gomobile init
-
-      - name: Build (all platforms)
-        run: make build
 
       - name: Build Android AAR
         run: make easyss-android-aar
