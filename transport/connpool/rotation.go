@@ -21,9 +21,7 @@ func (r rotator) due(s *transportSlot, now time.Time) bool {
 	if r.connMaxBytes > 0 {
 		used := s.connBytes.Load()
 		if conn := s.connIdentity(); conn != nil {
-			if n, ok := conn.BytesUsed(); ok {
-				used = n
-			}
+			used = conn.BytesUsed()
 		}
 		if used >= r.connMaxBytes {
 			return true

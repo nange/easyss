@@ -23,7 +23,7 @@ import (
 // poolTransport 是协议无关的多路复用传输：分层调度若干连接池，每条代理流占用一条
 // HTTP 请求。具体协议（net/http 或 http3）由 Factory 注入。
 type poolTransport struct {
-	sched Scheduler
+	sched scheduler
 	// suspend 由健康循环与开流路径共享：一次挂起只记账一次由采样器的 CAS 保证。
 	suspend suspendSampler
 	// closing 在 Close 一开始就置位：已通过入口检查的 Open 在提交请求前必须再看它，
@@ -175,8 +175,6 @@ func NewH3(cfg Config) (transport.Transport, error) {
 		"conn_max_bytes", config.HTTP3ConnMaxBytes)
 
 	tr := newPoolTransport(cfg, sched, liveness, slowRTT)
-	// h3 的生长发生在调度器内部（Acquire/Tick），只有回调才能进最近的增长事件。
-	sched.onGrow = tr.recordSchedGrow
 	go tr.runHealth(tr.ctx)
 	return tr, nil
 }
@@ -216,7 +214,7 @@ func newProber(cfg Config, slowRTT *slowRTTLogLimiter) (
 	return p.alive, p.probe
 }
 
-func newPoolTransport(cfg Config, sched Scheduler, liveness func(context.Context, *slotTransport) (bool, bool), slowRTT *slowRTTLogLimiter) *poolTransport {
+func newPoolTransport(cfg Config, sched scheduler, liveness func(context.Context, *slotTransport) (bool, bool), slowRTT *slowRTTLogLimiter) *poolTransport {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &poolTransport{
 		sched:      sched,
@@ -257,28 +255,12 @@ func (t *poolTransport) Open(ctx context.Context, req transport.OpenRequest) (tr
 
 	if !req.Probe {
 		stats.RecordStreamOpened()
-		if poolName, live := t.sched.Grow(req.HighPriority); poolName != "" {
-			if poolName == "priority" {
-				stats.RecordSlotGrownPriority()
-			} else {
-				stats.RecordSlotGrownBulk()
-			}
-			log.Info("[TRANSPORT] slot grown",
-				"pool", poolName,
-				"live", live,
-				"endpoint", req.Endpoint,
-				"proto", protoOfEndpoint(req.Endpoint),
-				"target", req.Target,
-				"priority", req.HighPriority)
-			t.recordGrowEvent(poolName, live, req)
-		}
 	}
 
-	var slot *transportSlot
-	if req.Probe {
-		slot = t.sched.AcquireProbe(req.HighPriority)
-	} else {
-		slot = t.sched.Acquire(req.HighPriority)
+	slot, events := t.sched.Acquire(acquireRequest{priority: req.HighPriority, probe: req.Probe})
+	t.applySchedEvents(events, req)
+	if !req.Probe {
+		// 探针只占槽位防回收；业务流按优先级记录开流统计。
 		if req.HighPriority {
 			stats.RecordStreamOpenedPriority()
 		} else {
@@ -535,10 +517,67 @@ func (t *poolTransport) recordGrowEvent(pool string, live int32, req transport.O
 	})
 }
 
-// recordSchedGrow 记录调度器内部发生的生长（h3 的 crowding / rotation）：没有触发请求，
-// 只有原因与增长后的存活槽位数。
-func (t *poolTransport) recordSchedGrow(live int, reason string) {
-	t.appendGrowEvent(diag.GrowEvent{Pool: t.protocol, Live: live, Reason: reason})
+// applySchedEvents 在调度器锁外执行策略交出的副作用：增长记账、空闲回收与旧代收尾。
+// req 只用于给当前请求触发的 h2 增长事件补充归因字段。
+func (t *poolTransport) applySchedEvents(events []schedEvent, req transport.OpenRequest) {
+	for _, ev := range events {
+		switch ev := ev.(type) {
+		case growEvent:
+			if ev.attributed {
+				if ev.pool == "priority" {
+					stats.RecordSlotGrownPriority()
+				} else {
+					stats.RecordSlotGrownBulk()
+				}
+				log.Info("[TRANSPORT] slot grown",
+					"pool", ev.pool,
+					"live", ev.live,
+					"endpoint", req.Endpoint,
+					"proto", protoOfEndpoint(req.Endpoint),
+					"target", req.Target,
+					"priority", req.HighPriority)
+				t.recordGrowEvent(ev.pool, int32(ev.live), req)
+				continue
+			}
+			stats.RecordSlotGrownH3()
+			log.Info("[TRANSPORT] h3 slot grown", "reason", ev.reason, "slot", ev.slotIdx, "live", ev.live)
+			t.appendGrowEvent(diag.GrowEvent{Pool: t.protocol, Live: ev.live, Reason: ev.reason})
+		case schedLogEvent:
+			if ev.level == schedLogInfo {
+				log.Info(ev.msg, ev.args...)
+			} else {
+				log.Debug(ev.msg, ev.args...)
+			}
+		case schedStatEvent:
+			switch ev.kind {
+			case statConnRotated:
+				stats.RecordConnRotated()
+			case statSlotRetiredDegraded:
+				stats.RecordSlotRetiredDegraded()
+			case statPriorityFallback:
+				stats.RecordPriorityFallback()
+			case statBulkFallback:
+				stats.RecordBulkFallback()
+			case statTierExpiring:
+				stats.RecordTierExpiring()
+			case statTierHeavy:
+				stats.RecordTierHeavy()
+			case statTierDegraded:
+				stats.RecordTierDegraded()
+			case statTierRetiringSkipped:
+				stats.RecordTierRetiringSkipped()
+			}
+		case closeIdleEvent:
+			ev.slot.closeIdleConnections()
+		case retireGenEvent:
+			if ev.rotated {
+				stats.RecordConnRotated()
+			}
+			ev.gen.slot.finalizeRetiredGen(ev.gen, ev.closeIdle)
+		case healthProbeEvent:
+			ev.health.probeSlot(ev.idx, ev.slot, ev.now)
+		}
+	}
 }
 
 func (t *poolTransport) appendGrowEvent(ev diag.GrowEvent) {
@@ -552,28 +591,38 @@ func (t *poolTransport) appendGrowEvent(ev diag.GrowEvent) {
 }
 
 func (t *poolTransport) CloseIdle() {
-	t.sched.CloseIdle()
+	t.applySchedEvents(t.sched.CloseIdle(), transport.OpenRequest{})
 }
 
 func (t *poolTransport) Stats() transport.TransportStats {
-	st := t.sched.Stats()
-	ts := transport.TransportStats{
-		Conns:                 st.Priority.Conns + st.Bulk.Conns,
-		PriorityConns:         st.Priority.Conns,
-		BulkConns:             st.Bulk.Conns,
-		ActiveStreams:         st.Priority.Active + st.Bulk.Active,
-		PriorityActiveStreams: st.Priority.Active,
-		BulkActiveStreams:     st.Bulk.Active,
-		PriorityConnsStatus:   st.Priority.Status,
-		BulkConnsStatus:       st.Bulk.Status,
-	}
+	snap := t.sched.Snapshot()
+	var ts transport.TransportStats
 	if t.protocol == config.ProtocolH3 {
+		// 中性池视图只有一个 primary 项，输出边界再映射到旧字段与 JSON 键。
+		if len(snap.Pools) > 0 {
+			p := snap.Pools[0]
+			ts.Conns = p.Conns
+			ts.PriorityConns = p.Conns
+			ts.ActiveStreams = p.Active
+			ts.PriorityActiveStreams = p.Active
+			ts.PriorityConnsStatus = p.Status
+			ts.H3Conns = p.Conns
+			ts.H3ActiveStreams = p.Active
+			ts.H3ConnsStatus = p.Status
+		}
 		// h3 的连接与流单独计数：运维看到 H3Conns 才知道流量真的在 QUIC 上。
-		ts.H3Conns = ts.Conns
-		ts.H3ActiveStreams = ts.ActiveStreams
 		ts.H3State = diag.H3StateActive
-		ts.H3ConnsStatus = ts.PriorityConnsStatus
 		ts.H3Congestion = t.h3CongestionStats()
+	} else if len(snap.Pools) >= 2 {
+		priority, bulk := snap.Pools[0], snap.Pools[1]
+		ts.Conns = priority.Conns + bulk.Conns
+		ts.PriorityConns = priority.Conns
+		ts.BulkConns = bulk.Conns
+		ts.ActiveStreams = priority.Active + bulk.Active
+		ts.PriorityActiveStreams = priority.Active
+		ts.BulkActiveStreams = bulk.Active
+		ts.PriorityConnsStatus = priority.Status
+		ts.BulkConnsStatus = bulk.Status
 	}
 
 	t.growMu.Lock()
@@ -588,13 +637,14 @@ func (t *poolTransport) Stats() transport.TransportStats {
 // h3CongestionStats 取第一个报了快照的存活槽位，优先非到期槽位：轮换排空期间到期槽位仍
 // 留在数组前部，真正在跑的是尾部的继任者，而老连接上挂一条长流就能把这个窗口拖到分钟级。
 func (t *poolTransport) h3CongestionStats() *diag.CongestionStats {
-	live := t.sched.LiveSlots()
+	// 已缩出活跃区间的槽位在 drop 时已换成空的新一代，不会上报旧连接的拥塞快照。
+	slots := t.sched.Slots()
 	for _, skipExpiring := range []bool{true, false} {
-		for _, slot := range live {
-			if skipExpiring && slot.Slot.expiring.Load() {
+		for _, slot := range slots {
+			if skipExpiring && slot.expiring.Load() {
 				continue
 			}
-			pool := slot.Slot.pool()
+			pool := slot.pool()
 			if pool == nil {
 				continue
 			}

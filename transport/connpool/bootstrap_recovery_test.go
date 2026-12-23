@@ -287,7 +287,9 @@ func TestHTTP2Stream_NoteConnKeepsTheLastConnection(t *testing.T) {
 	first := NewConn(nil)
 	second := NewConn(nil)
 
-	s := &poolStream{}
+	slot := slotWithGenFactory()
+	s := &poolStream{slot: slot}
+	s.gen.Store(slot.generation())
 	s.noteConn(httptrace.GotConnInfo{Conn: &trackedConnForTest{self: first}})
 	s.noteConn(httptrace.GotConnInfo{Conn: &trackedConnForTest{self: second}})
 	{

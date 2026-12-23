@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -40,6 +41,7 @@ func (p *blockingRejectPool) CloseIdleConnections()      {}
 func (p *blockingRejectPool) RetireNewDials()            {}
 func (p *blockingRejectPool) Close() error               { return nil }
 func (p *blockingRejectPool) ConnAlive() bool            { return true }
+func (p *blockingRejectPool) ResolveConn(net.Conn) *Conn { return nil }
 func (p *blockingRejectPool) SameGenerationRedial() bool { return false }
 
 type blockingRejectFactory struct{ pool Pool }

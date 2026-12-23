@@ -19,6 +19,9 @@ type slotTransport struct {
 	pool Pool
 	// 只由适配器经 RegisterConn 写入，清除走 takeConn 的 CAS。
 	conn atomic.Pointer[Conn]
+	// poolAlive 是适配器经 Gen 在连接登记/替换/结束时更新的池存活缓存；调度判定只读它，
+	// 不再在策略锁内调用 Pool.ConnAlive()。
+	poolAlive atomic.Bool
 	// 连接轮换基准时长，供迟到的拨号判断是否该重置轮换状态。
 	connLifetime time.Duration
 
@@ -27,8 +30,11 @@ type slotTransport struct {
 	state        genState
 	leases       int
 	dialsRetired bool
-	closeDone    chan struct{}
-	closeErr     error
+	// finalizePending 在换代把它标为 retiring 后置位，直到所有者在锁外完成退役收尾
+	// （拨号门禁与空闲回收）才清除；期间最后一个租约释放不得抢先启动关闭。
+	finalizePending bool
+	closeDone       chan struct{}
+	closeErr        error
 }
 
 type genState uint8
@@ -108,6 +114,7 @@ func (g *slotTransport) RegisterConn(c io.Closer) *Conn {
 	tok := NewConn(c)
 	if g.slot == nil {
 		g.conn.Store(tok)
+		g.poolAlive.Store(true)
 		return tok
 	}
 	s := g.slot
@@ -123,6 +130,7 @@ func (g *slotTransport) RegisterConn(c io.Closer) *Conn {
 	if g.conn.Swap(tok) != nil && (g.pool == nil || !g.pool.SameGenerationRedial()) {
 		second = true
 	}
+	g.poolAlive.Store(true)
 	// 只有仍是当前代时才重置轮换状态：新一代的轮换状态不能被迟到的拨号抹掉。
 	if !s.sealed && s.gen.Load() == g && g.state == genActive {
 		s.resetConn(g.connLifetime)
@@ -263,11 +271,19 @@ func (s *transportSlot) connIdentity() *Conn {
 	return nil
 }
 
-// poolAlive 报告这一代是否还有可用连接。尚未登记身份或适配器无法回报身份时，降级判定与
-// 复核必须退到池粒度信号上。
+// poolAlive 报告当前代缓存的连接存在信号；适配器登记或结束连接时经 Gen 更新它，调度器
+// 与快照只读这份缓存，不在策略锁内取适配器锁。
 func (s *transportSlot) poolAlive() bool {
-	p := s.pool()
-	return p != nil && p.ConnAlive()
+	if gen := s.gen.Load(); gen != nil {
+		return gen.poolAlive.Load()
+	}
+	return false
+}
+
+// hasConnSignal 在同一个代指针上判断当前代是否持有连接身份或适配器上报的存活信号。
+func (s *transportSlot) hasConnSignal() bool {
+	gen := s.gen.Load()
+	return gen != nil && (gen.conn.Load() != nil || gen.poolAlive.Load())
 }
 
 // adoptLocked 把一代纳入槽位的所有权集合；genMu 必须已持有。
@@ -333,7 +349,7 @@ func (s *transportSlot) releaseLease(gen *slotTransport) {
 	if gen.leases > 0 {
 		gen.leases--
 	}
-	startClose := gen.leases == 0 && gen.state == genRetiring
+	startClose := gen.leases == 0 && gen.state == genRetiring && !gen.finalizePending
 	if startClose {
 		gen.state = genClosing
 		gen.closeDone = make(chan struct{})
@@ -363,6 +379,7 @@ func (s *transportSlot) replaceCurrentLocked(gen *slotTransport, reset bool) *sl
 	s.adoptLocked(gen)
 	s.adoptLocked(next)
 	gen.state = genRetiring
+	gen.finalizePending = true
 	s.gen.Store(next)
 	return gen
 }
@@ -377,18 +394,22 @@ func (s *transportSlot) swapGeneration(gen *slotTransport, reset bool) *slotTran
 }
 
 // finalizeRetiredGen 封住旧代的新拨号入口并在租约归零时认领关闭；Pool 调用不在 genMu 内。
-func (s *transportSlot) finalizeRetiredGen(gen *slotTransport) {
+// closeIdle 为真时先在退役代上领取临时租约做一次空闲回收，再允许租约归零启动关闭。
+func (s *transportSlot) finalizeRetiredGen(gen *slotTransport, closeIdle bool) {
 	if gen == nil {
 		return
 	}
 	s.retireDials(gen)
+	if closeIdle {
+		s.closeIdleRetiring(gen)
+	}
 	s.maybeStartClose(gen)
 }
 
 // finalizeRetired 批量收尾已换下的旧代，调用方不得持有调度锁。
 func finalizeRetired(gens []*slotTransport) {
 	for _, gen := range gens {
-		gen.slot.finalizeRetiredGen(gen)
+		gen.slot.finalizeRetiredGen(gen, false)
 	}
 }
 
@@ -399,7 +420,7 @@ func (s *transportSlot) replaceGeneration(gen *slotTransport, reset bool) bool {
 	if old == nil {
 		return false
 	}
-	s.finalizeRetiredGen(old)
+	s.finalizeRetiredGen(old, false)
 	return true
 }
 
@@ -450,6 +471,7 @@ func (s *transportSlot) maybeStartClose(gen *slotTransport) {
 		return
 	}
 	s.genMu.Lock()
+	gen.finalizePending = false
 	if gen.state != genRetiring || gen.leases != 0 {
 		s.genMu.Unlock()
 		return
@@ -502,6 +524,8 @@ func (s *transportSlot) runClose(gen *slotTransport) {
 		err = gen.pool.Close()
 	}
 	s.genMu.Lock()
+	gen.conn.Store(nil)
+	gen.poolAlive.Store(false)
 	gen.closeErr = err
 	gen.state = genClosed
 	done := gen.closeDone
@@ -529,6 +553,7 @@ func (s *transportSlot) takeConnLocked(gen *slotTransport, expect *Conn) *Conn {
 	if !gen.conn.CompareAndSwap(expect, nil) {
 		return nil
 	}
+	gen.poolAlive.Store(false)
 	return expect
 }
 
@@ -574,11 +599,7 @@ func (s *transportSlot) retireClaimedLocked(gen *slotTransport) *slotTransport {
 
 // finishClaimedRetire 在锁外封住新拨号入口并按需启动租约归零后的关闭。
 func (s *transportSlot) finishClaimedRetire(gen, old *slotTransport, closeIdle bool) {
-	s.retireDials(gen)
-	if old != nil && closeIdle {
-		s.closeIdleRetiring(gen)
-	}
-	s.maybeStartClose(gen)
+	s.finalizeRetiredGen(gen, old != nil && closeIdle)
 }
 
 // closeIdleRetiring 只在退役代尚未被认领关闭时加一个临时租约执行空闲回收；
@@ -672,28 +693,19 @@ func (s *transportSlot) invalidatePool(gen *slotTransport, reason string) bool {
 	return true
 }
 
-// retireIdleConn 退役一条已不可能再被复用的空闲连接：摘身份、换代，旧池由所有者
-// 在租约归零后关闭。
-func (s *transportSlot) retireIdleConn(gen *slotTransport, reason string) bool {
-	if _, ok := s.retireConn(gen, nil); !ok {
-		return false
+// retireIdleConn 退役一条已不可能再被复用的空闲连接：只做摘身份与换代的状态变更，返回
+// 需要在锁外收尾的退役代事件。旧池由所有者在租约归零后关闭。
+func (s *transportSlot) retireIdleConn(gen *slotTransport) (retireGenEvent, bool) {
+	if gen == nil || gen.slot != s {
+		return retireGenEvent{}, false
 	}
-	log.Info("[TRANSPORT] idle connection retired",
-		"slot", s.idx,
-		"active_streams", s.active.Load(),
-		"reason", reason)
-	return true
-}
-
-// retireConn 认领这一代的连接身份并换到新一代，返回赢得 CAS 的连接。expect 非 nil 时只在
-// 身份仍是它时才认领。
-func (s *transportSlot) retireConn(gen *slotTransport, expect *Conn) (*Conn, bool) {
 	s.genMu.Lock()
-	sc := s.takeConnLocked(gen, expect)
-	s.genMu.Unlock()
+	sc := s.takeConnLocked(gen, nil)
 	if sc == nil {
-		return nil, false
+		s.genMu.Unlock()
+		return retireGenEvent{}, false
 	}
-	s.retireClaimedGeneration(gen, true)
-	return sc, true
+	old := s.retireClaimedLocked(gen)
+	s.genMu.Unlock()
+	return retireGenEvent{gen: gen, closeIdle: old != nil}, true
 }

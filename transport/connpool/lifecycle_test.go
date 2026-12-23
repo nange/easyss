@@ -180,12 +180,12 @@ func TestProbeConfirmDegraded(t *testing.T) {
 	s := sch.priority.slots[0]
 	s.suspected = true
 
-	lc.evaluateProbes(true)
+	evaluateProbesForTest(lc, true)
 	require.False(t, s.degraded.Load(), "degraded after a single slow probe")
 	require.Equal(t, 1, s.probeLowCycles, "probeLowCycles = %d, want 1", s.probeLowCycles)
 
 	s.lastProbeAt = time.Time{} // 绕过冷却
-	lc.evaluateProbes(true)
+	evaluateProbesForTest(lc, true)
 	require.True(t, s.degraded.Load(), "expected degraded after ProbeConfirmCycles slow probes")
 	require.False(t, s.suspected, "expected suspicion cleared once degraded")
 }
@@ -200,7 +200,7 @@ func TestProbeFastClearsSuspicion(t *testing.T) {
 	s := sch.priority.slots[0]
 	s.suspected = true
 
-	lc.evaluateProbes(true)
+	evaluateProbesForTest(lc, true)
 
 	require.Equal(t, 1, calls, "probe calls = %d, want 1", calls)
 	require.False(t, s.suspected, "fast probe must clear suspicion")
@@ -217,7 +217,7 @@ func TestProbeSlotCountsGetProbe(t *testing.T) {
 	s := sch.priority.slots[0]
 	s.suspected = true
 
-	lc.evaluateProbes(true)
+	evaluateProbesForTest(lc, true)
 
 	snap := stats.Collect()
 	require.False(t, snap.SlotProbes != 1 || snap.SlotProbeGet != 1 || snap.SlotProbeHead != 0, "slot probes total/get/head = %d/%d/%d, want 1/1/0", snap.SlotProbes, snap.SlotProbeGet, snap.SlotProbeHead)
@@ -235,7 +235,7 @@ func TestProbeResultDroppedWhenConnectionChangesDuringProbe(t *testing.T) {
 	s.suspected = true
 	s.probeBackoff = 2
 
-	lc.evaluateProbes(true)
+	evaluateProbesForTest(lc, true)
 
 	require.False(t, s.suspected || s.probeBackoff != 0 || s.probeConn != nil ||
 		!s.probeHoldUntil.IsZero() || !s.lastProbeAt.IsZero(), "verdict applied across a connection swap: suspected=%v backoff=%d hold=%v lastProbe=%v", s.suspected, s.probeBackoff, s.probeHoldUntil, s.lastProbeAt)
@@ -254,7 +254,7 @@ func TestProbeResultDroppedWhenSecondConnDialedIntoGeneration(t *testing.T) {
 	s.suspected = true
 	s.probeBackoff = 2
 
-	lc.evaluateProbes(true)
+	evaluateProbesForTest(lc, true)
 
 	require.False(t, s.suspected || s.probeBackoff != 0 || s.probeConn != nil ||
 		!s.probeHoldUntil.IsZero() || !s.lastProbeAt.IsZero(), "verdict applied across a same-generation dial: suspected=%v backoff=%d hold=%v lastProbe=%v", s.suspected, s.probeBackoff, s.probeHoldUntil, s.lastProbeAt)
@@ -281,7 +281,7 @@ func TestProbeHoldOffResuspicion(t *testing.T) {
 	}
 	require.True(t, s.suspected, "expected suspicion before the probe")
 
-	lc.evaluateProbes(true)
+	evaluateProbesForTest(lc, true)
 	require.False(t, s.suspected, "fast probe must clear suspicion")
 
 	for range config.DegradedPersistCycles + 1 {
@@ -318,7 +318,7 @@ func TestProbeStateDroppedOnConnectionReplacement(t *testing.T) {
 	attachConn(s, &countingConn{})
 
 	lc.evaluateSlotHealth(0, s, interval, true)
-	lc.evaluateProbes(true)
+	evaluateProbesForTest(lc, true)
 	require.False(t, s.suspected || s.probeBackoff != 0 || !s.probeHoldUntil.IsZero() || calls != 0, "stale probe state survived the replacement: suspected=%v backoff=%d hold=%v calls=%d", s.suspected, s.probeBackoff, s.probeHoldUntil, calls)
 
 	// 新连接重新积累低速周期后必须从基础冷却开始，而不是继承旧连接的退避。
@@ -330,7 +330,7 @@ func TestProbeStateDroppedOnConnectionReplacement(t *testing.T) {
 		low()
 	}
 	require.True(t, s.suspected, "expected suspicion to re-arm on the replacement connection")
-	lc.evaluateProbes(true)
+	evaluateProbesForTest(lc, true)
 	require.Equal(t, 1, calls, "probe calls = %d, want 1: the replacement must not inherit the old cooldown", calls)
 }
 
@@ -341,10 +341,10 @@ func TestProbeUnsupportedFallsBackToPassive(t *testing.T) {
 	s := sch.priority.slots[0]
 	s.suspected = true
 
-	lc.evaluateProbes(true)
+	evaluateProbesForTest(lc, true)
 	require.False(t, lc.probeUnsupported, "unsupported too early after a single verdict")
 	s.lastProbeAt = time.Time{}
-	lc.evaluateProbes(true)
+	evaluateProbesForTest(lc, true)
 	require.True(t, lc.probeUnsupported, "expected probeUnsupported after two verdicts")
 
 	// 被动采样器现在直接标记 degraded（传统行为）。
@@ -366,7 +366,7 @@ func TestProbeInconclusiveKeepsState(t *testing.T) {
 	s := sch.priority.slots[0]
 	s.suspected = true
 
-	lc.evaluateProbes(true)
+	evaluateProbesForTest(lc, true)
 
 	require.True(t, s.suspected, "inconclusive probe must keep suspicion")
 	require.Equal(t, 0, s.probeLowCycles, "probeLowCycles = %d, want 0", s.probeLowCycles)
@@ -383,7 +383,7 @@ func TestProbeCooldown(t *testing.T) {
 	s.suspected = true
 	s.lastProbeAt = time.Now() // 刚才探测过
 
-	lc.evaluateProbes(true)
+	evaluateProbesForTest(lc, true)
 
 	require.Equal(t, 0, calls, "probe must be skipped within the cooldown")
 }
@@ -396,7 +396,7 @@ func TestProbeInconclusiveBacksOff(t *testing.T) {
 	s := sch.priority.slots[0]
 	s.suspected = true
 
-	lc.evaluateProbes(true)
+	evaluateProbesForTest(lc, true)
 	require.Equal(t, 1, s.probeBackoff, "probeBackoff = %d after one inconclusive probe, want 1", s.probeBackoff)
 	require.True(t, s.suspected, "an inconclusive probe must keep suspicion")
 
@@ -407,12 +407,12 @@ func TestProbeInconclusiveBacksOff(t *testing.T) {
 		return 0, probeInconclusive
 	}
 	s.lastProbeAt = time.Now().Add(-config.ProbeCooldown)
-	lc.evaluateProbes(true)
+	evaluateProbesForTest(lc, true)
 	require.Equal(t, 0, calls, "probe calls = %d inside the backoff, want 0", calls)
 
 	// 退避到期后重试，退避继续翻倍。
 	s.lastProbeAt = time.Now().Add(-2 * config.ProbeCooldown)
-	lc.evaluateProbes(true)
+	evaluateProbesForTest(lc, true)
 	require.False(t, calls != 1 || s.probeBackoff != 2, "calls = %d, probeBackoff = %d, want 1/2", calls, s.probeBackoff)
 
 	// 结论性判决把退避清零。
@@ -421,7 +421,7 @@ func TestProbeInconclusiveBacksOff(t *testing.T) {
 	}
 	s.lastProbeAt = time.Time{}
 	s.suspected = true
-	lc.evaluateProbes(true)
+	evaluateProbesForTest(lc, true)
 	require.Equal(t, 0, s.probeBackoff, "probeBackoff = %d after a conclusive verdict, want 0", s.probeBackoff)
 }
 
@@ -477,7 +477,7 @@ func TestProbeMaxPerInterval(t *testing.T) {
 		sch.priority.slots[i].suspected = true
 	}
 
-	lc.evaluateProbes(true)
+	evaluateProbesForTest(lc, true)
 
 	require.Equal(t, config.ProbeMaxPerInterval, calls, "probe calls = %d, want %d", calls, config.ProbeMaxPerInterval)
 	require.Equal(t, 0, sch.priority.slots[2].probeLowCycles, "the third suspect must wait for the next tick")
@@ -495,7 +495,7 @@ func TestProbeSkippedWithoutConnection(t *testing.T) {
 	s.suspected = true
 	s.probeLowCycles = 1
 
-	lc.evaluateProbes(true)
+	evaluateProbesForTest(lc, true)
 
 	require.Equal(t, 0, calls, "probe calls = %d without a connection, want 0", calls)
 	require.False(t, s.suspected || s.probeLowCycles != 0, "stale suspicion must be dropped together with its connection")
@@ -512,10 +512,11 @@ func TestProbeRunsForPoolLevelSlot(t *testing.T) {
 	s := sch.priority.slots[0]
 	// 这一代没有连接身份，只有"池里有活连接"：h3 适配器观测不到 httptrace 的身份。
 	s.gen.Store(&slotTransport{slot: s, pool: stubPool{alive: true}})
+	s.gen.Load().poolAlive.Store(true)
 	s.suspected = true
 	s.probeLowCycles = config.ProbeConfirmCycles - 1
 
-	lc.evaluateProbes(true)
+	evaluateProbesForTest(lc, true)
 
 	require.Equal(t, 1, calls, "probe calls = %d, want 1", calls)
 	require.True(t, s.degraded.Load(), "a slow pool-level slot must be marked degraded")
@@ -532,7 +533,7 @@ func TestProbeStillSkippedWithoutPoolOrConn(t *testing.T) {
 	s.gen.Store(&slotTransport{slot: s, pool: stubPool{alive: false}})
 	s.suspected = true
 
-	lc.evaluateProbes(true)
+	evaluateProbesForTest(lc, true)
 
 	require.Equal(t, 0, calls, "probe calls = %d without a connection or a live pool, want 0", calls)
 }
@@ -545,7 +546,7 @@ func TestProbesPausedOnCongestedLink(t *testing.T) {
 	})
 	sch.priority.slots[0].suspected = true
 
-	lc.evaluateProbes(false)
+	evaluateProbesForTest(lc, false)
 
 	require.Equal(t, 0, calls, "no probes while the link is congested")
 }
@@ -554,7 +555,7 @@ func TestProbesDisabledWithoutProbeFunc(t *testing.T) {
 	lc, sch := newTestLifecycle(1, nil)
 	sch.priority.slots[0].suspected = true
 
-	lc.evaluateProbes(true)
+	evaluateProbesForTest(lc, true)
 
 	require.Equal(t, 0, sch.priority.slots[0].probeLowCycles, "no probing without a probe function")
 }

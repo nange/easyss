@@ -53,9 +53,10 @@ func TestStatsSlotStatusMatchesLiveUnderShrink(t *testing.T) {
 			// 在调度器读锁下渲染，与生产 Stats() 快照完全一致：
 			// shrink/grow 在写锁下交换删除槽位，不加锁的渲染会与
 			// 数组交换产生竞争。
-			st := sch.Stats()
-			pLive, pStr := st.Priority.Live, st.Priority.Status
-			bLive, bStr := st.Bulk.Live, st.Bulk.Status
+			snap := sch.Snapshot()
+			p, b := snap.Pools[0], snap.Pools[1]
+			pLive, pStr := p.Live, p.Status
+			bLive, bStr := b.Live, b.Status
 			pIdxs := parseIndices(pStr)
 			bIdxs := parseIndices(bStr)
 			if len(pIdxs) > pLive {
@@ -114,9 +115,9 @@ func TestH2StatsConnsCountConnectedSlots(t *testing.T) {
 	sch.priority.liveCount.Store(2)
 	sch.bulk.liveCount.Store(2)
 
-	st := sch.Stats()
-	require.Equal(t, PoolStats{Live: 2, Conns: 1, Status: "[0:0:idle, 1:0:idle]"}, st.Priority)
-	require.Equal(t, PoolStats{Live: 2, Status: "[0:0:idle, 1:0:idle]"}, st.Bulk)
+	snap := sch.Snapshot()
+	require.Equal(t, PoolSnapshot{Name: "priority", Live: 2, Conns: 1, Status: "[0:0:idle, 1:0:idle]"}, snap.Pools[0])
+	require.Equal(t, PoolSnapshot{Name: "bulk", Live: 2, Status: "[0:0:idle, 1:0:idle]"}, snap.Pools[1])
 }
 
 // TestGrowEventRingOrderAndCap 验证增长事件环形缓冲：最新在前、

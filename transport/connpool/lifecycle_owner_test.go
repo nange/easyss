@@ -2,6 +2,7 @@ package connpool
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -62,6 +63,7 @@ func (p *ownerPool) Close() error {
 }
 
 func (p *ownerPool) ConnAlive() bool            { return p.alive.Load() }
+func (p *ownerPool) ResolveConn(net.Conn) *Conn { return nil }
 func (p *ownerPool) SameGenerationRedial() bool { return false }
 
 type ownerFactory struct {

@@ -2,6 +2,7 @@ package connpool
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"sync/atomic"
 	"testing"
@@ -32,6 +33,7 @@ func (p *idleCountPool) CloseIdleConnections()      { p.idle.Add(1) }
 func (p *idleCountPool) RetireNewDials()            {}
 func (p *idleCountPool) Close() error               { return nil }
 func (p *idleCountPool) ConnAlive() bool            { return true }
+func (p *idleCountPool) ResolveConn(net.Conn) *Conn { return nil }
 func (p *idleCountPool) SameGenerationRedial() bool { return false }
 
 // idleCountFactory 给每个槽位单独发池：预分配的槽位也各有一代池，只有承载流的那一个

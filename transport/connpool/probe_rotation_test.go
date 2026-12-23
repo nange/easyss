@@ -17,8 +17,8 @@ func TestColdProbePreservesConnectionStateAcrossProbesAndGrow(t *testing.T) {
 	sch := newH2Scheduler(len(slots), slots, 8, 2)
 	slot := slots[0]
 
-	first := sch.AcquireProbe(true)
-	require.Same(t, slot, first, "first AcquireProbe returned slot %p, want %p", first, slot)
+	first := acquireProbeSlot(sch, true)
+	require.Same(t, slot, first, "first probe Acquire returned slot %p, want %p", first, slot)
 	{
 		got := sch.priority.liveCount.Load()
 		require.Zero(t, got, "priority liveCount = %d before first probe, want 0", got)
@@ -51,8 +51,8 @@ func TestColdProbePreservesConnectionStateAcrossProbesAndGrow(t *testing.T) {
 	}
 
 	// 第二次冷启动探针：两次探针之间没有 Grow，liveCount 仍为 0。
-	second := sch.AcquireProbe(true)
-	require.Same(t, slot, second, "second AcquireProbe returned slot %p, want %p", second, slot)
+	second := acquireProbeSlot(sch, true)
+	require.Same(t, slot, second, "second probe Acquire returned slot %p, want %p", second, slot)
 	{
 		got := sch.priority.liveCount.Load()
 		require.Zero(t, got, "priority liveCount = %d before second probe, want 0", got)
@@ -66,8 +66,8 @@ func TestColdProbePreservesConnectionStateAcrossProbesAndGrow(t *testing.T) {
 	slots[1].connBytes.Store(wantBytes)
 	slots[1].degraded.Store(true)
 
-	poolName, live := sch.Grow(true)
-	require.False(t, poolName != "priority" || live != 2, "first business Grow = (%q, %d), want (\"priority\", 2)", poolName, live)
+	pool, live := sch.grow(true)
+	require.False(t, pool != sch.priority || live != 2, "first business Grow = (%v, %d), want (priority, 2)", pool, live)
 	assertProbeConnState("first business Grow")
 	{
 		got := slots[1].expireAt.Load()

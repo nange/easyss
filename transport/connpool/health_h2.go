@@ -30,26 +30,27 @@ type h2Health struct {
 }
 
 // tick 是一个健康周期：降级评估、轮换与探测。
-func (lc *h2Health) tick(interval time.Duration) {
-	lc.evaluate(interval)
+func (lc *h2Health) tick(interval time.Duration) []schedEvent {
+	return lc.evaluate(interval)
 }
 
 // onSuspend 处理一次系统挂起：先重置吞吐采样基线（挂起期间的零吞吐不是降级证据），
 // 再退役越过 h2 空闲阈值的空闲连接，最后把仍有连接信号的槽位标记为待复核。
-func (lc *h2Health) onSuspend(now time.Time) (armed, retired int) {
+func (lc *h2Health) onSuspend(now time.Time) (events []schedEvent, armed, retired int) {
 	slots := lc.sched.occupiedSlots()
 	for _, ls := range slots {
 		ls.Slot.resetHeavyBaseline()
 	}
-	retired = lc.retireIdlePastH2Timeout(now)
-	return armSuspects(slots, lc.probeFunc != nil), retired
+	events, retired = lc.retireIdlePastH2Timeout(now)
+	armed = armSuspects(slots, lc.probeFunc != nil)
+	return events, armed, retired
 }
 
 // retireIdlePastH2Timeout 退役"h2 已经不会复用"的空闲连接：net/http 用墙钟算 tooIdle，
 // 睡眠跳变会让休眠前就空闲的连接越过阈值。留到开流时，它只会让同一代里再拨一条。
-func (lc *h2Health) retireIdlePastH2Timeout(now time.Time) (retired int) {
+func (lc *h2Health) retireIdlePastH2Timeout(now time.Time) (events []schedEvent, retired int) {
 	if lc.idleTimeout <= 0 {
-		return 0
+		return nil, 0
 	}
 	for _, ls := range lc.sched.occupiedSlots() {
 		s := ls.Slot
@@ -57,14 +58,22 @@ func (lc *h2Health) retireIdlePastH2Timeout(now time.Time) (retired int) {
 		if gen == nil || s.inUse() || s.idleFor(now) <= lc.idleTimeout {
 			continue
 		}
-		if s.retireIdleConn(gen, "suspend outlived h2 idle timeout") {
+		if ev, ok := s.retireIdleConn(gen); ok {
+			events = append(events,
+				ev,
+				schedLogEvent{
+					level: schedLogInfo,
+					msg:   "[TRANSPORT] idle connection retired",
+					args:  []any{"slot", s.idx, "active_streams", s.active.Load(), "reason", "suspend outlived h2 idle timeout"},
+				})
 			retired++
 		}
 	}
-	return retired
+	return events, retired
 }
 
-func (lc *h2Health) evaluate(interval time.Duration) {
+func (lc *h2Health) evaluate(interval time.Duration) []schedEvent {
+	var events []schedEvent
 	// 拥塞链路上每条连接都慢，标记或退役只会增加握手抖动，因此降级检测以健康的 RTT 为前提；
 	// 轮换与 RTT 无关，始终执行。
 	linkOK := stats.Collect().AvgRTT() <= config.DegradedMaxRTT
@@ -79,14 +88,15 @@ func (lc *h2Health) evaluate(interval time.Duration) {
 
 		for i, s := range slots {
 			lc.evaluateSlotHealth(i, s, interval, linkOK)
-			lc.evaluateRotation(i, s)
+			events = append(events, lc.evaluateRotation(i, s)...)
 			if linkOK && s.degraded.Load() && !s.inUse() {
-				lc.retire(i, s)
+				events = append(events, lc.retire(i, s)...)
 			}
 		}
 	}
 
-	lc.evaluateProbes(linkOK)
+	events = append(events, lc.evaluateProbes(linkOK)...)
+	return events
 }
 
 // probeStateStale 报告探测状态是否属于已经不在的那条连接。
@@ -178,13 +188,14 @@ func (lc *h2Health) evaluateSlotHealth(idx int, s *transportSlot, interval time.
 	}
 }
 
-func (lc *h2Health) evaluateProbes(linkOK bool) {
+func (lc *h2Health) evaluateProbes(linkOK bool) []schedEvent {
 	if !linkOK || lc.probeUnsupported || lc.probeFunc == nil {
-		return
+		return nil
 	}
 
 	now := time.Now()
 	probed := 0
+	var events []schedEvent
 	for _, pool := range []*slotPool{lc.sched.priority, lc.sched.bulk} {
 		lc.sched.mu.RLock()
 		live := int(pool.liveCount.Load())
@@ -200,7 +211,7 @@ func (lc *h2Health) evaluateProbes(linkOK bool) {
 			if !s.suspected || s.degraded.Load() {
 				continue
 			}
-			if s.connIdentity() == nil && !s.poolAlive() {
+			if !s.hasConnSignal() {
 				// 连接身份未登记且池也没有存活连接：嫌疑已失去对象，一并作废；池仍存活则继续。
 				s.resetProbeState()
 				continue
@@ -208,10 +219,11 @@ func (lc *h2Health) evaluateProbes(linkOK bool) {
 			if now.Sub(s.lastProbeAt) < probeCooldown(s.probeBackoff) {
 				continue
 			}
-			lc.probeSlot(i, s, now)
+			events = append(events, healthProbeEvent{health: lc, idx: i, slot: s, now: now})
 			probed++
 		}
 	}
+	return events
 }
 
 // probeCooldown 让得不出结论的探测按连续次数翻倍退避：非 200 与传输错误都会一直得不出
@@ -228,7 +240,7 @@ func probeCooldown(backoff int) time.Duration {
 // unsupported 累计两次才回退为仅被动检测：单次可能是服务端的瞬时故障。
 func (lc *h2Health) probeSlot(idx int, s *transportSlot, now time.Time) {
 	conn := s.connIdentity()
-	if conn == nil && !s.poolAlive() {
+	if !s.hasConnSignal() {
 		s.resetProbeState()
 		return
 	}
@@ -280,35 +292,41 @@ func (lc *h2Health) probeSlot(idx int, s *transportSlot, now time.Time) {
 }
 
 // 标记 expiring 后只在 idle 时收尾，绝不打断在飞流。
-func (lc *h2Health) evaluateRotation(idx int, s *transportSlot) {
+func (lc *h2Health) evaluateRotation(idx int, s *transportSlot) []schedEvent {
 	if s.expiring.Load() {
 		if !s.inUse() {
-			s.closeIdleConnections()
 			s.expiring.Store(false)
 			// 清零截止时间与字节数，否则 rotationDue 会因旧连接的状态每周期反复触发。
 			s.expireAt.Store(0)
 			s.connBytes.Store(0)
-			stats.RecordConnRotated()
-			log.Info("[TRANSPORT] connection rotated", "slot", idx)
+			return []schedEvent{
+				schedStatEvent{kind: statConnRotated},
+				schedLogEvent{level: schedLogInfo, msg: "[TRANSPORT] connection rotated", args: []any{"slot", idx}},
+				closeIdleEvent{slot: s},
+			}
 		}
-		return
+		return nil
 	}
 	if lc.rotationDue(s, time.Now()) {
 		s.expiring.Store(true)
-		log.Info("[TRANSPORT] slot connection expiring", "slot", idx)
+		return []schedEvent{schedLogEvent{level: schedLogInfo, msg: "[TRANSPORT] slot connection expiring", args: []any{"slot", idx}}}
 	}
+	return nil
 }
 
 func (lc *h2Health) rotationDue(s *transportSlot, now time.Time) bool {
 	return rotator{connLifetime: lc.connLifetime, connMaxBytes: lc.connMaxBytes}.due(s, now)
 }
 
-func (lc *h2Health) retire(idx int, s *transportSlot) {
-	s.closeIdleConnections()
-	if !lc.sched.retireSlot(s) {
-		return
+func (lc *h2Health) retire(idx int, s *transportSlot) []schedEvent {
+	old := lc.sched.retireSlot(s)
+	if old == nil {
+		return []schedEvent{closeIdleEvent{slot: s}}
 	}
 	// 退役的槽位留在预分配数组里等下次扩容；旧代由槽位所有者关闭。
-	stats.RecordSlotRetiredDegraded()
-	log.Info("[TRANSPORT] slot retired (degraded)", "slot", idx)
+	return []schedEvent{
+		retireGenEvent{gen: old, closeIdle: true},
+		schedStatEvent{kind: statSlotRetiredDegraded},
+		schedLogEvent{level: schedLogInfo, msg: "[TRANSPORT] slot retired (degraded)", args: []any{"slot", idx}},
+	}
 }

@@ -5,8 +5,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"github.com/nange/easyss/v3/stats"
 )
 
 // 分层压力调度：priority 与 bulk 两个池互相隔离，任一类的突发都不会饿死另一类。
@@ -148,25 +146,26 @@ func draining(s *transportSlot) bool {
 }
 
 // 先在自己的池里分层搜索，饱和后再看兄弟池：回退槽位只要严格更轻就借用。结果永不为 nil。
+// 调度统计写入 statSink（nil 表示不记录），由引擎在调度锁外打点。
 func (s *h2Scheduler) pick(highPriority bool) *transportSlot {
-	return s.pickAt(highPriority, true)
+	return s.pickAt(highPriority, nil)
 }
 
-// pickAt 的 recordStats 为假时不为调度路径记统计：探针流不属于业务调度。
-func (s *h2Scheduler) pickAt(highPriority bool, recordStats bool) *transportSlot {
+// pickAt 的 statSink 为 nil 时不记业务调度统计：探针流不属于业务调度。
+func (s *h2Scheduler) pickAt(highPriority bool, statSink *[]schedStatKind) *transportSlot {
 	pool := s.poolOf(highPriority)
-	slot, saturated := pool.tieredSelectAt(int(pool.liveCount.Load()), recordStats)
+	slot, saturated := pool.tieredSelectAt(int(pool.liveCount.Load()), statSink)
 	if saturated {
-		if recordStats {
+		if statSink != nil {
 			if highPriority {
-				stats.RecordPriorityFallback()
+				*statSink = append(*statSink, statPriorityFallback)
 			} else {
-				stats.RecordBulkFallback()
+				*statSink = append(*statSink, statBulkFallback)
 			}
 		}
 		// 兄弟池可能为空（maxSlots == 1）：tieredSelect 会越界索引空数组。
 		if other := s.otherPool(pool); other.maxSlots > 0 {
-			otherSlot, otherSat := other.tieredSelectAt(int(other.liveCount.Load()), recordStats)
+			otherSlot, otherSat := other.tieredSelectAt(int(other.liveCount.Load()), statSink)
 			// 按加权负载比较，空闲的 draining 槽位在借用路径上也不能显得空闲。
 			if !otherSat || weightedActive(otherSlot) < weightedActive(slot) {
 				return otherSlot
@@ -184,17 +183,17 @@ func (s *h2Scheduler) otherPool(pool *slotPool) *slotPool {
 }
 
 func (p *slotPool) tieredSelect() (*transportSlot, bool) {
-	return p.tieredSelectAt(int(p.liveCount.Load()), true)
+	return p.tieredSelectAt(int(p.liveCount.Load()), nil)
 }
 
 // 不记录调度统计：grow 只问有没有容量。
 func (p *slotPool) saturatedIn(live int) bool {
-	_, saturated := p.tieredSelectAt(live, false)
+	_, saturated := p.tieredSelectAt(live, nil)
 	return saturated
 }
 
 // 只接受加权负载低于该层容量（见 tierCap）的槽位；draining 槽位在搜索和回退中都被排除。
-func (p *slotPool) tieredSelectAt(live int, recordStats bool) (*transportSlot, bool) {
+func (p *slotPool) tieredSelectAt(live int, statSink *[]schedStatKind) (*transportSlot, bool) {
 	if live == 0 {
 		return p.slots[0], false
 	}
@@ -234,26 +233,26 @@ func (p *slotPool) tieredSelectAt(live int, recordStats bool) (*transportSlot, b
 		level = 1
 	}
 	if consider(tierExpiring) {
-		if recordStats {
-			stats.RecordTierExpiring()
+		if statSink != nil {
+			*statSink = append(*statSink, statTierExpiring)
 		}
 		return best, false
 	}
 	if consider(tierHeavy) {
-		if recordStats {
-			stats.RecordTierHeavy()
+		if statSink != nil {
+			*statSink = append(*statSink, statTierHeavy)
 		}
 		return best, false
 	}
 	if consider(tierDegraded) {
-		if recordStats {
-			stats.RecordTierDegraded()
+		if statSink != nil {
+			*statSink = append(*statSink, statTierDegraded)
 		}
 		return best, false
 	}
 
 	// 分层都满时回退到整体负载最少的槽位，否则所有流会叠到一条拥挤的健康连接上。
-	return p.leastActive(live, recordStats), true
+	return p.leastActive(live, statSink), true
 }
 
 // level k 表示每个 active 槽位都已达到 2^(k-1)*base 条流，level 0 表示活跃层仍有容量。
@@ -328,7 +327,7 @@ func (p *slotPool) minActiveInRange(live int) int32 {
 
 // 最终的无上限回退：加权负载最少者胜出，相同时负向标记更少者胜出。retiring/draining
 // 只在所有槽位都面临驱逐时作为最后手段返回，使 pick 永不失败。
-func (p *slotPool) leastActive(live int, recordStats bool) *transportSlot {
+func (p *slotPool) leastActive(live int, statSink *[]schedStatKind) *transportSlot {
 	if live == 0 {
 		return p.slots[0]
 	}
@@ -344,8 +343,8 @@ func (p *slotPool) leastActive(live int, recordStats bool) *transportSlot {
 		neg := negativeScore(sl)
 		tier := slotTierOf(sl)
 		if tier == tierRetiring || draining(sl) {
-			if recordStats && tier == tierRetiring {
-				stats.RecordTierRetiringSkipped()
+			if statSink != nil && tier == tierRetiring {
+				*statSink = append(*statSink, statTierRetiringSkipped)
 			}
 			// 负载相同时忙碌槽位胜过 draining 槽位：后者应保持空闲由健康循环驱逐。
 			better := w < resWeighted ||
@@ -499,65 +498,68 @@ func (s *h2Scheduler) removeLocked(sl *transportSlot) bool {
 	return false
 }
 
-// retireSlot 在同一个写锁临界区内移除空闲槽位并换掉这一代，锁外收尾旧代。返回值是
-// 是否移除成功；移除与换代之间若释放锁，并发的 Grow 会把同一个槽位重新激活，
-// 新流就会落到随后被淘汰的旧代上。
-func (s *h2Scheduler) retireSlot(sl *transportSlot) bool {
+// retireSlot 在同一个写锁临界区内移除空闲槽位并换掉这一代，返回需要在锁外收尾的旧代。
+// 移除与换代之间若释放锁，并发的 Acquire 会把同一个槽位重新激活，新流就会落到随后
+// 被淘汰的旧代上。
+func (s *h2Scheduler) retireSlot(sl *transportSlot) *slotTransport {
 	s.mu.Lock()
 	if sl.inUse() || !s.removeLocked(sl) {
 		s.mu.Unlock()
-		return false
+		return nil
 	}
 	var old *slotTransport
 	if cur := sl.generation(); cur != nil {
 		old = sl.swapGeneration(cur, true)
 	}
 	s.mu.Unlock()
-	sl.finalizeRetiredGen(old)
-	return true
+	return old
 }
 
-// Acquire 实现 Scheduler：选择与计数在同一读锁临界区内完成，否则并发收缩会把流放到
-// 正在被移除的槽位上。
-func (s *h2Scheduler) Acquire(highPriority bool) *transportSlot {
+// Acquire 实现 scheduler：业务流先按现有压力规则决定是否扩容，再在同一读锁临界区内
+// 完成选择与计数，否则并发收缩会把流放到正在被移除的槽位上。探针只占槽位，不扩容。
+func (s *h2Scheduler) Acquire(req acquireRequest) (*transportSlot, []schedEvent) {
+	var events []schedEvent
+	if !req.probe {
+		if pool, live := s.grow(req.priority); pool != nil {
+			name := "bulk"
+			if pool == s.priority {
+				name = "priority"
+			}
+			events = append(events, growEvent{pool: name, live: int(live), attributed: true})
+		}
+	}
 	s.mu.RLock()
-	slot := s.pick(highPriority)
-	slot.acquireStream()
+	var slot *transportSlot
+	if req.probe {
+		pool := s.poolOf(req.priority)
+		slot = s.pickAt(req.priority, nil)
+		if pool.liveCount.Load() == 0 && slot.probeActive.Load() == 0 && slot.active.Load() == 0 {
+			// 冷启动的探针尚未触发扩容；无连接信号时才清掉上一轮残留，已有探针连接必须保留。
+			resetRevivedSlot(slot)
+		}
+		slot.acquireProbe()
+	} else {
+		var st []schedStatKind
+		slot = s.pickAt(req.priority, &st)
+		slot.acquireStream()
+		for _, kind := range st {
+			events = append(events, schedStatEvent{kind: kind})
+		}
+	}
 	s.mu.RUnlock()
-	return slot
+	return slot, events
 }
 
-// AcquireProbe 实现 Scheduler：探针只占槽位、不记业务调度统计，也不触发 Grow。
-func (s *h2Scheduler) AcquireProbe(highPriority bool) *transportSlot {
-	s.mu.RLock()
-	pool := s.poolOf(highPriority)
-	slot := s.pickAt(highPriority, false)
-	if pool.liveCount.Load() == 0 && slot.probeActive.Load() == 0 && slot.active.Load() == 0 {
-		// 冷启动的探针尚未触发 Grow；无连接信号时才清掉上一轮残留，已有探针连接必须保留。
-		resetRevivedSlot(slot)
+// CloseIdle 实现 scheduler：找出空闲连接与可收缩的空闲槽位，只做状态变更，返回锁外
+// 要关闭的对象。存活区间内的空闲槽位换下旧代（旧代退役前做一次空闲回收）；区间外的
+// 空闲槽位（例如只承载过探针连接）只关闭其空闲连接。
+func (s *h2Scheduler) CloseIdle() []schedEvent {
+	s.mu.Lock()
+	type idleEntry struct {
+		slot *transportSlot
+		gen  *slotTransport
 	}
-	slot.acquireProbe()
-	s.mu.RUnlock()
-	return slot
-}
-
-// Grow 实现 Scheduler。
-func (s *h2Scheduler) Grow(highPriority bool) (string, int32) {
-	pool, live := s.grow(highPriority)
-	if pool == nil {
-		return "", 0
-	}
-	if pool == s.priority {
-		return "priority", live
-	}
-	return "bulk", live
-}
-
-// CloseIdle 实现 Scheduler：关闭空闲连接并收缩空闲槽位。
-func (s *h2Scheduler) CloseIdle() {
-	// 槽位数组由 shrink/retire 在写锁下交换修改，必须先持读锁拷贝候选，再在锁外关闭。
-	s.mu.RLock()
-	var idle []*transportSlot
+	var idle []idleEntry
 	for _, pool := range []*slotPool{s.priority, s.bulk} {
 		for _, sl := range pool.slots {
 			// 空闲回收只处理既无业务流也无探针的槽位：h3 只认响应头是否回来就判空闲，
@@ -566,76 +568,71 @@ func (s *h2Scheduler) CloseIdle() {
 			if sl.inUse() {
 				continue
 			}
-			idle = append(idle, sl)
+			idle = append(idle, idleEntry{slot: sl, gen: sl.generation()})
 		}
 	}
-	s.mu.RUnlock()
-
-	for _, sl := range idle {
-		sl.closeIdleConnections()
-	}
-
-	s.mu.Lock()
 	retired := s.shrinkIdleLocked()
+	retiredSet := make(map[*slotTransport]struct{}, len(retired))
+	for _, gen := range retired {
+		retiredSet[gen] = struct{}{}
+	}
+	events := make([]schedEvent, 0, len(idle)+len(retired))
+	for _, entry := range idle {
+		if entry.gen != nil {
+			if _, ok := retiredSet[entry.gen]; ok {
+				events = append(events, retireGenEvent{gen: entry.gen, closeIdle: true})
+				continue
+			}
+		}
+		events = append(events, closeIdleEvent{slot: entry.slot})
+	}
 	s.mu.Unlock()
-	finalizeRetired(retired)
+	return events
 }
 
-// Tick 实现 Scheduler。
-func (s *h2Scheduler) Tick(_ time.Time, interval time.Duration) {
+// Tick 实现 scheduler。
+func (s *h2Scheduler) Tick(_ time.Time, interval time.Duration) []schedEvent {
 	if s.health == nil {
-		return
+		return nil
 	}
-	s.health.tick(interval)
+	return s.health.tick(interval)
 }
 
-// OnSuspend 实现 Scheduler。
-func (s *h2Scheduler) OnSuspend(now time.Time) (armed, retired int) {
+// OnSuspend 实现 scheduler。
+func (s *h2Scheduler) OnSuspend(now time.Time) []schedEvent {
 	if s.health == nil {
-		return 0, 0
+		return nil
 	}
-	return s.health.onSuspend(now)
+	events, armed, retired := s.health.onSuspend(now)
+	out := make([]schedEvent, 0, len(events)+1)
+	out = append(out, suspendEvent{armed: armed, retired: retired})
+	return append(out, events...)
 }
 
-// Stats 实现 Scheduler。
-func (s *h2Scheduler) Stats() SchedStats {
+// Snapshot 实现 scheduler。
+func (s *h2Scheduler) Snapshot() schedSnapshot {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return SchedStats{
-		Priority: poolStats(s.priority),
-		Bulk:     poolStats(s.bulk),
+	return schedSnapshot{
+		Pools: []PoolSnapshot{
+			poolSnapshot("priority", s.priority),
+			poolSnapshot("bulk", s.bulk),
+		},
 	}
 }
 
-func poolStats(pool *slotPool) PoolStats {
+func poolSnapshot(name string, pool *slotPool) PoolSnapshot {
 	live := min(int(pool.liveCount.Load()), pool.maxSlots)
 	slots := make([]*transportSlot, live)
 	copy(slots, pool.slots[:live])
-	st := PoolStats{Live: live, Status: slotStatusString(slots)}
+	st := PoolSnapshot{Name: name, Live: live, Status: slotStatusString(slots)}
 	for _, sl := range slots {
-		if sl.connIdentity() != nil || sl.poolAlive() {
+		if sl.hasConnSignal() {
 			st.Conns++
 		}
 		st.Active += int(sl.active.Load())
 	}
 	return st
-}
-
-// LiveSlots 实现 Scheduler。
-func (s *h2Scheduler) LiveSlots() []LiveSlot {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	out := make([]LiveSlot, 0, s.priority.maxSlots+s.bulk.maxSlots)
-	for _, ps := range []struct {
-		name string
-		pool *slotPool
-	}{{"priority", s.priority}, {"bulk", s.bulk}} {
-		live := min(int(ps.pool.liveCount.Load()), ps.pool.maxSlots)
-		for i := range live {
-			out = append(out, LiveSlot{Pool: ps.name, Slot: ps.pool.slots[i]})
-		}
-	}
-	return out
 }
 
 // occupiedSlots 返回所有登记了连接身份的槽位，包括已缩到 live 区间之外、仅由探针拨出
@@ -650,7 +647,7 @@ func (s *h2Scheduler) occupiedSlots() []LiveSlot {
 		pool *slotPool
 	}{{"priority", s.priority}, {"bulk", s.bulk}} {
 		for _, sl := range ps.pool.slots {
-			if sl.connIdentity() != nil || sl.poolAlive() {
+			if sl.hasConnSignal() {
 				out = append(out, LiveSlot{Pool: ps.name, Slot: sl})
 			}
 		}
@@ -658,7 +655,7 @@ func (s *h2Scheduler) occupiedSlots() []LiveSlot {
 	return out
 }
 
-// Slots 实现 Scheduler。
+// Slots 实现 scheduler。
 func (s *h2Scheduler) Slots() []*transportSlot {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -666,3 +663,5 @@ func (s *h2Scheduler) Slots() []*transportSlot {
 	out = append(out, s.priority.slots...)
 	return append(out, s.bulk.slots...)
 }
+
+var _ scheduler = (*h2Scheduler)(nil)

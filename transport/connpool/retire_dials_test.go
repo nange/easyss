@@ -2,6 +2,7 @@ package connpool
 
 import (
 	"io"
+	"net"
 	"net/http"
 	"sync"
 	"testing"
@@ -42,6 +43,7 @@ func (p *retireOrderPool) RetireNewDials()            { p.rec.add("retire_dials"
 func (p *retireOrderPool) CloseIdleConnections()      { p.rec.add("close_idle") }
 func (p *retireOrderPool) Close() error               { return nil }
 func (p *retireOrderPool) ConnAlive() bool            { return true }
+func (p *retireOrderPool) ResolveConn(net.Conn) *Conn { return nil }
 func (p *retireOrderPool) SameGenerationRedial() bool { return false }
 
 // 换代后的旧池必须先停止接收新拨号，再关闭旧身份并清理空闲连接。

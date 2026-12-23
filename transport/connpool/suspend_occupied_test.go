@@ -2,6 +2,7 @@ package connpool
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"sync/atomic"
 	"testing"
@@ -38,6 +39,7 @@ func (p *probeDialPool) CloseIdleConnections()      { p.idle.Add(1) }
 func (p *probeDialPool) RetireNewDials()            {}
 func (p *probeDialPool) Close() error               { p.closed.Add(1); return nil }
 func (p *probeDialPool) ConnAlive() bool            { return false }
+func (p *probeDialPool) ResolveConn(net.Conn) *Conn { return nil }
 func (p *probeDialPool) SameGenerationRedial() bool { return false }
 
 type probeDialFactory struct{ pools []*probeDialPool }
@@ -108,7 +110,8 @@ func TestSuspendReverifyCoversProbeConnectionOnNonLiveSlot(t *testing.T) {
 	lc := sched.health
 	lc.idleTimeout = 0 // 只验证武装复核，不触发空闲退役
 
-	armed, retired := lc.onSuspend(time.Now())
+	events, armed, retired := lc.onSuspend(time.Now())
+	applySchedEventsForTest(events)
 	require.False(t, armed != 1 || retired != 0, "onSuspend = (armed %d, retired %d), want (1, 0)", armed, retired)
 	require.True(t, slot.reverify.Load(), "suspend did not mark the probe-dialed connection on a non-live slot for reverify")
 }
@@ -121,7 +124,8 @@ func TestSuspendIdleRetireCoversProbeConnectionOnNonLiveSlot(t *testing.T) {
 	genBefore := slot.generation()
 	slot.idleSince.Store(time.Now().Add(-2 * time.Minute).UnixNano())
 
-	armed, retired := lc.onSuspend(time.Now())
+	events, armed, retired := lc.onSuspend(time.Now())
+	applySchedEventsForTest(events)
 	require.Equal(t, 1, retired, "onSuspend retired %d slots, want 1", retired)
 	_ = armed
 	require.NotSame(t, genBefore, slot.generation(), "suspend idle sweep left the stale probe connection on the non-live slot")

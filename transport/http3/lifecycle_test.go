@@ -611,10 +611,8 @@ func TestManagedConnResolvesLocalAddrAndCountsBytes(t *testing.T) {
 	require.NotNil(t, m)
 	require.Same(t, m.tok, p.ResolveConn(&lifecycleAddrConn{local: conn.LocalAddr()}))
 
-	m.AddBytes(42)
-	used, ok := m.tok.BytesUsed()
-	require.True(t, ok)
-	require.Equal(t, int64(42), used)
+	m.tok.AddBytes(42)
+	require.Equal(t, int64(42), m.tok.BytesUsed())
 }
 
 // 真实 h3 流必须经 GotConn 绑定到承载它的那条 QUIC 连接，ConnAlive 才会采信同连接 HEAD；
