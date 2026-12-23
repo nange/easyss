@@ -36,14 +36,14 @@ func newUpgradeHarness(t *testing.T) *upgradeHarness {
 		ProbeBackoff:   []time.Duration{time.Hour},
 		AltSvc:         altSvc,
 	}, time.Hour)
-	tr.probeInterval = time.Hour
-	tr.trialProbeInterval = time.Hour
-	tr.reviewInterval = time.Hour
-	tr.probeFn = func(context.Context, transport.Transport) probeOutcome {
+	tr.ctl.setTuning(func(c *controller) { c.probeInterval = time.Hour })
+	tr.ctl.setTuning(func(c *controller) { c.trialProbeInterval = time.Hour })
+	tr.ctl.setTuning(func(c *controller) { c.reviewInterval = time.Hour })
+	tr.runner.probeFn = func(context.Context, transport.Transport) probeOutcome {
 		return probeOutcome{status: probeInconclusive}
 	}
-	tr.probeSpeed = func() (int64, int64) { return 0, 0 }
-	tr.nextProbeAt = time.Now().Add(24 * time.Hour)
+	tr.runner.probeSpeed = func() (int64, int64) { return 0, 0 }
+	tr.ctl.updateState(func(s *state) { s.nextProbeAt = time.Now().Add(24 * time.Hour) })
 	t.Cleanup(func() { _ = tr.Close() })
 	return &upgradeHarness{tr: tr, primary: primary, secondary: secondary, altSvc: altSvc}
 }
@@ -70,12 +70,16 @@ func retryBackoffFor(count int) time.Duration {
 }
 
 func phaseOf(tr *Transport) upgradePhase {
-	return upgradePhase(tr.upgrade.Load())
+	return tr.ctl.stateSnapshot().upgrade
+}
+
+func phaseOfLocked(tr *Transport) upgradePhase {
+	return tr.ctl.st.upgrade
 }
 
 // injectProbe 模拟一轮已完成的成对探针；h3 有结果时像生产路径一样先建出 h3 传输。
 func (h *upgradeHarness) injectProbe(at time.Time, h2, h3 probeOutcome) {
-	h.injectProbeFrom(at, h2, h3, probeRoundLaunch{phase: phaseOf(h.tr), epoch: h.tr.upgradeEpoch.Load()})
+	h.injectProbeFrom(at, h2, h3, probeRoundLaunch{phase: phaseOf(h.tr), epoch: h.tr.ctl.stateSnapshot().upgradeEpoch})
 }
 
 // injectProbeFrom 模拟一轮从指定发起相位开始、现在才返回的探针。
@@ -83,20 +87,20 @@ func (h *upgradeHarness) injectProbeFrom(at time.Time, h2, h3 probeOutcome, laun
 	if h3.status != probeInconclusive {
 		_, _ = h.tr.secondaryTransport()
 	}
-	h.tr.stateMu.Lock()
-	h.tr.probeRound++
-	round := h.tr.probeRound
-	h.tr.applyProbeRoundLocked(at, round, h2, h3, false, launch)
-	h.tr.evaluatePhaseLocked(at)
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	h.tr.ctl.st.probeRound++
+	round := h.tr.ctl.st.probeRound
+	h.tr.ctl.applyProbeRoundLocked(at, round, h2, h3, false, launch)
+	h.tr.ctl.evaluatePhaseLocked(at)
+	h.tr.ctl.mu.Unlock()
 }
 
 func (h *upgradeHarness) waitProbeCalls(t *testing.T, calls *atomic.Int32, want int32) {
 	t.Helper()
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		h.tr.stateMu.Lock()
-		inFlight := h.tr.probeInFlight
-		h.tr.stateMu.Unlock()
+		h.tr.ctl.mu.Lock()
+		inFlight := h.tr.ctl.st.probeInFlight
+		h.tr.ctl.mu.Unlock()
 		got := calls.Load()
 		assert.False(c, inFlight, "probe still in flight")
 		assert.Equal(c, want, got, "probe calls = %d, want %d", got, want)
@@ -105,7 +109,7 @@ func (h *upgradeHarness) waitProbeCalls(t *testing.T, calls *atomic.Int32, want 
 
 // prime 在未宣告 Alt-Svc 前调用一次，让被动采样建立零基线。
 func (h *upgradeHarness) prime(at time.Time) {
-	h.tr.upgradeTick(at)
+	h.tr.ctl.upgradeTick(at)
 }
 
 // startRepairTrial 启动一次修复型试用并初始化 h3 的被动采样基线，返回 trial 开始时刻。
@@ -116,7 +120,7 @@ func (h *upgradeHarness) startRepairTrial(t *testing.T, base time.Time) time.Tim
 	start := base.Add(time.Second)
 	h.injectProbe(start, outcomeOK(20<<10, 60*time.Millisecond), outcomeOK(400<<10, 80*time.Millisecond))
 	require.Equal(t, upgradeTrial, phaseOf(h.tr), "phase = %v, want trial after a low h2 probe", phaseOf(h.tr))
-	h.tr.upgradeTick(start.Add(time.Millisecond)) // 初始化 h3 被动基线
+	h.tr.ctl.upgradeTick(start.Add(time.Millisecond)) // 初始化 h3 被动基线
 	return start
 }
 
@@ -128,7 +132,7 @@ func (h *upgradeHarness) startOpportunityTrial(t *testing.T, base time.Time) tim
 	start := base.Add(time.Second)
 	h.injectProbe(start, outcomeOK(1<<20, 60*time.Millisecond), outcomeOK(2<<20, 60*time.Millisecond))
 	require.Equal(t, upgradeTrial, phaseOf(h.tr), "phase = %v, want opportunity trial", phaseOf(h.tr))
-	h.tr.upgradeTick(start.Add(time.Millisecond))
+	h.tr.ctl.upgradeTick(start.Add(time.Millisecond))
 	return start
 }
 
@@ -226,7 +230,7 @@ func TestRepairTrialConfirmsByProbes(t *testing.T) {
 	h := newUpgradeHarness(t)
 	base := time.Now()
 	start := h.startRepairTrial(t, base)
-	h.tr.upgradeTick(start.Add(10 * time.Second))
+	h.tr.ctl.upgradeTick(start.Add(10 * time.Second))
 	{
 		phase := phaseOf(h.tr)
 		require.Equal(t, upgradeTrial, phase, "phase = %v, want trial before a new probe round", phase)
@@ -296,7 +300,7 @@ func TestTrialTimesOutWithoutEvidence(t *testing.T) {
 	h := newUpgradeHarness(t)
 	base := time.Now()
 	start := h.startRepairTrial(t, base)
-	h.tr.upgradeTick(start.Add(config.H3UpgradeTrialTimeout + time.Second))
+	h.tr.ctl.upgradeTick(start.Add(config.H3UpgradeTrialTimeout + time.Second))
 	{
 		phase := phaseOf(h.tr)
 		require.Equal(t, upgradeOff, phase, "phase = %v, want off after trial timeout", phase)
@@ -360,7 +364,7 @@ func TestRepairTrialConfirmsWithFailedH2Probe(t *testing.T) {
 	}
 
 	// 触发试用的 h3 探针已消费，不能立即算第一次确认。
-	h.tr.upgradeTick(start.Add(10 * time.Second))
+	h.tr.ctl.upgradeTick(start.Add(10 * time.Second))
 	{
 		phase := phaseOf(h.tr)
 		require.Equal(t, upgradeTrial, phase, "phase = %v, want trial before a new probe round", phase)
@@ -394,7 +398,7 @@ func TestRepairTrialStopsWhenH2ProbeRecovers(t *testing.T) {
 		phase := phaseOf(h.tr)
 		require.Equal(t, upgradeOff, phase, "phase = %v, want off after the h2 probe recovered healthy", phase)
 	}
-	require.False(t, h.tr.h3CoolingDown(), "h2 recovery must end the trial without cooling down h3")
+	require.False(t, h.tr.ctl.h3CoolingDown(), "h2 recovery must end the trial without cooling down h3")
 	before := h.primary.opened.Load()
 	stream, err := h.tr.Open(context.Background(), transport.OpenRequest{})
 	require.NoError(t, err, "Open after h2 recovery")
@@ -439,12 +443,12 @@ func TestRepairTrialStaleProbeIsNotRecovery(t *testing.T) {
 		phase := phaseOf(h.tr)
 		require.Equal(t, upgradeTrial, phase, "phase = %v, want repair trial", phase)
 	}
-	h.tr.stateMu.Lock()
-	h.tr.trial.until = start.Add(time.Hour)
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	h.tr.ctl.st.trial.until = start.Add(time.Hour)
+	h.tr.ctl.mu.Unlock()
 
 	late := start.Add(config.H3UpgradeProbeTTL + time.Second)
-	h.tr.upgradeTick(late)
+	h.tr.ctl.upgradeTick(late)
 	{
 		phase := phaseOf(h.tr)
 		require.Equal(t, upgradeTrial, phase, "phase = %v, want trial while probe evidence is stale", phase)
@@ -455,7 +459,7 @@ func TestRepairTrialStaleProbeIsNotRecovery(t *testing.T) {
 		phase := phaseOf(h.tr)
 		require.Equal(t, upgradeOff, phase, "phase = %v, want off after a fresh healthy h2 probe", phase)
 	}
-	require.False(t, h.tr.h3CoolingDown(), "h2 probe recovery must end the trial without cooling down h3")
+	require.False(t, h.tr.ctl.h3CoolingDown(), "h2 probe recovery must end the trial without cooling down h3")
 }
 
 // 保留 h3 后不再强制定时切回 h2；只有 h2 探针恢复且 h3 不再明显更优（连续两轮）才回退。
@@ -533,9 +537,9 @@ func TestUpgradeOpenFailureFallsBackToH2(t *testing.T) {
 			require.Equal(t, int32(i), got, "h3 opened %d times after %d failures, want %d", got, i, i)
 		}
 	}
-	h.tr.stateMu.Lock()
-	streak, next := h.tr.upgradeFailStreak, h.tr.nextProbeAt
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	streak, next := h.tr.ctl.st.upgradeFailStreak, h.tr.ctl.st.nextProbeAt
+	h.tr.ctl.mu.Unlock()
 	require.False(t, streak != 0 || !next.IsZero(), "streak = %d nextProbeAt = %v, want threshold to request an immediate probe", streak, next)
 }
 
@@ -553,22 +557,22 @@ func TestUpgradeStreamLivenessFeedback(t *testing.T) {
 		_ = stream.Close()
 	}
 	streak := func() int {
-		h.tr.stateMu.Lock()
-		defer h.tr.stateMu.Unlock()
-		return h.tr.upgradeFailStreak
+		h.tr.ctl.mu.Lock()
+		defer h.tr.ctl.mu.Unlock()
+		return h.tr.ctl.st.upgradeFailStreak
 	}
 
 	for range config.H3UpgradeStreamFailThreshold {
 		awaitH3(context.Canceled)
 	}
 	{
-		phase := phaseOf(h.tr)
+		phase := phaseOfLocked(h.tr)
 		require.False(t, phase != upgradeTrial || streak() != 0, "phase = %v streak = %d, want trial with no failure for canceled streams", phase, streak())
 	}
 
 	awaitH3(context.DeadlineExceeded)
 	{
-		phase := phaseOf(h.tr)
+		phase := phaseOfLocked(h.tr)
 		require.False(t, phase != upgradeTrial || streak() != 1, "phase = %v streak = %d, want trial with one failure", phase, streak())
 	}
 	awaitH3(nil)
@@ -577,17 +581,17 @@ func TestUpgradeStreamLivenessFeedback(t *testing.T) {
 	awaitH3(context.DeadlineExceeded)
 	awaitH3(context.DeadlineExceeded)
 	{
-		phase := phaseOf(h.tr)
+		phase := phaseOfLocked(h.tr)
 		require.Equal(t, upgradeTrial, phase, "phase = %v, want trial after consecutive h3 first-response failures", phase)
 	}
 	{
-		got := h.tr.h3Failures.Load()
-		require.EqualValues(t, 0, got, "h3Failures = %d, want 0; liveness failures are not rescue failures", got)
+		got := h.tr.ctl.st.h3Failures
+		require.Equal(t, 0, got, "h3Failures = %d, want 0; liveness failures are not rescue failures", got)
 	}
-	require.False(t, h.tr.h3CoolingDown() || h.tr.h3ProbeCoolingDown(time.Now()), "upgrade stream failures must not trigger rescue or quality-probe cooldown")
-	h.tr.stateMu.Lock()
-	cool, next := h.tr.cooldownUntil, h.tr.nextProbeAt
-	h.tr.stateMu.Unlock()
+	require.False(t, h.tr.ctl.h3CoolingDown() || h.tr.ctl.h3ProbeCoolingDown(time.Now()), "upgrade stream failures must not trigger rescue or quality-probe cooldown")
+	h.tr.ctl.mu.Lock()
+	cool, next := h.tr.ctl.st.cooldownUntil, h.tr.ctl.st.nextProbeAt
+	h.tr.ctl.mu.Unlock()
 	require.False(t, !cool.IsZero() || !next.IsZero(), "cooldown = %v nextProbeAt = %v, want immediate probe without upgrade cooldown", cool, next)
 	{
 		up := h.tr.Stats().H3Upgrade
@@ -606,7 +610,7 @@ func TestUpgradedStreamFailureRequestsProbe(t *testing.T) {
 	h := newUpgradeHarness(t)
 	h.startUpgraded(t, time.Now())
 	var calls atomic.Int32
-	h.tr.probeFn = func(context.Context, transport.Transport) probeOutcome {
+	h.tr.runner.probeFn = func(context.Context, transport.Transport) probeOutcome {
 		calls.Add(1)
 		return probeOutcome{status: probeInconclusive}
 	}
@@ -622,12 +626,12 @@ func TestUpgradedStreamFailureRequestsProbe(t *testing.T) {
 			require.Equal(t, upgradeUpgraded, phase, "phase = %v after %d failure(s), want upgraded until the probe decides", phase, i)
 		}
 	}
-	h.tr.stateMu.Lock()
-	cool, next := h.tr.cooldownUntil, h.tr.nextProbeAt
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	cool, next := h.tr.ctl.st.cooldownUntil, h.tr.ctl.st.nextProbeAt
+	h.tr.ctl.mu.Unlock()
 	require.False(t, !cool.IsZero() || !next.IsZero(), "cooldown = %v nextProbeAt = %v, want immediate probe without upgrade cooldown", cool, next)
-	require.False(t, h.tr.h3CoolingDown(), "stream failures must not trigger the rescue cooldown")
-	h.tr.upgradeTick(time.Now())
+	require.False(t, h.tr.ctl.h3CoolingDown(), "stream failures must not trigger the rescue cooldown")
+	h.tr.ctl.upgradeTick(time.Now())
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		got := calls.Load()
 		assert.EqualValues(c, 2, got, "probe calls = %d, want one h2/h3 pair after stream failures", got)
@@ -638,50 +642,50 @@ func TestUpgradedStreamFailureRequestsProbe(t *testing.T) {
 func TestUpgradeStreamFailureRequiresCurrentEpoch(t *testing.T) {
 	h := newUpgradeHarness(t)
 	h.startUpgraded(t, time.Now())
-	epoch := h.tr.upgradeEpoch.Load()
-	h.tr.stateMu.Lock()
-	initialNext := h.tr.nextProbeAt
-	h.tr.stateMu.Unlock()
+	epoch := h.tr.ctl.stateSnapshot().upgradeEpoch
+	h.tr.ctl.mu.Lock()
+	initialNext := h.tr.ctl.st.nextProbeAt
+	h.tr.ctl.mu.Unlock()
 
 	for range config.H3UpgradeStreamFailThreshold {
-		h.tr.observeUpgradeResult(epoch-1, false)
+		h.tr.ctl.observeUpgradeResult(epoch-1, false)
 	}
 	{
 		phase := phaseOf(h.tr)
 		require.Equal(t, upgradeUpgraded, phase, "phase = %v, want upgraded after stale stream failures", phase)
 	}
-	h.tr.stateMu.Lock()
-	streak, next := h.tr.upgradeFailStreak, h.tr.nextProbeAt
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	streak, next := h.tr.ctl.st.upgradeFailStreak, h.tr.ctl.st.nextProbeAt
+	h.tr.ctl.mu.Unlock()
 	require.False(t, streak != 0 || !next.Equal(initialNext), "stale stream failures must not accumulate or schedule probes: streak=%d next=%v", streak, next)
 
-	h.tr.observeUpgradeResult(epoch, false)
-	h.tr.stateMu.Lock()
-	streak = h.tr.upgradeFailStreak
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.observeUpgradeResult(epoch, false)
+	h.tr.ctl.mu.Lock()
+	streak = h.tr.ctl.st.upgradeFailStreak
+	h.tr.ctl.mu.Unlock()
 	{
 		phase := phaseOf(h.tr)
 		require.False(t, phase != upgradeUpgraded || streak != 1, "current stream failure phase = %v streak = %d, want upgraded with 1 failure", phase, streak)
 	}
-	h.tr.observeUpgradeResult(epoch, false)
-	h.tr.stateMu.Lock()
-	streak, next = h.tr.upgradeFailStreak, h.tr.nextProbeAt
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.observeUpgradeResult(epoch, false)
+	h.tr.ctl.mu.Lock()
+	streak, next = h.tr.ctl.st.upgradeFailStreak, h.tr.ctl.st.nextProbeAt
+	h.tr.ctl.mu.Unlock()
 	{
 		phase := phaseOf(h.tr)
 		require.False(t, phase != upgradeUpgraded || streak != 0 || !next.IsZero(), "threshold phase = %v streak = %d next = %v, want upgraded with an immediate probe", phase, streak, next)
 	}
 
-	h.tr.stateMu.Lock()
-	h.tr.revertUpgradeLocked(time.Now(), "test exit", 0)
-	h.tr.nextProbeAt = time.Now().Add(time.Hour)
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	h.tr.ctl.revertUpgradeLocked(time.Now(), "test exit", 0)
+	h.tr.ctl.st.nextProbeAt = time.Now().Add(time.Hour)
+	h.tr.ctl.mu.Unlock()
 	for range config.H3UpgradeStreamFailThreshold {
-		h.tr.observeUpgradeResult(epoch, false)
+		h.tr.ctl.observeUpgradeResult(epoch, false)
 	}
-	h.tr.stateMu.Lock()
-	next = h.tr.nextProbeAt
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	next = h.tr.ctl.st.nextProbeAt
+	h.tr.ctl.mu.Unlock()
 	require.True(t, next.After(time.Now()), "stream failures in off phase must not schedule probes, next=%v", next)
 }
 
@@ -690,25 +694,25 @@ func TestUpgradeStreamFailureRequiresCurrentEpoch(t *testing.T) {
 func TestUpgradeStreamProbeTriggerThrottled(t *testing.T) {
 	h := newUpgradeHarness(t)
 	h.startUpgraded(t, time.Now())
-	epoch := h.tr.upgradeEpoch.Load()
+	epoch := h.tr.ctl.stateSnapshot().upgradeEpoch
 	now := time.Now()
 
-	h.tr.stateMu.Lock()
-	h.tr.lastProbeAt = now
-	h.tr.nextProbeAt = now.Add(time.Hour)
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	h.tr.ctl.st.lastProbeAt = now
+	h.tr.ctl.st.nextProbeAt = now.Add(time.Hour)
+	h.tr.ctl.mu.Unlock()
 	for range config.H3UpgradeStreamFailThreshold {
-		h.tr.observeUpgradeResult(epoch, false)
+		h.tr.ctl.observeUpgradeResult(epoch, false)
 	}
-	h.tr.stateMu.Lock()
-	streak, next, pending := h.tr.upgradeFailStreak, h.tr.nextProbeAt, h.tr.probeUrgentPending
-	backoff := h.tr.probeUrgentBackoffUntil
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	streak, next, pending := h.tr.ctl.st.upgradeFailStreak, h.tr.ctl.st.nextProbeAt, h.tr.ctl.st.probeUrgentPending
+	backoff := h.tr.ctl.st.probeUrgentBackoffUntil
+	h.tr.ctl.mu.Unlock()
 	require.False(t, !next.Equal(now.Add(time.Hour)) || streak != config.H3UpgradeStreamFailThreshold || !pending, "next=%v streak=%d pending=%v, want evidence retained and urgent probe scheduled", next, streak, pending)
 	require.False(t, !backoff.After(time.Now()) || backoff.Sub(now) > config.H3UpgradeStreamProbeMinInterval+time.Second, "probeUrgentBackoffUntil = %v (from %v), want the min interval", backoff, now)
 
 	var calls atomic.Int32
-	h.tr.probeFn = func(_ context.Context, tr transport.Transport) probeOutcome {
+	h.tr.runner.probeFn = func(_ context.Context, tr transport.Transport) probeOutcome {
 		calls.Add(1)
 		if tr == h.primary {
 			return outcomeOK(1<<20, 60*time.Millisecond)
@@ -716,17 +720,17 @@ func TestUpgradeStreamProbeTriggerThrottled(t *testing.T) {
 		return outcomeOK(2<<20, 60*time.Millisecond)
 	}
 	// 最小间隔内判定周期不发起。
-	h.tr.upgradeTick(now.Add(time.Second))
+	h.tr.ctl.upgradeTick(now.Add(time.Second))
 	{
 		got := calls.Load()
 		require.EqualValues(t, 0, got, "urgent probe launched inside the min interval: calls=%d", got)
 	}
 	// 间隔到期后无需新的失败或周期探针即可自动发起。
-	h.tr.upgradeTick(now.Add(config.H3UpgradeStreamProbeMinInterval + time.Second))
+	h.tr.ctl.upgradeTick(now.Add(config.H3UpgradeStreamProbeMinInterval + time.Second))
 	h.waitProbeCalls(t, &calls, 2)
-	h.tr.stateMu.Lock()
-	streak, pending = h.tr.upgradeFailStreak, h.tr.probeUrgentPending
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	streak, pending = h.tr.ctl.st.upgradeFailStreak, h.tr.ctl.st.probeUrgentPending
+	h.tr.ctl.mu.Unlock()
 	require.False(t, streak != 0 || pending, "after urgent probe launch: streak=%d pending=%v, want 0/false", streak, pending)
 }
 
@@ -745,11 +749,11 @@ func TestUrgentProbeRunsWhileBusyAndReverts(t *testing.T) {
 			tt.start(h, base)
 			wantPhase := phaseOf(h.tr)
 			h.primary.stats.ActiveStreams = config.H3UpgradeIdleMaxStreams + 1
-			h.tr.probeSpeed = func() (int64, int64) {
+			h.tr.runner.probeSpeed = func() (int64, int64) {
 				return config.H3UpgradeIdleMaxUploadBPS + 1, config.H3UpgradeIdleMaxDownloadBPS + 1
 			}
 			var calls atomic.Int32
-			h.tr.probeFn = func(_ context.Context, tr transport.Transport) probeOutcome {
+			h.tr.runner.probeFn = func(_ context.Context, tr transport.Transport) probeOutcome {
 				calls.Add(1)
 				if tr == h.primary {
 					return outcomeOK(20<<10, 60*time.Millisecond)
@@ -769,11 +773,11 @@ func TestUrgentProbeRunsWhileBusyAndReverts(t *testing.T) {
 			waitProbe := func(wantCalls int32, want upgradePhase) {
 				t.Helper()
 				require.EventuallyWithT(t, func(c *assert.CollectT) {
-					h.tr.stateMu.Lock()
-					inFlight := h.tr.probeInFlight
+					h.tr.ctl.mu.Lock()
+					inFlight := h.tr.ctl.st.probeInFlight
 					gotCalls := calls.Load()
-					gotPhase := phaseOf(h.tr)
-					h.tr.stateMu.Unlock()
+					gotPhase := phaseOfLocked(h.tr)
+					h.tr.ctl.mu.Unlock()
 					assert.False(c, inFlight, "probe still in flight")
 					assert.Equal(c, wantCalls, gotCalls, "probe calls = %d, want %d", gotCalls, wantCalls)
 					assert.Equal(c, want, gotPhase, "phase = %v, want %v", gotPhase, want)
@@ -781,27 +785,27 @@ func TestUrgentProbeRunsWhileBusyAndReverts(t *testing.T) {
 			}
 
 			failStreams()
-			h.tr.stateMu.Lock()
-			pending := h.tr.probeUrgentPending
-			h.tr.stateMu.Unlock()
+			h.tr.ctl.mu.Lock()
+			pending := h.tr.ctl.st.probeUrgentPending
+			h.tr.ctl.mu.Unlock()
 			require.True(t, pending, "stream failures must request an urgent probe")
-			h.tr.upgradeTick(time.Now())
+			h.tr.ctl.upgradeTick(time.Now())
 			waitProbe(2, wantPhase)
-			h.tr.stateMu.Lock()
-			h3Streak := h.tr.h3ProbeFailStreak
-			qualityFailed := h.tr.quality.h2.probeFailed || h.tr.quality.h3.probeFailed
-			h.tr.stateMu.Unlock()
+			h.tr.ctl.mu.Lock()
+			h3Streak := h.tr.ctl.st.h3ProbeFailStreak
+			qualityFailed := h.tr.ctl.st.quality.h2.probeFailed || h.tr.ctl.st.quality.h3.probeFailed
+			h.tr.ctl.mu.Unlock()
 			require.Equal(t, 1, h3Streak, "h3ProbeFailStreak = %d, want 1 after the first h2-ok/h3-fail urgent probe", h3Streak)
 			require.False(t, qualityFailed, "urgent probe must not update quality samples")
 
-			h.tr.stateMu.Lock()
-			h.tr.lastProbeAt = time.Now().Add(-config.H3UpgradeStreamProbeMinInterval - time.Second)
-			h.tr.stateMu.Unlock()
+			h.tr.ctl.mu.Lock()
+			h.tr.ctl.st.lastProbeAt = time.Now().Add(-config.H3UpgradeStreamProbeMinInterval - time.Second)
+			h.tr.ctl.mu.Unlock()
 			failStreams()
-			h.tr.upgradeTick(time.Now())
+			h.tr.ctl.upgradeTick(time.Now())
 			waitProbe(4, upgradeOff)
-			require.True(t, h.tr.h3ProbeCoolingDown(time.Now()), "consecutive h3-only probe failures must pause quality probes")
-			require.False(t, h.tr.h3CoolingDown(), "h3-only probe failures must not pause h3 rescue")
+			require.True(t, h.tr.ctl.h3ProbeCoolingDown(time.Now()), "consecutive h3-only probe failures must pause quality probes")
+			require.False(t, h.tr.ctl.h3CoolingDown(), "h3-only probe failures must not pause h3 rescue")
 		})
 	}
 }
@@ -810,26 +814,26 @@ func TestUrgentProbeRunsWhileBusyAndReverts(t *testing.T) {
 func TestUpgradeStreamFailureEvidenceRetainedWhileProbeInFlight(t *testing.T) {
 	h := newUpgradeHarness(t)
 	h.startUpgraded(t, time.Now())
-	epoch := h.tr.upgradeEpoch.Load()
+	epoch := h.tr.ctl.stateSnapshot().upgradeEpoch
 	now := time.Now()
-	h.tr.stateMu.Lock()
-	h.tr.probeInFlight = true
-	h.tr.nextProbeAt = now.Add(time.Hour)
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	h.tr.ctl.st.probeInFlight = true
+	h.tr.ctl.st.nextProbeAt = now.Add(time.Hour)
+	h.tr.ctl.mu.Unlock()
 	for range config.H3UpgradeStreamFailThreshold {
-		h.tr.observeUpgradeResult(epoch, false)
+		h.tr.ctl.observeUpgradeResult(epoch, false)
 	}
-	h.tr.stateMu.Lock()
-	streak, next, pending := h.tr.upgradeFailStreak, h.tr.nextProbeAt, h.tr.probeUrgentPending
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	streak, next, pending := h.tr.ctl.st.upgradeFailStreak, h.tr.ctl.st.nextProbeAt, h.tr.ctl.st.probeUrgentPending
+	h.tr.ctl.mu.Unlock()
 	require.False(t, streak != config.H3UpgradeStreamFailThreshold || !next.Equal(now.Add(time.Hour)) || pending, "streak=%d next=%v pending=%v, want rejected evidence retained", streak, next, pending)
-	h.tr.stateMu.Lock()
-	h.tr.probeInFlight = false
-	h.tr.stateMu.Unlock()
-	h.tr.observeUpgradeResult(epoch, false)
-	h.tr.stateMu.Lock()
-	streak, next, pending = h.tr.upgradeFailStreak, h.tr.nextProbeAt, h.tr.probeUrgentPending
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	h.tr.ctl.st.probeInFlight = false
+	h.tr.ctl.mu.Unlock()
+	h.tr.ctl.observeUpgradeResult(epoch, false)
+	h.tr.ctl.mu.Lock()
+	streak, next, pending = h.tr.ctl.st.upgradeFailStreak, h.tr.ctl.st.nextProbeAt, h.tr.ctl.st.probeUrgentPending
+	h.tr.ctl.mu.Unlock()
 	require.False(t, streak != 0 || !next.IsZero() || !pending, "streak=%d next=%v pending=%v, want retained evidence to trigger once the probe finishes", streak, next, pending)
 }
 
@@ -840,17 +844,17 @@ func TestPeriodicRateLimitBackoffDoesNotBlockUrgentAttribution(t *testing.T) {
 	h.startUpgraded(t, base)
 	at := base.Add(time.Second)
 	h.injectProbe(at, probeOutcome{status: probeRateLimited}, probeOutcome{status: probeRateLimited})
-	epoch := h.tr.upgradeEpoch.Load()
-	backoffUntil := at.Add(h.tr.reviewInterval)
-	urgentBackoffUntil := at.Add(min(h.tr.reviewInterval, config.H3UpgradeProbeUrgentMaxBackoff))
-	h.tr.stateMu.Lock()
-	require.True(t, h.tr.probeBackoffUntil.Equal(backoffUntil), "probeBackoffUntil = %v, want %v", h.tr.probeBackoffUntil, backoffUntil)
-	require.True(t, h.tr.probeUrgentBackoffUntil.Equal(urgentBackoffUntil), "probeUrgentBackoffUntil = %v, want %v", h.tr.probeUrgentBackoffUntil, urgentBackoffUntil)
-	h.tr.lastProbeAt = at.Add(-config.H3UpgradeStreamProbeMinInterval - time.Second)
-	h.tr.stateMu.Unlock()
+	epoch := h.tr.ctl.stateSnapshot().upgradeEpoch
+	backoffUntil := at.Add(h.tr.ctl.reviewInterval)
+	urgentBackoffUntil := at.Add(min(h.tr.ctl.reviewInterval, config.H3UpgradeProbeUrgentMaxBackoff))
+	h.tr.ctl.mu.Lock()
+	require.True(t, h.tr.ctl.st.probeBackoffUntil.Equal(backoffUntil), "probeBackoffUntil = %v, want %v", h.tr.ctl.st.probeBackoffUntil, backoffUntil)
+	require.True(t, h.tr.ctl.st.probeUrgentBackoffUntil.Equal(urgentBackoffUntil), "probeUrgentBackoffUntil = %v, want %v", h.tr.ctl.st.probeUrgentBackoffUntil, urgentBackoffUntil)
+	h.tr.ctl.st.lastProbeAt = at.Add(-config.H3UpgradeStreamProbeMinInterval - time.Second)
+	h.tr.ctl.mu.Unlock()
 
 	var calls atomic.Int32
-	h.tr.probeFn = func(_ context.Context, tr transport.Transport) probeOutcome {
+	h.tr.runner.probeFn = func(_ context.Context, tr transport.Transport) probeOutcome {
 		calls.Add(1)
 		if tr == h.primary {
 			return outcomeOK(20<<10, 60*time.Millisecond)
@@ -858,36 +862,36 @@ func TestPeriodicRateLimitBackoffDoesNotBlockUrgentAttribution(t *testing.T) {
 		return outcomeFailed()
 	}
 	for range config.H3UpgradeStreamFailThreshold {
-		h.tr.observeUpgradeResult(epoch, false)
+		h.tr.ctl.observeUpgradeResult(epoch, false)
 	}
-	h.tr.stateMu.Lock()
-	streak, next, pending := h.tr.upgradeFailStreak, h.tr.nextProbeAt, h.tr.probeUrgentPending
-	urgentBackoff := h.tr.probeUrgentBackoffUntil
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	streak, next, pending := h.tr.ctl.st.upgradeFailStreak, h.tr.ctl.st.nextProbeAt, h.tr.ctl.st.probeUrgentPending
+	urgentBackoff := h.tr.ctl.st.probeUrgentBackoffUntil
+	h.tr.ctl.mu.Unlock()
 	require.False(t, streak != config.H3UpgradeStreamFailThreshold || !next.Equal(backoffUntil) || !pending || !urgentBackoff.Equal(urgentBackoffUntil), "streak=%d next=%v pending=%v urgentBackoff=%v, want evidence pending until the urgent backoff expires", streak, next, pending, urgentBackoff)
 
 	now := time.Now()
-	h.tr.stateMu.Lock()
-	h.tr.probeUrgentBackoffUntil = now.Add(-time.Second)
-	h.tr.nextProbeAt = now.Add(-time.Second)
-	h.tr.stateMu.Unlock()
-	h.tr.observeUpgradeResult(epoch, false)
-	h.tr.stateMu.Lock()
-	streak, next, pending = h.tr.upgradeFailStreak, h.tr.nextProbeAt, h.tr.probeUrgentPending
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	h.tr.ctl.st.probeUrgentBackoffUntil = now.Add(-time.Second)
+	h.tr.ctl.st.nextProbeAt = now.Add(-time.Second)
+	h.tr.ctl.mu.Unlock()
+	h.tr.ctl.observeUpgradeResult(epoch, false)
+	h.tr.ctl.mu.Lock()
+	streak, next, pending = h.tr.ctl.st.upgradeFailStreak, h.tr.ctl.st.nextProbeAt, h.tr.ctl.st.probeUrgentPending
+	h.tr.ctl.mu.Unlock()
 	require.False(t, streak != 0 || !pending, "streak=%d next=%v pending=%v, want retained failures to stay pending after urgent backoff expires", streak, next, pending)
-	h.tr.upgradeTick(now)
+	h.tr.ctl.upgradeTick(now)
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		h.tr.stateMu.Lock()
-		inFlight := h.tr.probeInFlight
-		h.tr.stateMu.Unlock()
+		h.tr.ctl.mu.Lock()
+		inFlight := h.tr.ctl.st.probeInFlight
+		h.tr.ctl.mu.Unlock()
 		got := calls.Load()
 		assert.False(c, inFlight, "probe still in flight")
 		assert.EqualValues(c, 2, got, "probe calls = %d, want urgent probe to run while periodic backoff is still active", got)
 	}, 3*time.Second, 5*time.Millisecond)
-	h.tr.stateMu.Lock()
-	phase, periodicBackoff := phaseOf(h.tr), h.tr.probeBackoffUntil
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	phase, periodicBackoff := phaseOfLocked(h.tr), h.tr.ctl.st.probeBackoffUntil
+	h.tr.ctl.mu.Unlock()
 	require.False(t, phase != upgradeUpgraded || !periodicBackoff.Equal(backoffUntil), "phase=%v periodic backoff=%v, want upgraded with periodic backoff %v preserved", phase, periodicBackoff, backoffUntil)
 }
 
@@ -895,63 +899,63 @@ func TestPeriodicRateLimitBackoffDoesNotBlockUrgentAttribution(t *testing.T) {
 func TestUrgentProbeRateLimitedRetriesAfterBackoff(t *testing.T) {
 	h := newUpgradeHarness(t)
 	h.startUpgraded(t, time.Now())
-	h.tr.probeInterval = config.H3UpgradeProbeInterval
+	h.tr.ctl.setTuning(func(c *controller) { c.probeInterval = config.H3UpgradeProbeInterval })
 	h.primary.stats.ActiveStreams = config.H3UpgradeIdleMaxStreams + 1
-	epoch := h.tr.upgradeEpoch.Load()
+	epoch := h.tr.ctl.stateSnapshot().upgradeEpoch
 	var calls atomic.Int32
-	h.tr.probeFn = func(context.Context, transport.Transport) probeOutcome {
+	h.tr.runner.probeFn = func(context.Context, transport.Transport) probeOutcome {
 		calls.Add(1)
 		return probeOutcome{status: probeRateLimited}
 	}
 	for range config.H3UpgradeStreamFailThreshold {
-		h.tr.observeUpgradeResult(epoch, false)
+		h.tr.ctl.observeUpgradeResult(epoch, false)
 	}
 	waitProbe := func(wantCalls int32, wantPending bool) {
 		t.Helper()
 		require.EventuallyWithT(t, func(c *assert.CollectT) {
-			h.tr.stateMu.Lock()
-			inFlight := h.tr.probeInFlight
+			h.tr.ctl.mu.Lock()
+			inFlight := h.tr.ctl.st.probeInFlight
 			gotCalls := calls.Load()
-			pending := h.tr.probeUrgentPending
-			h.tr.stateMu.Unlock()
+			pending := h.tr.ctl.st.probeUrgentPending
+			h.tr.ctl.mu.Unlock()
 			assert.False(c, inFlight, "probe still in flight")
 			assert.Equal(c, wantCalls, gotCalls, "probe calls = %d, want %d", gotCalls, wantCalls)
 			assert.Equal(c, wantPending, pending, "probe urgent pending = %v, want %v", pending, wantPending)
 		}, 3*time.Second, 5*time.Millisecond, "probe wait: calls/pending did not converge (want calls=%d pending=%v)", wantCalls, wantPending)
 	}
 
-	h.tr.upgradeTick(time.Now())
+	h.tr.ctl.upgradeTick(time.Now())
 	waitProbe(2, true)
-	h.tr.stateMu.Lock()
-	phase, backoffUntil, urgentBackoffUntil := phaseOf(h.tr), h.tr.probeBackoffUntil, h.tr.probeUrgentBackoffUntil
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	phase, backoffUntil, urgentBackoffUntil := phaseOfLocked(h.tr), h.tr.ctl.st.probeBackoffUntil, h.tr.ctl.st.probeUrgentBackoffUntil
+	h.tr.ctl.mu.Unlock()
 	require.False(t, phase != upgradeUpgraded || !backoffUntil.After(time.Now()), "phase=%v backoffUntil=%v, want upgraded with future rate-limit backoff", phase, backoffUntil)
 	require.False(t, !urgentBackoffUntil.After(time.Now()) || urgentBackoffUntil.After(time.Now().Add(config.H3UpgradeProbeUrgentMaxBackoff)), "probeUrgentBackoffUntil=%v, want a future short urgent backoff", urgentBackoffUntil)
 
-	h.tr.upgradeTick(time.Now())
+	h.tr.ctl.upgradeTick(time.Now())
 	{
 		got := calls.Load()
 		require.EqualValues(t, 2, got, "probe calls=%d during rate-limit backoff, want 2", got)
 	}
 
 	now := time.Now()
-	h.tr.stateMu.Lock()
-	h.tr.probeBackoffUntil = now.Add(-time.Second)
-	h.tr.probeUrgentBackoffUntil = now.Add(-time.Second)
-	h.tr.nextProbeAt = now.Add(-time.Second)
-	h.tr.stateMu.Unlock()
-	h.tr.probeFn = func(_ context.Context, tr transport.Transport) probeOutcome {
+	h.tr.ctl.mu.Lock()
+	h.tr.ctl.st.probeBackoffUntil = now.Add(-time.Second)
+	h.tr.ctl.st.probeUrgentBackoffUntil = now.Add(-time.Second)
+	h.tr.ctl.st.nextProbeAt = now.Add(-time.Second)
+	h.tr.ctl.mu.Unlock()
+	h.tr.runner.probeFn = func(_ context.Context, tr transport.Transport) probeOutcome {
 		calls.Add(1)
 		if tr == h.primary {
 			return outcomeOK(20<<10, 60*time.Millisecond)
 		}
 		return outcomeFailed()
 	}
-	h.tr.upgradeTick(now)
+	h.tr.ctl.upgradeTick(now)
 	waitProbe(4, false)
-	h.tr.stateMu.Lock()
-	phase, h3Streak := phaseOf(h.tr), h.tr.h3ProbeFailStreak
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	phase, h3Streak := phaseOfLocked(h.tr), h.tr.ctl.st.h3ProbeFailStreak
+	h.tr.ctl.mu.Unlock()
 	require.False(t, phase != upgradeUpgraded || h3Streak != 1, "phase=%v h3ProbeFailStreak=%d, want upgraded with one h3-only failure", phase, h3Streak)
 }
 
@@ -960,17 +964,17 @@ func TestUrgentProbeRateLimitedRetriesAfterBackoff(t *testing.T) {
 func TestRescueResultsDoNotPolluteTrial(t *testing.T) {
 	h := newUpgradeHarness(t)
 	h.startRepairTrial(t, time.Now())
-	gen := h.tr.h2DownGen.Load()
-	h.tr.observeRescue(gen, false)
-	h.tr.observeRescue(gen, false)
+	gen := h.tr.ctl.stateSnapshot().h2DownGen
+	h.tr.ctl.observeRescue(gen, false)
+	h.tr.ctl.observeRescue(gen, false)
 	{
 		phase := phaseOf(h.tr)
 		require.Equal(t, upgradeTrial, phase, "phase = %v, want trial; old rescue failures must be ignored", phase)
 	}
-	require.False(t, h.tr.h3CoolingDown(), "old rescue failures must not trigger an h3 cooldown during trial")
+	require.False(t, h.tr.ctl.h3CoolingDown(), "old rescue failures must not trigger an h3 cooldown during trial")
 	{
-		got := h.tr.h3Failures.Load()
-		require.EqualValues(t, 0, got, "h3Failures = %d, want 0; rescue results must not pollute trial", got)
+		got := h.tr.ctl.stateSnapshot().h3Failures
+		require.Equal(t, 0, got, "h3Failures = %d, want 0; rescue results must not pollute trial", got)
 	}
 }
 
@@ -978,29 +982,29 @@ func TestRescueResultsDoNotPolluteTrial(t *testing.T) {
 // 旧代次失败没有资格触发 h3 冷却。
 func TestStaleRescueResultIgnoredAcrossRecovery(t *testing.T) {
 	h := newUpgradeHarness(t)
-	h.tr.markH2Down(errors.New("tcp blocked"))
-	oldGen := h.tr.h2DownGen.Load()
+	h.tr.ctl.markH2Down(errors.New("tcp blocked"))
+	oldGen := h.tr.ctl.stateSnapshot().h2DownGen
 
-	h.tr.h2DownMu.Lock()
-	h.tr.h2Down.Store(false)
-	h.tr.h2DownMu.Unlock()
-	h.tr.observeRescue(oldGen, false)
+	h.tr.ctl.mu.Lock()
+	h.tr.ctl.st.h2Down = false
+	h.tr.ctl.mu.Unlock()
+	h.tr.ctl.observeRescue(oldGen, false)
 	{
-		got := h.tr.h3Failures.Load()
-		require.False(t, got != 0 || h.tr.h3CoolingDown(), "old rescue result leaked after recovery: failures=%d cooling=%v", got, h.tr.h3CoolingDown())
+		got := h.tr.ctl.stateSnapshot().h3Failures
+		require.False(t, got != 0 || h.tr.ctl.h3CoolingDown(), "old rescue result leaked after recovery: failures=%d cooling=%v", got, h.tr.ctl.h3CoolingDown())
 	}
 
-	h.tr.markH2Down(errors.New("tcp blocked again"))
-	h.tr.observeRescue(oldGen, false)
+	h.tr.ctl.markH2Down(errors.New("tcp blocked again"))
+	h.tr.ctl.observeRescue(oldGen, false)
 	{
-		got := h.tr.h3Failures.Load()
-		require.False(t, got != 0 || h.tr.h3CoolingDown(), "old-generation rescue result leaked into new h2Down: failures=%d cooling=%v", got, h.tr.h3CoolingDown())
+		got := h.tr.ctl.stateSnapshot().h3Failures
+		require.False(t, got != 0 || h.tr.ctl.h3CoolingDown(), "old-generation rescue result leaked into new h2Down: failures=%d cooling=%v", got, h.tr.ctl.h3CoolingDown())
 	}
 
-	h.tr.observeRescue(h.tr.h2DownGen.Load(), false)
+	h.tr.ctl.observeRescue(h.tr.ctl.stateSnapshot().h2DownGen, false)
 	{
-		got := h.tr.h3Failures.Load()
-		require.EqualValues(t, 1, got, "current-generation rescue failure count = %d, want 1", got)
+		got := h.tr.ctl.stateSnapshot().h3Failures
+		require.Equal(t, 1, got, "current-generation rescue failure count = %d, want 1", got)
 	}
 }
 
@@ -1021,8 +1025,8 @@ func TestUpgradeTrialRevertsOnFailingH3Probes(t *testing.T) {
 		phase := phaseOf(h.tr)
 		require.Equal(t, upgradeOff, phase, "phase = %v, want off after two failing h3 probes", phase)
 	}
-	require.True(t, h.tr.h3ProbeCoolingDown(time.Now()), "failing h3 probes must pause quality probes")
-	require.False(t, h.tr.h3CoolingDown(), "failing h3 probes must not pause h3 rescue")
+	require.True(t, h.tr.ctl.h3ProbeCoolingDown(time.Now()), "failing h3 probes must pause quality probes")
+	require.False(t, h.tr.ctl.h3CoolingDown(), "failing h3 probes must not pause h3 rescue")
 }
 
 // 只有同轮 h2 探针成功、h3 探针失败的连续证据才撤销升级；双失败是共享故障，不能归因到 h3。
@@ -1048,7 +1052,7 @@ func TestSharedProbeFailureDoesNotRevertUpgrade(t *testing.T) {
 					phase := phaseOf(h.tr)
 					require.Equal(t, wantPhase, phase, "phase = %v after shared h2/h3 probe failure, want %v", phase, wantPhase)
 				}
-				require.False(t, h.tr.h3ProbeCoolingDown(at), "shared probe failure must not set the h3-only probe cooldown")
+				require.False(t, h.tr.ctl.h3ProbeCoolingDown(at), "shared probe failure must not set the h3-only probe cooldown")
 			}
 
 			at = at.Add(15 * time.Second)
@@ -1071,8 +1075,8 @@ func TestSharedProbeFailureDoesNotRevertUpgrade(t *testing.T) {
 				phase := phaseOf(h.tr)
 				require.Equal(t, upgradeOff, phase, "phase = %v, want off after consecutive h3-only probe failures", phase)
 			}
-			require.True(t, h.tr.h3ProbeCoolingDown(at), "h3-only probe failures must pause quality probes")
-			require.False(t, h.tr.h3CoolingDown(), "h3-only probe failures must not pause h3 rescue")
+			require.True(t, h.tr.ctl.h3ProbeCoolingDown(at), "h3-only probe failures must pause quality probes")
+			require.False(t, h.tr.ctl.h3CoolingDown(), "h3-only probe failures must not pause h3 rescue")
 		})
 	}
 }
@@ -1084,14 +1088,14 @@ func TestProbeUnsupportedDisablesUpgrade(t *testing.T) {
 	h.prime(base)
 	h.advertise()
 	h.injectProbe(base.Add(time.Second), probeOutcome{status: probeUnsupported}, probeOutcome{status: probeUnsupported})
-	require.True(t, h.tr.probeEndpointUnsupported(time.Now()), "unsupported probe endpoint must enter retry cooldown")
+	require.True(t, h.tr.ctl.probeEndpointUnsupported(time.Now()), "unsupported probe endpoint must enter retry cooldown")
 	{
 		up := h.tr.Stats().H3Upgrade
 		require.False(t, up == nil || !up.ProbeUnsupported, "stats probe_unsupported = %+v, want true", up)
 	}
 	for i := 1; i <= 4; i++ {
 		at := base.Add(time.Duration(i*5) * time.Second)
-		h.tr.upgradeTick(at)
+		h.tr.ctl.upgradeTick(at)
 	}
 	{
 		phase := phaseOf(h.tr)
@@ -1113,13 +1117,13 @@ func TestProbeUnsupportedAbortsTrial(t *testing.T) {
 		phase := phaseOf(h.tr)
 		require.Equal(t, upgradeOff, phase, "phase = %v, want off after the probe endpoint becomes unavailable", phase)
 	}
-	require.True(t, h.tr.probeEndpointUnsupported(time.Now()), "probe endpoint must stay in retry cooldown")
+	require.True(t, h.tr.ctl.probeEndpointUnsupported(time.Now()), "probe endpoint must stay in retry cooldown")
 }
 
 // 429 限速不记路径失败，只拉长探针间隔；探针不会把限速误判成 h3 不可用。
 func TestProbeRateLimitBacksOff(t *testing.T) {
 	h := newUpgradeHarness(t)
-	h.tr.probeInterval = config.H3UpgradeProbeInterval
+	h.tr.ctl.setTuning(func(c *controller) { c.probeInterval = config.H3UpgradeProbeInterval })
 	base := time.Now()
 	h.prime(base)
 	h.advertise()
@@ -1129,32 +1133,32 @@ func TestProbeRateLimitBacksOff(t *testing.T) {
 		phase := phaseOf(h.tr)
 		require.Equal(t, upgradeOff, phase, "phase = %v, want off on 429", phase)
 	}
-	require.False(t, h.tr.probeEndpointUnsupported(time.Now()), "429 must not be treated as an unsupported probe endpoint")
-	h.tr.stateMu.Lock()
-	backoff := h.tr.probeBackoff
-	next := h.tr.nextProbeAt
-	h.tr.stateMu.Unlock()
+	require.False(t, h.tr.ctl.probeEndpointUnsupported(time.Now()), "429 must not be treated as an unsupported probe endpoint")
+	h.tr.ctl.mu.Lock()
+	backoff := h.tr.ctl.st.probeBackoff
+	next := h.tr.ctl.st.nextProbeAt
+	h.tr.ctl.mu.Unlock()
 	require.False(t, backoff != config.H3UpgradeProbeInterval || !next.Equal(at.Add(backoff)), "rate limit backoff = %v next=%v, want first backoff at the probe interval", backoff, next)
 
 	// 常态相位 probeInterval 为 30 分钟：连续 429 翻倍到上限 60 分钟，之后不再增长。
 	secondAt := at.Add(2 * time.Hour)
 	h.injectProbe(secondAt, probeOutcome{status: probeRateLimited}, probeOutcome{status: probeRateLimited})
-	h.tr.stateMu.Lock()
-	secondBackoff := h.tr.probeBackoff
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	secondBackoff := h.tr.ctl.st.probeBackoff
+	h.tr.ctl.mu.Unlock()
 	require.Equal(t, config.H3UpgradeProbeMaxBackoff, secondBackoff, "second rate limit backoff = %v, want %v", secondBackoff, config.H3UpgradeProbeMaxBackoff)
 	thirdAt := secondAt.Add(3 * time.Hour)
 	h.injectProbe(thirdAt, probeOutcome{status: probeRateLimited}, probeOutcome{status: probeRateLimited})
-	h.tr.stateMu.Lock()
-	thirdBackoff := h.tr.probeBackoff
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	thirdBackoff := h.tr.ctl.st.probeBackoff
+	h.tr.ctl.mu.Unlock()
 	require.Equal(t, config.H3UpgradeProbeMaxBackoff, thirdBackoff, "capped rate limit backoff = %v, want %v", thirdBackoff, config.H3UpgradeProbeMaxBackoff)
 }
 
 // trial 内的 429 按 trial 探针间隔退避并翻倍，不能被常态的 30 分钟间隔拖成 60 分钟。
 func TestProbeRateLimitBackoffUsesTrialInterval(t *testing.T) {
 	h := newUpgradeHarness(t)
-	h.tr.trialProbeInterval = config.H3UpgradeTrialProbeInterval
+	h.tr.ctl.setTuning(func(c *controller) { c.trialProbeInterval = config.H3UpgradeTrialProbeInterval })
 	base := time.Now()
 	start := h.startRepairTrial(t, base)
 	at := start.Add(time.Second)
@@ -1163,17 +1167,17 @@ func TestProbeRateLimitBackoffUsesTrialInterval(t *testing.T) {
 		phase := phaseOf(h.tr)
 		require.Equal(t, upgradeTrial, phase, "phase = %v, want trial after a 429 during trial", phase)
 	}
-	h.tr.stateMu.Lock()
-	first := h.tr.probeBackoff
-	next := h.tr.nextProbeAt
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	first := h.tr.ctl.st.probeBackoff
+	next := h.tr.ctl.st.nextProbeAt
+	h.tr.ctl.mu.Unlock()
 	require.False(t, first != config.H3UpgradeTrialProbeInterval || !next.Equal(at.Add(first)), "trial rate limit backoff = %v next=%v, want %v", first, next, config.H3UpgradeTrialProbeInterval)
 
 	secondAt := at.Add(config.H3UpgradeTrialProbeInterval)
 	h.injectProbe(secondAt, probeOutcome{status: probeRateLimited}, probeOutcome{status: probeRateLimited})
-	h.tr.stateMu.Lock()
-	second := h.tr.probeBackoff
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	second := h.tr.ctl.st.probeBackoff
+	h.tr.ctl.mu.Unlock()
 	require.Equal(t, 2*config.H3UpgradeTrialProbeInterval, second, "trial rate limit backoff = %v, want %v", second, 2*config.H3UpgradeTrialProbeInterval)
 	{
 		phase := phaseOf(h.tr)
@@ -1185,9 +1189,9 @@ func TestProbeRateLimitBackoffUsesTrialInterval(t *testing.T) {
 // 回退到 off 后恢复 probeInterval 的发现节奏。
 func TestUpgradedReviewIntervalIsIndependentOfOffCadence(t *testing.T) {
 	h := newUpgradeHarness(t)
-	h.tr.probeInterval = 30 * time.Minute
-	h.tr.trialProbeInterval = 15 * time.Second
-	h.tr.reviewInterval = 2 * time.Hour
+	h.tr.ctl.setTuning(func(c *controller) { c.probeInterval = 30 * time.Minute })
+	h.tr.ctl.setTuning(func(c *controller) { c.trialProbeInterval = 15 * time.Second })
+	h.tr.ctl.setTuning(func(c *controller) { c.reviewInterval = 2 * time.Hour })
 	base := time.Now()
 	start := h.startRepairTrial(t, base)
 	at := start.Add(15 * time.Second)
@@ -1196,16 +1200,16 @@ func TestUpgradedReviewIntervalIsIndependentOfOffCadence(t *testing.T) {
 		phase := phaseOf(h.tr)
 		require.Equal(t, upgradeUpgraded, phase, "phase = %v, want upgraded", phase)
 	}
-	h.tr.stateMu.Lock()
-	next := h.tr.nextProbeAt
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	next := h.tr.ctl.st.nextProbeAt
+	h.tr.ctl.mu.Unlock()
 	{
 		want := at.Add(2 * time.Hour)
 		require.True(t, next.Equal(want), "next review after promotion = %v, want %v", next, want)
 	}
 
 	var calls atomic.Int32
-	h.tr.probeFn = func(_ context.Context, tr transport.Transport) probeOutcome {
+	h.tr.runner.probeFn = func(_ context.Context, tr transport.Transport) probeOutcome {
 		calls.Add(1)
 		if tr == h.primary {
 			return outcomeOK(1<<20, 60*time.Millisecond)
@@ -1213,14 +1217,14 @@ func TestUpgradedReviewIntervalIsIndependentOfOffCadence(t *testing.T) {
 		return outcomeOK(2<<20, 60*time.Millisecond)
 	}
 	reviewAt := time.Now()
-	h.tr.stateMu.Lock()
-	h.tr.nextProbeAt = reviewAt.Add(-time.Second)
-	h.tr.stateMu.Unlock()
-	h.tr.upgradeTick(reviewAt)
+	h.tr.ctl.mu.Lock()
+	h.tr.ctl.st.nextProbeAt = reviewAt.Add(-time.Second)
+	h.tr.ctl.mu.Unlock()
+	h.tr.ctl.upgradeTick(reviewAt)
 	h.waitProbeCalls(t, &calls, 2)
-	h.tr.stateMu.Lock()
-	next = h.tr.nextProbeAt
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	next = h.tr.ctl.st.nextProbeAt
+	h.tr.ctl.mu.Unlock()
 	{
 		want := reviewAt.Add(2 * time.Hour)
 		require.True(t, next.Equal(want), "next review after a periodic round = %v, want %v", next, want)
@@ -1236,9 +1240,9 @@ func TestUpgradedReviewIntervalIsIndependentOfOffCadence(t *testing.T) {
 		phase := phaseOf(h.tr)
 		require.Equal(t, upgradeOff, phase, "phase = %v, want off after two non-better reviews", phase)
 	}
-	h.tr.stateMu.Lock()
-	next = h.tr.nextProbeAt
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	next = h.tr.ctl.st.nextProbeAt
+	h.tr.ctl.mu.Unlock()
 	{
 		want := at.Add(30 * time.Minute)
 		require.True(t, next.Equal(want), "next probe after reverting to off = %v, want %v", next, want)
@@ -1248,29 +1252,29 @@ func TestUpgradedReviewIntervalIsIndependentOfOffCadence(t *testing.T) {
 // upgraded 复核遇 429 从复核间隔起退避并翻倍，不能被常态退避上限把复核提前。
 func TestProbeRateLimitBackoffUsesReviewInterval(t *testing.T) {
 	h := newUpgradeHarness(t)
-	h.tr.probeInterval = 30 * time.Minute
-	h.tr.reviewInterval = 2 * time.Hour
+	h.tr.ctl.setTuning(func(c *controller) { c.probeInterval = 30 * time.Minute })
+	h.tr.ctl.setTuning(func(c *controller) { c.reviewInterval = 2 * time.Hour })
 	h.startUpgraded(t, time.Now())
 
 	at := time.Now()
 	h.injectProbe(at, probeOutcome{status: probeRateLimited}, probeOutcome{status: probeRateLimited})
-	h.tr.stateMu.Lock()
-	first, next := h.tr.probeBackoff, h.tr.nextProbeAt
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	first, next := h.tr.ctl.st.probeBackoff, h.tr.ctl.st.nextProbeAt
+	h.tr.ctl.mu.Unlock()
 	require.False(t, first != 2*time.Hour || !next.Equal(at.Add(first)), "upgraded rate limit backoff = %v next=%v, want first backoff at the review interval", first, next)
 
 	secondAt := at.Add(2 * time.Hour)
 	h.injectProbe(secondAt, probeOutcome{status: probeRateLimited}, probeOutcome{status: probeRateLimited})
-	h.tr.stateMu.Lock()
-	second, next := h.tr.probeBackoff, h.tr.nextProbeAt
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	second, next := h.tr.ctl.st.probeBackoff, h.tr.ctl.st.nextProbeAt
+	h.tr.ctl.mu.Unlock()
 	require.False(t, second != 4*time.Hour || !next.Equal(secondAt.Add(second)), "second upgraded rate limit backoff = %v next=%v, want 4h from the review interval", second, next)
 
 	thirdAt := secondAt.Add(4 * time.Hour)
 	h.injectProbe(thirdAt, probeOutcome{status: probeRateLimited}, probeOutcome{status: probeRateLimited})
-	h.tr.stateMu.Lock()
-	third := h.tr.probeBackoff
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	third := h.tr.ctl.st.probeBackoff
+	h.tr.ctl.mu.Unlock()
 	require.Equal(t, 4*time.Hour, third, "capped upgraded rate limit backoff = %v, want 4h", third)
 }
 
@@ -1278,20 +1282,20 @@ func TestProbeRateLimitBackoffUsesReviewInterval(t *testing.T) {
 func TestUpgradeLoopLaunchesInitialProbe(t *testing.T) {
 	h := newUpgradeHarness(t)
 	var calls atomic.Int32
-	h.tr.probeFn = func(context.Context, transport.Transport) probeOutcome {
+	h.tr.runner.probeFn = func(context.Context, transport.Transport) probeOutcome {
 		calls.Add(1)
 		return outcomeOK(1<<20, 60*time.Millisecond)
 	}
-	h.tr.nextProbeAt = time.Time{}
+	h.tr.ctl.updateState(func(s *state) { s.nextProbeAt = time.Time{} })
 	h.advertise()
-	h.tr.upgradeTick(time.Now())
+	h.tr.ctl.upgradeTick(time.Now())
 
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		h.tr.stateMu.Lock()
-		inFlight := h.tr.probeInFlight
-		h2probe := h.tr.quality.h2.probe.valid
-		h3probe := h.tr.quality.h3.probe.valid
-		h.tr.stateMu.Unlock()
+		h.tr.ctl.mu.Lock()
+		inFlight := h.tr.ctl.st.probeInFlight
+		h2probe := h.tr.ctl.st.quality.h2.probe.valid
+		h3probe := h.tr.ctl.st.quality.h3.probe.valid
+		h.tr.ctl.mu.Unlock()
 		assert.False(c, inFlight, "probe still in flight")
 		assert.True(c, h2probe, "h2 probe result missing")
 		assert.True(c, h3probe, "h3 probe result missing")
@@ -1313,31 +1317,31 @@ func TestStartupProbeBypassesIdleGateOnce(t *testing.T) {
 	base := time.Now()
 	h.prime(base)
 	h.advertise()
-	h.tr.stateMu.Lock()
-	h.tr.nextProbeAt = time.Time{}
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	h.tr.ctl.st.nextProbeAt = time.Time{}
+	h.tr.ctl.mu.Unlock()
 	h.primary.stats.ActiveStreams = config.H3UpgradeIdleMaxStreams + 1
 	{
 		_, err := h.tr.secondaryTransport()
 		require.NoError(t, err, "secondaryTransport")
 	}
 	h.secondary.stats.ActiveStreams = config.H3UpgradeIdleMaxStreams + 1
-	h.tr.probeSpeed = func() (int64, int64) {
+	h.tr.runner.probeSpeed = func() (int64, int64) {
 		return config.H3UpgradeIdleMaxUploadBPS + 1, config.H3UpgradeIdleMaxDownloadBPS + 1
 	}
 	var calls atomic.Int32
-	h.tr.probeFn = func(context.Context, transport.Transport) probeOutcome {
+	h.tr.runner.probeFn = func(context.Context, transport.Transport) probeOutcome {
 		calls.Add(1)
 		return outcomeOK(20<<20, 60*time.Millisecond)
 	}
 
-	h.tr.upgradeTick(base.Add(2 * time.Second))
+	h.tr.ctl.upgradeTick(base.Add(2 * time.Second))
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		h.tr.stateMu.Lock()
-		inFlight := h.tr.probeInFlight
-		h2probe := h.tr.quality.h2.probe.valid
-		h3probe := h.tr.quality.h3.probe.valid
-		h.tr.stateMu.Unlock()
+		h.tr.ctl.mu.Lock()
+		inFlight := h.tr.ctl.st.probeInFlight
+		h2probe := h.tr.ctl.st.quality.h2.probe.valid
+		h3probe := h.tr.ctl.st.quality.h3.probe.valid
+		h.tr.ctl.mu.Unlock()
 		assert.False(c, inFlight, "probe still in flight")
 		assert.True(c, h2probe, "h2 probe result missing")
 		assert.True(c, h3probe, "h3 probe result missing")
@@ -1352,17 +1356,17 @@ func TestStartupProbeBypassesIdleGateOnce(t *testing.T) {
 		phase := phaseOf(h.tr)
 		require.Equal(t, upgradeOff, phase, "phase = %v, want off with equal h2/h3 quality", phase)
 	}
-	h.tr.stateMu.Lock()
-	pending := h.tr.startupProbePending
-	next := h.tr.nextProbeAt
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	pending := h.tr.ctl.st.startupProbePending
+	next := h.tr.ctl.st.nextProbeAt
+	h.tr.ctl.mu.Unlock()
 	require.False(t, pending, "startup probe must be consumed after its first launch")
 	require.True(t, next.After(time.Now()), "next probe = %v, want a scheduled future probe", next)
 
-	h.tr.stateMu.Lock()
-	h.tr.nextProbeAt = time.Now().Add(-time.Second)
-	h.tr.stateMu.Unlock()
-	h.tr.upgradeTick(time.Now())
+	h.tr.ctl.mu.Lock()
+	h.tr.ctl.st.nextProbeAt = time.Now().Add(-time.Second)
+	h.tr.ctl.mu.Unlock()
+	h.tr.ctl.upgradeTick(time.Now())
 	{
 		got := calls.Load()
 		require.EqualValues(t, 2, got, "probe calls after due while busy = %d, want the idle gate to hold the next round", got)
@@ -1378,17 +1382,17 @@ func TestStartupProbeWaitsForAltSvcAdvertisement(t *testing.T) {
 	h := newUpgradeHarness(t)
 	base := time.Now()
 	h.prime(base)
-	h.tr.stateMu.Lock()
-	h.tr.nextProbeAt = time.Time{}
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	h.tr.ctl.st.nextProbeAt = time.Time{}
+	h.tr.ctl.mu.Unlock()
 	h.primary.stats.ActiveStreams = config.H3UpgradeIdleMaxStreams + 1
 	var calls atomic.Int32
-	h.tr.probeFn = func(context.Context, transport.Transport) probeOutcome {
+	h.tr.runner.probeFn = func(context.Context, transport.Transport) probeOutcome {
 		calls.Add(1)
 		return outcomeOK(1<<20, 60*time.Millisecond)
 	}
 
-	h.tr.upgradeTick(base.Add(time.Second))
+	h.tr.ctl.upgradeTick(base.Add(time.Second))
 	{
 		got := calls.Load()
 		require.EqualValues(t, 0, got, "probe calls without Alt-Svc = %d, want 0", got)
@@ -1397,19 +1401,19 @@ func TestStartupProbeWaitsForAltSvcAdvertisement(t *testing.T) {
 		up := h.tr.Stats().H3Upgrade
 		require.False(t, up == nil || up.BlockedReason != "server does not advertise h3", "blocked reason before Alt-Svc = %+v", up)
 	}
-	h.tr.stateMu.Lock()
-	pending := h.tr.startupProbePending
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	pending := h.tr.ctl.st.startupProbePending
+	h.tr.ctl.mu.Unlock()
 	require.True(t, pending, "startup probe must not be consumed before the server advertises h3")
 
 	h.advertise()
-	h.tr.upgradeTick(base.Add(2 * time.Second))
+	h.tr.ctl.upgradeTick(base.Add(2 * time.Second))
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		h.tr.stateMu.Lock()
-		inFlight := h.tr.probeInFlight
-		h2probe := h.tr.quality.h2.probe.valid
-		h3probe := h.tr.quality.h3.probe.valid
-		h.tr.stateMu.Unlock()
+		h.tr.ctl.mu.Lock()
+		inFlight := h.tr.ctl.st.probeInFlight
+		h2probe := h.tr.ctl.st.quality.h2.probe.valid
+		h3probe := h.tr.ctl.st.quality.h3.probe.valid
+		h.tr.ctl.mu.Unlock()
 		assert.False(c, inFlight, "probe still in flight")
 		assert.True(c, h2probe, "h2 probe result missing")
 		assert.True(c, h3probe, "h3 probe result missing")
@@ -1430,12 +1434,12 @@ func TestStartupProbeFailureSchedulesRetryWithoutBypassingIdleGate(t *testing.T)
 	base := time.Now()
 	h.prime(base)
 	h.advertise()
-	h.tr.stateMu.Lock()
-	h.tr.nextProbeAt = time.Time{}
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	h.tr.ctl.st.nextProbeAt = time.Time{}
+	h.tr.ctl.mu.Unlock()
 	h.primary.stats.ActiveStreams = config.H3UpgradeIdleMaxStreams + 1
 	var calls atomic.Int32
-	h.tr.probeFn = func(_ context.Context, tr transport.Transport) probeOutcome {
+	h.tr.runner.probeFn = func(_ context.Context, tr transport.Transport) probeOutcome {
 		calls.Add(1)
 		if tr == h.primary {
 			return outcomeOK(20<<20, 60*time.Millisecond)
@@ -1443,13 +1447,13 @@ func TestStartupProbeFailureSchedulesRetryWithoutBypassingIdleGate(t *testing.T)
 		return outcomeFailed()
 	}
 
-	h.tr.upgradeTick(base.Add(time.Second))
+	h.tr.ctl.upgradeTick(base.Add(time.Second))
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		h.tr.stateMu.Lock()
-		inFlight := h.tr.probeInFlight
-		h2probe := h.tr.quality.h2.probe.valid
-		h3probeFailed := h.tr.quality.h3.probeFailed
-		h.tr.stateMu.Unlock()
+		h.tr.ctl.mu.Lock()
+		inFlight := h.tr.ctl.st.probeInFlight
+		h2probe := h.tr.ctl.st.quality.h2.probe.valid
+		h3probeFailed := h.tr.ctl.st.quality.h3.probeFailed
+		h.tr.ctl.mu.Unlock()
 		assert.False(c, inFlight, "probe still in flight")
 		assert.True(c, h2probe, "h2 probe result missing")
 		assert.True(c, h3probeFailed, "h3 probe failure missing")
@@ -1462,12 +1466,12 @@ func TestStartupProbeFailureSchedulesRetryWithoutBypassingIdleGate(t *testing.T)
 		phase := phaseOf(h.tr)
 		require.Equal(t, upgradeOff, phase, "phase = %v, want off after the failed h3 probe", phase)
 	}
-	h.tr.stateMu.Lock()
-	pending := h.tr.startupProbePending
-	retryPending := h.tr.retryProbePending
-	retryCount := h.tr.probeRetryCount
-	next := h.tr.nextProbeAt
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	pending := h.tr.ctl.st.startupProbePending
+	retryPending := h.tr.ctl.st.retryProbePending
+	retryCount := h.tr.ctl.st.probeRetryCount
+	next := h.tr.ctl.st.nextProbeAt
+	h.tr.ctl.mu.Unlock()
 	require.False(t, pending, "failed startup probe must still consume its one-time opportunity")
 	require.False(t, retryPending, "failed startup probe must not gain the idle-bypassing retry")
 	require.Equal(t, 1, retryCount, "retry count = %d, want 1 after the failed h3 probe", retryCount)
@@ -1475,7 +1479,7 @@ func TestStartupProbeFailureSchedulesRetryWithoutBypassingIdleGate(t *testing.T)
 		remaining := time.Until(next)
 		require.False(t, remaining <= 0 || remaining > config.H3UpgradeProbeRetryBase, "next probe in %v, want a future retry within %v", remaining, config.H3UpgradeProbeRetryBase)
 	}
-	h.tr.upgradeTick(time.Now())
+	h.tr.ctl.upgradeTick(time.Now())
 	{
 		got := calls.Load()
 		require.EqualValues(t, 2, got, "probe calls after the failed startup probe = %d, want no immediate retry", got)
@@ -1485,20 +1489,20 @@ func TestStartupProbeFailureSchedulesRetryWithoutBypassingIdleGate(t *testing.T)
 // off 相位 h2 成功而 h3 失败的周期轮次按 30s/60s/2m/4m 退避；预算耗尽后保持耗尽，回到常态间隔。
 func TestOffPhaseH3ProbeFailureRetryBackoff(t *testing.T) {
 	h := newUpgradeHarness(t)
-	h.tr.probeInterval = 30 * time.Minute
+	h.tr.ctl.setTuning(func(c *controller) { c.probeInterval = 30 * time.Minute })
 	base := time.Now()
 	h.prime(base)
 	h.advertise()
 	at := base.Add(time.Second)
 	wantBackoff := config.H3UpgradeProbeRetryBase
 	for attempt := 1; attempt <= config.H3UpgradeProbeRetryLimit; attempt++ {
-		h.tr.stateMu.Lock()
-		h.tr.nextProbeAt = at.Add(h.tr.probeInterval) // 模拟发起时设置的常态排期
-		h.tr.stateMu.Unlock()
+		h.tr.ctl.mu.Lock()
+		h.tr.ctl.st.nextProbeAt = at.Add(h.tr.ctl.probeInterval) // 模拟发起时设置的常态排期
+		h.tr.ctl.mu.Unlock()
 		h.injectProbe(at, outcomeOK(1<<20, 60*time.Millisecond), outcomeFailed())
-		h.tr.stateMu.Lock()
-		count, backoff, next := h.tr.probeRetryCount, retryBackoffFor(h.tr.probeRetryCount), h.tr.nextProbeAt
-		h.tr.stateMu.Unlock()
+		h.tr.ctl.mu.Lock()
+		count, backoff, next := h.tr.ctl.st.probeRetryCount, retryBackoffFor(h.tr.ctl.st.probeRetryCount), h.tr.ctl.st.nextProbeAt
+		h.tr.ctl.mu.Unlock()
 		{
 			phase := phaseOf(h.tr)
 			require.Equal(t, upgradeOff, phase, "phase = %v, want off after an h3-only failed probe", phase)
@@ -1510,53 +1514,53 @@ func TestOffPhaseH3ProbeFailureRetryBackoff(t *testing.T) {
 		wantBackoff = min(wantBackoff*2, config.H3UpgradeProbeRetryMax)
 	}
 
-	h.tr.stateMu.Lock()
-	h.tr.nextProbeAt = at.Add(h.tr.probeInterval)
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	h.tr.ctl.st.nextProbeAt = at.Add(h.tr.ctl.probeInterval)
+	h.tr.ctl.mu.Unlock()
 	h.injectProbe(at, outcomeOK(1<<20, 60*time.Millisecond), outcomeFailed())
-	h.tr.stateMu.Lock()
-	count, backoff, next := h.tr.probeRetryCount, retryBackoffFor(h.tr.probeRetryCount), h.tr.nextProbeAt
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	count, backoff, next := h.tr.ctl.st.probeRetryCount, retryBackoffFor(h.tr.ctl.st.probeRetryCount), h.tr.ctl.st.nextProbeAt
+	h.tr.ctl.mu.Unlock()
 	wantLastBackoff := min(config.H3UpgradeProbeRetryBase<<(config.H3UpgradeProbeRetryLimit-1), config.H3UpgradeProbeRetryMax)
 	require.False(t, count != config.H3UpgradeProbeRetryLimit || backoff != wantLastBackoff, "retry budget exhausted: count=%d backoff=%v, want %d/%v", count, backoff, config.H3UpgradeProbeRetryLimit, wantLastBackoff)
 	{
-		want := at.Add(h.tr.probeInterval)
+		want := at.Add(h.tr.ctl.probeInterval)
 		require.True(t, next.Equal(want), "next probe after exhausting retries = %v, want regular cadence %v", next, want)
 	}
 
 	// 后续常态探针仍失败时不能每个周期重新获得 4 次短重试。
-	nextAt := at.Add(h.tr.probeInterval)
-	h.tr.stateMu.Lock()
-	h.tr.nextProbeAt = nextAt.Add(h.tr.probeInterval)
-	h.tr.stateMu.Unlock()
+	nextAt := at.Add(h.tr.ctl.probeInterval)
+	h.tr.ctl.mu.Lock()
+	h.tr.ctl.st.nextProbeAt = nextAt.Add(h.tr.ctl.probeInterval)
+	h.tr.ctl.mu.Unlock()
 	h.injectProbe(nextAt, outcomeOK(1<<20, 60*time.Millisecond), outcomeFailed())
-	h.tr.stateMu.Lock()
-	count, backoff, next = h.tr.probeRetryCount, retryBackoffFor(h.tr.probeRetryCount), h.tr.nextProbeAt
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	count, backoff, next = h.tr.ctl.st.probeRetryCount, retryBackoffFor(h.tr.ctl.st.probeRetryCount), h.tr.ctl.st.nextProbeAt
+	h.tr.ctl.mu.Unlock()
 	require.False(t, count != config.H3UpgradeProbeRetryLimit || backoff != wantLastBackoff, "after regular cadence failure: count=%d backoff=%v, want exhausted %d/%v", count, backoff, config.H3UpgradeProbeRetryLimit, wantLastBackoff)
 	{
-		want := nextAt.Add(h.tr.probeInterval)
+		want := nextAt.Add(h.tr.ctl.probeInterval)
 		require.True(t, next.Equal(want), "next probe after regular cadence failure = %v, want %v", next, want)
 	}
 
 	// h3 恢复后清零；之后再次失败重新从 30s 开始短退避。
-	successAt := nextAt.Add(h.tr.probeInterval)
-	h.tr.stateMu.Lock()
-	h.tr.nextProbeAt = successAt.Add(h.tr.probeInterval)
-	h.tr.stateMu.Unlock()
+	successAt := nextAt.Add(h.tr.ctl.probeInterval)
+	h.tr.ctl.mu.Lock()
+	h.tr.ctl.st.nextProbeAt = successAt.Add(h.tr.ctl.probeInterval)
+	h.tr.ctl.mu.Unlock()
 	h.injectProbe(successAt, outcomeOK(20<<20, 60*time.Millisecond), outcomeOK(1<<20, 100*time.Millisecond))
-	h.tr.stateMu.Lock()
-	count, backoff = h.tr.probeRetryCount, retryBackoffFor(h.tr.probeRetryCount)
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	count, backoff = h.tr.ctl.st.probeRetryCount, retryBackoffFor(h.tr.ctl.st.probeRetryCount)
+	h.tr.ctl.mu.Unlock()
 	require.False(t, count != 0 || backoff != 0, "retry state after h3 recovery = %d/%v, want 0/0", count, backoff)
-	failAt := successAt.Add(h.tr.probeInterval)
-	h.tr.stateMu.Lock()
-	h.tr.nextProbeAt = failAt.Add(h.tr.probeInterval)
-	h.tr.stateMu.Unlock()
+	failAt := successAt.Add(h.tr.ctl.probeInterval)
+	h.tr.ctl.mu.Lock()
+	h.tr.ctl.st.nextProbeAt = failAt.Add(h.tr.ctl.probeInterval)
+	h.tr.ctl.mu.Unlock()
 	h.injectProbe(failAt, outcomeOK(20<<20, 60*time.Millisecond), outcomeFailed())
-	h.tr.stateMu.Lock()
-	count, backoff, next = h.tr.probeRetryCount, retryBackoffFor(h.tr.probeRetryCount), h.tr.nextProbeAt
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	count, backoff, next = h.tr.ctl.st.probeRetryCount, retryBackoffFor(h.tr.ctl.st.probeRetryCount), h.tr.ctl.st.nextProbeAt
+	h.tr.ctl.mu.Unlock()
 	require.False(t, count != 1 || backoff != config.H3UpgradeProbeRetryBase || !next.Equal(failAt.Add(config.H3UpgradeProbeRetryBase)), "retry after h3 recovery: count=%d backoff=%v next=%v, want 1/%v/%v", count, backoff, next, config.H3UpgradeProbeRetryBase, failAt.Add(config.H3UpgradeProbeRetryBase))
 }
 
@@ -1564,18 +1568,18 @@ func TestOffPhaseH3ProbeFailureRetryBackoff(t *testing.T) {
 // 仍不达标继续按 30s/60s/2m/4m 消耗预算，预算耗尽后回到常态节奏。
 func TestStartupQualityMissSeedsRetrySequenceOnce(t *testing.T) {
 	h := newUpgradeHarness(t)
-	h.tr.probeInterval = 30 * time.Minute
+	h.tr.ctl.setTuning(func(c *controller) { c.probeInterval = 30 * time.Minute })
 	base := time.Now()
 	h.prime(base)
 	h.advertise()
 	at := base.Add(time.Second)
 	h2OK := outcomeOK(300<<10, 236*time.Millisecond)
 	h3Low := outcomeOK(200<<10, 367*time.Millisecond)
-	startup := probeRoundLaunch{phase: upgradeOff, epoch: h.tr.upgradeEpoch.Load(), startup: true}
+	startup := probeRoundLaunch{phase: upgradeOff, epoch: h.tr.ctl.stateSnapshot().upgradeEpoch, startup: true}
 	h.injectProbeFrom(at, h2OK, h3Low, startup)
-	h.tr.stateMu.Lock()
-	count, backoff, quality, next := h.tr.probeRetryCount, retryBackoffFor(h.tr.probeRetryCount), h.tr.probeRetryQuality, h.tr.nextProbeAt
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	count, backoff, quality, next := h.tr.ctl.st.probeRetryCount, retryBackoffFor(h.tr.ctl.st.probeRetryCount), h.tr.ctl.st.probeRetryQuality, h.tr.ctl.st.nextProbeAt
+	h.tr.ctl.mu.Unlock()
 	require.False(t, count != 1 || backoff != config.H3UpgradeProbeRetryBase || !quality, "startup quality miss: count=%d backoff=%v quality=%v, want 1/%v/true", count, backoff, quality, config.H3UpgradeProbeRetryBase)
 	{
 		want := at.Add(config.H3UpgradeProbeRetryBase)
@@ -1584,13 +1588,13 @@ func TestStartupQualityMissSeedsRetrySequenceOnce(t *testing.T) {
 
 	nextAt := next
 	for step, wantBackoff := range []time.Duration{2 * config.H3UpgradeProbeRetryBase, 4 * config.H3UpgradeProbeRetryBase, 8 * config.H3UpgradeProbeRetryBase} {
-		h.tr.stateMu.Lock()
-		h.tr.nextProbeAt = nextAt.Add(h.tr.probeInterval)
-		h.tr.stateMu.Unlock()
+		h.tr.ctl.mu.Lock()
+		h.tr.ctl.st.nextProbeAt = nextAt.Add(h.tr.ctl.probeInterval)
+		h.tr.ctl.mu.Unlock()
 		h.injectProbe(nextAt, h2OK, h3Low)
-		h.tr.stateMu.Lock()
-		count, backoff, quality, next = h.tr.probeRetryCount, retryBackoffFor(h.tr.probeRetryCount), h.tr.probeRetryQuality, h.tr.nextProbeAt
-		h.tr.stateMu.Unlock()
+		h.tr.ctl.mu.Lock()
+		count, backoff, quality, next = h.tr.ctl.st.probeRetryCount, retryBackoffFor(h.tr.ctl.st.probeRetryCount), h.tr.ctl.st.probeRetryQuality, h.tr.ctl.st.nextProbeAt
+		h.tr.ctl.mu.Unlock()
 		require.False(t, count != step+2 || backoff != wantBackoff || !quality, "step %d: count=%d backoff=%v quality=%v, want %d/%v/true", step, count, backoff, quality, step+2, wantBackoff)
 		{
 			want := nextAt.Add(wantBackoff)
@@ -1600,17 +1604,17 @@ func TestStartupQualityMissSeedsRetrySequenceOnce(t *testing.T) {
 	}
 
 	// 第 5 次连续质量不达标：预算用尽，回到 30 分钟常态节奏，且计数不再清零。
-	h.tr.stateMu.Lock()
-	h.tr.nextProbeAt = nextAt.Add(h.tr.probeInterval)
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	h.tr.ctl.st.nextProbeAt = nextAt.Add(h.tr.ctl.probeInterval)
+	h.tr.ctl.mu.Unlock()
 	h.injectProbe(nextAt, h2OK, h3Low)
-	h.tr.stateMu.Lock()
-	count, backoff, quality, next = h.tr.probeRetryCount, retryBackoffFor(h.tr.probeRetryCount), h.tr.probeRetryQuality, h.tr.nextProbeAt
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	count, backoff, quality, next = h.tr.ctl.st.probeRetryCount, retryBackoffFor(h.tr.ctl.st.probeRetryCount), h.tr.ctl.st.probeRetryQuality, h.tr.ctl.st.nextProbeAt
+	h.tr.ctl.mu.Unlock()
 	wantLastBackoff := min(config.H3UpgradeProbeRetryBase<<(config.H3UpgradeProbeRetryLimit-1), config.H3UpgradeProbeRetryMax)
 	require.False(t, count != config.H3UpgradeProbeRetryLimit || backoff != wantLastBackoff || !quality, "exhausted quality retry: count=%d backoff=%v quality=%v, want %d/%v/true", count, backoff, quality, config.H3UpgradeProbeRetryLimit, wantLastBackoff)
 	{
-		want := nextAt.Add(h.tr.probeInterval)
+		want := nextAt.Add(h.tr.ctl.probeInterval)
 		require.True(t, next.Equal(want), "next after quality retry exhausted = %v, want %v", next, want)
 	}
 }
@@ -1621,24 +1625,24 @@ func TestStartupQualityMissAfterRealProbeSeedsRetry(t *testing.T) {
 	base := time.Now()
 	h.prime(base)
 	h.advertise()
-	h.tr.stateMu.Lock()
-	h.tr.startupProbePending = true
-	h.tr.nextProbeAt = time.Time{}
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	h.tr.ctl.st.startupProbePending = true
+	h.tr.ctl.st.nextProbeAt = time.Time{}
+	h.tr.ctl.mu.Unlock()
 	h.primary.stats.ActiveStreams = config.H3UpgradeIdleMaxStreams + 1
 	var calls atomic.Int32
-	h.tr.probeFn = func(_ context.Context, tr transport.Transport) probeOutcome {
+	h.tr.runner.probeFn = func(_ context.Context, tr transport.Transport) probeOutcome {
 		calls.Add(1)
 		if tr == h.primary {
 			return outcomeOK(300<<10, 236*time.Millisecond)
 		}
 		return outcomeOK(200<<10, 367*time.Millisecond)
 	}
-	h.tr.upgradeTick(base.Add(time.Second))
+	h.tr.ctl.upgradeTick(base.Add(time.Second))
 	h.waitProbeCalls(t, &calls, 2)
-	h.tr.stateMu.Lock()
-	count, backoff, quality, next, startupPending := h.tr.probeRetryCount, retryBackoffFor(h.tr.probeRetryCount), h.tr.probeRetryQuality, h.tr.nextProbeAt, h.tr.startupProbePending
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	count, backoff, quality, next, startupPending := h.tr.ctl.st.probeRetryCount, retryBackoffFor(h.tr.ctl.st.probeRetryCount), h.tr.ctl.st.probeRetryQuality, h.tr.ctl.st.nextProbeAt, h.tr.ctl.st.startupProbePending
+	h.tr.ctl.mu.Unlock()
 	require.False(t, count != 1 || backoff != config.H3UpgradeProbeRetryBase || !quality || startupPending, "startup probe retry state: count=%d backoff=%v quality=%v startupPending=%v, want 1/%v/true/false", count, backoff, quality, startupPending, config.H3UpgradeProbeRetryBase)
 	{
 		remaining := time.Until(next)
@@ -1662,20 +1666,20 @@ func TestNonStartupQualityMissDoesNotSeedRetry(t *testing.T) {
 			h.prime(base)
 			h.advertise()
 			at := base.Add(time.Second)
-			h.tr.stateMu.Lock()
-			h.tr.nextProbeAt = at.Add(h.tr.probeInterval)
-			h.tr.stateMu.Unlock()
+			h.tr.ctl.mu.Lock()
+			h.tr.ctl.st.nextProbeAt = at.Add(h.tr.ctl.probeInterval)
+			h.tr.ctl.mu.Unlock()
 			h.injectProbe(at, tc.h2, tc.h3)
-			h.tr.stateMu.Lock()
-			count, backoff, quality, next := h.tr.probeRetryCount, retryBackoffFor(h.tr.probeRetryCount), h.tr.probeRetryQuality, h.tr.nextProbeAt
-			h.tr.stateMu.Unlock()
+			h.tr.ctl.mu.Lock()
+			count, backoff, quality, next := h.tr.ctl.st.probeRetryCount, retryBackoffFor(h.tr.ctl.st.probeRetryCount), h.tr.ctl.st.probeRetryQuality, h.tr.ctl.st.nextProbeAt
+			h.tr.ctl.mu.Unlock()
 			{
 				phase := phaseOf(h.tr)
 				require.Equal(t, upgradeOff, phase, "phase = %v, want off", phase)
 			}
 			require.False(t, count != 0 || backoff != 0 || quality, "non-startup quality miss seeded retry: count=%d backoff=%v quality=%v", count, backoff, quality)
 			{
-				want := at.Add(h.tr.probeInterval)
+				want := at.Add(h.tr.ctl.probeInterval)
 				require.True(t, next.Equal(want), "next probe = %v, want regular schedule %v", next, want)
 			}
 		})
@@ -1688,15 +1692,15 @@ func TestOffPhaseH3ProbeRetryRespectsIdleGateAndResetsOnSuccess(t *testing.T) {
 	base := time.Now()
 	h.prime(base)
 	h.advertise()
-	h.tr.stateMu.Lock()
-	h.tr.startupProbePending = false
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	h.tr.ctl.st.startupProbePending = false
+	h.tr.ctl.mu.Unlock()
 	at := base.Add(time.Second)
 	h.injectProbe(at, outcomeOK(1<<20, 60*time.Millisecond), outcomeFailed())
-	h.tr.stateMu.Lock()
-	next := h.tr.nextProbeAt
-	retryPending := h.tr.retryProbePending
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	next := h.tr.ctl.st.nextProbeAt
+	retryPending := h.tr.ctl.st.retryProbePending
+	h.tr.ctl.mu.Unlock()
 	require.False(t, retryPending, "off-phase probe retry must not bypass the idle gate")
 	{
 		want := at.Add(config.H3UpgradeProbeRetryBase)
@@ -1705,27 +1709,27 @@ func TestOffPhaseH3ProbeRetryRespectsIdleGateAndResetsOnSuccess(t *testing.T) {
 
 	h.primary.stats.ActiveStreams = config.H3UpgradeIdleMaxStreams + 1
 	var calls atomic.Int32
-	h.tr.probeFn = func(_ context.Context, _ transport.Transport) probeOutcome {
+	h.tr.runner.probeFn = func(_ context.Context, _ transport.Transport) probeOutcome {
 		calls.Add(1)
 		return outcomeOK(1<<20, 60*time.Millisecond)
 	}
-	h.tr.upgradeTick(next)
+	h.tr.ctl.upgradeTick(next)
 	{
 		got := calls.Load()
 		require.EqualValues(t, 0, got, "probe calls while busy = %d, want 0", got)
 	}
-	h.tr.stateMu.Lock()
-	nextUnchanged := h.tr.nextProbeAt.Equal(next)
-	skips := h.tr.probeIdleSkips
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	nextUnchanged := h.tr.ctl.st.nextProbeAt.Equal(next)
+	skips := h.tr.ctl.st.probeIdleSkips
+	h.tr.ctl.mu.Unlock()
 	require.False(t, !nextUnchanged || skips == 0, "busy retry: next unchanged=%v idle skips=%d, want true/>0", nextUnchanged, skips)
 
 	h.primary.stats.ActiveStreams = 0
-	h.tr.upgradeTick(next.Add(time.Second))
+	h.tr.ctl.upgradeTick(next.Add(time.Second))
 	h.waitProbeCalls(t, &calls, 2)
-	h.tr.stateMu.Lock()
-	count, backoff := h.tr.probeRetryCount, retryBackoffFor(h.tr.probeRetryCount)
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	count, backoff := h.tr.ctl.st.probeRetryCount, retryBackoffFor(h.tr.ctl.st.probeRetryCount)
+	h.tr.ctl.mu.Unlock()
 	require.False(t, count != 0 || backoff != 0, "retry state after successful pair: count=%d backoff=%v, want 0/0", count, backoff)
 }
 
@@ -1736,13 +1740,13 @@ func TestOffPhaseH3InconclusiveProbeSchedulesRetry(t *testing.T) {
 	h.prime(base)
 	h.advertise()
 	at := base.Add(time.Second)
-	h.tr.stateMu.Lock()
-	h.tr.nextProbeAt = at.Add(h.tr.probeInterval)
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	h.tr.ctl.st.nextProbeAt = at.Add(h.tr.ctl.probeInterval)
+	h.tr.ctl.mu.Unlock()
 	h.injectProbe(at, outcomeOK(1<<20, 60*time.Millisecond), probeOutcome{status: probeInconclusive})
-	h.tr.stateMu.Lock()
-	count, backoff, next := h.tr.probeRetryCount, retryBackoffFor(h.tr.probeRetryCount), h.tr.nextProbeAt
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	count, backoff, next := h.tr.ctl.st.probeRetryCount, retryBackoffFor(h.tr.ctl.st.probeRetryCount), h.tr.ctl.st.nextProbeAt
+	h.tr.ctl.mu.Unlock()
 	require.False(t, count != 1 || backoff != config.H3UpgradeProbeRetryBase || !next.Equal(at.Add(config.H3UpgradeProbeRetryBase)), "inconclusive h3 probe retry: count=%d backoff=%v next=%v", count, backoff, next)
 }
 
@@ -1754,15 +1758,15 @@ func TestOffPhaseH3ProbeRetryHonorsProbeCooldown(t *testing.T) {
 	h.advertise()
 	at := base.Add(time.Second)
 	cooldownUntil := at.Add(5 * time.Minute)
-	h.tr.stateMu.Lock()
-	h.tr.nextProbeAt = at.Add(h.tr.probeInterval)
-	h.tr.h3ProbeCooldownUntil.Store(cooldownUntil.UnixNano())
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	h.tr.ctl.st.nextProbeAt = at.Add(h.tr.ctl.probeInterval)
+	h.tr.ctl.st.h3ProbeCooldownUntil = time.Unix(0, cooldownUntil.UnixNano())
+	h.tr.ctl.mu.Unlock()
 	h.injectProbe(at, outcomeOK(1<<20, 60*time.Millisecond), outcomeFailed())
-	h.tr.stateMu.Lock()
-	retryAt := h.tr.nextProbeAt
-	scheduled := h.tr.probeScheduleAtLocked(at)
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	retryAt := h.tr.ctl.st.nextProbeAt
+	scheduled := h.tr.ctl.probeScheduleAtLocked(at)
+	h.tr.ctl.mu.Unlock()
 	{
 		want := at.Add(config.H3UpgradeProbeRetryBase)
 		require.True(t, retryAt.Equal(want), "retry nextProbeAt = %v, want %v", retryAt, want)
@@ -1787,17 +1791,17 @@ func TestOffPhaseH3ProbeRetryRequiresH2Success(t *testing.T) {
 			h.prime(base)
 			h.advertise()
 			at := base.Add(time.Second)
-			h.tr.stateMu.Lock()
-			h.tr.nextProbeAt = at.Add(h.tr.probeInterval)
-			h.tr.stateMu.Unlock()
+			h.tr.ctl.mu.Lock()
+			h.tr.ctl.st.nextProbeAt = at.Add(h.tr.ctl.probeInterval)
+			h.tr.ctl.mu.Unlock()
 			h.injectProbe(at, tc.h2, tc.h3)
-			h.tr.stateMu.Lock()
-			count, backoff, next := h.tr.probeRetryCount, retryBackoffFor(h.tr.probeRetryCount), h.tr.nextProbeAt
-			h.tr.stateMu.Unlock()
+			h.tr.ctl.mu.Lock()
+			count, backoff, next := h.tr.ctl.st.probeRetryCount, retryBackoffFor(h.tr.ctl.st.probeRetryCount), h.tr.ctl.st.nextProbeAt
+			h.tr.ctl.mu.Unlock()
 			require.False(t, count != 0 || backoff != 0, "retry state = %d/%v, want 0/0", count, backoff)
-			wantNext := at.Add(h.tr.probeInterval)
+			wantNext := at.Add(h.tr.ctl.probeInterval)
 			if phaseOf(h.tr) == upgradeTrial {
-				wantNext = at.Add(h.tr.trialProbeInterval)
+				wantNext = at.Add(h.tr.ctl.trialProbeInterval)
 			}
 			require.True(t, next.Equal(wantNext), "next probe = %v, want regular schedule %v", next, wantNext)
 		})
@@ -1813,17 +1817,17 @@ func TestOffPhaseH3ProbeRetryNotUsedForRateLimitOrUnsupported(t *testing.T) {
 		h.advertise()
 		at := base.Add(time.Second)
 		h.injectProbe(at, outcomeOK(1<<20, 60*time.Millisecond), outcomeFailed())
-		h.tr.stateMu.Lock()
-		retryAt := h.tr.nextProbeAt
-		h.tr.nextProbeAt = retryAt.Add(h.tr.probeInterval)
-		h.tr.stateMu.Unlock()
+		h.tr.ctl.mu.Lock()
+		retryAt := h.tr.ctl.st.nextProbeAt
+		h.tr.ctl.st.nextProbeAt = retryAt.Add(h.tr.ctl.probeInterval)
+		h.tr.ctl.mu.Unlock()
 		h.injectProbe(retryAt, outcomeOK(1<<20, 60*time.Millisecond), probeOutcome{status: probeRateLimited})
-		h.tr.stateMu.Lock()
-		count, retryBackoff := h.tr.probeRetryCount, retryBackoffFor(h.tr.probeRetryCount)
-		backoff, next := h.tr.probeBackoff, h.tr.nextProbeAt
-		h.tr.stateMu.Unlock()
+		h.tr.ctl.mu.Lock()
+		count, retryBackoff := h.tr.ctl.st.probeRetryCount, retryBackoffFor(h.tr.ctl.st.probeRetryCount)
+		backoff, next := h.tr.ctl.st.probeBackoff, h.tr.ctl.st.nextProbeAt
+		h.tr.ctl.mu.Unlock()
 		require.False(t, count != 1 || retryBackoff != config.H3UpgradeProbeRetryBase, "retry state after rate limit = %d/%v, want 1/%v", count, retryBackoff, config.H3UpgradeProbeRetryBase)
-		require.False(t, backoff != h.tr.probeInterval || !next.Equal(retryAt.Add(backoff)), "rate limit backoff=%v next=%v, want first backoff at probe interval", backoff, next)
+		require.False(t, backoff != h.tr.ctl.probeInterval || !next.Equal(retryAt.Add(backoff)), "rate limit backoff=%v next=%v, want first backoff at probe interval", backoff, next)
 	})
 	t.Run("probe unsupported", func(t *testing.T) {
 		h := newUpgradeHarness(t)
@@ -1831,20 +1835,20 @@ func TestOffPhaseH3ProbeRetryNotUsedForRateLimitOrUnsupported(t *testing.T) {
 		h.advertise()
 		at := base.Add(time.Second)
 		h.injectProbe(at, outcomeOK(1<<20, 60*time.Millisecond), outcomeFailed())
-		h.tr.stateMu.Lock()
-		retryAt := h.tr.nextProbeAt
-		h.tr.nextProbeAt = retryAt.Add(h.tr.probeInterval)
-		h.tr.stateMu.Unlock()
+		h.tr.ctl.mu.Lock()
+		retryAt := h.tr.ctl.st.nextProbeAt
+		h.tr.ctl.st.nextProbeAt = retryAt.Add(h.tr.ctl.probeInterval)
+		h.tr.ctl.mu.Unlock()
 		h.injectProbe(retryAt, outcomeOK(1<<20, 60*time.Millisecond), probeOutcome{status: probeUnsupported})
-		h.tr.stateMu.Lock()
-		count, retryBackoff, next := h.tr.probeRetryCount, retryBackoffFor(h.tr.probeRetryCount), h.tr.nextProbeAt
-		h.tr.stateMu.Unlock()
+		h.tr.ctl.mu.Lock()
+		count, retryBackoff, next := h.tr.ctl.st.probeRetryCount, retryBackoffFor(h.tr.ctl.st.probeRetryCount), h.tr.ctl.st.nextProbeAt
+		h.tr.ctl.mu.Unlock()
 		require.False(t, count != 1 || retryBackoff != config.H3UpgradeProbeRetryBase, "retry state after unsupported = %d/%v, want 1/%v", count, retryBackoff, config.H3UpgradeProbeRetryBase)
 		{
-			want := retryAt.Add(h.tr.probeInterval)
+			want := retryAt.Add(h.tr.ctl.probeInterval)
 			require.True(t, next.Equal(want), "next probe after unsupported = %v, want regular schedule %v", next, want)
 		}
-		require.True(t, h.tr.probeEndpointUnsupported(retryAt.Add(time.Second)), "probe endpoint must stay in its own cooldown")
+		require.True(t, h.tr.ctl.probeEndpointUnsupported(retryAt.Add(time.Second)), "probe endpoint must stay in its own cooldown")
 	})
 }
 
@@ -1853,13 +1857,13 @@ func TestOffPhaseProbeRetryNotUsedOutsideOffPhase(t *testing.T) {
 	base := time.Now()
 	h := newUpgradeHarness(t)
 	start := h.startRepairTrial(t, base)
-	h.tr.stateMu.Lock()
-	trialNext := h.tr.nextProbeAt
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	trialNext := h.tr.ctl.st.nextProbeAt
+	h.tr.ctl.mu.Unlock()
 	h.injectProbe(start.Add(time.Second), outcomeOK(20<<10, 60*time.Millisecond), outcomeFailed())
-	h.tr.stateMu.Lock()
-	count, backoff, next := h.tr.probeRetryCount, retryBackoffFor(h.tr.probeRetryCount), h.tr.nextProbeAt
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	count, backoff, next := h.tr.ctl.st.probeRetryCount, retryBackoffFor(h.tr.ctl.st.probeRetryCount), h.tr.ctl.st.nextProbeAt
+	h.tr.ctl.mu.Unlock()
 	require.False(t, count != 0 || backoff != 0, "trial retry state = %d/%v, want 0/0", count, backoff)
 	require.True(t, next.Equal(trialNext), "trial next probe = %v, want unchanged %v", next, trialNext)
 
@@ -1874,10 +1878,10 @@ func TestOffPhaseProbeRetryNotUsedOutsideOffPhase(t *testing.T) {
 		phase := phaseOf(up.tr)
 		require.Equal(t, upgradeOff, phase, "phase = %v, want off after repeated h3-only failures during upgrade", phase)
 	}
-	up.tr.stateMu.Lock()
-	count, backoff, next = up.tr.probeRetryCount, retryBackoffFor(up.tr.probeRetryCount), up.tr.nextProbeAt
-	retryPending := up.tr.retryProbePending
-	up.tr.stateMu.Unlock()
+	up.tr.ctl.mu.Lock()
+	count, backoff, next = up.tr.ctl.st.probeRetryCount, retryBackoffFor(up.tr.ctl.st.probeRetryCount), up.tr.ctl.st.nextProbeAt
+	retryPending := up.tr.ctl.st.retryProbePending
+	up.tr.ctl.mu.Unlock()
 	require.False(t, count != 0 || backoff != 0, "reverted retry state = %d/%v, want 0/0", count, backoff)
 	require.True(t, retryPending, "reverting from upgraded must keep the existing cooldown retry")
 	wantNext := at.Add(15 * time.Second).Add(config.H3UpgradeCooldown)
@@ -1889,17 +1893,17 @@ func TestLateTrialProbeResultDoesNotOverrideRevertCooldown(t *testing.T) {
 	h := newUpgradeHarness(t)
 	base := time.Now()
 	start := h.startRepairTrial(t, base)
-	launchEpoch := h.tr.upgradeEpoch.Load()
-	h.tr.stateMu.Lock()
-	h.tr.probeInFlight = true
-	h.tr.stateMu.Unlock()
+	launchEpoch := h.tr.ctl.stateSnapshot().upgradeEpoch
+	h.tr.ctl.mu.Lock()
+	h.tr.ctl.st.probeInFlight = true
+	h.tr.ctl.mu.Unlock()
 	timeoutAt := start.Add(config.H3UpgradeTrialTimeout)
-	h.tr.upgradeTick(timeoutAt)
-	h.tr.stateMu.Lock()
-	phase := phaseOf(h.tr)
-	cooldownNext := h.tr.nextProbeAt
-	pending := h.tr.retryProbePending
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.upgradeTick(timeoutAt)
+	h.tr.ctl.mu.Lock()
+	phase := phaseOfLocked(h.tr)
+	cooldownNext := h.tr.ctl.st.nextProbeAt
+	pending := h.tr.ctl.st.retryProbePending
+	h.tr.ctl.mu.Unlock()
 	require.False(t, phase != upgradeOff || !pending, "phase=%v retryProbePending=%v, want off with cooldown retry", phase, pending)
 	wantNext := timeoutAt.Add(config.H3UpgradeCooldown)
 	require.True(t, cooldownNext.Equal(wantNext), "next probe after trial timeout = %v, want %v", cooldownNext, wantNext)
@@ -1907,21 +1911,21 @@ func TestLateTrialProbeResultDoesNotOverrideRevertCooldown(t *testing.T) {
 	lateAt := timeoutAt.Add(time.Second)
 	h.injectProbeFrom(lateAt, outcomeOK(20<<20, 60*time.Millisecond), outcomeFailed(),
 		probeRoundLaunch{phase: upgradeTrial, epoch: launchEpoch})
-	h.tr.stateMu.Lock()
-	h.tr.probeInFlight = false
-	next := h.tr.nextProbeAt
-	pending = h.tr.retryProbePending
-	count := h.tr.probeRetryCount
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	h.tr.ctl.st.probeInFlight = false
+	next := h.tr.ctl.st.nextProbeAt
+	pending = h.tr.ctl.st.retryProbePending
+	count := h.tr.ctl.st.probeRetryCount
+	h.tr.ctl.mu.Unlock()
 	require.False(t, !next.Equal(wantNext) || !pending || count != 0, "late trial result: next=%v pending=%v count=%d, want next=%v pending=true count=0", next, pending, count, wantNext)
 
 	h.primary.stats.ActiveStreams = config.H3UpgradeIdleMaxStreams + 1
 	var calls atomic.Int32
-	h.tr.probeFn = func(_ context.Context, _ transport.Transport) probeOutcome {
+	h.tr.runner.probeFn = func(_ context.Context, _ transport.Transport) probeOutcome {
 		calls.Add(1)
 		return outcomeOK(20<<20, 60*time.Millisecond)
 	}
-	h.tr.upgradeTick(lateAt.Add(config.H3UpgradeProbeRetryBase))
+	h.tr.ctl.upgradeTick(lateAt.Add(config.H3UpgradeProbeRetryBase))
 	{
 		got := calls.Load()
 		require.EqualValues(t, 0, got, "probe calls at the old short-retry time = %d, want 0 before cooldown ends", got)
@@ -1934,26 +1938,26 @@ func TestLateOffProbeAcrossTrialReentryDoesNotScheduleRetry(t *testing.T) {
 	base := time.Now()
 	h.prime(base)
 	h.advertise()
-	launch := probeRoundLaunch{phase: upgradeOff, epoch: h.tr.upgradeEpoch.Load()}
+	launch := probeRoundLaunch{phase: upgradeOff, epoch: h.tr.ctl.stateSnapshot().upgradeEpoch}
 	start := h.startRepairTrial(t, base)
-	h.tr.stateMu.Lock()
-	h.tr.probeInFlight = true
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	h.tr.ctl.st.probeInFlight = true
+	h.tr.ctl.mu.Unlock()
 	timeoutAt := start.Add(config.H3UpgradeTrialTimeout)
-	h.tr.upgradeTick(timeoutAt)
-	h.tr.stateMu.Lock()
-	cooldownNext := h.tr.nextProbeAt
-	pending := h.tr.retryProbePending
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.upgradeTick(timeoutAt)
+	h.tr.ctl.mu.Lock()
+	cooldownNext := h.tr.ctl.st.nextProbeAt
+	pending := h.tr.ctl.st.retryProbePending
+	h.tr.ctl.mu.Unlock()
 	require.True(t, pending, "trial timeout revert must leave the cooldown retry pending")
 
 	h.injectProbeFrom(timeoutAt.Add(time.Second), outcomeOK(20<<20, 60*time.Millisecond), outcomeFailed(), launch)
-	h.tr.stateMu.Lock()
-	next := h.tr.nextProbeAt
-	count := h.tr.probeRetryCount
-	pending = h.tr.retryProbePending
-	h.tr.probeInFlight = false
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	next := h.tr.ctl.st.nextProbeAt
+	count := h.tr.ctl.st.probeRetryCount
+	pending = h.tr.ctl.st.retryProbePending
+	h.tr.ctl.st.probeInFlight = false
+	h.tr.ctl.mu.Unlock()
 	require.False(t, !next.Equal(cooldownNext) || !pending || count != 0, "late off probe across trial: next=%v pending=%v count=%d, want next=%v pending=true count=0", next, pending, count, cooldownNext)
 }
 
@@ -1968,41 +1972,41 @@ func TestProbeIdleGateLimitsAndReasons(t *testing.T) {
 		require.NoError(t, err, "secondaryTransport")
 	}
 	{
-		got := h.tr.probeIdleBlock()
+		got := h.tr.runner.probeIdleBlock()
 		require.Empty(t, got, "idle block at zero load = %q", got)
 	}
 	h.primary.stats.ActiveStreams = config.H3UpgradeIdleMaxStreams
 	{
-		got := h.tr.probeIdleBlock()
+		got := h.tr.runner.probeIdleBlock()
 		require.Empty(t, got, "idle block at the h2 stream limit = %q", got)
 	}
 	h.primary.stats.ActiveStreams++
 	{
-		got, want := h.tr.probeIdleBlock(), "client busy: h2 active streams above 64"
+		got, want := h.tr.runner.probeIdleBlock(), "client busy: h2 active streams above 64"
 		require.Equal(t, want, got, "h2 stream busy reason = %q, want %q", got, want)
 	}
 	h.primary.stats.ActiveStreams = 0
 	h.secondary.stats.ActiveStreams = config.H3UpgradeIdleMaxStreams + 1
 	{
-		got, want := h.tr.probeIdleBlock(), "client busy: h3 active streams above 64"
+		got, want := h.tr.runner.probeIdleBlock(), "client busy: h3 active streams above 64"
 		require.Equal(t, want, got, "h3 stream busy reason = %q, want %q", got, want)
 	}
 	h.secondary.stats.ActiveStreams = 0
-	h.tr.probeSpeed = func() (int64, int64) {
+	h.tr.runner.probeSpeed = func() (int64, int64) {
 		return config.H3UpgradeIdleMaxUploadBPS, config.H3UpgradeIdleMaxDownloadBPS
 	}
 	{
-		got := h.tr.probeIdleBlock()
+		got := h.tr.runner.probeIdleBlock()
 		require.Empty(t, got, "idle block at the speed limits = %q", got)
 	}
-	h.tr.probeSpeed = func() (int64, int64) { return config.H3UpgradeIdleMaxUploadBPS + 1, 0 }
+	h.tr.runner.probeSpeed = func() (int64, int64) { return config.H3UpgradeIdleMaxUploadBPS + 1, 0 }
 	{
-		got, want := h.tr.probeIdleBlock(), "client busy: upload above 64 KiB/s"
+		got, want := h.tr.runner.probeIdleBlock(), "client busy: upload above 64 KiB/s"
 		require.Equal(t, want, got, "upload busy reason = %q, want %q", got, want)
 	}
-	h.tr.probeSpeed = func() (int64, int64) { return 0, config.H3UpgradeIdleMaxDownloadBPS + 1 }
+	h.tr.runner.probeSpeed = func() (int64, int64) { return 0, config.H3UpgradeIdleMaxDownloadBPS + 1 }
 	{
-		got, want := h.tr.probeIdleBlock(), "client busy: download above 256 KiB/s"
+		got, want := h.tr.runner.probeIdleBlock(), "client busy: download above 256 KiB/s"
 		require.Equal(t, want, got, "download busy reason = %q, want %q", got, want)
 	}
 }
@@ -2013,23 +2017,23 @@ func TestUpgradeBlockedReasonShowsProbeIdleGate(t *testing.T) {
 	base := time.Now()
 	h.prime(base)
 	h.advertise()
-	h.tr.stateMu.Lock()
-	h.tr.startupProbePending = false
-	h.tr.nextProbeAt = time.Time{}
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	h.tr.ctl.st.startupProbePending = false
+	h.tr.ctl.st.nextProbeAt = time.Time{}
+	h.tr.ctl.mu.Unlock()
 	h.primary.stats.ActiveStreams = config.H3UpgradeIdleMaxStreams + 1
-	h.tr.upgradeTick(base.Add(time.Second))
+	h.tr.ctl.upgradeTick(base.Add(time.Second))
 
 	up := h.tr.Stats().H3Upgrade
 	require.False(t, up == nil || up.BlockedReason != "client busy: h2 active streams above 64", "blocked reason with busy h2 = %+v", up)
 	require.False(t, up.ProbeIdleSkips != 1 || up.NextProbeAt != nil, "idle-gated stats = %+v, want one skip and no future schedule", up)
 	h.primary.stats.ActiveStreams = 0
-	h.tr.probeSpeed = func() (int64, int64) { return config.H3UpgradeIdleMaxUploadBPS + 1, 0 }
+	h.tr.runner.probeSpeed = func() (int64, int64) { return config.H3UpgradeIdleMaxUploadBPS + 1, 0 }
 	{
 		got := h.tr.Stats().H3Upgrade.BlockedReason
 		require.Equal(t, "client busy: upload above 64 KiB/s", got, "blocked reason after gate changes to upload = %q", got)
 	}
-	h.tr.probeSpeed = func() (int64, int64) { return 0, 0 }
+	h.tr.runner.probeSpeed = func() (int64, int64) { return 0, 0 }
 	{
 		got := h.tr.Stats().H3Upgrade.BlockedReason
 		require.Equal(t, "waiting for a fresh h2 probe", got, "blocked reason once idle = %q, want waiting for a fresh h2 probe", got)
@@ -2040,7 +2044,7 @@ func TestUpgradeBlockedReasonShowsProbeIdleGate(t *testing.T) {
 func TestH2DownAbortsUpgrade(t *testing.T) {
 	h := newUpgradeHarness(t)
 	h.startRepairTrial(t, time.Now())
-	h.tr.markH2Down(errors.New("tcp blocked"))
+	h.tr.ctl.markH2Down(errors.New("tcp blocked"))
 	{
 		phase := phaseOf(h.tr)
 		require.Equal(t, upgradeOff, phase, "phase = %v, want off after h2 down", phase)
@@ -2059,17 +2063,17 @@ func TestH2DownAbortsUpgrade(t *testing.T) {
 // 只有 h2/h3 都相对空闲才发起探针：活跃流或隧道速度超阈值时等待下个判定周期重试。
 func TestProbeLaunchWaitsForIdle(t *testing.T) {
 	h := newUpgradeHarness(t)
-	h.tr.startupProbePending = false // 启动首轮的强制探针见 TestStartupProbeBypassesIdleGateOnce
+	h.tr.ctl.updateState(func(s *state) { s.startupProbePending = false }) // 启动首轮的强制探针见 TestStartupProbeBypassesIdleGateOnce
 	h.advertise()
-	h.tr.nextProbeAt = time.Time{}
+	h.tr.ctl.updateState(func(s *state) { s.nextProbeAt = time.Time{} })
 	var calls atomic.Int32
-	h.tr.probeFn = func(context.Context, transport.Transport) probeOutcome {
+	h.tr.runner.probeFn = func(context.Context, transport.Transport) probeOutcome {
 		calls.Add(1)
 		return outcomeOK(1<<20, 60*time.Millisecond)
 	}
 
 	h.primary.stats.ActiveStreams = config.H3UpgradeIdleMaxStreams + 1
-	h.tr.upgradeTick(time.Now())
+	h.tr.ctl.upgradeTick(time.Now())
 	require.EqualValues(t, 0, calls.Load(), "probe launched with busy h2: calls=%d", calls.Load())
 	h.primary.stats.ActiveStreams = 0
 	{
@@ -2077,28 +2081,28 @@ func TestProbeLaunchWaitsForIdle(t *testing.T) {
 		require.NoError(t, err, "secondaryTransport")
 	}
 	h.secondary.stats.ActiveStreams = config.H3UpgradeIdleMaxStreams + 1
-	h.tr.upgradeTick(time.Now())
+	h.tr.ctl.upgradeTick(time.Now())
 	require.EqualValues(t, 0, calls.Load(), "probe launched with busy h3: calls=%d", calls.Load())
 	h.secondary.stats.ActiveStreams = 0
-	h.tr.probeSpeed = func() (int64, int64) {
+	h.tr.runner.probeSpeed = func() (int64, int64) {
 		return 0, config.H3UpgradeIdleMaxDownloadBPS + 1
 	}
-	h.tr.upgradeTick(time.Now())
+	h.tr.ctl.upgradeTick(time.Now())
 	require.EqualValues(t, 0, calls.Load(), "probe launched with busy download: calls=%d", calls.Load())
-	h.tr.probeSpeed = func() (int64, int64) {
+	h.tr.runner.probeSpeed = func() (int64, int64) {
 		return config.H3UpgradeIdleMaxUploadBPS + 1, 0
 	}
-	h.tr.upgradeTick(time.Now())
+	h.tr.ctl.upgradeTick(time.Now())
 	require.EqualValues(t, 0, calls.Load(), "probe launched with busy upload: calls=%d", calls.Load())
 	up := h.tr.Stats().H3Upgrade
 	require.False(t, up == nil || up.ProbeIdleSkips != 4 || up.ProbeFloorBPS != int64(config.H3UpgradeMinGoodput), "idle-skip/floor stats = %+v, want 4 skips and floor %d", up, config.H3UpgradeMinGoodput)
 
-	h.tr.probeSpeed = func() (int64, int64) { return 0, 0 }
-	h.tr.upgradeTick(time.Now())
+	h.tr.runner.probeSpeed = func() (int64, int64) { return 0, 0 }
+	h.tr.ctl.upgradeTick(time.Now())
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		h.tr.stateMu.Lock()
-		inFlight := h.tr.probeInFlight
-		h.tr.stateMu.Unlock()
+		h.tr.ctl.mu.Lock()
+		inFlight := h.tr.ctl.st.probeInFlight
+		h.tr.ctl.mu.Unlock()
 		got := calls.Load()
 		assert.False(c, inFlight, "probe still in flight")
 		assert.EqualValues(c, 2, got, "probe calls = %d, want one h2/h3 pair once idle", got)
@@ -2108,41 +2112,41 @@ func TestProbeLaunchWaitsForIdle(t *testing.T) {
 // 探针期间开始有真实流量：整轮作废、不写入质量状态，并留待下个判定周期重试。
 func TestProbeRoundDiscardedWhenBusyStarts(t *testing.T) {
 	h := newUpgradeHarness(t)
-	h.tr.startupProbePending = false // 这里验证常规空闲门控，不触发启动首轮的强制探针
+	h.tr.ctl.updateState(func(s *state) { s.startupProbePending = false }) // 这里验证常规空闲门控，不触发启动首轮的强制探针
 	h.advertise()
-	h.tr.nextProbeAt = time.Time{}
+	h.tr.ctl.updateState(func(s *state) { s.nextProbeAt = time.Time{} })
 	var calls atomic.Int32
 	var busy atomic.Bool
-	h.tr.probeSpeed = func() (int64, int64) {
+	h.tr.runner.probeSpeed = func() (int64, int64) {
 		if busy.Load() {
 			return 0, config.H3UpgradeIdleMaxDownloadBPS + 1
 		}
 		return 0, 0
 	}
-	h.tr.probeFn = func(context.Context, transport.Transport) probeOutcome {
+	h.tr.runner.probeFn = func(context.Context, transport.Transport) probeOutcome {
 		if calls.Add(1) == 1 {
 			busy.Store(true)
 		}
 		return outcomeOK(1<<20, 60*time.Millisecond)
 	}
 
-	h.tr.upgradeTick(time.Now())
+	h.tr.ctl.upgradeTick(time.Now())
 	require.Eventually(t, func() bool {
-		h.tr.stateMu.Lock()
-		defer h.tr.stateMu.Unlock()
-		return !h.tr.probeInFlight
+		h.tr.ctl.mu.Lock()
+		defer h.tr.ctl.mu.Unlock()
+		return !h.tr.ctl.st.probeInFlight
 	}, 3*time.Second, 5*time.Millisecond, "probe round did not finish after being discarded as busy")
 	{
 		got := calls.Load()
 		require.EqualValues(t, 1, got, "probe calls = %d, want the round aborted after the first path", got)
 	}
-	h.tr.stateMu.Lock()
-	defer h.tr.stateMu.Unlock()
-	require.False(t, h.tr.probeInFlight, "probeInFlight still set after discarded round")
-	require.False(t, h.tr.quality.h2.probe.valid || h.tr.quality.h3.probe.valid ||
-		h.tr.quality.h2.probe.round != 0 || h.tr.quality.h3.probe.round != 0, "busy round polluted quality: h2=%+v h3=%+v", h.tr.quality.h2.probe, h.tr.quality.h3.probe)
-	require.True(t, h.tr.nextProbeAt.IsZero(), "discarded round must retry next tick, nextProbeAt=%v", h.tr.nextProbeAt)
-	require.EqualValues(t, 1, h.tr.probeIdleSkips, "probeIdleSkips = %d, want 1 for a discarded busy round", h.tr.probeIdleSkips)
+	h.tr.ctl.mu.Lock()
+	defer h.tr.ctl.mu.Unlock()
+	require.False(t, h.tr.ctl.st.probeInFlight, "probeInFlight still set after discarded round")
+	require.False(t, h.tr.ctl.st.quality.h2.probe.valid || h.tr.ctl.st.quality.h3.probe.valid ||
+		h.tr.ctl.st.quality.h2.probe.round != 0 || h.tr.ctl.st.quality.h3.probe.round != 0, "busy round polluted quality: h2=%+v h3=%+v", h.tr.ctl.st.quality.h2.probe, h.tr.ctl.st.quality.h3.probe)
+	require.True(t, h.tr.ctl.st.nextProbeAt.IsZero(), "discarded round must retry next tick, nextProbeAt=%v", h.tr.ctl.st.nextProbeAt)
+	require.EqualValues(t, 1, h.tr.ctl.st.probeIdleSkips, "probeIdleSkips = %d, want 1 for a discarded busy round", h.tr.ctl.st.probeIdleSkips)
 }
 
 // 两条路径都不足测速下限时不启动机会型/修复型升级。
@@ -2240,27 +2244,30 @@ func TestRepairTrialInconclusiveProbeDoesNotLookHealthy(t *testing.T) {
 func TestStaleEpochAbandonDoesNotAffectCurrentPhase(t *testing.T) {
 	h := newUpgradeHarness(t)
 	h.startRepairTrial(t, time.Now())
-	current := h.tr.upgradeEpoch.Load()
-	h.tr.abandonUpgrade(current-1, "stale")
+	current := h.tr.ctl.stateSnapshot().upgradeEpoch
+	h.tr.ctl.abandonUpgrade(current-1, "stale")
 	{
 		phase := phaseOf(h.tr)
 		require.Equal(t, upgradeTrial, phase, "phase = %v, want trial after stale abandon", phase)
 	}
 	h.secondary.openErr = errors.New("old open failure")
-	stream, err := h.tr.openUpgraded(context.Background(), transport.OpenRequest{}, current-1, h.tr.h2DownGen.Load())
+	stale := RouteDecision{target: routeSecondary, stamp: routeStamp{
+		h2Gen: h.tr.ctl.stateSnapshot().h2DownGen, upgradeEpoch: current - 1, phase: upgradeTrial, reason: reasonRepair,
+	}}
+	stream, err := h.tr.openSecondary(context.Background(), transport.OpenRequest{}, stale)
 	require.NoError(t, err, "openUpgraded with stale epoch must fall back to h2")
 	_ = stream.Close()
 	{
 		phase := phaseOf(h.tr)
 		require.Equal(t, upgradeTrial, phase, "phase = %v, want trial after stale h3 open failure", phase)
 	}
-	h.tr.stateMu.Lock()
-	h.tr.revertUpgradeLocked(time.Now(), "test abort", 0)
-	h.tr.stateMu.Unlock()
-	h.tr.abandonUpgrade(current, "late stale")
-	h.tr.stateMu.Lock()
-	cool := h.tr.cooldownUntil
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	h.tr.ctl.revertUpgradeLocked(time.Now(), "test abort", 0)
+	h.tr.ctl.mu.Unlock()
+	h.tr.ctl.abandonUpgrade(current, "late stale")
+	h.tr.ctl.mu.Lock()
+	cool := h.tr.ctl.st.cooldownUntil
+	h.tr.ctl.mu.Unlock()
 	require.True(t, cool.IsZero(), "stale abandon set cooldown while off: %v", cool)
 }
 
@@ -2311,7 +2318,7 @@ func TestUpgradeStatsTrialDiagnosticsPersistAfterExit(t *testing.T) {
 
 	timeout := newUpgradeHarness(t)
 	timeoutStart := timeout.startRepairTrial(t, base)
-	timeout.tr.upgradeTick(timeoutStart.Add(config.H3UpgradeTrialTimeout + time.Second))
+	timeout.tr.ctl.upgradeTick(timeoutStart.Add(config.H3UpgradeTrialTimeout + time.Second))
 	up = timeout.tr.Stats().H3Upgrade
 	require.False(t, up.Phase != "off" || up.LastExitReason != "trial ended without enough evidence" ||
 		up.TrialStartedAt == nil || !up.TrialStartedAt.Equal(timeoutStart) ||
@@ -2326,9 +2333,9 @@ func TestProbeUnsupportedRetriesAfterCooldown(t *testing.T) {
 	h.advertise()
 	start := base.Add(time.Second)
 	h.injectProbe(start, probeOutcome{status: probeUnsupported}, probeOutcome{status: probeUnsupported})
-	require.True(t, h.tr.probeEndpointUnsupported(start.Add(time.Second)), "unsupported endpoint must enter cooldown")
+	require.True(t, h.tr.ctl.probeEndpointUnsupported(start.Add(time.Second)), "unsupported endpoint must enter cooldown")
 	after := start.Add(config.H3UpgradeProbeUnsupportedCooldown + time.Second)
-	require.False(t, h.tr.probeEndpointUnsupported(after), "unsupported cooldown must expire")
+	require.False(t, h.tr.ctl.probeEndpointUnsupported(after), "unsupported cooldown must expire")
 	h.injectProbe(after, outcomeOK(20<<10, 60*time.Millisecond), outcomeOK(400<<10, 80*time.Millisecond))
 	{
 		phase := phaseOf(h.tr)
@@ -2351,9 +2358,9 @@ func TestH3ProbeFailureDoesNotBlockRescue(t *testing.T) {
 		phase := phaseOf(h.tr)
 		require.Equal(t, upgradeOff, phase, "phase = %v, want off after failing h3 probes", phase)
 	}
-	require.True(t, h.tr.h3ProbeCoolingDown(time.Now()), "failing h3 probes must pause quality probes")
-	require.False(t, h.tr.h3CoolingDown(), "probe failures must not set the rescue cooldown")
-	h.tr.markH2Down(errors.New("tcp blocked"))
+	require.True(t, h.tr.ctl.h3ProbeCoolingDown(time.Now()), "failing h3 probes must pause quality probes")
+	require.False(t, h.tr.ctl.h3CoolingDown(), "probe failures must not set the rescue cooldown")
+	h.tr.ctl.markH2Down(errors.New("tcp blocked"))
 	before := h.secondary.opened.Load()
 	stream, err := h.tr.Open(context.Background(), transport.OpenRequest{})
 	require.NoError(t, err, "Open after h2 down during probe cooldown")
@@ -2367,14 +2374,14 @@ func TestTrialProbesBypassIdleGate(t *testing.T) {
 	h := newUpgradeHarness(t)
 	base := time.Now()
 	h.startOpportunityTrial(t, base)
-	h.tr.startupProbePending = false
+	h.tr.ctl.updateState(func(s *state) { s.startupProbePending = false })
 	h.primary.stats.ActiveStreams = config.H3UpgradeIdleMaxStreams + 1
 	h.secondary.stats.ActiveStreams = config.H3UpgradeIdleMaxStreams + 1
-	h.tr.probeSpeed = func() (int64, int64) {
+	h.tr.runner.probeSpeed = func() (int64, int64) {
 		return config.H3UpgradeIdleMaxUploadBPS + 1, config.H3UpgradeIdleMaxDownloadBPS + 1
 	}
 	var calls atomic.Int32
-	h.tr.probeFn = func(_ context.Context, tr transport.Transport) probeOutcome {
+	h.tr.runner.probeFn = func(_ context.Context, tr transport.Transport) probeOutcome {
 		calls.Add(1)
 		if tr == h.primary {
 			return outcomeOK(1<<20, 60*time.Millisecond)
@@ -2382,10 +2389,10 @@ func TestTrialProbesBypassIdleGate(t *testing.T) {
 		return outcomeOK(2<<20, 60*time.Millisecond)
 	}
 
-	h.tr.stateMu.Lock()
-	h.tr.nextProbeAt = time.Now().Add(-time.Second)
-	h.tr.stateMu.Unlock()
-	h.tr.upgradeTick(time.Now())
+	h.tr.ctl.mu.Lock()
+	h.tr.ctl.st.nextProbeAt = time.Now().Add(-time.Second)
+	h.tr.ctl.mu.Unlock()
+	h.tr.ctl.upgradeTick(time.Now())
 	h.waitProbeCalls(t, &calls, 2)
 	{
 		phase := phaseOf(h.tr)
@@ -2396,10 +2403,10 @@ func TestTrialProbesBypassIdleGate(t *testing.T) {
 		require.False(t, up == nil || up.ProbeIdleSkips != 0 || up.TrialConfirm != 1, "upgrade stats after busy trial = %+v, want one confirmation and no idle skips", up)
 	}
 
-	h.tr.stateMu.Lock()
-	h.tr.nextProbeAt = time.Now().Add(-time.Second)
-	h.tr.stateMu.Unlock()
-	h.tr.upgradeTick(time.Now())
+	h.tr.ctl.mu.Lock()
+	h.tr.ctl.st.nextProbeAt = time.Now().Add(-time.Second)
+	h.tr.ctl.mu.Unlock()
+	h.tr.ctl.upgradeTick(time.Now())
 	{
 		got := calls.Load()
 		require.EqualValues(t, 2, got, "probe calls after upgrade while busy = %d, want no new round", got)
@@ -2416,43 +2423,43 @@ func TestUpgradeCooldownRetryScheduledAtCooldownEnd(t *testing.T) {
 	h := newUpgradeHarness(t)
 	base := time.Now()
 	start := h.startRepairTrial(t, base)
-	h.tr.startupProbePending = false
+	h.tr.ctl.updateState(func(s *state) { s.startupProbePending = false })
 	timeoutAt := start.Add(config.H3UpgradeTrialTimeout + time.Second)
-	h.tr.upgradeTick(timeoutAt)
+	h.tr.ctl.upgradeTick(timeoutAt)
 	{
 		phase := phaseOf(h.tr)
 		require.Equal(t, upgradeOff, phase, "phase = %v, want off after trial timeout", phase)
 	}
 	cooldownEnd := timeoutAt.Add(config.H3UpgradeCooldown)
-	h.tr.stateMu.Lock()
-	next := h.tr.nextProbeAt
-	cooldown := h.tr.cooldownUntil
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	next := h.tr.ctl.st.nextProbeAt
+	cooldown := h.tr.ctl.st.cooldownUntil
+	h.tr.ctl.mu.Unlock()
 	require.True(t, cooldown.Equal(cooldownEnd), "cooldown until = %v, want %v", cooldown, cooldownEnd)
 	require.True(t, next.Equal(cooldownEnd), "next probe = %v, want cooldown end %v", next, cooldownEnd)
 
-	h.tr.probeSpeed = func() (int64, int64) {
+	h.tr.runner.probeSpeed = func() (int64, int64) {
 		return config.H3UpgradeIdleMaxUploadBPS + 1, 0
 	}
 	var calls atomic.Int32
-	h.tr.probeFn = func(context.Context, transport.Transport) probeOutcome {
+	h.tr.runner.probeFn = func(context.Context, transport.Transport) probeOutcome {
 		calls.Add(1)
 		return outcomeOK(1<<20, 60*time.Millisecond)
 	}
-	h.tr.upgradeTick(cooldownEnd.Add(-time.Millisecond))
+	h.tr.ctl.upgradeTick(cooldownEnd.Add(-time.Millisecond))
 	{
 		got := calls.Load()
 		require.EqualValues(t, 0, got, "probe calls before cooldown end = %d, want 0", got)
 	}
-	h.tr.upgradeTick(cooldownEnd)
+	h.tr.ctl.upgradeTick(cooldownEnd)
 	h.waitProbeCalls(t, &calls, 2)
 
-	h.tr.stateMu.Lock()
-	pending := h.tr.retryProbePending
-	h.tr.nextProbeAt = cooldownEnd.Add(-time.Second)
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	pending := h.tr.ctl.st.retryProbePending
+	h.tr.ctl.st.nextProbeAt = cooldownEnd.Add(-time.Second)
+	h.tr.ctl.mu.Unlock()
 	require.False(t, pending, "retry idle exemption must be consumed after launch")
-	h.tr.upgradeTick(cooldownEnd.Add(time.Second))
+	h.tr.ctl.upgradeTick(cooldownEnd.Add(time.Second))
 	{
 		got := calls.Load()
 		require.EqualValues(t, 2, got, "probe calls after consumed busy retry = %d, want 2", got)
@@ -2468,12 +2475,12 @@ func TestUpgradeCooldownRetryDoesNotDelayRegularCadence(t *testing.T) {
 	h := newUpgradeHarness(t)
 	base := time.Now()
 	start := h.startRepairTrial(t, base)
-	h.tr.probeInterval = time.Minute
+	h.tr.ctl.setTuning(func(c *controller) { c.probeInterval = time.Minute })
 	at := start.Add(config.H3UpgradeTrialTimeout + time.Second)
-	h.tr.upgradeTick(at)
-	h.tr.stateMu.Lock()
-	next := h.tr.nextProbeAt
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.upgradeTick(at)
+	h.tr.ctl.mu.Lock()
+	next := h.tr.ctl.st.nextProbeAt
+	h.tr.ctl.mu.Unlock()
 	{
 		want := at.Add(time.Minute)
 		require.True(t, next.Equal(want), "next probe = %v, want regular cadence %v", next, want)
@@ -2494,13 +2501,13 @@ func TestInFlightOffProbeUsesTrialBypassAndMode(t *testing.T) {
 		require.Equal(t, upgradeOff, phase, "phase = %v, want off without Alt-Svc", phase)
 	}
 	h.advertise()
-	h.tr.startupProbePending = false
-	h.tr.stateMu.Lock()
-	h.tr.nextProbeAt = time.Now().Add(-time.Second)
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.updateState(func(s *state) { s.startupProbePending = false })
+	h.tr.ctl.mu.Lock()
+	h.tr.ctl.st.nextProbeAt = time.Now().Add(-time.Second)
+	h.tr.ctl.mu.Unlock()
 
 	var busy atomic.Bool
-	h.tr.probeSpeed = func() (int64, int64) {
+	h.tr.runner.probeSpeed = func() (int64, int64) {
 		if busy.Load() {
 			return config.H3UpgradeIdleMaxUploadBPS + 1, 0
 		}
@@ -2516,7 +2523,7 @@ func TestInFlightOffProbeUsesTrialBypassAndMode(t *testing.T) {
 	})
 	var calls atomic.Int32
 	var modes [2]probeRoundMode
-	h.tr.probeFn = func(ctx context.Context, tr transport.Transport) probeOutcome {
+	h.tr.runner.probeFn = func(ctx context.Context, tr transport.Transport) probeOutcome {
 		n := calls.Add(1)
 		mode, ok := ctx.Value(probeRoundModeKey{}).(probeRoundMode)
 		assert.True(t, ok, "probe context is missing measurement mode")
@@ -2533,7 +2540,7 @@ func TestInFlightOffProbeUsesTrialBypassAndMode(t *testing.T) {
 		return outcomeOK(2<<20, 60*time.Millisecond)
 	}
 
-	h.tr.upgradeTick(time.Now())
+	h.tr.ctl.upgradeTick(time.Now())
 	{
 		phase := phaseOf(h.tr)
 		require.Equal(t, upgradeTrial, phase, "phase after probe launch tick = %v, want trial", phase)
@@ -2566,18 +2573,18 @@ func TestProbeDoesNotRequireAltSvcInUpgradePhase(t *testing.T) {
 	h.altSvc.mu.Lock()
 	h.altSvc.expires = time.Now().Add(-time.Minute)
 	h.altSvc.mu.Unlock()
-	h.tr.nextProbeAt = time.Time{}
+	h.tr.ctl.updateState(func(s *state) { s.nextProbeAt = time.Time{} })
 	var calls atomic.Int32
-	h.tr.probeFn = func(context.Context, transport.Transport) probeOutcome {
+	h.tr.runner.probeFn = func(context.Context, transport.Transport) probeOutcome {
 		calls.Add(1)
 		return outcomeOK(20<<10, 60*time.Millisecond)
 	}
 
-	h.tr.upgradeTick(time.Now())
+	h.tr.ctl.upgradeTick(time.Now())
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		h.tr.stateMu.Lock()
-		inFlight := h.tr.probeInFlight
-		h.tr.stateMu.Unlock()
+		h.tr.ctl.mu.Lock()
+		inFlight := h.tr.ctl.st.probeInFlight
+		h.tr.ctl.mu.Unlock()
 		got := calls.Load()
 		assert.False(c, inFlight, "probe still in flight")
 		assert.EqualValues(c, 2, got, "probe calls = %d, want a pair even with expired Alt-Svc in trial", got)

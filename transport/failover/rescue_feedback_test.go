@@ -25,7 +25,7 @@ func TestRejectionDuringBootstrapWriteDoesNotSwitch(t *testing.T) {
 		_, err := stream.Write([]byte("record"))
 		require.True(t, transport.IsHandshakeRejected(err), "write error = %v, want the rejection passed through unchanged", err)
 	}
-	require.False(t, tr.h2Down.Load(), "a rejection during the bootstrap write must not mark h2 down")
+	require.False(t, tr.ctl.stateSnapshot().h2Down, "a rejection during the bootstrap write must not mark h2 down")
 	{
 		_, err := tr.Open(context.Background(), transport.OpenRequest{})
 		require.NoError(t, err, "second Open")
@@ -95,7 +95,7 @@ func TestRescueSuccessResetsFailures(t *testing.T) {
 	rescue()
 	rescue() // 重新从 1 开始计数
 
-	require.False(t, tr.h3CoolingDown(), "a successful rescue must reset the failure count")
+	require.False(t, tr.ctl.h3CoolingDown(), "a successful rescue must reset the failure count")
 }
 
 // 关闭后并发到达的 Open 不能惰性建出 h3 传输：Close 已经跑完，那个传输（及其 UDP
@@ -109,7 +109,7 @@ func TestOpenAfterCloseDoesNotBuildSecondary(t *testing.T) {
 		err := tr.Close()
 		require.NoError(t, err, "Close")
 	}
-	tr.h2Down.Store(true) // 让 Open 走 h3 救援分支
+	tr.ctl.updateState(func(s *state) { s.h2Down = true }) // 让 Open 走 h3 救援分支
 
 	{
 		_, err := tr.Open(context.Background(), transport.OpenRequest{})
@@ -122,7 +122,7 @@ func TestOpenAfterCloseDoesNotBuildSecondary(t *testing.T) {
 // 的提前返回遮成 standby。
 func TestStatsKeepUnsupportedWithoutPool(t *testing.T) {
 	tr := newTestTransport(&fakeTransport{}, nil, nil)
-	tr.h2Down.Store(true)
+	tr.ctl.updateState(func(s *state) { s.h2Down = true })
 
 	{
 		_, err := tr.Open(context.Background(), transport.OpenRequest{})

@@ -1,14 +1,10 @@
 package failover
 
 import (
-	"context"
-	"fmt"
 	"strings"
 	"time"
 
 	"github.com/nange/easyss/v3/config"
-	"github.com/nange/easyss/v3/log"
-	"github.com/nange/easyss/v3/transport"
 	"github.com/nange/easyss/v3/transport/diag"
 )
 
@@ -69,82 +65,77 @@ type upgradedState struct {
 	notBetterStreak int
 }
 
-// probeRoundLaunch 记录探针发起时的相位、升级代号和启动首轮标记；只有发起与完成属于
-// 同一 off 调度代时，H3 单侧失败才允许折算成 off 短退避。
-type probeRoundLaunch struct {
-	phase   upgradePhase
-	epoch   uint64
-	startup bool
+// reducer 是一次锁内状态迁移的上下文：env 是锁外采集的观测值，effects 由管理循环执行。
+type reducer struct {
+	c       *controller
+	s       *state
+	env     env
+	effects []effect
 }
 
-// runUpgrade 是质量评估与升级判定循环，随 Transport 构造启动；Close 关闭 done 即退出。
-func (t *Transport) runUpgrade() {
-	ticker := time.NewTicker(t.upgradeCheck)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-t.done:
-			return
-		case now := <-ticker.C:
-			t.upgradeTick(now)
-		}
+func (r *reducer) add(e effect) { r.effects = append(r.effects, e) }
+func (r *reducer) stat(k statKind) {
+	r.add(statEffect{kind: k})
+}
+func (r *reducer) debug(msg string, args ...any) {
+	r.add(logEffect{level: logDebug, msg: msg, args: args})
+}
+func (r *reducer) info(msg string, args ...any) {
+	r.add(logEffect{level: logInfo, msg: msg, args: args})
+}
+func (r *reducer) warn(msg string, args ...any) {
+	r.add(logEffect{level: logWarn, msg: msg, args: args})
+}
+func (r *reducer) nextTaskID() uint64 {
+	r.s.taskSeq++
+	return r.s.taskSeq
+}
+
+func errString(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+func (c *controller) probeIntervalForPhase(phase upgradePhase) (interval, maxBackoff time.Duration) {
+	switch phase {
+	case upgradeTrial:
+		return c.trialProbeInterval, config.H3UpgradeProbeMaxBackoff
+	case upgradeUpgraded:
+		return c.reviewInterval, max(2*c.reviewInterval, config.H3UpgradeProbeMaxBackoff)
+	default:
+		return c.probeInterval, config.H3UpgradeProbeMaxBackoff
 	}
 }
 
-// upgradeTick 推进一次探针调度与状态判定；now 由调用方传入，测试可驱动合成时间。
-func (t *Transport) upgradeTick(now time.Time) {
-	if t.closing() {
-		return
+func (c *controller) pathHealSeq() []time.Duration {
+	if len(c.pathHealBackoff) == 0 {
+		return config.H3PathHealBackoff
 	}
-	t.stateMu.Lock()
-	defer t.stateMu.Unlock()
-	if t.closing() {
-		return
-	}
-	t.maybeLaunchProbeLocked(now)
-	t.evaluatePhaseLocked(now)
+	return c.pathHealBackoff
+}
+
+func h3CoolingDownAt(s *state, now time.Time) bool {
+	return !s.h3CooldownUntil.IsZero() && now.Before(s.h3CooldownUntil)
+}
+
+func h3ProbeCoolingDownAt(s *state, now time.Time) bool {
+	return !s.h3ProbeCooldownUntil.IsZero() && now.Before(s.h3ProbeCooldownUntil)
+}
+
+func probeEndpointUnsupportedAt(s *state, now time.Time) bool {
+	return !s.probeUnsupportedUntil.IsZero() && now.Before(s.probeUnsupportedUntil)
+}
+
+func (r *reducer) h3Skipped() bool {
+	return r.s.h3Unsupported || h3CoolingDownAt(r.s, r.env.now)
 }
 
 const probeIdleBusyPrefix = "client busy: "
 
-// probeIdleBlock 返回空闲门控拒绝质量探针的具体原因；空串表示 h2/h3 都相对空闲，可以发起探针。
-// 速度只含真实代理流；调用点都在探针流的生命周期之外，不会把探针自身算成活跃流。
-func (t *Transport) probeIdleBlock() string {
-	up, down := t.probeSpeed()
-	if up > config.H3UpgradeIdleMaxUploadBPS {
-		return fmt.Sprintf("%supload above %d KiB/s", probeIdleBusyPrefix, config.H3UpgradeIdleMaxUploadBPS>>10)
-	}
-	if down > config.H3UpgradeIdleMaxDownloadBPS {
-		return fmt.Sprintf("%sdownload above %d KiB/s", probeIdleBusyPrefix, config.H3UpgradeIdleMaxDownloadBPS>>10)
-	}
-	if t.cfg.Primary.Stats().ActiveStreams > config.H3UpgradeIdleMaxStreams {
-		return fmt.Sprintf("%sh2 active streams above %d", probeIdleBusyPrefix, config.H3UpgradeIdleMaxStreams)
-	}
-	if secondary := t.loadSecondary(); secondary != nil &&
-		secondary.Stats().ActiveStreams > config.H3UpgradeIdleMaxStreams {
-		return fmt.Sprintf("%sh3 active streams above %d", probeIdleBusyPrefix, config.H3UpgradeIdleMaxStreams)
-	}
-	return ""
-}
-
-func (t *Transport) probeIdle() bool {
-	return t.probeIdleBlock() == ""
-}
-
 func isProbeIdleBlockedReason(reason string) bool {
 	return strings.HasPrefix(reason, probeIdleBusyPrefix)
-}
-
-// h3ProbeCoolingDown 报告质量探针的连续失败冷却是否还没过；救援冷却由 h3CoolingDown 独立维护。
-func (t *Transport) h3ProbeCoolingDown(now time.Time) bool {
-	until := t.h3ProbeCooldownUntil.Load()
-	return until != 0 && now.UnixNano() < until
-}
-
-// probeEndpointUnsupported 报告探针端点不可用的重试冷却是否还没过。
-func (t *Transport) probeEndpointUnsupported(now time.Time) bool {
-	until := t.probeUnsupportedUntil.Load()
-	return until != 0 && now.UnixNano() < until
 }
 
 // probeLaunchGate 是探针发起门禁的判定结果：ready 表示公共门禁都通过且排期已到；
@@ -159,20 +150,20 @@ type probeLaunchGate struct {
 	retryAt time.Time
 }
 
-// probeLaunchGateLocked 是探针发起与下一次排期的唯一门禁实现：公共/事件门禁立即返回，
+// probeLaunchGateOf 是探针发起与下一次排期的唯一门禁实现：公共/事件门禁立即返回，
 // 时间门禁（节流、退避、冷却）统一算出截止时间；空闲门控只由实际发起/升级诊断计算，
 // 排期视图不触发传输统计查询。
-// urgent 只看公共门禁、urgent 退避与冷却，不看周期排期和空闲门控。调用方必须持有 stateMu。
-func (t *Transport) probeLaunchGateLocked(now time.Time, urgent bool) probeLaunchGate {
-	if t.probeInFlight || t.h2Down.Load() || t.h3Unsupported.Load() || !t.hasProbeEndpoint() {
+func probeLaunchGateOf(s *state, c *controller, en env, urgent bool) probeLaunchGate {
+	now := en.now
+	if s.probeInFlight || s.h2Down || s.h3Unsupported || !c.hasProbeEndpoint() {
 		return probeLaunchGate{}
 	}
-	phase := upgradePhase(t.upgrade.Load())
+	phase := s.upgrade
 	// Alt-Svc 只是从 h2 进入 h3 的能力标记；trial/upgraded 已经证明并使用 h3，不能因宣告过期停掉复核。
-	if phase == upgradeOff && (t.cfg.AltSvc == nil || !t.cfg.AltSvc.AdvertisedH3(now)) {
+	if phase == upgradeOff && !en.advertisedH3 {
 		return probeLaunchGate{}
 	}
-	if !urgent && t.probeUrgentPending {
+	if !urgent && s.probeUrgentPending {
 		// 周期探针让位给待办的故障归因探针；排期视图以 urgent 方式调用本函数。
 		return probeLaunchGate{}
 	}
@@ -183,37 +174,31 @@ func (t *Transport) probeLaunchGateLocked(now time.Time, urgent bool) probeLaunc
 		}
 	}
 	if urgent {
-		addDeadline(t.probeUrgentBackoffUntil)
+		addDeadline(s.probeUrgentBackoffUntil)
 	} else {
-		addDeadline(t.probeBackoffUntil)
-		if !t.healProbePending {
+		addDeadline(s.probeBackoffUntil)
+		if !s.healProbePending {
 			// healForce 的复核由恢复事件立即发起，不等待周期排期；但速率退避与冷却仍生效。
-			addDeadline(t.nextProbeAt)
+			addDeadline(s.nextProbeAt)
 		}
 	}
-	for _, until := range []int64{
-		t.probeUnsupportedUntil.Load(),
-		t.h3CooldownUntil.Load(),
-		t.h3ProbeCooldownUntil.Load(),
-	} {
-		if until != 0 {
-			addDeadline(time.Unix(0, until))
-		}
-	}
+	addDeadline(s.probeUnsupportedUntil)
+	addDeadline(s.h3CooldownUntil)
+	addDeadline(s.h3ProbeCooldownUntil)
 	if deadline.After(now) {
 		return probeLaunchGate{retryAt: deadline}
 	}
 	if urgent {
 		return probeLaunchGate{ready: true, bypassIdle: true}
 	}
-	if t.healProbePending {
+	if s.healProbePending {
 		return probeLaunchGate{ready: true, healForce: true, bypassIdle: true}
 	}
-	if phase == upgradeOff && (t.startupProbePending || t.retryProbePending) {
+	if phase == upgradeOff && (s.startupProbePending || s.retryProbePending) {
 		return probeLaunchGate{
 			ready:        true,
-			startupForce: t.startupProbePending,
-			retryForce:   t.retryProbePending,
+			startupForce: s.startupProbePending,
+			retryForce:   s.retryProbePending,
 			bypassIdle:   true,
 		}
 	}
@@ -223,413 +208,458 @@ func (t *Transport) probeLaunchGateLocked(now time.Time, urgent bool) probeLaunc
 	return probeLaunchGate{ready: true}
 }
 
-// maybeLaunchProbeLocked 在需要时异步发起 h2/h3 成对探针：首次出现 Alt-Svc 会立即触发，
+func (r *reducer) tick() {
+	if r.s.closed {
+		return
+	}
+	r.maybeLaunchProbe()
+	r.evaluatePhase()
+}
+
+// maybeLaunchProbe 在需要时发起 h2/h3 成对探针：首次出现 Alt-Svc 会立即触发，
 // 常态按 probeInterval，upgraded 按 reviewInterval，trial 内 15 秒以便在超时前拿到确认；故障归因探针跳过空闲门控。
 // 启动首轮、trial 确认、试用冷却后的重试与故障恢复复核也跳过空闲门控，避免繁忙流量挡住能力验证、确认和重试。
-func (t *Transport) maybeLaunchProbeLocked(now time.Time) {
-	urgent := t.probeUrgentPending
-	gate := t.probeLaunchGateLocked(now, urgent)
+func (r *reducer) maybeLaunchProbe() {
+	s := r.s
+	now := r.env.now
+	urgent := s.probeUrgentPending
+	gate := probeLaunchGateOf(s, r.c, r.env, urgent)
 	if !gate.ready {
 		return
 	}
-	if !gate.bypassIdle && t.probeIdleBlock() != "" {
-		t.probeIdleSkips++
+	if !gate.bypassIdle && r.env.idleBlock != "" {
+		s.probeIdleSkips++
 		return
 	}
-	phase := upgradePhase(t.upgrade.Load())
-	interval, _ := t.probeIntervalForPhase(phase)
+	phase := s.upgrade
+	interval, _ := r.c.probeIntervalForPhase(phase)
 	if urgent {
-		t.probeUrgentPending = false
-		t.upgradeFailStreak = 0
+		s.probeUrgentPending = false
+		s.upgradeFailStreak = 0
 	}
 	if gate.startupForce {
-		t.startupProbePending = false
+		s.startupProbePending = false
 	}
 	if gate.retryForce {
-		t.retryProbePending = false
+		s.retryProbePending = false
 	}
 	if gate.healForce {
-		t.healProbePending = false
+		s.healProbePending = false
 	}
-	t.probeInFlight = true
-	t.probeRound++
-	round := t.probeRound
-	t.lastProbeAt = now
-	t.nextProbeAt = now.Add(interval)
-	launch := probeRoundLaunch{phase: phase, epoch: t.upgradeEpoch.Load(), startup: gate.startupForce}
-	go t.runProbeRound(round, urgent, gate.bypassIdle, launch)
+	s.probeInFlight = true
+	s.probeRound++
+	round := s.probeRound
+	s.lastProbeAt = now
+	s.nextProbeAt = now.Add(interval)
+	launch := probeRoundLaunch{phase: phase, epoch: s.upgradeEpoch, startup: gate.startupForce}
+	task := probeTask{
+		id:         r.nextTaskID(),
+		round:      round,
+		urgent:     urgent,
+		bypassIdle: gate.bypassIdle,
+		launch:     launch,
+	}
+	s.probeTaskID = task.id
+	r.add(launchProbeEffect{task: task})
 }
 
-// probeIntervalForPhase 返回相位对应的探针间隔与限流退避上限；upgraded 的复核间隔更长，
-// 退避上限不能沿用常态的 60 分钟，否则连续限流反而把复核提前。
-func (t *Transport) probeIntervalForPhase(phase upgradePhase) (interval, maxBackoff time.Duration) {
-	switch phase {
-	case upgradeTrial:
-		return t.trialProbeInterval, config.H3UpgradeProbeMaxBackoff
-	case upgradeUpgraded:
-		return t.reviewInterval, max(2*t.reviewInterval, config.H3UpgradeProbeMaxBackoff)
-	default:
-		return t.probeInterval, config.H3UpgradeProbeMaxBackoff
-	}
-}
-
-// runProbeRound 成对探测 h2/h3 并在完成后更新质量状态。交替先后顺序减少时间偏差；探针结果
-// 到达后立即推进一次状态判定，不必等下一个 5s 周期。urgent 只做故障归因，绕过空闲门控且不写质量样本；
-// bypassIdle 只豁免空闲检查，启动首轮仍写入质量样本；整轮测量模式按开始时的相位确定，飞行中进入 trial 即豁免。
-func (t *Transport) runProbeRound(round uint64, urgent, bypassIdle bool, launch probeRoundLaunch) {
-	t.stateMu.Lock()
-	mode := probeRoundPeriodic
-	if upgradePhase(t.upgrade.Load()) == upgradeTrial {
-		mode = probeRoundTrial
-	}
-	t.stateMu.Unlock()
-
-	// 周期探针一次包含预热+测量两次请求，总预算按 4 次单请求超时计；Close 会取消 ctx。
-	ctx, cancel := context.WithTimeout(t.ctx, 4*config.H3UpgradeProbeTimeout+time.Second)
-	defer cancel()
-	ctx = context.WithValue(ctx, probeRoundModeKey{}, mode)
-	skipIdleChecks := func() bool {
-		return bypassIdle || upgradePhase(t.upgrade.Load()) == upgradeTrial
-	}
-
-	gatedProbe := func(tr transport.Transport) (probeOutcome, bool) {
-		if t.closing() || (!skipIdleChecks() && !t.probeIdle()) {
-			return probeOutcome{}, false
-		}
-		out := t.probeFn(ctx, tr)
-		if t.closing() || (!skipIdleChecks() && !t.probeIdle()) {
-			return probeOutcome{}, false
-		}
-		return out, true
-	}
-	probeH2 := func() (probeOutcome, bool) {
-		return gatedProbe(t.cfg.Primary)
-	}
-	probeH3 := func() (probeOutcome, bool) {
-		if t.closing() || (!skipIdleChecks() && !t.probeIdle()) {
-			return probeOutcome{}, false
-		}
-		secondary, err := t.secondaryTransport()
-		if err != nil {
-			t.markH3Unsupported(err)
-			return probeOutcome{status: probeFailed}, true
-		}
-		return gatedProbe(secondary)
-	}
-
-	var h2, h3 probeOutcome
-	var ok bool
-	if round%2 == 0 {
-		h2, ok = probeH2()
-		if ok {
-			h3, ok = probeH3()
-		}
-	} else {
-		h3, ok = probeH3()
-		if ok {
-			h2, ok = probeH2()
-		}
-	}
-	if t.closing() {
+func (r *reducer) probeFinished(ev probeFinished) {
+	s := r.s
+	if s.closed || !s.probeInFlight || s.probeTaskID != ev.taskID || ev.result.aborted {
 		return
 	}
-	now := time.Now()
-	t.stateMu.Lock()
-	if t.closing() {
-		t.stateMu.Unlock()
-		return
+	s.probeInFlight = false
+	s.probeTaskID = 0
+	if ev.result.h3Err != nil {
+		r.h3BecameUnavailable(ev.result.h3Err)
 	}
-	if !ok {
+	now := r.env.now
+	if ev.result.skipped {
 		// 探针期间不再相对空闲：整轮作废并在下个判定周期重试，结果不计入路径质量。
-		t.probeIdleSkips++
-		t.probeInFlight = false
-		t.nextProbeAt = time.Time{}
-		t.retryRetainedUpgradeProbeLocked(now)
-		t.stateMu.Unlock()
+		s.probeIdleSkips++
+		s.nextProbeAt = time.Time{}
+		r.retryRetainedUpgradeProbe(now)
 		return
 	}
-	actions := t.applyProbeRoundLocked(now, round, h2, h3, urgent, launch)
-	t.probeInFlight = false
-	t.evaluatePhaseLocked(now)
-	t.retryRetainedUpgradeProbeLocked(now)
-	t.stateMu.Unlock()
-	t.performProbeRoundActions(actions)
+	r.applyProbeRound(now, ev.round, ev.result.h2, ev.result.h3, ev.urgent, ev.launch)
+	r.evaluatePhase()
+	r.retryRetainedUpgradeProbe(now)
 }
 
-type probeRoundActions struct {
-	recycleH3 bool
-	healPath  bool
-}
-
-func (t *Transport) performProbeRoundActions(actions probeRoundActions) {
-	if actions.recycleH3 {
-		t.recycleSecondaryIdle()
-	}
-	if actions.healPath {
-		t.startPathHeal()
+func (r *reducer) attemptOutcome(ev attemptOutcome) {
+	switch ev.kind {
+	case outcomeH2Failed:
+		r.onH2Failed(ev.stamp, ev.cause)
+	case outcomeRescue:
+		r.observeRescue(ev.stamp, ev.ok)
+	case outcomeUpgrade:
+		r.observeUpgradeResult(ev.stamp, ev.ok)
 	}
 }
 
-func (t *Transport) noteProbePathOutcomeLocked(h2, h3 probeOutcome) probeRoundActions {
-	var actions probeRoundActions
-	if h2.status == probeOK || h3.status == probeOK {
-		if t.pathDown.Load() {
-			t.pathEpoch++
-			t.wakePathHeal()
-		}
-		t.pathDown.Store(false)
-		t.pathHealAttempt = 0
+func (r *reducer) onH2Failed(stamp routeStamp, cause error) {
+	s := r.s
+	now := r.env.now
+	if s.h2Down || s.h2DownGen != stamp.h2Gen {
+		return
 	}
-	if h2.status == probeFailed && h3.status == probeFailed {
-		t.pathEpoch++
-		t.pathDown.Store(true)
-		if len(t.pathHealBackoff) > 0 {
-			t.pathHealAttempt = min(t.pathHealAttempt+1, len(t.pathHealBackoff))
-		}
-		actions.healPath = true
+	s.h2DownGen++
+	s.h2Down = true
+	s.cooldownUntil = time.Time{}
+	s.pathEpoch++
+	s.pathDown = false
+	r.stopPathHeal()
+	r.revertUpgrade(now, "h2 transport failed", 0)
+	r.stat(statH2Down)
+	r.warn("[TRANSPORT] h2 transport failed, falling back to h3", "err", errString(cause))
+	if !s.recovering {
+		s.h2RecoveryAttempt = 0
+		s.h2RecoveryTaskID = 0
+		s.h2RecoveryDueAt = time.Time{}
+		r.scheduleH2RecoveryAfter(now)
 	}
-	if h2.status == probeOK && h3.status == probeFailed {
-		// 成对探针确认问题只在 h3 侧时，先收掉旧 QUIC 连接，下一轮探针才不会继续命中同一条连接。
-		actions.recycleH3 = true
-	}
-	return actions
 }
 
-// applyProbeRoundLocked 记录一轮探针结果并维护 h3 探针失败冷却。调用方必须持有 stateMu。
-func (t *Transport) applyProbeRoundLocked(now time.Time, round uint64, h2, h3 probeOutcome, urgent bool, launch probeRoundLaunch) probeRoundActions {
+// observeRescue 把救援流的首个结果变成 h3 的可用性信号：拿到响应即清零，连续失败
+// 达到阈值就暂停 h3。救援流的 Open 不等握手，没有这一层的话服务端没开 h3 或 UDP 被
+// 封锁时，负缓存永远不生效。
+func (r *reducer) observeRescue(stamp routeStamp, ok bool) {
+	s := r.s
+	now := r.env.now
+	// 相位、h2Down 与代次检查必须和计数在同一把锁内完成：否则旧 h2Down 阶段的救援结果
+	// 会插进新 trial 计数，或在 h2 恢复后累加失败并触发救援冷却。
+	if s.upgrade != upgradeOff || !s.h2Down || s.h2DownGen != stamp.h2Gen {
+		return
+	}
+	if ok {
+		r.clearH3RescueState()
+		r.stat(statH3RescueOK)
+		return
+	}
+	r.stat(statH3RescueFail)
+	s.h3Failures++
+	if s.h3Failures < config.HTTP3RescueFailThreshold {
+		return
+	}
+	s.h3Failures = 0
+	cooldown := r.armH3RescueCooldown(now)
+	r.warn("[TRANSPORT] h3 rescue keeps failing, pausing h3", "cooldown", cooldown)
+}
+
+func nextH3RescueCooldown(prev time.Duration) time.Duration {
+	if prev <= 0 {
+		return config.HTTP3RescueCooldownBase
+	}
+	return min(prev*2, config.HTTP3RescueCooldown)
+}
+
+func (r *reducer) armH3RescueCooldown(now time.Time) time.Duration {
+	s := r.s
+	s.h3RescueEpoch++
+	s.h3RescueBackoff = nextH3RescueCooldown(s.h3RescueBackoff)
+	s.h3CooldownUntil = now.Add(s.h3RescueBackoff)
+	return s.h3RescueBackoff
+}
+
+func (r *reducer) clearH3RescueState() {
+	s := r.s
+	s.h3RescueEpoch++
+	s.h3Failures = 0
+	s.h3RescueBackoff = 0
+	s.h3CooldownUntil = time.Time{}
+	r.cancelH3Recovery()
+}
+
+func (r *reducer) cancelH3Recovery() {
+	s := r.s
+	if s.recoveringH3 && s.h3RecoveryTaskID != 0 {
+		r.add(cancelTaskEffect{id: s.h3RecoveryTaskID})
+		s.h3RecoveryTaskID = 0
+	}
+	if clean := s.cleaning[recoveryH3]; clean != nil {
+		r.add(cancelTaskEffect{id: clean.id})
+		s.cleaning[recoveryH3] = nil
+	}
+	s.recoveringH3 = false
+}
+
+func (r *reducer) h3BecameUnavailable(cause error) {
+	s := r.s
+	if s.h3Unsupported {
+		return
+	}
+	s.h3Unsupported = true
+	r.stat(statH3Unsupported)
+	r.warn("[TRANSPORT] h3 transport unavailable on this server, not retrying", "err", errString(cause))
+	r.cancelH3Recovery()
+}
+
+// applyProbeRound 记录一轮探针结果并维护 h3 探针失败冷却。
+func (r *reducer) applyProbeRound(now time.Time, round uint64, h2, h3 probeOutcome, urgent bool, launch probeRoundLaunch) {
+	s := r.s
 	if h2.status == probeUnsupported || h3.status == probeUnsupported {
-		t.probeUnsupportedUntil.Store(now.Add(config.H3UpgradeProbeUnsupportedCooldown).UnixNano())
-		log.Info("[TRANSPORT] probe endpoint unavailable, pausing h3 upgrade probes",
+		s.probeUnsupportedUntil = now.Add(config.H3UpgradeProbeUnsupportedCooldown)
+		r.info("[TRANSPORT] probe endpoint unavailable, pausing h3 upgrade probes",
 			"cooldown", config.H3UpgradeProbeUnsupportedCooldown)
-		t.quality.h2.recordProbeInconclusive()
-		t.quality.h3.recordProbeInconclusive()
-		if upgradePhase(t.upgrade.Load()) != upgradeOff {
-			t.revertUpgradeLocked(now, "probe endpoint unavailable", 0)
+		s.quality.h2.recordProbeInconclusive()
+		s.quality.h3.recordProbeInconclusive()
+		if s.upgrade != upgradeOff {
+			r.revertUpgrade(now, "probe endpoint unavailable", 0)
 		}
-		return probeRoundActions{}
+		return
 	}
-	t.probeUnsupportedUntil.Store(0)
+	s.probeUnsupportedUntil = time.Time{}
 	if h2.status == probeRateLimited || h3.status == probeRateLimited {
-		phase := upgradePhase(t.upgrade.Load())
-		interval, maxBackoff := t.probeIntervalForPhase(phase)
-		if t.probeBackoff == 0 {
-			t.probeBackoff = interval
+		phase := s.upgrade
+		interval, maxBackoff := r.c.probeIntervalForPhase(phase)
+		if s.probeBackoff == 0 {
+			s.probeBackoff = interval
 		} else {
-			t.probeBackoff = min(t.probeBackoff*2, maxBackoff)
+			s.probeBackoff = min(s.probeBackoff*2, maxBackoff)
 		}
-		t.nextProbeAt = now.Add(t.probeBackoff)
-		t.probeBackoffUntil = t.nextProbeAt
-		urgentBackoff := min(t.probeBackoff, config.H3UpgradeProbeUrgentMaxBackoff)
-		t.probeUrgentBackoffUntil = now.Add(urgentBackoff)
+		s.nextProbeAt = now.Add(s.probeBackoff)
+		s.probeBackoffUntil = s.nextProbeAt
+		urgentBackoff := min(s.probeBackoff, config.H3UpgradeProbeUrgentMaxBackoff)
+		s.probeUrgentBackoffUntil = now.Add(urgentBackoff)
 		if urgent && phase != upgradeOff {
 			// 限流不是故障归因结果：保留已请求的 urgent 探针，退避到期后自动重试。
-			t.probeUrgentPending = true
+			s.probeUrgentPending = true
 		}
-		log.Debug("[TRANSPORT] h3 upgrade probe rate limited",
-			"backoff", t.probeBackoff,
+		r.debug("[TRANSPORT] h3 upgrade probe rate limited",
+			"backoff", s.probeBackoff,
 			"urgent_backoff", urgentBackoff)
-		return probeRoundActions{}
+		return
 	}
-	actions := t.noteProbePathOutcomeLocked(h2, h3)
+	r.noteProbePathOutcome(h2, h3)
 	if urgent {
-		t.applyUrgentProbeResultLocked(now, h2, h3)
-		return actions
+		r.applyUrgentProbeResult(now, h2, h3)
+		return
 	}
 
-	phase := upgradePhase(t.upgrade.Load())
+	phase := s.upgrade
 	switch h2.status {
 	case probeOK:
-		t.quality.h2.recordProbeSuccess(now, round, h2.rtt, h2.bps)
+		s.quality.h2.recordProbeSuccess(now, round, h2.rtt, h2.bps)
 	case probeFailed:
-		t.quality.h2.recordProbeFailure(now, round)
+		s.quality.h2.recordProbeFailure(now, round)
 	default:
-		t.quality.h2.recordProbeInconclusive()
+		s.quality.h2.recordProbeInconclusive()
 	}
 
 	switch h3.status {
 	case probeOK:
-		t.quality.h3.recordProbeSuccess(now, round, h3.rtt, h3.bps)
-		t.noteH3ProbeSuccessLocked()
+		s.quality.h3.recordProbeSuccess(now, round, h3.rtt, h3.bps)
+		r.noteH3ProbeSuccess()
 	case probeFailed:
-		t.quality.h3.recordProbeFailure(now, round)
-		t.noteH3ProbeFailureLocked(now, h2.status == probeOK)
+		s.quality.h3.recordProbeFailure(now, round)
+		r.noteH3ProbeFailure(now, h2.status == probeOK)
 	default:
-		t.quality.h3.recordProbeInconclusive()
+		s.quality.h3.recordProbeInconclusive()
 	}
-	offPhase := launch.phase == upgradeOff && phase == upgradeOff && launch.epoch == t.upgradeEpoch.Load()
-	qualityMiss := t.h3UpgradeQualityMissLocked(now)
-	t.updateProbeRetryLocked(now, offPhase, launch.startup, h2.status, h3.status, qualityMiss)
-	return actions
+	offPhase := launch.phase == upgradeOff && phase == upgradeOff && launch.epoch == s.upgradeEpoch
+	qualityMiss := r.h3UpgradeQualityMiss(now)
+	r.updateProbeRetry(now, offPhase, launch.startup, h2.status, h3.status, qualityMiss)
 }
 
-func (t *Transport) resetProbeRetryLocked() {
-	t.probeRetryCount = 0
-	t.probeRetryQuality = false
+func (r *reducer) noteProbePathOutcome(h2, h3 probeOutcome) {
+	s := r.s
+	if h2.status == probeOK || h3.status == probeOK {
+		if s.pathDown {
+			s.pathEpoch++
+		}
+		s.pathDown = false
+		s.pathHealAttempt = 0
+		r.stopPathHeal()
+	}
+	if h2.status == probeFailed && h3.status == probeFailed {
+		s.pathEpoch++
+		s.pathDown = true
+		if seq := r.c.pathHealSeq(); len(seq) > 0 {
+			s.pathHealAttempt = min(s.pathHealAttempt+1, len(seq))
+		}
+		r.schedulePathHeal(r.env.now)
+	}
+	if h2.status == probeOK && h3.status == probeFailed {
+		// 成对探针确认问题只在 h3 侧时，先收掉旧 QUIC 连接，下一轮探针才不会继续命中同一条连接。
+		r.add(closeIdleEffect{scope: idleScope{secondary: true}})
+	}
 }
 
-// h3UpgradeQualityMissLocked 报告刚记录的成功配对探针是否仍不足以触发升级；H2 已劣化且
-// H3 达到下限时会进入修复型 trial，不属于质量不达标。调用方必须持有 stateMu。
-func (t *Transport) h3UpgradeQualityMissLocked(now time.Time) bool {
-	p2, p3, ok := probePairFresh(t.quality.h2, t.quality.h3, now)
+func (r *reducer) resetProbeRetry() {
+	r.s.probeRetryCount = 0
+	r.s.probeRetryQuality = false
+}
+
+// h3UpgradeQualityMiss 报告刚记录的成功配对探针是否仍不足以触发升级；H2 已劣化且
+// H3 达到下限时会进入修复型 trial，不属于质量不达标。
+func (r *reducer) h3UpgradeQualityMiss(now time.Time) bool {
+	s := r.s
+	p2, p3, ok := probePairFresh(s.quality.h2, s.quality.h3, now)
 	if !ok {
 		return false
 	}
 	if !probeAboveFloor(p3) {
 		return true
 	}
-	return !h2ProbeDegraded(&t.quality.h2, now) && !betterQuality(p2, p3)
+	return !h2ProbeDegraded(&s.quality.h2, now) && !betterQuality(p2, p3)
 }
 
-// updateProbeRetryLocked 为 off 相位 h2 成功但 h3 无有效样本的轮次安排短退避；启动首轮
+// updateProbeRetry 为 off 相位 h2 成功但 h3 无有效样本的轮次安排短退避；启动首轮
 // 质量不达标只植入一次质量重试序列，后续同序列的配对探针仍不达标时继续消耗该预算。
-// 重试只提前 nextProbeAt，不豁免空闲门控，实际发起仍受 h3 冷却与限流退避约束。调用方必须持有 stateMu。
-func (t *Transport) updateProbeRetryLocked(now time.Time, offPhase, startup bool, h2, h3 probeStatus, qualityMiss bool) {
+// 重试只提前 nextProbeAt，不豁免空闲门控，实际发起仍受 h3 冷却与限流退避约束。
+func (r *reducer) updateProbeRetry(now time.Time, offPhase, startup bool, h2, h3 probeStatus, qualityMiss bool) {
+	s := r.s
 	if !offPhase {
-		t.resetProbeRetryLocked()
+		r.resetProbeRetry()
 		return
 	}
 	if h3 == probeOK {
 		if !qualityMiss {
-			t.resetProbeRetryLocked()
+			r.resetProbeRetry()
 			return
 		}
-		if t.retryProbePending || h2 != probeOK {
+		if s.retryProbePending || h2 != probeOK {
 			return
 		}
 		if startup {
-			t.probeRetryQuality = true
+			s.probeRetryQuality = true
 		}
-		if !t.probeRetryQuality {
-			t.resetProbeRetryLocked()
+		if !s.probeRetryQuality {
+			r.resetProbeRetry()
 			return
 		}
-	} else if t.retryProbePending || h2 != probeOK {
+	} else if s.retryProbePending || h2 != probeOK {
 		return
 	} else if h3 != probeFailed && h3 != probeInconclusive {
 		return
 	}
-	if t.probeRetryCount >= config.H3UpgradeProbeRetryLimit {
-		t.nextProbeAt = now.Add(t.probeInterval)
+	if s.probeRetryCount >= config.H3UpgradeProbeRetryLimit {
+		s.nextProbeAt = now.Add(r.c.probeInterval)
 		return
 	}
-	backoff := min(config.H3UpgradeProbeRetryBase<<t.probeRetryCount, config.H3UpgradeProbeRetryMax)
-	t.probeRetryCount++
+	backoff := min(config.H3UpgradeProbeRetryBase<<s.probeRetryCount, config.H3UpgradeProbeRetryMax)
+	s.probeRetryCount++
 	retryAt := now.Add(backoff)
-	if t.nextProbeAt.IsZero() || retryAt.Before(t.nextProbeAt) {
-		t.nextProbeAt = retryAt
+	if s.nextProbeAt.IsZero() || retryAt.Before(s.nextProbeAt) {
+		s.nextProbeAt = retryAt
 	}
-	log.Debug("[TRANSPORT] h3 probe retry scheduled",
-		"attempt", t.probeRetryCount,
+	r.debug("[TRANSPORT] h3 probe retry scheduled",
+		"attempt", s.probeRetryCount,
 		"backoff", backoff)
 }
 
-// applyUrgentProbeResultLocked 只把故障归因探针结果用于 h3 单侧失败计数，不写入质量样本，
-// 避免繁忙流量下的吞吐/RTT 失真影响升级质量判定。调用方必须持有 stateMu。
-func (t *Transport) applyUrgentProbeResultLocked(now time.Time, h2, h3 probeOutcome) {
+// applyUrgentProbeResult 只把故障归因探针结果用于 h3 单侧失败计数，不写入质量样本，
+// 避免繁忙流量下的吞吐/RTT 失真影响升级质量判定。
+func (r *reducer) applyUrgentProbeResult(now time.Time, h2, h3 probeOutcome) {
 	switch h3.status {
 	case probeOK:
-		t.noteH3ProbeSuccessLocked()
+		r.noteH3ProbeSuccess()
 	case probeFailed:
-		t.noteH3ProbeFailureLocked(now, h2.status == probeOK)
+		r.noteH3ProbeFailure(now, h2.status == probeOK)
 	}
 }
 
-// noteH3ProbeSuccessLocked 清掉 h3 探针的失败与限流状态；质量探针和故障归因探针共用。
-func (t *Transport) noteH3ProbeSuccessLocked() {
-	t.h3ProbeFailStreak = 0
-	t.probeBackoff = 0
-	t.probeBackoffUntil = time.Time{}
-	t.probeUrgentBackoffUntil = time.Time{}
+// noteH3ProbeSuccess 清掉 h3 探针的失败与限流状态；质量探针和故障归因探针共用。
+func (r *reducer) noteH3ProbeSuccess() {
+	s := r.s
+	s.h3ProbeFailStreak = 0
+	s.probeBackoff = 0
+	s.probeBackoffUntil = time.Time{}
+	s.probeUrgentBackoffUntil = time.Time{}
 }
 
-// noteH3ProbeFailureLocked 记录归因到 h3 的单侧探针失败；h2 同轮也未成功时不能归因，
-// 只清连续计数。两个路径同时失败不能撤销升级。调用方必须持有 stateMu。
-func (t *Transport) noteH3ProbeFailureLocked(now time.Time, h2OK bool) {
+// noteH3ProbeFailure 记录归因到 h3 的单侧探针失败；h2 同轮也未成功时不能归因，
+// 只清连续计数。两个路径同时失败不能撤销升级。
+func (r *reducer) noteH3ProbeFailure(now time.Time, h2OK bool) {
+	s := r.s
 	if !h2OK {
-		t.h3ProbeFailStreak = 0
+		s.h3ProbeFailStreak = 0
 		return
 	}
-	t.h3ProbeFailStreak++
-	if t.h3ProbeFailStreak < config.HTTP3RescueFailThreshold {
+	s.h3ProbeFailStreak++
+	if s.h3ProbeFailStreak < config.HTTP3RescueFailThreshold {
 		return
 	}
-	t.h3ProbeFailStreak = 0
-	t.h3ProbeCooldownUntil.Store(now.Add(config.HTTP3RescueCooldown).UnixNano())
-	log.Warn("[TRANSPORT] h3 probes keep failing, pausing quality probes", "cooldown", config.HTTP3RescueCooldown)
-	if upgradePhase(t.upgrade.Load()) != upgradeOff {
-		t.revertUpgradeLocked(now, "h3 probes keep failing", config.H3UpgradeCooldown)
+	s.h3ProbeFailStreak = 0
+	s.h3ProbeCooldownUntil = now.Add(config.HTTP3RescueCooldown)
+	r.warn("[TRANSPORT] h3 probes keep failing, pausing quality probes", "cooldown", config.HTTP3RescueCooldown)
+	if s.upgrade != upgradeOff {
+		r.revertUpgrade(now, "h3 probes keep failing", config.H3UpgradeCooldown)
 	}
 }
 
-// evaluatePhaseLocked 按当前相位推进判定，并在 h3 不可用时结束试用/保留态。
-func (t *Transport) evaluatePhaseLocked(now time.Time) {
-	phase := upgradePhase(t.upgrade.Load())
-	if phase != upgradeOff && !t.h2Down.Load() && (t.h3Skipped() || t.probeEndpointUnsupported(now)) {
-		t.revertUpgradeLocked(now, "h3 upgrade prerequisites unavailable during the upgrade", config.H3UpgradeCooldown)
-		phase = upgradeOff
+// evaluatePhase 按当前相位推进判定，并在 h3 不可用时结束试用/保留态。
+func (r *reducer) evaluatePhase() {
+	s := r.s
+	now := r.env.now
+	phase := s.upgrade
+	if phase != upgradeOff && !s.h2Down && (r.h3Skipped() || probeEndpointUnsupportedAt(s, now)) {
+		r.revertUpgrade(now, "h3 upgrade prerequisites unavailable during the upgrade", config.H3UpgradeCooldown)
+		phase = s.upgrade
 	}
 	switch phase {
 	case upgradeOff:
-		t.tryStartUpgradeLocked(now)
+		r.tryStartUpgrade(now)
 	case upgradeTrial:
-		t.evaluateTrialLocked(now)
+		r.evaluateTrial(now)
 	case upgradeUpgraded:
-		t.evaluateUpgradedLocked(now)
+		r.evaluateUpgraded(now)
 	}
 }
 
-// tryStartUpgradeLocked 在质量条件、Alt-Svc 与冷却都允许时进入 trial。调用方必须持有 stateMu。
-func (t *Transport) tryStartUpgradeLocked(now time.Time) {
-	blocked, startReason := t.upgradeDecisionLocked(now)
+// tryStartUpgrade 在质量条件、Alt-Svc 与冷却都允许时进入 trial。
+func (r *reducer) tryStartUpgrade(now time.Time) {
+	s := r.s
+	blocked, startReason := upgradeDecisionOf(s, r.c, r.env, now)
 	if blocked != "" {
-		if t.blockedReason != blocked {
+		if s.blockedReason != blocked {
 			// 空闲门控的具体子原因随流量抖动，只在进入/离开 busy 时记日志；最新原因仍在统计快照里。
-			if !isProbeIdleBlockedReason(t.blockedReason) || !isProbeIdleBlockedReason(blocked) {
-				log.Info("[TRANSPORT] h3 upgrade blocked", "reason", blocked)
+			if !isProbeIdleBlockedReason(s.blockedReason) || !isProbeIdleBlockedReason(blocked) {
+				r.info("[TRANSPORT] h3 upgrade blocked", "reason", blocked)
 			}
-			t.blockedReason = blocked
+			s.blockedReason = blocked
 		}
 		return
 	}
-	t.startTrialLocked(now, startReason)
+	r.startTrial(now, startReason)
 }
 
-// upgradeDecisionLocked 返回未进入 trial 的原因；blocked 为空时 startReason 是要启动的试用类型。
-// 调用方必须持有 stateMu。原因描述尽量复用 probeState 的口径，避免与探针状态字段矛盾。
-func (t *Transport) upgradeDecisionLocked(now time.Time) (blocked string, startReason upgradeReason) {
+// upgradeDecisionOf 返回未进入 trial 的原因；blocked 为空时 startReason 是要启动的试用类型。
+// 原因描述尽量复用 probeState 的口径，避免与探针状态字段矛盾。
+func upgradeDecisionOf(s *state, c *controller, en env, now time.Time) (blocked string, startReason upgradeReason) {
 	switch {
-	case t.h2Down.Load():
-		if t.h3Skipped() {
+	case s.h2Down:
+		if s.h3Unsupported || h3CoolingDownAt(s, now) {
 			return "h2 is down; h3 rescue unavailable", reasonNone
 		}
 		return "h2 is down; using h3 rescue", reasonNone
-	case t.probeEndpointUnsupported(now):
+	case probeEndpointUnsupportedAt(s, now):
 		return "probe endpoint unavailable", reasonNone
-	case t.h3ProbeCoolingDown(now):
+	case h3ProbeCoolingDownAt(s, now):
 		return "h3 quality probes cooling down", reasonNone
-	case now.Before(t.cooldownUntil):
+	case now.Before(s.cooldownUntil):
 		return "waiting for upgrade cooldown", reasonNone
-	case t.cfg.AltSvc == nil || !t.cfg.AltSvc.AdvertisedH3(now):
+	case !en.advertisedH3:
 		return "server does not advertise h3", reasonNone
-	case t.h3Skipped():
+	case s.h3Unsupported || h3CoolingDownAt(s, now):
 		return "h3 is unavailable", reasonNone
 	}
-	if h2ProbeDegraded(&t.quality.h2, now) {
+	if h2ProbeDegraded(&s.quality.h2, now) {
 		// 升级判定以 /v3/probe 为前提：必须已有 h3 的健康探针结果，不能把新流交给未经验证的路径。
-		if !h3ProbeReady(&t.quality.h3, now) {
-			if reason := t.upgradeProbeIdleBlockLocked(now); reason != "" {
+		if !h3ProbeReady(&s.quality.h3, now) {
+			if reason := upgradeProbeIdleBlockOf(s, c, en, now); reason != "" {
 				return reason, reasonNone
 			}
-			return h3ProbeBlockedReason(&t.quality.h3, now), reasonNone
+			return h3ProbeBlockedReason(&s.quality.h3, now), reasonNone
 		}
 		return "", reasonRepair
 	}
-	p2, p3, ok := probePairFresh(t.quality.h2, t.quality.h3, now)
+	p2, p3, ok := probePairFresh(s.quality.h2, s.quality.h3, now)
 	if !ok {
-		if reason := t.upgradeProbeIdleBlockLocked(now); reason != "" {
+		if reason := upgradeProbeIdleBlockOf(s, c, en, now); reason != "" {
 			return reason, reasonNone
 		}
-		return pairProbeBlockedReason(&t.quality.h2, &t.quality.h3, now), reasonNone
+		return pairProbeBlockedReason(&s.quality.h2, &s.quality.h3, now), reasonNone
 	}
 	if !probeAboveFloor(p3) {
 		return "h3 probe below the quality floor", reasonNone
@@ -640,17 +670,17 @@ func (t *Transport) upgradeDecisionLocked(now time.Time) (blocked string, startR
 	return "", reasonOpportunity
 }
 
-// upgradeProbeIdleBlockLocked 返回等待新质量探针时被空闲门控挡住的具体原因；探针已到期且
-// 没有其它调度阻塞时才归因到空闲门控。调用方必须持有 stateMu。
-func (t *Transport) upgradeProbeIdleBlockLocked(now time.Time) string {
-	if upgradePhase(t.upgrade.Load()) != upgradeOff {
+// upgradeProbeIdleBlockOf 返回等待新质量探针时被空闲门控挡住的具体原因；探针已到期且
+// 没有其它调度阻塞时才归因到空闲门控。
+func upgradeProbeIdleBlockOf(s *state, c *controller, en env, now time.Time) string {
+	if s.upgrade != upgradeOff {
 		return ""
 	}
-	gate := t.probeLaunchGateLocked(now, false)
+	gate := probeLaunchGateOf(s, c, en, false)
 	if !gate.ready || gate.bypassIdle || gate.startupForce || gate.retryForce {
 		return ""
 	}
-	return t.probeIdleBlock()
+	return en.idleBlock
 }
 
 // h3ProbeBlockedReason 复述 h3ProbeReady 拒绝的那份探针证据；调用方已确认 h3ProbeReady 为 false。
@@ -689,437 +719,573 @@ func pairProbeBlockedReason(h2, h3 *pathState, now time.Time) string {
 	}
 }
 
-// startTrialLocked 初始化 trial 状态并把当前探针轮次标记为已消费，避免触发本次 trial 的
+// startTrial 初始化 trial 状态并把当前探针轮次标记为已消费，避免触发本次 trial 的
 // 探针被立即重复计为第一次确认。
-func (t *Transport) startTrialLocked(now time.Time, reason upgradeReason) {
+func (r *reducer) startTrial(now time.Time, reason upgradeReason) {
+	s := r.s
 	trial := trialState{
 		reason:    reason,
 		startedAt: now,
 		until:     now.Add(config.H3UpgradeTrialTimeout),
 	}
-	trial.lastProbeRound = max(t.quality.h2.probe.round, t.quality.h3.probe.round)
-	t.trial = trial
-	t.upgradeFailStreak = 0
-	t.retryProbePending = false
-	t.resetProbeRetryLocked()
-	t.h3Failures.Store(0)
-	t.upgradeEpoch.Add(1)
-	t.upgradeReason.Store(int32(reason))
-	t.upgrade.Store(int32(upgradeTrial))
-	t.blockedReason = ""
-	t.nextProbeAt = now.Add(t.trialProbeInterval)
-	log.Info("[TRANSPORT] h3 upgrade trial started",
+	trial.lastProbeRound = max(s.quality.h2.probe.round, s.quality.h3.probe.round)
+	s.trial = trial
+	s.upgradeFailStreak = 0
+	s.retryProbePending = false
+	r.resetProbeRetry()
+	s.h3Failures = 0
+	s.upgradeEpoch++
+	s.upgradeReason = reason
+	s.upgrade = upgradeTrial
+	s.blockedReason = ""
+	s.nextProbeAt = now.Add(r.c.trialProbeInterval)
+	r.info("[TRANSPORT] h3 upgrade trial started",
 		"reason", reason.String(),
 		"timeout", config.H3UpgradeTrialTimeout)
 }
 
-// evaluateTrialLocked 消费新的探针轮次并判定保留/拒绝。调用方必须持有 stateMu。
-func (t *Transport) evaluateTrialLocked(now time.Time) {
+// evaluateTrial 消费新的探针轮次并判定保留/拒绝。
+func (r *reducer) evaluateTrial(now time.Time) {
+	s := r.s
 	// 修复型的前提是 h2 仍处于探针确认的劣化状态：只有新鲜的 h2 成功探针达到健康线才算恢复，
 	// 无结论或过期证据不能结束试用。
-	if t.trial.reason == reasonRepair && h2ProbeHealthy(&t.quality.h2, now) {
-		t.revertUpgradeLocked(now, "h2 probe recovered during repair trial", 0)
+	if s.trial.reason == reasonRepair && h2ProbeHealthy(&s.quality.h2, now) {
+		r.revertUpgrade(now, "h2 probe recovered during repair trial", 0)
 		return
 	}
-	if !now.Before(t.trial.until) {
-		t.revertUpgradeLocked(now, "trial ended without enough evidence", config.H3UpgradeCooldown)
+	if !now.Before(s.trial.until) {
+		r.revertUpgrade(now, "trial ended without enough evidence", config.H3UpgradeCooldown)
 		return
 	}
 	pair := func() (qualitySample, qualitySample, bool) {
-		p2, p3, ok := probePairFresh(t.quality.h2, t.quality.h3, now)
-		if !ok || p2.round <= t.trial.lastProbeRound {
+		p2, p3, ok := probePairFresh(s.quality.h2, s.quality.h3, now)
+		if !ok || p2.round <= s.trial.lastProbeRound {
 			return qualitySample{}, qualitySample{}, false
 		}
 		return p2, p3, true
 	}
 
-	if t.trial.reason == reasonOpportunity {
+	if s.trial.reason == reasonOpportunity {
 		p2, p3, ok := pair()
 		if !ok {
 			return
 		}
-		t.trial.lastProbeRound = p2.round
+		s.trial.lastProbeRound = p2.round
 		if !probeAboveFloor(p3) {
 			return
 		}
-		t.recordTrialVerdictLocked(now, betterQuality(p2, p3), p3)
+		r.recordTrialVerdict(now, betterQuality(p2, p3), p3)
 		return
 	}
 
 	// 修复型：只由 /v3/probe 确认。配对探针以当前 h2 探针为参照；h2 探针持续失败时
 	// 允许健康的 h3 探针单独确认，避免低流量下反复超时。
 	if p2, p3, ok := pair(); ok {
-		t.trial.lastProbeRound = p2.round
+		s.trial.lastProbeRound = p2.round
 		if !probeAboveFloor(p3) {
 			return
 		}
-		t.recordTrialVerdictLocked(now, repairBetter(p3, p2), p3)
+		r.recordTrialVerdict(now, repairBetter(p3, p2), p3)
 		return
 	}
-	h3Probe := t.quality.h3.probe
-	if !t.quality.h3.probeFailed && !t.quality.h3.probeInconclusive && probeFresh(h3Probe, now) &&
-		h3Probe.round > t.trial.lastProbeRound && h2ProbeDegraded(&t.quality.h2, now) {
-		t.trial.lastProbeRound = h3Probe.round
+	h3Probe := s.quality.h3.probe
+	if !s.quality.h3.probeFailed && !s.quality.h3.probeInconclusive && probeFresh(h3Probe, now) &&
+		h3Probe.round > s.trial.lastProbeRound && h2ProbeDegraded(&s.quality.h2, now) {
+		s.trial.lastProbeRound = h3Probe.round
 		if !probeAboveFloor(h3Probe) {
 			return
 		}
 		ref := qualitySample{}
-		if !t.quality.h2.probeFailed && probeFresh(t.quality.h2.probe, now) {
-			ref = t.quality.h2.probe
+		if !s.quality.h2.probeFailed && probeFresh(s.quality.h2.probe, now) {
+			ref = s.quality.h2.probe
 		}
-		t.recordTrialVerdictLocked(now, repairBetter(h3Probe, ref), h3Probe)
+		r.recordTrialVerdict(now, repairBetter(h3Probe, ref), h3Probe)
 	}
 }
 
-// recordTrialVerdictLocked 任一轮有利立即晋升；未达标累计 H3UpgradeRevertSamples 轮后回退。
-func (t *Transport) recordTrialVerdictLocked(now time.Time, favorable bool, h3Sample qualitySample) {
+// recordTrialVerdict 任一轮有利立即晋升；未达标累计 H3UpgradeRevertSamples 轮后回退。
+func (r *reducer) recordTrialVerdict(now time.Time, favorable bool, h3Sample qualitySample) {
+	s := r.s
 	if favorable {
-		t.trial.confirm++
-		t.promoteUpgradeLocked(now, h3Sample)
+		s.trial.confirm++
+		r.promoteUpgrade(now, h3Sample)
 		return
 	}
-	t.trial.reject++
-	if t.trial.reject >= config.H3UpgradeRevertSamples {
-		t.revertUpgradeLocked(now, "h3 did not meet the quality threshold", config.H3UpgradeCooldown)
+	s.trial.reject++
+	if s.trial.reject >= config.H3UpgradeRevertSamples {
+		r.revertUpgrade(now, "h3 did not meet the quality threshold", config.H3UpgradeCooldown)
 	}
 }
 
-func (t *Transport) promoteUpgradeLocked(now time.Time, h3 qualitySample) {
-	reason := t.trial.reason
-	t.upgrade.Store(int32(upgradeUpgraded))
-	t.upgraded = upgradedState{lastProbeRound: t.trial.lastProbeRound}
-	t.h3Failures.Store(0)
-	t.lastTrial = t.trial
-	t.trial = trialState{}
-	t.retryProbePending = false
-	t.resetProbeRetryLocked()
-	t.nextProbeAt = now.Add(t.reviewInterval)
-	log.Info("[TRANSPORT] h3 upgrade confirmed by quality",
+func (r *reducer) promoteUpgrade(now time.Time, h3 qualitySample) {
+	s := r.s
+	reason := s.trial.reason
+	s.upgrade = upgradeUpgraded
+	s.upgraded = upgradedState{lastProbeRound: s.trial.lastProbeRound}
+	s.h3Failures = 0
+	s.lastTrial = s.trial
+	s.trial = trialState{}
+	s.retryProbePending = false
+	r.resetProbeRetry()
+	s.nextProbeAt = now.Add(r.c.reviewInterval)
+	r.info("[TRANSPORT] h3 upgrade confirmed by quality",
 		"reason", reason.String(),
 		"h3_kb_s", int64(h3.goodputBPS/1024),
 		"h3_rtt_ms", h3.rtt.Milliseconds())
 }
 
-// evaluateUpgradedLocked 用后台探针持续复核：h2 达到测速下限且 h3 不再明显更优（连续两轮）时
-// 回退 h2。下限外的慢速样本不参与切换；探针失败等故障回退由 applyProbeRoundLocked 处理。
-func (t *Transport) evaluateUpgradedLocked(now time.Time) {
-	p2, p3, ok := probePairFresh(t.quality.h2, t.quality.h3, now)
-	if !ok || p2.round <= t.upgraded.lastProbeRound {
+// evaluateUpgraded 用后台探针持续复核：h2 达到测速下限且 h3 不再明显更优（连续两轮）时
+// 回退 h2。下限外的慢速样本不参与切换；探针失败等故障回退由 applyProbeRound 处理。
+func (r *reducer) evaluateUpgraded(now time.Time) {
+	s := r.s
+	p2, p3, ok := probePairFresh(s.quality.h2, s.quality.h3, now)
+	if !ok || p2.round <= s.upgraded.lastProbeRound {
 		return
 	}
-	t.upgraded.lastProbeRound = p2.round
+	s.upgraded.lastProbeRound = p2.round
 	h2AtFloor := probeAboveFloor(p2)
 	h3Better := betterQuality(p2, p3)
 	if !h2AtFloor || h3Better {
-		t.upgraded.notBetterStreak = 0
+		s.upgraded.notBetterStreak = 0
 		return
 	}
-	t.upgraded.notBetterStreak++
-	if t.upgraded.notBetterStreak >= config.H3UpgradeConfirmSamples {
-		t.revertUpgradeLocked(now, "h2 recovered and h3 is not clearly better", 0)
+	s.upgraded.notBetterStreak++
+	if s.upgraded.notBetterStreak >= config.H3UpgradeConfirmSamples {
+		r.revertUpgrade(now, "h2 recovered and h3 is not clearly better", 0)
 	}
 }
 
-// revertUpgradeLocked 回到 h2：清空 trial/upgraded 状态。cooldown>0 时进入升级冷却，
+// revertUpgrade 回到 h2：清空 trial/upgraded 状态。cooldown>0 时进入升级冷却，
 // 下一次质量探针取冷却结束与常态节拍的较早者并豁免一次空闲门控；冷却只阻止进入 trial，探针仍可先取证。
-// 调用方必须持有 stateMu。
-func (t *Transport) revertUpgradeLocked(now time.Time, reason string, cooldown time.Duration) {
-	phase := upgradePhase(t.upgrade.Swap(int32(upgradeOff)))
+func (r *reducer) revertUpgrade(now time.Time, reason string, cooldown time.Duration) {
+	s := r.s
+	phase := s.upgrade
+	s.upgrade = upgradeOff
 	if phase == upgradeTrial {
-		t.lastTrial = t.trial
+		s.lastTrial = s.trial
 	}
-	t.upgradeReason.Store(int32(reasonNone))
-	t.trial = trialState{}
-	t.upgraded = upgradedState{}
-	t.upgradeFailStreak = 0
-	t.probeUrgentPending = false
-	t.h3Failures.Store(0)
-	t.upgradeEpoch.Add(1)
-	t.retryProbePending = false
-	t.resetProbeRetryLocked()
-	nextProbeAt := now.Add(t.probeInterval)
+	s.upgradeReason = reasonNone
+	s.trial = trialState{}
+	s.upgraded = upgradedState{}
+	s.upgradeFailStreak = 0
+	s.probeUrgentPending = false
+	s.h3Failures = 0
+	s.upgradeEpoch++
+	s.retryProbePending = false
+	r.resetProbeRetry()
+	nextProbeAt := now.Add(r.c.probeInterval)
 	if cooldown > 0 {
 		deadline := now.Add(cooldown)
-		t.cooldownUntil = deadline
+		s.cooldownUntil = deadline
 		if deadline.Before(nextProbeAt) {
 			nextProbeAt = deadline
 		}
-		t.retryProbePending = true
+		s.retryProbePending = true
 	}
-	t.nextProbeAt = nextProbeAt
+	s.nextProbeAt = nextProbeAt
 	if phase == upgradeOff {
 		return
 	}
-	t.lastExitReason = reason
-	log.Info("[TRANSPORT] leaving the h3 upgrade, back to h2",
+	s.lastExitReason = reason
+	r.info("[TRANSPORT] leaving the h3 upgrade, back to h2",
 		"phase", phase.String(), "reason", reason, "cooldown", cooldown)
 }
 
 // abandonUpgrade 在升级相位里遇到 h3 不可用或开流失败时退回 h2 并进入升级冷却。只有当前相位
 // 仍属于该 epoch 时才生效，旧请求的失败不能撤销新 trial/保留态或覆盖当前冷却。
-func (t *Transport) abandonUpgrade(epoch uint64, reason string) {
-	t.stateMu.Lock()
-	defer t.stateMu.Unlock()
-	if upgradePhase(t.upgrade.Load()) == upgradeOff || t.upgradeEpoch.Load() != epoch {
+func (r *reducer) abandonUpgrade(epoch uint64, reason string) {
+	s := r.s
+	if s.upgrade == upgradeOff || s.upgradeEpoch != epoch {
 		return
 	}
-	t.revertUpgradeLocked(time.Now(), reason, config.H3UpgradeCooldown)
+	r.revertUpgrade(r.env.now, reason, config.H3UpgradeCooldown)
 }
 
 // observeUpgradeResult 消费升级流的首个真实结果：成功清零，连续传输失败达到阈值只请求即时探针；
 // 不直接撤销升级或设置冷却，是否降级由成对探针的归因结果决定。
-func (t *Transport) observeUpgradeResult(epoch uint64, ok bool) {
-	t.stateMu.Lock()
-	defer t.stateMu.Unlock()
-	if upgradePhase(t.upgrade.Load()) == upgradeOff || t.upgradeEpoch.Load() != epoch || t.h2Down.Load() {
+func (r *reducer) observeUpgradeResult(stamp routeStamp, ok bool) {
+	s := r.s
+	if s.upgrade == upgradeOff || s.upgradeEpoch != stamp.upgradeEpoch || s.h2Down {
 		return
 	}
 	if ok {
-		t.upgradeFailStreak = 0
+		s.upgradeFailStreak = 0
 		return
 	}
-	if t.upgradeFailStreak < config.H3UpgradeStreamFailThreshold {
-		t.upgradeFailStreak++
-		if t.upgradeFailStreak < config.H3UpgradeStreamFailThreshold {
+	if s.upgradeFailStreak < config.H3UpgradeStreamFailThreshold {
+		s.upgradeFailStreak++
+		if s.upgradeFailStreak < config.H3UpgradeStreamFailThreshold {
 			return
 		}
 	}
-	now := time.Now()
-	if t.requestUpgradeProbeLocked(now) {
-		t.upgradeFailStreak = 0
+	now := r.env.now
+	if r.requestUpgradeProbe(now) {
+		s.upgradeFailStreak = 0
 		return
 	}
 	// 探针不在飞（刚结束）但仍在最小间隔/短退避内：证据不能滞留到下一次周期探针，
 	// 与探针结束时的处理一致，挂起 urgent 并把短退避排到最早可发起时刻。探针在飞时
-	// 由 runProbeRound 结束时统一重放，避免在飞期间被成功结果清掉的退避被提前占位。
-	if !t.probeInFlight {
-		t.retryRetainedUpgradeProbeLocked(now)
+	// 由探针任务结束时统一重放，避免在飞期间被成功结果清掉的退避被提前占位。
+	if !s.probeInFlight {
+		r.retryRetainedUpgradeProbe(now)
 	}
 }
 
-// requestUpgradeProbeLocked 请求一轮故障归因探针，由 maybeLaunchProbeLocked 在下一判定周期发起。
+// requestUpgradeProbe 请求一轮故障归因探针，由 maybeLaunchProbe 在下一判定周期发起。
 // 最小间隔避免真实流持续失败而探针成功时反复重探；在飞探针或限流退避不满足时返回 false，
 // 调用方保留失败计数，等待下一次失败或探针结束后重试。
-func (t *Transport) requestUpgradeProbeLocked(now time.Time) bool {
-	if t.probeUrgentPending {
+func (r *reducer) requestUpgradeProbe(now time.Time) bool {
+	s := r.s
+	if s.probeUrgentPending {
 		return true
 	}
-	if t.probeInFlight {
+	if s.probeInFlight {
 		return false
 	}
-	if now.Before(t.probeUrgentBackoffUntil) {
+	if now.Before(s.probeUrgentBackoffUntil) {
 		return false
 	}
-	if !t.lastProbeAt.IsZero() && now.Sub(t.lastProbeAt) < config.H3UpgradeStreamProbeMinInterval {
+	if !s.lastProbeAt.IsZero() && now.Sub(s.lastProbeAt) < config.H3UpgradeStreamProbeMinInterval {
 		return false
 	}
-	t.probeUrgentPending = true
-	t.nextProbeAt = time.Time{}
+	s.probeUrgentPending = true
+	s.nextProbeAt = time.Time{}
 	return true
 }
 
-// retryRetainedUpgradeProbeLocked 在探针结束后重放飞行期间因 probeInFlight 被拒绝的
+// retryRetainedUpgradeProbe 在探针结束后重放飞行期间因 probeInFlight 被拒绝的
 // upgradeFailStreak。仍在最小间隔或 urgent 短退避内时挂起请求并把截止时间排到最早可发起
-// 时刻，由后续判定周期自动重试，不依赖新的真实流失败。调用方必须持有 stateMu。
-func (t *Transport) retryRetainedUpgradeProbeLocked(now time.Time) {
-	if upgradePhase(t.upgrade.Load()) == upgradeOff || t.h2Down.Load() || t.probeUrgentPending ||
-		t.upgradeFailStreak < config.H3UpgradeStreamFailThreshold {
+// 时刻，由后续判定周期自动重试，不依赖新的真实流失败。
+func (r *reducer) retryRetainedUpgradeProbe(now time.Time) {
+	s := r.s
+	if s.upgrade == upgradeOff || s.h2Down || s.probeUrgentPending ||
+		s.upgradeFailStreak < config.H3UpgradeStreamFailThreshold {
 		return
 	}
-	if t.requestUpgradeProbeLocked(now) {
-		t.upgradeFailStreak = 0
+	if r.requestUpgradeProbe(now) {
+		s.upgradeFailStreak = 0
 		return
 	}
-	at := t.lastProbeAt.Add(config.H3UpgradeStreamProbeMinInterval)
-	if t.probeUrgentBackoffUntil.After(at) {
-		at = t.probeUrgentBackoffUntil
+	at := s.lastProbeAt.Add(config.H3UpgradeStreamProbeMinInterval)
+	if s.probeUrgentBackoffUntil.After(at) {
+		at = s.probeUrgentBackoffUntil
 	}
 	if at.After(now) {
-		t.probeUrgentBackoffUntil = at
+		s.probeUrgentBackoffUntil = at
 	}
-	t.probeUrgentPending = true
+	s.probeUrgentPending = true
 }
 
-func (t *Transport) clearNetworkSoftStateLocked() {
-	t.clearH3RescueStateLocked()
-	t.h3ProbeCooldownUntil.Store(0)
-	t.h3ProbeFailStreak = 0
-	t.cooldownUntil = time.Time{}
-	t.upgradeFailStreak = 0
-	t.retryProbePending = false
-	t.resetProbeRetryLocked()
+func (r *reducer) clearNetworkSoftState() {
+	s := r.s
+	r.clearH3RescueState()
+	s.h3ProbeCooldownUntil = time.Time{}
+	s.h3ProbeFailStreak = 0
+	s.cooldownUntil = time.Time{}
+	s.upgradeFailStreak = 0
+	s.retryProbePending = false
+	r.resetProbeRetry()
 }
 
-// startPathHeal 在成对探针确认 h2/h3 同时失败后，用轻量存活探测寻找恢复时机。
-// 它不改变常态探针排期，直到任一路径有响应才要求一轮完整质量探针复核。
-func (t *Transport) startPathHeal() {
-	if t.closing() {
-		return
-	}
-	if t.h2Down.Load() || !t.pathDown.Load() || !t.hasProbeEndpoint() {
-		t.wakePathHeal()
-		return
-	}
-	if !t.pathHealRunning.CompareAndSwap(false, true) {
-		t.wakePathHeal()
-		return
-	}
-	go t.pathHealLoop()
-}
-
-func (t *Transport) pathHealLoop() {
-	seq := t.pathHealBackoff
+func (r *reducer) h2ProbeBackoffFor(attempt int) time.Duration {
+	seq := r.c.cfg.probeBackoff
 	if len(seq) == 0 {
-		seq = config.H3PathHealBackoff
+		seq = config.H3ProbeBackoff
 	}
-	for len(seq) > 0 && !t.closing() {
-		t.stateMu.Lock()
-		if !t.pathDown.Load() || t.h2Down.Load() {
-			t.stateMu.Unlock()
-			break
-		}
-		epoch := t.pathEpoch
-		attempt := t.pathHealAttempt
-		t.stateMu.Unlock()
-		idx := max(attempt-1, 0)
-		delay := seq[min(idx, len(seq)-1)]
-		if delay > 0 {
-			timer := time.NewTimer(delay)
-			select {
-			case <-timer.C:
-			case <-t.pathHealWake:
-				timer.Stop()
-				continue
-			case <-t.done:
-				timer.Stop()
-				t.pathHealRunning.Store(false)
-				return
-			}
-		}
-		if t.closing() {
-			break
-		}
-		t.stateMu.Lock()
-		if !t.pathDown.Load() || t.h2Down.Load() {
-			t.stateMu.Unlock()
-			break
-		}
-		if t.pathEpoch != epoch || t.pathHealAttempt != attempt {
-			t.stateMu.Unlock()
-			continue
-		}
-		t.stateMu.Unlock()
-		h2OK := t.probeLiveness(t.cfg.Primary)
-		h3OK := false
-		if !h2OK && !t.h3Unsupported.Load() {
-			secondary, err := t.secondaryTransport()
-			if err != nil {
-				t.markH3Unsupported(err)
-			} else if t.probeLiveness(secondary) {
-				h3OK = true
-			}
-		}
-		if h2OK || h3OK {
-			if t.finishPathHeal(epoch) {
-				break
-			}
-			continue
-		}
-		t.stateMu.Lock()
-		current := t.pathEpoch == epoch && t.pathDown.Load() && !t.h2Down.Load() && !t.closing()
-		if current && len(seq) > 0 {
-			t.pathHealAttempt = min(t.pathHealAttempt+1, len(seq))
-		}
-		t.stateMu.Unlock()
-		if !current {
-			continue
-		}
-		t.recyclePrimaryIdle()
-		t.recycleSecondaryIdle()
+	idx := max(attempt, 0)
+	if idx >= len(seq) {
+		idx = len(seq) - 1
 	}
-	t.pathHealRunning.Store(false)
-	if !t.closing() && t.pathDown.Load() && !t.h2Down.Load() {
-		t.startPathHeal()
+	return seq[idx]
+}
+
+// scheduleH2RecoveryAfter 按尝试序号安排下一次 h2 恢复探测；首次为退避序列首项，
+// 后续以上一轮探测完成时刻为锚点。
+func (r *reducer) scheduleH2RecoveryAfter(now time.Time) {
+	s := r.s
+	if !s.h2Down || s.closed || s.recovering || !r.c.hasProbeEndpoint() {
+		s.h2RecoveryDueAt = time.Time{}
+		return
+	}
+	s.h2RecoveryDueAt = now.Add(r.h2ProbeBackoffFor(s.h2RecoveryAttempt))
+}
+
+func (r *reducer) pathHealBackoffFor(attempt int) time.Duration {
+	seq := r.c.pathHealSeq()
+	idx := max(attempt-1, 0)
+	if idx >= len(seq) {
+		idx = len(seq) - 1
+	}
+	return seq[idx]
+}
+
+func (r *reducer) schedulePathHeal(now time.Time) {
+	s := r.s
+	if !s.pathDown || s.h2Down || s.pathHealRunning || s.closed || !r.c.hasProbeEndpoint() {
+		s.pathHealDueAt = time.Time{}
+		return
+	}
+	s.pathHealDueAt = now.Add(r.pathHealBackoffFor(s.pathHealAttempt))
+}
+
+func (r *reducer) stopPathHeal() {
+	s := r.s
+	if s.pathHealTaskID != 0 {
+		r.add(cancelTaskEffect{id: s.pathHealTaskID})
+		s.pathHealTaskID = 0
+	}
+	if clean := s.cleaning[recoveryPath]; clean != nil {
+		r.add(cancelTaskEffect{id: clean.id})
+		s.cleaning[recoveryPath] = nil
+	}
+	s.pathHealRunning = false
+	s.pathHealDueAt = time.Time{}
+	s.pathHealEpoch = 0
+}
+
+// startDueRecovery 在到期事件里发起恢复任务：h2 恢复、h3 救援恢复与路径自愈各有
+// 独立的任务 ID 与到期锚点，同一时刻最多各一个。
+func (r *reducer) startDueRecovery() {
+	s := r.s
+	now := r.env.now
+	if s.closed {
+		return
+	}
+	if s.h2Down && !s.recovering && r.c.hasProbeEndpoint() &&
+		!s.h2RecoveryDueAt.IsZero() && !s.h2RecoveryDueAt.After(now) {
+		s.recovering = true
+		id := r.nextTaskID()
+		s.h2RecoveryTaskID = id
+		s.h2RecoveryDueAt = time.Time{}
+		r.add(launchLivenessEffect{task: livenessTask{id: id, kind: livenessH2, gen: s.h2DownGen}})
+	}
+	if s.h2Down && !s.h3Unsupported && !s.recoveringH3 && s.cleaning[recoveryH3] == nil &&
+		r.c.hasProbeEndpoint() && !s.h3CooldownUntil.IsZero() && !now.Before(s.h3CooldownUntil) {
+		s.recoveringH3 = true
+		id := r.nextTaskID()
+		s.h3RecoveryTaskID = id
+		r.add(launchLivenessEffect{task: livenessTask{id: id, kind: livenessH3, epoch: s.h3RescueEpoch}})
+	}
+	if s.pathDown && !s.h2Down && !s.pathHealRunning && r.c.hasProbeEndpoint() &&
+		!s.pathHealDueAt.IsZero() && !s.pathHealDueAt.After(now) {
+		s.pathHealRunning = true
+		id := r.nextTaskID()
+		s.pathHealTaskID = id
+		s.pathHealDueAt = time.Time{}
+		s.pathHealEpoch = s.pathEpoch
+		r.add(launchLivenessEffect{task: livenessTask{id: id, kind: livenessPath, epoch: s.pathEpoch, attempt: s.pathHealAttempt}})
 	}
 }
 
-func (t *Transport) finishPathHeal(epoch uint64) bool {
-	t.stateMu.Lock()
-	if t.closing() || t.h2Down.Load() || !t.pathDown.Load() || t.pathEpoch != epoch {
-		t.stateMu.Unlock()
-		return false
+func (r *reducer) recoveryFinished(ev recoveryFinished) {
+	s := r.s
+	now := r.env.now
+	switch ev.kind {
+	case livenessH2:
+		if !s.recovering || s.h2RecoveryTaskID != ev.taskID {
+			return
+		}
+		s.h2RecoveryTaskID = 0
+		if !s.h2Down {
+			s.recovering = false
+			s.h2RecoveryAttempt = 0
+			s.h2RecoveryDueAt = time.Time{}
+			return
+		}
+		if ev.result.ok && ev.gen == s.h2DownGen {
+			s.h2RecoveryAttempt++
+			cleanupID := r.nextTaskID()
+			scope := idleScope{primary: true, secondary: true}
+			s.cleaning[recoveryH2] = &cleanupState{id: cleanupID, kind: recoveryH2, scope: scope, h2Gen: ev.gen}
+			r.add(launchCleanupEffect{task: cleanupTask{id: cleanupID, kind: recoveryH2, scope: scope}})
+			return
+		}
+		s.recovering = false
+		s.h2RecoveryAttempt++
+		if ev.result.ok {
+			// 探测成功但代次已变：不清理、不发布，按下一档退避重新探测当前代。
+			r.scheduleH2RecoveryAfter(now)
+			return
+		}
+		r.add(closeIdleEffect{scope: idleScope{primary: true}})
+		r.scheduleH2RecoveryAfter(now)
+	case livenessH3:
+		if !s.recoveringH3 || s.h3RecoveryTaskID != ev.taskID {
+			return
+		}
+		s.h3RecoveryTaskID = 0
+		if ev.result.h3Err != nil {
+			r.h3BecameUnavailable(ev.result.h3Err)
+			return
+		}
+		if !s.h2Down || s.h3Unsupported {
+			s.recoveringH3 = false
+			return
+		}
+		if ev.epoch != s.h3RescueEpoch {
+			s.recoveringH3 = false
+			return
+		}
+		if ev.result.ok {
+			cleanupID := r.nextTaskID()
+			scope := idleScope{secondary: true}
+			s.cleaning[recoveryH3] = &cleanupState{id: cleanupID, kind: recoveryH3, scope: scope, h3RescueEpoch: s.h3RescueEpoch}
+			r.add(launchCleanupEffect{task: cleanupTask{id: cleanupID, kind: recoveryH3, scope: scope}})
+			return
+		}
+		s.recoveringH3 = false
+		if !s.h3CooldownUntil.IsZero() {
+			r.armH3RescueCooldown(now)
+		}
+		r.add(closeIdleEffect{scope: idleScope{secondary: true}})
+	case livenessPath:
+		if !s.pathHealRunning || s.pathHealTaskID != ev.taskID {
+			return
+		}
+		s.pathHealTaskID = 0
+		if ev.result.h3Err != nil {
+			r.h3BecameUnavailable(ev.result.h3Err)
+		}
+		if s.h2Down || !s.pathDown || ev.epoch != s.pathEpoch {
+			s.pathHealRunning = false
+			r.schedulePathHeal(now)
+			return
+		}
+		if ev.result.h2OK || ev.result.h3OK {
+			cleanupID := r.nextTaskID()
+			scope := idleScope{primary: true, secondary: true}
+			s.cleaning[recoveryPath] = &cleanupState{id: cleanupID, kind: recoveryPath, scope: scope, pathEpoch: s.pathEpoch}
+			r.add(launchCleanupEffect{task: cleanupTask{id: cleanupID, kind: recoveryPath, scope: scope}})
+			return
+		}
+		s.pathHealRunning = false
+		if seq := r.c.pathHealSeq(); len(seq) > 0 {
+			s.pathHealAttempt = min(s.pathHealAttempt+1, len(seq))
+		}
+		r.add(closeIdleEffect{scope: idleScope{primary: true, secondary: true}})
+		r.schedulePathHeal(now)
 	}
-	t.stateMu.Unlock()
-	// 旧空闲连接先于恢复状态发布回收，避免新请求在窗口里继续复用旧网络上的连接。
-	t.CloseIdle()
-	t.stateMu.Lock()
-	if t.closing() || t.h2Down.Load() || !t.pathDown.Load() || t.pathEpoch != epoch {
-		t.stateMu.Unlock()
-		return false
+}
+
+// cleanupFinished 只在清理完成事件仍属于当前恢复任务且路由戳未变时发布恢复。
+func (r *reducer) cleanupFinished(ev cleanupFinished) {
+	s := r.s
+	now := r.env.now
+	clean := s.cleaning[ev.kind]
+	if clean == nil || clean.id != ev.taskID {
+		return
 	}
-	t.clearNetworkSoftStateLocked()
-	t.healProbePending = true
-	t.nextProbeAt = time.Time{}
-	t.pathDown.Store(false)
-	t.pathEpoch++
-	t.pathHealAttempt = 0
-	t.stateMu.Unlock()
-	log.Debug("[TRANSPORT] path liveness recovered, revalidating h3 upgrade")
-	return true
+	s.cleaning[ev.kind] = nil
+	if s.closed {
+		return
+	}
+	switch ev.kind {
+	case recoveryH2:
+		s.h2RecoveryTaskID = 0
+		if !s.h2Down || s.h2DownGen != clean.h2Gen {
+			s.recovering = false
+			if s.h2Down {
+				r.scheduleH2RecoveryAfter(now)
+			} else {
+				s.h2RecoveryAttempt = 0
+				s.h2RecoveryDueAt = time.Time{}
+			}
+			return
+		}
+		s.recovering = false
+		s.h2Down = false
+		s.h2RecoveryAttempt = 0
+		s.h2RecoveryDueAt = time.Time{}
+		r.noteH2Recovered()
+		r.stat(statH2Recovered)
+		r.info("[TRANSPORT] h2 transport recovered, switching back")
+	case recoveryH3:
+		s.h3RecoveryTaskID = 0
+		valid := s.h2Down && !s.h3Unsupported && s.h3RescueEpoch == clean.h3RescueEpoch && !s.h3CooldownUntil.IsZero()
+		if !valid {
+			s.recoveringH3 = false
+			return
+		}
+		r.clearH3RescueState()
+		r.info("[TRANSPORT] h3 rescue liveness recovered, clearing cooldown")
+	case recoveryPath:
+		s.pathHealTaskID = 0
+		if s.h2Down || !s.pathDown || s.pathEpoch != clean.pathEpoch {
+			s.pathHealRunning = false
+			r.schedulePathHeal(now)
+			return
+		}
+		s.pathHealRunning = false
+		r.clearNetworkSoftState()
+		s.healProbePending = true
+		s.nextProbeAt = time.Time{}
+		s.pathDown = false
+		s.pathEpoch++
+		s.pathHealAttempt = 0
+		s.pathHealDueAt = time.Time{}
+		r.debug("[TRANSPORT] path liveness recovered, revalidating h3 upgrade")
+	}
 }
 
 // noteH2Recovered 在 h2 救援探测成功后清掉旧的 h2 探针证据，让升级判定尽快重新采样。
-func (t *Transport) noteH2Recovered() {
-	t.stateMu.Lock()
-	t.quality.h2.probe = qualitySample{}
-	t.quality.h2.probeFailed = false
-	t.quality.h2.probeFailedAt = time.Time{}
-	t.quality.h2.probeInconclusive = false
-	t.clearNetworkSoftStateLocked()
-	t.pathEpoch++
-	t.pathDown.Store(false)
-	t.pathHealAttempt = 0
-	t.healProbePending = true
-	t.nextProbeAt = time.Time{}
-	t.stateMu.Unlock()
-	t.wakePathHeal()
-	t.wakeH3Recovery()
+func (r *reducer) noteH2Recovered() {
+	s := r.s
+	s.quality.h2 = pathState{}
+	r.clearNetworkSoftState()
+	s.pathEpoch++
+	s.pathDown = false
+	s.pathHealAttempt = 0
+	r.stopPathHeal()
+	s.healProbePending = true
+	s.nextProbeAt = time.Time{}
 }
 
-// probeScheduleAtLocked 从同一个门禁推导对外可见的下一次质量探针时间：时间门禁未到时返回
+// probeScheduleAtOf 从同一个门禁推导对外可见的下一次质量探针时间：时间门禁未到时返回
 // 其截止时间；可立即发起（含仅剩空闲门控）或存在事件/永久阻塞时没有未来排期，返回零值。
-// 调用方必须持有 stateMu。
-func (t *Transport) probeScheduleAtLocked(now time.Time) time.Time {
-	gate := t.probeLaunchGateLocked(now, t.probeUrgentPending)
+func probeScheduleAtOf(s *state, c *controller, en env, now time.Time) time.Time {
+	gate := probeLaunchGateOf(s, c, en, s.probeUrgentPending)
 	if gate.ready || !gate.retryAt.After(now) {
 		return time.Time{}
 	}
 	return gate.retryAt
 }
 
-// upgradeStats 导出 /stats 的升级诊断快照。
-func (t *Transport) upgradeStats() *diag.H3UpgradeStats {
-	now := time.Now()
-	t.stateMu.Lock()
-	phase := upgradePhase(t.upgrade.Load())
-	reason := upgradeReason(t.upgradeReason.Load())
-	h2, h3 := t.quality.h2, t.quality.h3
-	idleSkips := t.probeIdleSkips
-	lastExit := t.lastExitReason
-	trial := t.trial
-	if phase != upgradeTrial {
-		trial = t.lastTrial
+// h3StateOf 是 H3State 的唯一推导；hasSecondary 为假表示 h3 池尚未惰性建出。
+func h3StateOf(s *state, c *controller, now time.Time, hasSecondary bool) diag.H3State {
+	switch {
+	case s.h3Unsupported:
+		return diag.H3StateUnsupported
+	case h3CoolingDownAt(s, now):
+		return diag.H3StateCooling
+	case !hasSecondary && !c.cfg.canBuildSecondary:
+		return diag.H3StateOff
+	case s.h2Down:
+		return diag.H3StateActive
+	case s.upgrade == upgradeTrial:
+		return diag.H3StateTrial
+	case s.upgrade == upgradeUpgraded:
+		return diag.H3StateUpgraded
+	default:
+		return diag.H3StateStandby
 	}
-	lastProbeAt := t.lastProbeAt
-	probeRound := t.probeRound
+}
+
+// upgradeStatsOf 从同一份状态快照导出 /stats 的升级诊断。
+func upgradeStatsOf(s *state, c *controller, en env, now time.Time) *diag.H3UpgradeStats {
+	phase := s.upgrade
+	reason := s.upgradeReason
+	h2, h3 := s.quality.h2, s.quality.h3
+	trial := s.trial
+	if phase != upgradeTrial {
+		trial = s.lastTrial
+	}
 	blocked := ""
 	if phase == upgradeOff {
-		blocked, _ = t.upgradeDecisionLocked(now)
+		blocked, _ = upgradeDecisionOf(s, c, en, now)
 	}
-	nextProbeAt := t.probeScheduleAtLocked(now)
-	cooldownUntil := t.cooldownUntil
-	probeUnsupported := t.probeEndpointUnsupported(now)
-	t.stateMu.Unlock()
+	nextProbeAt := probeScheduleAtOf(s, c, en, now)
+	cooldownUntil := s.cooldownUntil
+	probeUnsupported := probeEndpointUnsupportedAt(s, now)
 
 	st := &diag.H3UpgradeStats{
 		Phase:            phase.String(),
@@ -1129,8 +1295,8 @@ func (t *Transport) upgradeStats() *diag.H3UpgradeStats {
 	}
 	st.H2ProbeStatus = h2.probeState(now)
 	st.H3ProbeStatus = h3.probeState(now)
-	st.ProbeIdleSkips = idleSkips
-	st.LastExitReason = lastExit
+	st.ProbeIdleSkips = s.probeIdleSkips
+	st.LastExitReason = s.lastExitReason
 	st.BlockedReason = blocked
 	if !trial.startedAt.IsZero() {
 		startedAt := trial.startedAt.In(config.ChinaLocation())
@@ -1138,11 +1304,11 @@ func (t *Transport) upgradeStats() *diag.H3UpgradeStats {
 	}
 	st.TrialConfirm = trial.confirm
 	st.TrialReject = trial.reject
-	if !lastProbeAt.IsZero() {
-		lastProbeAt = lastProbeAt.In(config.ChinaLocation())
+	if !s.lastProbeAt.IsZero() {
+		lastProbeAt := s.lastProbeAt.In(config.ChinaLocation())
 		st.LastProbeAt = &lastProbeAt
 	}
-	st.ProbeRound = probeRound
+	st.ProbeRound = s.probeRound
 	if !nextProbeAt.IsZero() {
 		nextProbeAt = nextProbeAt.In(config.ChinaLocation())
 		st.NextProbeAt = &nextProbeAt
