@@ -784,8 +784,9 @@ func TestH3ProbeIsolatedAndProtectsSlot(t *testing.T) {
 	oldPool := f.pool(0)
 	sched.mu.Lock()
 	first.expiring.Store(true)
-	sched.drainLocked()
+	retired := sched.drainLocked()
 	sched.mu.Unlock()
+	require.Empty(t, retired, "drainLocked returned retiring generations for a probe-held slot")
 	require.False(t, first.generation() != oldGen || !first.expiring.Load(), "drainLocked rotated a probe-held expiring slot")
 	{
 		got := oldPool.closes.Load()
@@ -794,7 +795,7 @@ func TestH3ProbeIsolatedAndProtectsSlot(t *testing.T) {
 	first.releaseProbe()
 	// 释放后下一次 drain 完成原地轮换。
 	sched.mu.Lock()
-	retired := sched.drainLocked()
+	retired = sched.drainLocked()
 	sched.mu.Unlock()
 	finalizeRetired(retired)
 	require.NotSame(t, oldGen, first.generation(), "expiring slot must rotate in place once the probe released it")

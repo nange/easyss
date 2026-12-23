@@ -368,7 +368,7 @@ func (s *transportSlot) replaceCurrentLocked(gen *slotTransport, reset bool) *sl
 }
 
 // swapGeneration 在 genMu 内只完成换代：把旧代封为 retiring 并安装新代，返回待收尾的
-// 旧代。旧代从此拿不到新租约；调用方须在调度锁外调用 finalizeRetired 执行 Pool 调用。
+// 旧代。旧代从此拿不到新租约；调用方须在调度锁外调用 finalizeRetiredGen 执行 Pool 调用。
 func (s *transportSlot) swapGeneration(gen *slotTransport, reset bool) *slotTransport {
 	s.genMu.Lock()
 	old := s.replaceCurrentLocked(gen, reset)
@@ -376,8 +376,8 @@ func (s *transportSlot) swapGeneration(gen *slotTransport, reset bool) *slotTran
 	return old
 }
 
-// finalizeRetired 封住旧代的新拨号入口并在租约归零时认领关闭；Pool 调用不在 genMu 内。
-func (s *transportSlot) finalizeRetired(gen *slotTransport) {
+// finalizeRetiredGen 封住旧代的新拨号入口并在租约归零时认领关闭；Pool 调用不在 genMu 内。
+func (s *transportSlot) finalizeRetiredGen(gen *slotTransport) {
 	if gen == nil {
 		return
 	}
@@ -388,7 +388,7 @@ func (s *transportSlot) finalizeRetired(gen *slotTransport) {
 // finalizeRetired 批量收尾已换下的旧代，调用方不得持有调度锁。
 func finalizeRetired(gens []*slotTransport) {
 	for _, gen := range gens {
-		gen.slot.finalizeRetired(gen)
+		gen.slot.finalizeRetiredGen(gen)
 	}
 }
 
@@ -399,7 +399,7 @@ func (s *transportSlot) replaceGeneration(gen *slotTransport, reset bool) bool {
 	if old == nil {
 		return false
 	}
-	s.finalizeRetired(old)
+	s.finalizeRetiredGen(old)
 	return true
 }
 

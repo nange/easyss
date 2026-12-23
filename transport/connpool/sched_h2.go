@@ -513,7 +513,7 @@ func (s *h2Scheduler) retireSlot(sl *transportSlot) bool {
 		old = sl.swapGeneration(cur, true)
 	}
 	s.mu.Unlock()
-	sl.finalizeRetired(old)
+	sl.finalizeRetiredGen(old)
 	return true
 }
 

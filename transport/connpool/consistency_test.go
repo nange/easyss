@@ -39,8 +39,9 @@ func TestStatsSlotStatusMatchesLiveUnderShrink(t *testing.T) {
 		defer wg.Done()
 		for range iterations {
 			sch.mu.Lock()
-			sch.shrinkIdleLocked()
+			retired := sch.shrinkIdleLocked()
 			sch.mu.Unlock()
+			finalizeRetired(retired)
 			// 像新流到达那样重新生长。
 			sch.grow(false)
 		}
