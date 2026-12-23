@@ -498,13 +498,55 @@ func TestH2HealthDecisionStaysBoundToCapturedGeneration(t *testing.T) {
 		require.True(t, ok, "successor pool = %T, want *ownerPool", nextGen.pool)
 		lc := &h2Health{sched: sch}
 
-		events := lc.retire(0, slot, oldGen)
+		events := lc.retire(0, slot, oldGen, slot.connSeq.Load())
 		require.Empty(t, events, "stale retire decision must not produce events")
 		require.Equal(t, int32(1), sch.priority.liveCount.Load(), "stale retire decision must not remove the live slot")
 		require.Same(t, nextGen, slot.generation(), "stale retire decision must not replace the successor generation")
 		require.Zero(t, nextPool.idleCloses.Load(), "stale retire decision closed idle connections of the successor generation")
 		require.Zero(t, nextPool.closes.Load(), "stale retire decision closed the successor pool")
 	})
+}
+
+// 健康退役决策还必须绑定同一代内的连接版本：同代重拨安装新连接后，即使旧代指针不变，
+// 旧连接上的 degraded 结论也不能用来退役新连接。
+func TestH2DegradedRetireRejectsSameGenerationRedial(t *testing.T) {
+	f := &ownerFactory{}
+	slots := newSlots(f, config.Timeouts{Base: time.Second}.Normalize(), 1)
+	sch := newH2Scheduler(1, slots, 2, 1)
+	if pool, live := sch.grow(true); pool != sch.priority || live != 1 {
+		require.FailNowf(t, "unexpected initial grow", "grow(true) = %v, %d; want priority, 1", pool, live)
+	}
+	slot := sch.priority.slots[0]
+	gen := slot.generation()
+	oldPool := gen.pool.(*ownerPool)
+	gen.RegisterConn(&countingConn{})
+	slot.degraded.Store(true)
+	decisionGen := slot.generation()
+	decisionSeq := slot.connSeq.Load()
+
+	// 同代重拨：generation 不变，但 resetConn 清掉 degraded 并递增连接版本。
+	gen.RegisterConn(&countingConn{})
+	require.Same(t, gen, slot.generation(), "same-generation redial must keep the generation pointer")
+	require.False(t, slot.degraded.Load(), "RegisterConn must clear degraded for the new connection")
+	require.NotEqual(t, decisionSeq, slot.connSeq.Load(), "same-generation redial must advance the connection version")
+
+	lc := &h2Health{sched: sch}
+	require.Empty(t, lc.retire(0, slot, decisionGen, decisionSeq), "stale degraded decision must not retire the redialed connection")
+	require.Equal(t, int32(1), sch.priority.liveCount.Load())
+	require.Same(t, gen, slot.generation())
+	require.Zero(t, oldPool.idleCloses.Load(), "stale retire decision must not close idle connections")
+	require.Zero(t, oldPool.closes.Load(), "stale retire decision must not close the pool")
+
+	// 即使新连接再次被标成 degraded，旧版本的决策仍然无效。
+	slot.degraded.Store(true)
+	require.Empty(t, lc.retire(0, slot, decisionGen, decisionSeq), "old connection version must not retire the new connection")
+	require.Same(t, gen, slot.generation())
+
+	// 绑定当前版本的决策才允许退役。
+	events := lc.retire(0, slot, slot.generation(), slot.connSeq.Load())
+	require.NotEmpty(t, events)
+	require.NotSame(t, gen, slot.generation(), "fresh degraded decision must advance the generation")
+	require.Zero(t, sch.priority.liveCount.Load(), "fresh degraded decision must remove the slot")
 }
 
 // 复审回归：finishRotation 的检查与清零必须在同一临界区，并且不能抹掉换代或同代重拨

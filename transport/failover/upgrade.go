@@ -1088,11 +1088,10 @@ func (r *reducer) stopPathHeal() {
 		r.add(cancelTaskEffect{id: s.pathHealTaskID})
 		s.pathHealTaskID = 0
 	}
-	if clean := s.cleaning[recoveryPath]; clean != nil {
-		r.add(cancelTaskEffect{id: clean.id})
-		s.cleaning[recoveryPath] = nil
+	// 已入队的旧空闲连接清理必须执行完；完成事件是否发布恢复由 epoch/路由状态校验决定。
+	if s.cleaning[recoveryPath] == nil {
+		s.pathHealRunning = false
 	}
-	s.pathHealRunning = false
 	s.pathHealDueAt = time.Time{}
 	s.pathHealEpoch = 0
 }

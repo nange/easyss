@@ -501,7 +501,7 @@ func (s *h2Scheduler) removeLocked(sl *transportSlot) bool {
 // retireSlot 在同一个写锁临界区内移除空闲槽位并换掉决策时捕获的那一代，返回需要在
 // 锁外收尾的旧代。若目标代已并发换代（会话退役/空闲收缩），返回 nil，不能把决定作用
 // 到新的代上。
-func (s *h2Scheduler) retireSlot(sl *transportSlot, expected *slotTransport) *slotTransport {
+func (s *h2Scheduler) retireSlot(sl *transportSlot, expected *slotTransport, connSeq uint64) *slotTransport {
 	if expected == nil {
 		return nil
 	}
@@ -510,7 +510,7 @@ func (s *h2Scheduler) retireSlot(sl *transportSlot, expected *slotTransport) *sl
 	if sl.inUse() || sl.generation() != expected || !s.hasSlotLocked(sl) {
 		return nil
 	}
-	old := sl.swapGeneration(expected, true)
+	old := sl.retireDegradedGeneration(expected, connSeq)
 	if old == nil {
 		return nil
 	}

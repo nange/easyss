@@ -77,6 +77,9 @@ type transportSlot struct {
 	degraded  atomic.Bool
 	// 每次业务流或探针获取槽位时递增，用于判断轮换清理期间是否又有流复用了旧连接。
 	acqSeq atomic.Uint64
+	// 当前连接身份每次登记或摘除时递增；健康退役决策必须绑定同一代内的连接版本，
+	// 否则同代重拨出的新连接会被按旧连接的降级结论退役。
+	connSeq atomic.Uint64
 
 	expireAt  atomic.Int64 // 当前连接的 unix 纳秒截止时间
 	connBytes atomic.Int64 // 当前连接在任一方向承载的字节数
@@ -176,6 +179,7 @@ func (s *transportSlot) resetConn(connLifetime time.Duration) {
 	s.resetRotation()
 	s.expireAt.Store(time.Now().Add(rotationLifetime(connLifetime)).UnixNano())
 	s.markConnRegistered()
+	s.connSeq.Add(1)
 }
 
 func (s *transportSlot) acquireStream() {
@@ -635,7 +639,20 @@ func (s *transportSlot) takeConnLocked(gen *slotTransport, expect *Conn) *Conn {
 		return nil
 	}
 	gen.poolAlive.Store(false)
+	s.connSeq.Add(1)
 	return expect
+}
+
+// retireDegradedGeneration 在 genMu 下同时校验目标代、连接版本与降级结论仍成立后，
+// 换下这一代。同代重拨、连接摘除或 degradation 恢复都会让旧决策失效并返回 nil。
+func (s *transportSlot) retireDegradedGeneration(gen *slotTransport, connSeq uint64) *slotTransport {
+	s.genMu.Lock()
+	defer s.genMu.Unlock()
+	if s.sealed || gen == nil || s.gen.Load() != gen || gen.state != genActive ||
+		!s.degraded.Load() || s.connSeq.Load() != connSeq {
+		return nil
+	}
+	return s.replaceCurrentLocked(gen, true)
 }
 
 // retireGeneration 让一代作废：它的连接正在关闭（适配器回收时经 Gen.Retire 调用，换代先于

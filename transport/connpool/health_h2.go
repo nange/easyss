@@ -90,10 +90,11 @@ func (lc *h2Health) evaluate(interval time.Duration) []schedEvent {
 			// 健康决策绑定到评估开始时的代：执行侧再用 genMu 校验仍是该代，避免把针对
 			// 旧连接的决定作用到并发安装的后继代上。
 			gen := s.generation()
+			connSeq := s.connSeq.Load()
 			lc.evaluateSlotHealth(i, s, interval, linkOK)
 			events = append(events, lc.evaluateRotation(i, s)...)
 			if linkOK && s.degraded.Load() && !s.inUse() {
-				events = append(events, lc.retire(i, s, gen)...)
+				events = append(events, lc.retire(i, s, gen, connSeq)...)
 			}
 		}
 	}
@@ -338,8 +339,8 @@ func (lc *h2Health) rotationDue(s *transportSlot, now time.Time) bool {
 	return rotator{connLifetime: lc.connLifetime, connMaxBytes: lc.connMaxBytes}.due(s, now)
 }
 
-func (lc *h2Health) retire(idx int, s *transportSlot, expected *slotTransport) []schedEvent {
-	old := lc.sched.retireSlot(s, expected)
+func (lc *h2Health) retire(idx int, s *transportSlot, expected *slotTransport, connSeq uint64) []schedEvent {
+	old := lc.sched.retireSlot(s, expected, connSeq)
 	if old == nil {
 		return nil
 	}

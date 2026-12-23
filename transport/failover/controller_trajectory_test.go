@@ -777,6 +777,49 @@ func TestTrajectoryPathHealSuccessProbeWaitsForCleanup(t *testing.T) {
 	})
 }
 
+// 路径自愈清理已入队/执行中时真实 h2 失败：可以停止尚未完成的路径存活探测，但不能取消
+// 清理任务；清理必须跑完，只是完成事件因 h2Down/epoch 变化不再发布路径恢复。
+func TestTrajectoryH2FailureKeepsPathCleanupRunning(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tr := newTrajectory(t, func(c *controller) {
+			c.pathHealBackoff = []time.Duration{5 * time.Second, 10 * time.Second}
+			c.cfg.probeBackoff = []time.Duration{time.Hour}
+		})
+		defer tr.ctl.close()
+		tr.advertise()
+
+		tr.advance(5 * time.Second)
+		probe := tr.expectProbe()
+		tr.finishProbe(probe, outcomeFailed(), outcomeFailed())
+		tr.advance(5 * time.Second)
+		call := tr.expectLiveness()
+		require.Equal(t, livenessPath, call.task.kind)
+		tr.finishLiveness(call, livenessResult{h2OK: true})
+		idle := tr.expectIdle()
+		require.Equal(t, idleScope{primary: true, secondary: true}, idle.scope)
+
+		during, _, _ := tr.snapshot()
+		require.NotNil(t, during.cleaning[recoveryPath])
+		tr.ctl.reportH2Failure(routeStamp{h2Gen: during.h2DownGen}, errors.New("h2 failed"))
+		synctest.Wait()
+		st, _, _ := tr.snapshot()
+		require.True(t, st.h2Down, "h2 failure must switch routing to h3 rescue")
+		require.NotNil(t, st.cleaning[recoveryPath], "h2 failure must not cancel the already queued path cleanup")
+		require.Zero(t, tr.runner.canceledTasks.Load(), "path cleanup must run to completion")
+		dec := tr.ctl.Route()
+		require.Equal(t, routeSecondary, dec.target)
+		require.True(t, dec.rescue)
+
+		close(idle.release)
+		synctest.Wait()
+		after, _, _ := tr.snapshot()
+		require.True(t, after.h2Down)
+		require.False(t, after.pathDown, "stale path cleanup must not publish path recovery")
+		require.Nil(t, after.cleaning[recoveryPath])
+		require.False(t, after.pathHealRunning)
+	})
+}
+
 // 迟到/重复的任务结果按任务 ID 丢弃，不改变当前相位或覆盖正在进行的探针。
 func TestTrajectoryLateTaskResultIsDropped(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
