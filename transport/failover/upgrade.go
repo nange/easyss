@@ -120,6 +120,12 @@ func h3CoolingDownAt(s *state, now time.Time) bool {
 	return !s.h3CooldownUntil.IsZero() && now.Before(s.h3CooldownUntil)
 }
 
+// h3RescueUnavailableAt 报告 h3 救援当前是否不可用：时间冷却、存活探测在飞或旧空闲连接
+// 尚未清理完成时都不能把新流交给 h3，避免复用尚未回收的旧连接。
+func h3RescueUnavailableAt(s *state, now time.Time) bool {
+	return s.h3Unsupported || h3CoolingDownAt(s, now) || s.recoveringH3 || s.cleaning[recoveryH3] != nil
+}
+
 func h3ProbeCoolingDownAt(s *state, now time.Time) bool {
 	return !s.h3ProbeCooldownUntil.IsZero() && now.Before(s.h3ProbeCooldownUntil)
 }
@@ -129,7 +135,7 @@ func probeEndpointUnsupportedAt(s *state, now time.Time) bool {
 }
 
 func (r *reducer) h3Skipped() bool {
-	return r.s.h3Unsupported || h3CoolingDownAt(r.s, r.env.now)
+	return h3RescueUnavailableAt(r.s, r.env.now)
 }
 
 const probeIdleBusyPrefix = "client busy: "
@@ -336,8 +342,18 @@ func (r *reducer) observeRescue(stamp routeStamp, ok bool) {
 		return
 	}
 	if ok {
-		r.clearH3RescueState()
 		r.stat(statH3RescueOK)
+		s.h3Failures = 0
+		if s.cleaning[recoveryH3] != nil {
+			// 恢复清理仍在执行：成功只能作废本次判定的发布时机，不能取消清理或提前清冷却。
+			return
+		}
+		if s.recoveringH3 && s.h3RecoveryTaskID != 0 {
+			// 真实救援流已经证明 h3 可用：停止存活探测，改走“清理完成后再发布”的路径。
+			r.beginH3RescueCleanup()
+			return
+		}
+		r.clearH3RescueState()
 		return
 	}
 	r.stat(statH3RescueFail)
@@ -396,6 +412,20 @@ func (r *reducer) h3BecameUnavailable(cause error) {
 	r.stat(statH3Unsupported)
 	r.warn("[TRANSPORT] h3 transport unavailable on this server, not retrying", "err", errString(cause))
 	r.cancelH3Recovery()
+}
+
+// beginH3RescueCleanup 进入 h3 救援恢复的清理阶段：保持旧冷却/路由语义，清理完成事件
+// 由 reducer 校验代次后再发布恢复。已取消的存活探测不算清理任务，可以被替换。
+func (r *reducer) beginH3RescueCleanup() {
+	s := r.s
+	cleanupID := r.nextTaskID()
+	s.cleaning[recoveryH3] = &cleanupState{id: cleanupID, h3RescueEpoch: s.h3RescueEpoch}
+	s.recoveringH3 = true
+	if s.h3RecoveryTaskID != 0 {
+		r.add(cancelTaskEffect{id: s.h3RecoveryTaskID})
+		s.h3RecoveryTaskID = 0
+	}
+	r.add(launchCleanupEffect{task: cleanupTask{id: cleanupID, kind: recoveryH3, scope: idleScope{secondary: true}}})
 }
 
 // applyProbeRound 记录一轮探针结果并维护 h3 探针失败冷却。
@@ -469,11 +499,16 @@ func (r *reducer) noteProbePathOutcome(h2, h3 probeOutcome) {
 	s := r.s
 	if h2.status == probeOK || h3.status == probeOK {
 		if s.pathDown {
-			s.pathEpoch++
+			if s.cleaning[recoveryPath] != nil {
+				// 清理仍在执行：成功不能取消清理或提前清 pathDown，等 cleanupFinished 发布。
+			} else {
+				// 真实探针已证明路径恢复：同样先回收旧空闲连接，再发布恢复。
+				r.beginPathCleanup()
+			}
+		} else {
+			s.pathHealAttempt = 0
+			r.stopPathHeal()
 		}
-		s.pathDown = false
-		s.pathHealAttempt = 0
-		r.stopPathHeal()
 	}
 	if h2.status == probeFailed && h3.status == probeFailed {
 		s.pathEpoch++
@@ -487,6 +522,21 @@ func (r *reducer) noteProbePathOutcome(h2, h3 probeOutcome) {
 		// 成对探针确认问题只在 h3 侧时，先收掉旧 QUIC 连接，下一轮探针才不会继续命中同一条连接。
 		r.add(closeIdleEffect{scope: idleScope{secondary: true}})
 	}
+}
+
+// beginPathCleanup 进入路径自愈的清理阶段：保持 pathDown 旧路由语义，清理完成并校验
+// 路径代次后才发布恢复。若存活探测仍在飞，取消它改由清理流程收尾。
+func (r *reducer) beginPathCleanup() {
+	s := r.s
+	cleanupID := r.nextTaskID()
+	s.cleaning[recoveryPath] = &cleanupState{id: cleanupID, pathEpoch: s.pathEpoch}
+	s.pathHealRunning = true
+	s.pathHealDueAt = time.Time{}
+	if s.pathHealTaskID != 0 {
+		r.add(cancelTaskEffect{id: s.pathHealTaskID})
+		s.pathHealTaskID = 0
+	}
+	r.add(launchCleanupEffect{task: cleanupTask{id: cleanupID, kind: recoveryPath, scope: idleScope{primary: true, secondary: true}}})
 }
 
 func (r *reducer) resetProbeRetry() {
@@ -633,7 +683,7 @@ func (r *reducer) tryStartUpgrade(now time.Time) {
 func upgradeDecisionOf(s *state, c *controller, en env, now time.Time) (blocked string, startReason upgradeReason) {
 	switch {
 	case s.h2Down:
-		if s.h3Unsupported || h3CoolingDownAt(s, now) {
+		if h3RescueUnavailableAt(s, now) {
 			return "h2 is down; h3 rescue unavailable", reasonNone
 		}
 		return "h2 is down; using h3 rescue", reasonNone
@@ -645,7 +695,7 @@ func upgradeDecisionOf(s *state, c *controller, en env, now time.Time) (blocked 
 		return "waiting for upgrade cooldown", reasonNone
 	case !en.advertisedH3:
 		return "server does not advertise h3", reasonNone
-	case s.h3Unsupported || h3CoolingDownAt(s, now):
+	case h3RescueUnavailableAt(s, now):
 		return "h3 is unavailable", reasonNone
 	}
 	if h2ProbeDegraded(&s.quality.h2, now) {
@@ -1131,10 +1181,7 @@ func (r *reducer) recoveryFinished(ev recoveryFinished) {
 			return
 		}
 		if ev.result.ok {
-			cleanupID := r.nextTaskID()
-			scope := idleScope{secondary: true}
-			s.cleaning[recoveryH3] = &cleanupState{id: cleanupID, h3RescueEpoch: s.h3RescueEpoch}
-			r.add(launchCleanupEffect{task: cleanupTask{id: cleanupID, kind: recoveryH3, scope: scope}})
+			r.beginH3RescueCleanup()
 			return
 		}
 		s.recoveringH3 = false
@@ -1156,10 +1203,7 @@ func (r *reducer) recoveryFinished(ev recoveryFinished) {
 			return
 		}
 		if ev.result.h2OK || ev.result.h3OK {
-			cleanupID := r.nextTaskID()
-			scope := idleScope{primary: true, secondary: true}
-			s.cleaning[recoveryPath] = &cleanupState{id: cleanupID, pathEpoch: s.pathEpoch}
-			r.add(launchCleanupEffect{task: cleanupTask{id: cleanupID, kind: recoveryPath, scope: scope}})
+			r.beginPathCleanup()
 			return
 		}
 		s.pathHealRunning = false
@@ -1211,6 +1255,7 @@ func (r *reducer) cleanupFinished(ev cleanupFinished) {
 			return
 		}
 		r.clearH3RescueState()
+		s.recoveringH3 = false
 		r.info("[TRANSPORT] h3 rescue liveness recovered, clearing cooldown")
 	case recoveryPath:
 		s.pathHealTaskID = 0
@@ -1259,7 +1304,7 @@ func h3StateOf(s *state, c *controller, now time.Time, hasSecondary bool) diag.H
 	switch {
 	case s.h3Unsupported:
 		return diag.H3StateUnsupported
-	case h3CoolingDownAt(s, now):
+	case h3RescueUnavailableAt(s, now):
 		return diag.H3StateCooling
 	case !hasSecondary && !c.cfg.canBuildSecondary:
 		return diag.H3StateOff

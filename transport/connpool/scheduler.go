@@ -102,6 +102,9 @@ type healthProbeEvent struct {
 type finishRotationEvent struct {
 	slot *transportSlot
 	gen  *slotTransport
+	// seq 是判定轮换空闲时的流获取序号；有新流在清理期间获取槽位时，完成事件不得清掉
+	// 轮换标记与截止时间，否则时间轮换会被永久吞掉。
+	seq uint64
 }
 
 // suspendEvent 是 OnSuspend 的计数摘要，供引擎记录同一条挂起日志。

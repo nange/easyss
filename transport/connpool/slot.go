@@ -75,6 +75,8 @@ type transportSlot struct {
 	// 所有流累计下载字节数，健康循环采样它估算近期吞吐量。
 	bytesRecv atomic.Int64
 	degraded  atomic.Bool
+	// 每次业务流或探针获取槽位时递增，用于判断轮换清理期间是否又有流复用了旧连接。
+	acqSeq atomic.Uint64
 
 	expireAt  atomic.Int64 // 当前连接的 unix 纳秒截止时间
 	connBytes atomic.Int64 // 当前连接在任一方向承载的字节数
@@ -179,6 +181,7 @@ func (s *transportSlot) resetConn(connLifetime time.Duration) {
 func (s *transportSlot) acquireStream() {
 	s.idleMu.Lock()
 	s.active.Add(1)
+	s.acqSeq.Add(1)
 	s.idleSince.Store(0)
 	s.idleMu.Unlock()
 }
@@ -195,6 +198,7 @@ func (s *transportSlot) releaseStream() {
 func (s *transportSlot) acquireProbe() {
 	s.idleMu.Lock()
 	s.probeActive.Add(1)
+	s.acqSeq.Add(1)
 	s.idleSince.Store(0)
 	s.idleMu.Unlock()
 }
@@ -358,16 +362,30 @@ func (s *transportSlot) closeIdleGen(gen *slotTransport) {
 	gen.pool.CloseIdleConnections()
 }
 
+// rotationSnapshot 在同一临界区读取获取序号与是否空闲：事后任何一次新的流/探针获取都
+// 会改变序号，调度器据此判定轮换清理是否仍然可以完成。
+func (s *transportSlot) rotationSnapshot() (seq uint64, idle bool) {
+	s.idleMu.Lock()
+	defer s.idleMu.Unlock()
+	return s.acqSeq.Load(), s.active.Load() == 0 && s.probeActive.Load() == 0
+}
+
 // finishRotation 在精确代的空闲回收完成后清除轮换标记与预算。检查与清零必须在同一个
-// genMu 临界区：换代与同代重拨都在 genMu 下安装新连接并重设期限，中间解锁会让旧事件
-// 抹掉新连接的期限。
-func (s *transportSlot) finishRotation(gen *slotTransport) {
+// genMu 临界区，并在 idleMu 下确认清理期间没有新流复用该槽位：换代与同代重拨都在
+// genMu 下安装新连接并重设期限，中间解锁会让旧事件抹掉新连接的期限。
+func (s *transportSlot) finishRotation(gen *slotTransport, seq uint64) {
 	if gen == nil {
 		return
 	}
 	s.genMu.Lock()
 	defer s.genMu.Unlock()
 	if s.gen.Load() != gen || s.sealed || gen.state == genClosed || !s.expiring.Load() {
+		return
+	}
+	s.idleMu.Lock()
+	idle := s.active.Load() == 0 && s.probeActive.Load() == 0 && s.acqSeq.Load() == seq
+	s.idleMu.Unlock()
+	if !idle {
 		return
 	}
 	s.expiring.Store(false)

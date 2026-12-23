@@ -570,6 +570,104 @@ func TestTrajectoryH3RecoveryPublishesAfterCleanup(t *testing.T) {
 	})
 }
 
+// h3 救援恢复的存活探测在飞与清理未完成期间，新流都不得被路由到 h3；真实救援流的成功
+// 只能使恢复结果等清理完成，不能取消清理任务或提前清掉冷却状态。
+func TestTrajectoryH3RecoveryBlocksRoutingAndSuccessKeepsCleanup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tr := newTrajectory(t, func(c *controller) {
+			c.cfg.probeBackoff = []time.Duration{time.Hour}
+		})
+		defer tr.ctl.close()
+		tr.ctl.reportH2Failure(routeStamp{h2Gen: 0}, errors.New("h2 failed"))
+		synctest.Wait()
+		snap, _, _ := tr.snapshot()
+		gen := snap.h2DownGen
+		tr.ctl.observeRescue(gen, false)
+		tr.ctl.observeRescue(gen, false)
+		synctest.Wait()
+
+		tr.advance(5 * time.Second)
+		call := tr.expectLiveness()
+		require.Equal(t, livenessH3, call.task.kind)
+		st, h3State, _ := tr.snapshot()
+		require.True(t, st.recoveringH3, "h3 liveness probe must be in flight")
+		require.Equal(t, diag.H3StateCooling, h3State, "h3 probe in flight must keep the cooling state")
+		require.ErrorIs(t, tr.ctl.Route().err, errH2Unavailable, "h3 rescue must be unavailable while its liveness probe is in flight")
+		require.True(t, tr.ctl.rescueSkipped())
+
+		tr.finishLiveness(call, livenessResult{ok: true})
+		idle := tr.expectIdle()
+		require.Equal(t, idleScope{secondary: true}, idle.scope)
+		st, h3State, _ = tr.snapshot()
+		require.NotNil(t, st.cleaning[recoveryH3])
+		require.Equal(t, diag.H3StateCooling, h3State, "h3 cleanup must keep the cooling state")
+		require.ErrorIs(t, tr.ctl.Route().err, errH2Unavailable, "h3 rescue must stay unavailable until cleanup finishes")
+		require.True(t, tr.ctl.rescueSkipped())
+
+		// 清理期间真实救援流成功：不得取消清理，也不得提前清掉冷却/发布恢复。
+		tr.ctl.observeRescue(gen, true)
+		synctest.Wait()
+		require.Zero(t, tr.runner.canceledTasks.Load(), "success must not cancel the cleanup task")
+		st, h3State, _ = tr.snapshot()
+		require.NotNil(t, st.cleaning[recoveryH3], "cleanup task must remain pending")
+		require.True(t, st.recoveringH3)
+		require.False(t, st.h3CooldownUntil.IsZero(), "cooldown state must stay until cleanup finishes")
+		require.Equal(t, diag.H3StateCooling, h3State)
+		require.ErrorIs(t, tr.ctl.Route().err, errH2Unavailable)
+
+		close(idle.release)
+		synctest.Wait()
+		st, h3State, _ = tr.snapshot()
+		require.Nil(t, st.cleaning[recoveryH3])
+		require.False(t, st.recoveringH3)
+		require.True(t, st.h3CooldownUntil.IsZero())
+		require.Equal(t, diag.H3StateActive, h3State)
+		dec := tr.ctl.Route()
+		require.NoError(t, dec.err)
+		require.Equal(t, routeSecondary, dec.target)
+		require.True(t, dec.rescue)
+	})
+}
+
+// h3 存活探测仍在飞时真实救援流成功：改为直接进入清理阶段，清理完成前仍不得路由到 h3。
+func TestTrajectoryH3RescueSuccessDuringLivenessStartsCleanup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tr := newTrajectory(t, func(c *controller) {
+			c.cfg.probeBackoff = []time.Duration{time.Hour}
+		})
+		defer tr.ctl.close()
+		tr.ctl.reportH2Failure(routeStamp{h2Gen: 0}, errors.New("h2 failed"))
+		synctest.Wait()
+		snap, _, _ := tr.snapshot()
+		gen := snap.h2DownGen
+		tr.ctl.observeRescue(gen, false)
+		tr.ctl.observeRescue(gen, false)
+		synctest.Wait()
+
+		tr.advance(5 * time.Second)
+		liveness := tr.expectLiveness()
+		require.Equal(t, livenessH3, liveness.task.kind)
+
+		tr.ctl.observeRescue(gen, true)
+		synctest.Wait()
+		idle := tr.expectIdle()
+		require.Equal(t, idleScope{secondary: true}, idle.scope)
+		require.Equal(t, int32(1), tr.runner.canceledTasks.Load(), "in-flight liveness probe must be cancelled in favor of cleanup")
+		during, h3State, _ := tr.snapshot()
+		require.NotNil(t, during.cleaning[recoveryH3])
+		require.Equal(t, diag.H3StateCooling, h3State)
+		require.ErrorIs(t, tr.ctl.Route().err, errH2Unavailable)
+
+		close(idle.release)
+		synctest.Wait()
+		final, h3State, _ := tr.snapshot()
+		require.Nil(t, final.cleaning[recoveryH3])
+		require.False(t, final.recoveringH3)
+		require.True(t, final.h3CooldownUntil.IsZero())
+		require.Equal(t, diag.H3StateActive, h3State)
+	})
+}
+
 // 路径自愈成功先回收两条传输的空闲连接再发布；清理期间的新一轮双失败使旧完成事件失效，
 // 恢复失败后按当前尝试序号重新排期。
 func TestTrajectoryPathHealCleanupAndStaleCompletion(t *testing.T) {
@@ -631,6 +729,51 @@ func TestTrajectoryPathHealCleanupAndStaleCompletion(t *testing.T) {
 		require.True(t, final.healProbePending)
 		require.True(t, final.nextProbeAt.IsZero())
 		require.Equal(t, 0, final.pathHealAttempt)
+	})
+}
+
+// 路径自愈清理期间收到成功的质量探针：不能清 pathDown、不能取消清理；恢复等清理完成后
+// 才发布，并保留“恢复后必须强制复核”的 healProbePending。
+func TestTrajectoryPathHealSuccessProbeWaitsForCleanup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tr := newTrajectory(t, func(c *controller) {
+			c.pathHealBackoff = []time.Duration{5 * time.Second, 10 * time.Second}
+		})
+		defer tr.ctl.close()
+		tr.advertise()
+
+		tr.advance(5 * time.Second)
+		probe := tr.expectProbe()
+		tr.finishProbe(probe, outcomeFailed(), outcomeFailed())
+		tr.advance(5 * time.Second)
+		call := tr.expectLiveness()
+		tr.finishLiveness(call, livenessResult{h2OK: true})
+		idle := tr.expectIdle()
+		require.Equal(t, idleScope{primary: true, secondary: true}, idle.scope)
+
+		during, _, _ := tr.snapshot()
+		require.True(t, during.pathDown)
+		require.NotNil(t, during.cleaning[recoveryPath])
+		require.True(t, during.pathHealRunning)
+
+		tr.ctl.injectProbeAt(tr.clock.Now(),
+			outcomeOK(100<<10, 60*time.Millisecond), outcomeOK(100<<10, 60*time.Millisecond), false,
+			probeRoundLaunch{phase: upgradeOff, epoch: during.upgradeEpoch})
+		synctest.Wait()
+		mid, _, _ := tr.snapshot()
+		require.True(t, mid.pathDown, "successful probe must not clear pathDown before cleanup finishes")
+		require.NotNil(t, mid.cleaning[recoveryPath], "successful probe must not drop the cleanup task")
+		require.Equal(t, during.pathEpoch, mid.pathEpoch, "successful probe must not advance the path epoch before cleanup")
+		require.Zero(t, tr.runner.canceledTasks.Load(), "successful probe must not cancel cleanup")
+
+		close(idle.release)
+		synctest.Wait()
+		after, _, _ := tr.snapshot()
+		require.False(t, after.pathDown)
+		require.True(t, after.healProbePending)
+		require.Nil(t, after.cleaning[recoveryPath])
+		require.False(t, after.pathHealRunning)
+		require.Equal(t, during.pathEpoch+1, after.pathEpoch)
 	})
 }
 

@@ -97,8 +97,9 @@ func TestConnAliveDiscardsVerdictAfterSoftRetire(t *testing.T) {
 }
 
 // ConnAlive 给出 known=false 后、调用 InvalidateConn 前另一条流软退役了这一代：
-// 硬失效与换代必须在所有者的同一临界区里判断，不能误关仍受租约保护的旧连接。
-func TestInvalidateConnAfterSoftRetireIsRejected(t *testing.T) {
+// 硬失效与换代必须在所有者的同一临界区里判断，不能误关仍受租约保护的旧连接；
+// 但这一代已经由别人处理过，Abort 必须返回 handled=true，避免调用方再做全局回收。
+func TestInvalidateConnAfterSoftRetireIsHandledWithoutClosing(t *testing.T) {
 	slot, conn, oldPool := newLivenessRetireSlot(t)
 	oldGen := slot.generation()
 	token := oldGen.conn.Load()
@@ -118,7 +119,7 @@ func TestInvalidateConnAfterSoftRetireIsRejected(t *testing.T) {
 	}
 
 	require.True(t, slot.retireConnForRetry(oldGen), "soft retire of the current generation failed")
-	require.False(t, stream.Abort(transport.AbortDead), "InvalidateConn = true for a soft-retired generation")
+	require.True(t, stream.Abort(transport.AbortDead), "Abort = false for a soft-retired generation, want handled")
 	require.False(t, slot.invalidateConnIf(oldGen, token, "race test"), "invalidateConnIf = true for a soft-retired generation")
 	{
 		got := conn.closes.Load()
@@ -128,4 +129,49 @@ func TestInvalidateConnAfterSoftRetireIsRejected(t *testing.T) {
 		got := oldPool.closes.Load()
 		require.Zero(t, got, "retired pool closed %d times before its lease ended, want 0", got)
 	}
+}
+
+// 同代多连接：A 失效当前连接并推进换代后，B 持有的同代旧连接再 Abort(AbortDead) 也必须
+// 返回已处理（不重复硬关），且旧连接继续受租约保护，最后一个租约释放后由旧池统一关闭。
+func TestInvalidateConnSameGenerationOldConnectionIsHandled(t *testing.T) {
+	slot := &transportSlot{}
+	first := &ownerPool{}
+	first.alive.Store(true)
+	second := &ownerPool{}
+	second.alive.Store(true)
+	next := 0
+	slot.newGen = func() *slotTransport {
+		p := first
+		if next > 0 {
+			p = second
+		}
+		next++
+		return &slotTransport{slot: slot, pool: p}
+	}
+	slot.gen.Store(slot.newGen())
+	gen := slot.generation()
+	conn1 := &countingConn{}
+	conn2 := &countingConn{}
+	tok1 := gen.RegisterConn(conn1)
+	tok2 := gen.RegisterConn(conn2)
+	require.Same(t, gen, slot.generation())
+	require.Same(t, gen, slot.acquireGeneration())
+
+	streamA := &poolStream{slot: slot}
+	streamA.gen.Store(gen)
+	streamA.conn.Store(tok2)
+	streamB := &poolStream{slot: slot}
+	streamB.gen.Store(gen)
+	streamB.conn.Store(tok1)
+
+	require.True(t, streamA.Abort(transport.AbortDead), "first invalidation = false, want handled")
+	require.NotSame(t, gen, slot.generation(), "invalidating the current connection must install a successor generation")
+	require.Equal(t, int32(1), conn2.closes.Load(), "current connection closes")
+	require.True(t, streamB.Abort(transport.AbortDead), "old-generation connection Abort = false, want handled")
+	require.Zero(t, conn1.closes.Load(), "old-generation connection must not be hard-closed while its lease is active")
+	require.Zero(t, first.closes.Load(), "old pool must stay open while its lease is active")
+
+	slot.releaseLease(gen)
+	waitFor(t, "old pool closed after its last lease", func() bool { return first.closes.Load() == 1 })
+	require.Zero(t, conn1.closes.Load(), "old pool owns the remaining old connection and closes it on pool close")
 }

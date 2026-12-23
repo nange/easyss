@@ -739,7 +739,7 @@ func (c *controller) Route() routeDecision {
 	r := &reducer{c: c, s: s, env: en}
 	switch {
 	case s.h2Down:
-		if s.h3Unsupported || h3CoolingDownAt(s, now) {
+		if h3RescueUnavailableAt(s, now) {
 			return routeDecision{stamp: stamp, err: errH2Unavailable}
 		}
 		return routeDecision{target: routeSecondary, stamp: stamp, rescue: true}
@@ -750,7 +750,7 @@ func (c *controller) Route() routeDecision {
 				return routeDecision{target: routePrimary, stamp: stamp}
 			}
 		}
-		if s.h3Unsupported || h3CoolingDownAt(s, now) {
+		if h3RescueUnavailableAt(s, now) {
 			r.revertUpgrade(now, "h3 unavailable during the upgrade", config.H3UpgradeCooldown)
 			c.pending = append(c.pending, r.effects...)
 			stamp = routeStamp{
@@ -772,7 +772,7 @@ func (c *controller) rescueSkipped() bool {
 	now := c.clock.Now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.st.h3Unsupported || h3CoolingDownAt(&c.st, now)
+	return h3RescueUnavailableAt(&c.st, now)
 }
 
 func (c *controller) snapshot(now time.Time, en env, hasSecondary bool) (diag.H3State, *diag.H3UpgradeStats) {

@@ -87,10 +87,13 @@ func (lc *h2Health) evaluate(interval time.Duration) []schedEvent {
 		lc.sched.mu.RUnlock()
 
 		for i, s := range slots {
+			// 健康决策绑定到评估开始时的代：执行侧再用 genMu 校验仍是该代，避免把针对
+			// 旧连接的决定作用到并发安装的后继代上。
+			gen := s.generation()
 			lc.evaluateSlotHealth(i, s, interval, linkOK)
 			events = append(events, lc.evaluateRotation(i, s)...)
 			if linkOK && s.degraded.Load() && !s.inUse() {
-				events = append(events, lc.retire(i, s)...)
+				events = append(events, lc.retire(i, s, gen)...)
 			}
 		}
 	}
@@ -293,26 +296,35 @@ func (lc *h2Health) probeSlot(idx int, s *transportSlot, now time.Time) {
 
 // 标记 expiring 后只在 idle 时收尾，绝不打断在飞流。
 func (lc *h2Health) evaluateRotation(idx int, s *transportSlot) []schedEvent {
+	// 先捕获代再读槽位状态：产生的关闭/收尾事件必须属于做出判定时的那一代。
+	gen := s.generation()
 	if s.expiring.Load() {
-		if !s.inUse() {
-			gen := s.generation()
-			if gen == nil {
-				s.expiring.Store(false)
-				s.expireAt.Store(0)
-				s.connBytes.Store(0)
-				return []schedEvent{
-					schedStatEvent{kind: statConnRotated},
-					schedLogEvent{level: schedLogInfo, msg: "[TRANSPORT] connection rotated", args: []any{"slot", idx}},
-				}
+		if gen == nil {
+			if s.inUse() {
+				return nil
 			}
-			// 轮换标记与期限保留到精确代的空闲回收执行完毕，期间槽位继续不可选。
+			s.expiring.Store(false)
+			s.expireAt.Store(0)
+			s.connBytes.Store(0)
 			return []schedEvent{
-				closeIdleEvent{slot: s, gen: gen},
-				finishRotationEvent{slot: s, gen: gen},
 				schedStatEvent{kind: statConnRotated},
 				schedLogEvent{level: schedLogInfo, msg: "[TRANSPORT] connection rotated", args: []any{"slot", idx}},
 			}
 		}
+		seq, idle := s.rotationSnapshot()
+		if !idle || !s.isCurrentActive(gen) {
+			return nil
+		}
+		// 轮换标记与期限保留到精确代的空闲回收执行完毕，期间槽位继续不可选；若有新流
+		// 在清理期间获取槽位，完成事件会因序号变化而放弃清除，等下一轮空闲再收尾。
+		return []schedEvent{
+			closeIdleEvent{slot: s, gen: gen},
+			finishRotationEvent{slot: s, gen: gen, seq: seq},
+			schedStatEvent{kind: statConnRotated},
+			schedLogEvent{level: schedLogInfo, msg: "[TRANSPORT] connection rotated", args: []any{"slot", idx}},
+		}
+	}
+	if gen == nil || !s.isCurrentActive(gen) {
 		return nil
 	}
 	if lc.rotationDue(s, time.Now()) {
@@ -326,10 +338,10 @@ func (lc *h2Health) rotationDue(s *transportSlot, now time.Time) bool {
 	return rotator{connLifetime: lc.connLifetime, connMaxBytes: lc.connMaxBytes}.due(s, now)
 }
 
-func (lc *h2Health) retire(idx int, s *transportSlot) []schedEvent {
-	old := lc.sched.retireSlot(s)
+func (lc *h2Health) retire(idx int, s *transportSlot, expected *slotTransport) []schedEvent {
+	old := lc.sched.retireSlot(s, expected)
 	if old == nil {
-		return []schedEvent{closeIdleEvent{slot: s, gen: s.generation()}}
+		return nil
 	}
 	// 退役的槽位留在预分配数组里等下次扩容；旧代由槽位所有者关闭。
 	return []schedEvent{

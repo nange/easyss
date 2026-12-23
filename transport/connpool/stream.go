@@ -449,10 +449,15 @@ func (s *poolStream) invalidateConn() bool {
 		if s.slot.invalidateConnIf(gen, conn, "stream dead") {
 			return true
 		}
-		// 并发流已经认领并关闭了同一条连接：对本流而言同样是已失效，不能退回全局回收。
-		return conn.invalidationClaimed()
+		// 并发流已经认领关闭了同一连接，或已让本流所用的一代退役（h3 同代多连接时另一条流
+		// 失效了当前连接并推进了换代）：对本流而言都已处理，不能退回全局 CloseIdle。
+		return conn.invalidationClaimed() || !s.slot.isCurrentActive(gen)
 	}
-	return s.slot.invalidatePool(gen, "stream dead")
+	if s.slot.invalidatePool(gen, "stream dead") {
+		return true
+	}
+	// 没有精确连接身份时同样：本代已被其他流退役就说明兜底治理已由对方完成。
+	return !s.slot.isCurrentActive(gen)
 }
 
 func (s *poolStream) CloseWrite() error {

@@ -299,6 +299,21 @@ func TestAbortMapping(t *testing.T) {
 	}
 }
 
+// Abort 返回 false 表示没有可用的治理结论：会话层随后只为收尾等待 AwaitResponse，
+// 迟到的响应或判活结果不能再上报升级/救援反馈。
+func TestAbortUnhandledSuppressesLateFeedback(t *testing.T) {
+	var rescueCalls []bool
+	stream := &watchAttempt{
+		Attempt:  &fakeStream{retireSet: true, retireOK: false},
+		onRescue: func(ok bool) { rescueCalls = append(rescueCalls, ok) },
+	}
+	require.False(t, stream.Abort(transport.AbortUnresponsive), "Abort handled = true, want false")
+	require.NoError(t, stream.AwaitResponse(context.Background()), "late healthy AwaitResponse")
+	alive, known := stream.ConnAlive(context.Background())
+	require.True(t, alive && known, "ConnAlive = (%v, %v), want the fake's known alive result", alive, known)
+	require.Empty(t, rescueCalls, "onRescue calls = %v, want none after Abort returned false", rescueCalls)
+}
+
 // h3 流没有 onDead：AbortUnresponsive/AbortDead 不得对 nil 回调求值，仍消费一次救援负反馈。
 func TestAbortWithoutOnDeadIsSafe(t *testing.T) {
 	for _, tc := range []struct {

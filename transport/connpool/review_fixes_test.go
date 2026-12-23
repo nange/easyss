@@ -362,7 +362,7 @@ func TestH2RetireRemovesAndAdvancesUnderSchedulerLock(t *testing.T) {
 	var retireEvents []schedEvent
 	go func() {
 		defer close(retireDone)
-		retireEvents = sch.health.retire(0, slot)
+		retireEvents = sch.health.retire(0, slot, oldGen)
 	}()
 	select {
 	case <-entered:
@@ -719,7 +719,7 @@ func TestProbeOccupancyProtectsH2SlotFromReclaimAndRetire(t *testing.T) {
 	}
 
 	// 健康循环的退化退役必须被探针位挡住。
-	applySchedEventsForTest(lc.retire(0, slot))
+	applySchedEventsForTest(lc.retire(0, slot, oldGen))
 	require.False(t, sch.priority.liveCount.Load() != 1 || slot.generation() != oldGen, "retire removed/replaced a probe-held slot")
 	{
 		got := oldPool.closed.Load()
@@ -752,7 +752,7 @@ func TestProbeOccupancyProtectsH2SlotFromReclaimAndRetire(t *testing.T) {
 	slot.active.Store(0)
 	slot.probeActive.Store(1)
 	slot.releaseProbe()
-	applySchedEventsForTest(lc.retire(0, slot))
+	applySchedEventsForTest(lc.retire(0, slot, oldGen))
 	require.Zero(t, sch.priority.liveCount.Load(), "liveCount = %d after releasing the probe and retiring, want 0", sch.priority.liveCount.Load())
 	require.NotSame(t, oldGen, slot.generation(), "retire after probe release must advance the generation")
 	waitFor(t, "degraded slot pool closed", func() bool { return oldPool.closed.Load() == 1 })
