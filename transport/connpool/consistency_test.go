@@ -15,9 +15,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestStatsConnsStatusConsistencyUnderShrink 用 shrinker 与 stats 读取两个 goroutine
-// 压调度器：渲染出的 conns_status 条目数不得超过并发报告的每池 Conns 值，索引须从 0 连续递增。
-func TestStatsConnsStatusConsistencyUnderShrink(t *testing.T) {
+// TestStatsSlotStatusMatchesLiveUnderShrink 用 shrinker 与 stats 读取两个 goroutine
+// 压调度器：槽位状态摘要须列出当前全部 Live 槽位（含空槽），索引从 0 连续递增；
+// Conns 只数持有连接的子集，不能拿摘要条目数与之比较。
+func TestStatsSlotStatusMatchesLiveUnderShrink(t *testing.T) {
 	slots := make([]*transportSlot, 6)
 	for i := range slots {
 		slots[i] = &transportSlot{idx: i}
@@ -81,8 +82,8 @@ func TestStatsConnsStatusConsistencyUnderShrink(t *testing.T) {
 	wg.Wait()
 	require.Equal(t, int64(iterations), reads.Load(), "stats reader did not complete every iteration")
 	t.Logf("reads=%d over_by_total=%d bad_idx_total=%d", reads.Load(), over.Load(), badIdx.Load())
-	require.LessOrEqual(t, over.Load(), int64(0), "conns_status rendered more entries than Conns: over=%d", over.Load())
-	require.LessOrEqual(t, badIdx.Load(), int64(0), "conns_status indices are not consecutive from 0: bad=%d", badIdx.Load())
+	require.LessOrEqual(t, over.Load(), int64(0), "slot status rendered more entries than Live: over=%d", over.Load())
+	require.LessOrEqual(t, badIdx.Load(), int64(0), "slot status indices are not consecutive from 0: bad=%d", badIdx.Load())
 }
 
 // parseIndices 提取每条目的前导 "<index>:"，同时验证数组形状。

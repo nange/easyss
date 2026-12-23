@@ -175,15 +175,18 @@ type OpenRequest struct {
 }
 
 type TransportStats struct {
+	// Conns 是当前代确实有连接信号的槽位数，不含已扩容但尚未拨号的空槽。
 	Conns                 int `json:"conns"`
 	ActiveStreams         int `json:"active_streams"`
 	PriorityActiveStreams int `json:"priority_active_streams"`
 	BulkActiveStreams     int `json:"bulk_active_streams"`
 	PriorityConns         int `json:"priority_conns"`
 	BulkConns             int `json:"bulk_conns"`
-	// PriorityConnsStatus 是 priority 池逐连接状态摘要，元素形如 "<index>:<active>:<status>"。
+	// PriorityConnsStatus 是 priority 池存活槽位状态摘要，元素形如 "<index>:<active>:<status>"；
+	// 列出全部 Live 槽位（可能多于 PriorityConns），不得用来推导 Conns。
 	PriorityConnsStatus string `json:"priority_conns_status,omitempty"`
-	BulkConnsStatus     string `json:"bulk_conns_status,omitempty"`
+	// BulkConnsStatus 与 PriorityConnsStatus 同口径。
+	BulkConnsStatus string `json:"bulk_conns_status,omitempty"`
 	// HTTP/3 传输：仅在 protocol=h3 或 auto 使用 h3 时为非零。H3State 取 standby（h3 池尚未建立）/
 	// active（h2 已判死、流量正在走 h3）/trial（路径质量满足条件，正在用探针试用 h3）/
 	// upgraded（质量确认后保留 h3）/unsupported（服务端没有 h3）/cooling（连续 h3 失败后暂停）/

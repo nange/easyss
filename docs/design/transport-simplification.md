@@ -109,11 +109,12 @@ const (
 )
 ```
 
-`Attempt.Abort(disposition)` 由会话层在一次尝试已经得出结论后调用，返回是否真的完成了治理。两种 disposition 仍分别调用原来的 `RetireConn` 和 `InvalidateConn`：
+`Attempt.Abort(disposition)` 由会话层在一次尝试已经得出结论后调用，返回 `handled bool`。两种 disposition 仍分别调用原来的 `RetireConn` 和 `InvalidateConn`。**这里的 `true` 是“这次尝试已经处理过，不要走全局回收兜底”，不是“本调用赢得了治理权”**：另一条流可能已经退役同一代或认领同一条连接，原方法此时也返回 `true`。会话层只用它决定是否走兜底，不能用它判断应不应该发路径结果。
 
-- 成功时先是底层动作完成，随后由它所在的包装层向策略控制器交付对应的路径结论；代理不再手工调用 `Report*`。
+- 返回 `true` 时，底层动作已经完成（由本调用或更早的另一条流完成），随后包装层把这次尝试的首个真实结果交给策略控制器；代理不再手工调用 `Report*`。`false` 才表示没有可用的治理结果，会话层等待本流收敛并 `CloseIdle`。
 - 失败或没有实际治理到连接时返回 `false`；会话层按原契约等待本流收敛并调用 `CloseIdle` 兜底，不产生假的路径事件。
-- 两类结论不能混为一个 one-shot：h3 首响应结果（成功/失败/无结论）仍只取第一个；h2 的连接失效结论按实际连接代去重，允许在首响应已经成功之后，因这条流所用的连接后来自然断开或失效而再报告一次。`Abort` 只报告自己成功治理的那个连接/代，同一个连接/代不因多次 `Abort` 重复报告；不要因为一条流已经报告过“响应成功”就屏蔽后续的有效连接失效。
+- 两类结论不能混为一个 one-shot：h3 每条尝试的首响应结果（成功/失败/无结论）只取第一个，用于救援/升级负反馈；这是**每条尝试**一次，不应因为另一条流先退役了同代连接就丢掉这里的失败计数。h2 的连接状态迁移则按打开时捕获的路由代判定：控制器只接受仍属于当前代的失效，旧代流迟到或同代多条流重复的结论不会再次推进状态。允许在首响应已经成功之后，因这条流所用的连接后来自然断开或失效而再报告一次有效失效。
+- 因此不增加“赢家/首次认领”返回值，也不让 `Abort` 自己按连接去重：这样既保留原有 `RetireConn`/`InvalidateConn` 的“已处理”返回语义，也避免并发失败被错误合并。去重由控制器按路由代完成，每条尝试的首结果 one-shot 由包装层按尝试完成。
 - 是否允许重放由 `DeliveryOutcome` 决定：`bootstrapWritten` 只阻止“可能已送达”后的未知重放，不能屏蔽写成功后仍由传输层证明未送达的 `DeliveryNotSent`；`Abort` 不参与重试决策。
 
 这样保留了原有“先成功、后上报”的因果顺序，同时让调用方无法只调用前者而忘记后者。
@@ -134,11 +135,13 @@ const (
 | 送达结论/阶段 | 判定条件 | 后续动作 |
 | --- | --- | --- |
 | `DeliveryNotSent`（任意阶段） | `ErrPoolRetired`/`ErrDialRetired` 证明请求在进入服务端前被拒；即使本地首记录已写进管道也可能发生 | 换新 attempt 重试；不判路径死，不退役或判死连接 |
-| 首记录尚未写成功，其他错误 | 本机发送错误、`io.ErrClosedPipe` 等，传输层未证明送达 | 按既有预算换 attempt；必要时软退役本代 |
+| 首写阶段，本机发送资源错误 | `isLocalSendResourceError`，传输层未证明请求已送达 | 保留独立发送故障退避和重试上限；必要时软退役本代 |
+| 首写阶段，`io.ErrClosedPipe` 且调用方 ctx 未结束 | 仍在 bootstrap attempt 预算内，且不属于服务端拒绝/未送达 | 按 bootstrap 预算换新 attempt；必要时软退役本代 |
+| 首写阶段的其他错误 | 非上述两类，也不是 `DeliveryRejected`/`DeliveryNotSent` | 直接返回，不换 attempt |
 | `DeliveryRejected`（任意阶段） | 服务端非 200 或 200 网页回落；首写阶段也可能出现 | 直接返回；不重试、不治理连接 |
 | `DeliveryConfirmedDead` | 判活明确 `known && !alive`，且不在已软退役代上 | 硬失效本流所用连接；不重试、不重放 |
-| `DeliverySentUnknown`（首记录可能已送达） | 超时、判活未知、其他传输错误 | 只结束本流，不自动重放；软退役本流所用代，失败时按契约等待收敛后 `CloseIdle` 兜底 |
-| 任意阶段 | 调用方 ctx 已结束，或探针自己的预算耗尽且无结论 | 只关闭本流；不判连接或路径故障 |
+| `DeliverySentUnknown`（首记录可能已送达） | 等待超时、判活未知、探针自身预算耗尽无结论、其他传输错误 | 只结束本流，不自动重放；软退役本流所用代并上报 `PathUnresponsive`，治理失败时按契约等待收敛后 `CloseIdle` 兜底 |
+| 任意阶段 | 调用方 ctx 已结束 | 只关闭本流；不判连接或路径故障 |
 
 `ClassifyDelivery` 仍留在 `transport`，由会话层调用；`failover` 只消费由 attempt 包装层产生的观测事件，不重复解释送达语义。
 
@@ -208,7 +211,7 @@ type controller struct {
 
 事件以“发生了什么”命名，不携带“谁该被切掉”这种结论：
 
-- `attemptOutcome`：一次真实流的首响应结果、首写失败、`Abort` 成功交付的路径结论，以及启动时的路由戳。
+- `attemptOutcome`：一次真实流的首响应结果、首写失败、`Abort` 返回已处理后交付的该尝试首结果，以及启动时的路由戳；它不宣称本次调用首次认领了连接。
 - `probeFinished`：一轮 h2/h3 成对质量探针的结果；包括 RTT、goodput、失败/不支持/限流/无结论的分类和任务 ID。
 - `recoveryFinished`：h2 恢复、h3 救援恢复或路径自愈的存活探测结果；`cleanupFinished`：该恢复所需的旧空闲连接清理结束，携带清理任务 ID 和结果。
 - `advertisementChanged`、`h3BecameUnavailable`：能力变化和探测端点不可用。
@@ -228,7 +231,7 @@ type controller struct {
 
 ### 5.4 与数据面的关系
 
-`failover.Transport.Open` 只做三件事：向控制器取得 `RouteDecision`，在目标为 h3 时通过现有的同步保护惰性创建 secondary，然后把底层 attempt 交给 `watchAttempt` 包装。`watchAttempt` 只做观测和错误标注：记录打开时的路由戳、捕获 h3 首响应急需信号、在 `Abort` 成功后向控制器投递该动作治理的路径结果。首响应成功后流继续存活期间，h2 有效连接代失效/被换代仍通过读写错误中的 `ErrConnRetired` 上报，不受首响应 one-shot 限制。`watchAttempt` 不做“是否换协议”“是否升级”的判断，也不直接修改救援计数。
+`failover.Transport.Open` 只做三件事：向控制器取得 `RouteDecision`，在目标为 h3 时通过现有的同步保护惰性创建 secondary，然后把底层 attempt 交给 `watchAttempt` 包装。`watchAttempt` 只做观测和错误标注：记录打开时的路由戳、捕获 h3 首响应急需信号、在 `Abort` 返回已处理时向控制器投递该尝试的首结果。它不把 `Abort` 的布尔值当“本调用首次治理”的凭据；h2 状态迁移是否生效由控制器按打开时的路由代判定，h3 的每条尝试首结果仍由尝试级 one-shot 保证只计一次。首响应成功后流继续存活期间，h2 有效连接代失效/被换代仍通过读写错误中的 `ErrConnRetired` 上报，不受首响应 one-shot 限制。`watchAttempt` 不做“是否换协议”“是否升级”的判断，也不直接修改救援计数。
 
 原有的“服务端拒绝不判死”“调用方取消不算故障”“内部拨号超时归因”“h2 写前失败触发救援”等规则继续复用 `transport` 中的错误类型和分类函数，在控制器内由事件类型表达。这样 `failover` 不再通过读取 `ErrConnRetired` 的错误文本或操作一堆标志位来决定路由。
 
@@ -278,6 +281,7 @@ type scheduler interface {
 ### 6.4 统计的单一来源
 
 - `PoolStats.Conns` 的唯一定义是“当前代里确实持有至少一条存活连接的槽位数”，不是存活槽位数。h2 和 h3 都按槽位当前是否存在连接身份或适配器上报的池存活信号计算；`Live` 仍是活跃槽位数。适配器在连接登记、替换、自然结束时更新该信号，不能让调度器在锁内通过 `poolAlive()` 取适配器锁；跨池/代的一致性快照在锁外采样或按代校验，不能用互相加锁的读取拼出瞬态值。
+- `PoolStats.Status` / `*_conns_status` 与 `Conns` 是两个口径：状态串始终列出当前全部 `Live` 槽位（包括尚无连接的 idle 槽），条目数应与 `Live` 一致，不能用它推导 `Conns`，也不能把空槽从状态摘要中隐去；需要“仅已连接槽位”的视图时应新增字段。h2、h3 都遵循此定义。
 - `connpool.Conn` 的字节计数归连接令牌后，统计不再由 h2/h3 分别决定是否实现 `ByteUsage` 并产生不同口径。
 - `auto` 的 `H3State`、升级原因、阻塞原因、`next_probe_at` 等只来自控制器的同一份快照；`failover.Stats` 只合并 h2 的通用计数、h3 的通用计数和该快照，不再次推导状态。
 - 对外仍由适配边界填旧字段：`conns`、`priority_conns`/`bulk_conns`、`h3_conns`、`h3_state` 等键不改。内部的中性池视图不泄漏到 JSON，也不要求 h3 声明不存在的 priority/bulk 分类。
@@ -288,6 +292,7 @@ type scheduler interface {
 
 - `transport/connpool/sched_h2.go` 的 `poolStats` 不再执行 `Conns: live`。它遍历当前活跃槽位，只对 `connIdentity() != nil || poolAlive()` 的槽位加一；因此刚扩容但未拨号的空槽不会被算作连接，连接消失或换代后也会立即反映。
 - 新增 `TestH2StatsConnsCountConnectedSlots`，用两个存活但空的槽位验证 `Live=2`、`Conns=0`，再验证只有一个槽位登记连接时只有对应的池计数为 1。
+- `PriorityConnsStatus`/`BulkConnsStatus` 仍按契约列出全部存活槽位，因此会包含空槽；其条目数对应 `Live` 而不是 `Conns`。同步修正槽位摘要注释和并发一致性测试的命名/断言文案，避免继续把摘要说成“逐连接”或拿它和 `Conns` 比。
 - 该改动只修正统计值，不改变拨号、调度、轮换或 JSON 键。`Conns` 仍是“持有连接的槽位数”，不承诺统计同一代里底层库可能短暂存在的每条 socket；若要统计真实 socket 总数，应新增独立字段和明确口径。
 
 ## 8. 分阶段实施
@@ -306,7 +311,7 @@ type scheduler interface {
 
 ### 阶段 2：`Stream` / `Attempt` 和会话层
 
-- 引入 `Attempt`，让 `poolStream` 和 `failover` 的包装流实现它；把 `Abort` 做成一次动作，删除包装层与代理之间的 `ReportPathEvent`。
+- 引入 `Attempt`，让 `poolStream` 和 `failover` 的包装流实现它；把 `Abort` 做成一次动作，删除包装层与代理之间的 `ReportPathEvent`。明确 `Abort` 的布尔返回值沿用“已处理”语义，不能作为首次认领依据；路径迁移按路由代去重，尝试结果按尝试 one-shot。
 - 把 bootstrap 建立、分类、重试和连接收尾迁入 `client/session`，代理接收已建立的流和密钥。迁移过程中复用当前测试夹具，不改变重试预算和任何发送时序。
 - 新测试集中在会话层的决策表：首写前/后、四种送达结论、取消、拒绝、判活未知，以及 `Abort` 成功与失败时的兜底。用 fake attempt 断言重试次数、`Abort` 种类和是否升级为路径事件，避免再做真实 socket 才能覆盖。
 - 退出标准：`client/proxy` 不再引用连接治理方法；`Stream` 只含数据面方法；所有 HTTP 帧、加密密钥派生和线上格式测试通过。
@@ -331,10 +336,10 @@ type scheduler interface {
 ### 9.1 必须新增或保留的测试类型
 
 - **策略轨迹**：给控制器输入合成 time、探针样本和事件序列，断言相位、路由、effects、下一到期时间；覆盖机会/修复 trial、canary、升级/回退、冷却、限流、空闲门控和旧任务结果。测试不依赖真实 sleep。
-- **送达与不重放**：会话层用 fake attempt 验证首写成功后对未知失败不重试用户载荷，但 `ErrDialRetired` 即使在写成功后仍可重试；送达结论/拒绝/取消的 `Abort` 和返回值逐项断言；包装层只在动作成功后产生路径结论，且 h2 成功响应后仍能上报后续连接失效，h3 首结果保持 one-shot。
+- **送达与不重放**：会话层用 fake attempt 验证首写成功后对未知失败不重试用户载荷，但 `ErrDialRetired` 即使在写成功后仍可重试；首写非发送资源/非 `io.ErrClosedPipe` 错误直接返回，不扩大重试；判活未知/预算耗尽按 `DeliverySentUnknown` 软退役并上报。拒绝/取消/动作返回 false 不产生假的路径结论；h2 成功响应后仍能上报后续连接失效，h3 每条尝试首结果保持 one-shot。另加跨流重复 `Abort` 用例：两次都返回已处理、都不触发全局 `CloseIdle`，但只推进一次当前代迁移，且该尝试自己的 h3 首结果不丢失。
 - **恢复与节拍**：假时钟轨迹验证恢复保持旧路由状态直到 `cleanupFinished`，清理期间的新故障/换代/Close 使结果被丢弃；周期探针、trial 超时、恢复退避按各自的开始/完成锚点，空闲门控拒绝后没有忙循环。
 - **所有权与关闭**：保留现有 slot/gen lease 测试；增加阻塞 fake Pool 证明调度锁外关闭；用迟到的回收事件证明它不会换代或关闭后继代，Close 排空未消费事件；Close 钩子验证在途拨号/探针被取消并等待，不遗留惰性 h3。
-- **统计**：`Conns` 对空槽/有连接槽、换代、关闭三种状态正确；旧 JSON 键完整；h3 单池不再靠伪造 priority 才能被统计。
+- **统计**：`Conns` 对空槽/有连接槽、换代、关闭三种状态正确；`*_conns_status` 条目数与 `Live` 一致并允许列出空槽，不再与 `Conns` 比较；旧 JSON 键完整；h3 单池不再靠伪造 priority 才能被统计。
 - **并发**：CI 开 race 运行 controller、connpool、http2/http3 和客户端会话包；对共享状态不增加包级可变测试钩子，依赖由构造器注入。
 
 ### 9.2 验收标准
