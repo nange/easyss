@@ -11,14 +11,14 @@ import (
 	"github.com/nange/easyss/v3/transport/diag"
 )
 
-// Clock 是控制器的时钟来源；生产默认 systemClock，测试注入假时钟驱动确定性轨迹。
-type Clock interface {
+// clock 是控制器的时钟来源；生产默认 systemClock，测试注入假时钟驱动确定性轨迹。
+type clock interface {
 	Now() time.Time
-	NewTimer(d time.Duration) Timer
+	NewTimer(d time.Duration) timer
 }
 
-// Timer 是 Clock 创建的单次定时器；Reset 可复用同一个定时器。
-type Timer interface {
+// timer 是 clock 创建的单次定时器；Reset 可复用同一个定时器。
+type timer interface {
 	C() <-chan time.Time
 	Stop()
 	Reset(d time.Duration)
@@ -27,7 +27,7 @@ type Timer interface {
 type systemClock struct{}
 
 func (systemClock) Now() time.Time { return time.Now() }
-func (systemClock) NewTimer(d time.Duration) Timer {
+func (systemClock) NewTimer(d time.Duration) timer {
 	return &systemTimer{t: time.NewTimer(d)}
 }
 
@@ -45,9 +45,9 @@ func (s *systemTimer) Reset(d time.Duration) {
 	s.t.Reset(d)
 }
 
-// TaskRunner 执行控制器排出的短时任务：质量探针、存活探测与空闲连接回收。
+// taskRunner 执行控制器排出的短时任务：质量探针、存活探测与空闲连接回收。
 // 实现只做网络 I/O 并返回结果，不改策略状态；结果由控制器按任务 ID 校验后生效。
-type TaskRunner interface {
+type taskRunner interface {
 	RunProbe(ctx context.Context, task probeTask) probeResult
 	RunLiveness(ctx context.Context, task livenessTask) livenessResult
 	CloseIdle(ctx context.Context, scope idleScope)
@@ -78,11 +78,10 @@ const (
 )
 
 type livenessTask struct {
-	id      uint64
-	kind    livenessKind
-	epoch   uint64
-	attempt int
-	gen     uint64
+	id    uint64
+	kind  livenessKind
+	epoch uint64
+	gen   uint64
 }
 
 type livenessResult struct {
@@ -128,7 +127,7 @@ type routeStamp struct {
 	reason       upgradeReason
 }
 
-type RouteDecision struct {
+type routeDecision struct {
 	target routeTarget
 	stamp  routeStamp
 	rescue bool
@@ -151,8 +150,6 @@ type env struct {
 
 type cleanupState struct {
 	id            uint64
-	kind          recoveryKind
-	scope         idleScope
 	h2Gen         uint64
 	pathEpoch     uint64
 	h3RescueEpoch uint64
@@ -289,12 +286,11 @@ type probeFinished struct {
 }
 
 type recoveryFinished struct {
-	taskID  uint64
-	kind    livenessKind
-	epoch   uint64
-	attempt int
-	gen     uint64
-	result  livenessResult
+	taskID uint64
+	kind   livenessKind
+	epoch  uint64
+	gen    uint64
+	result livenessResult
 }
 
 type cleanupFinished struct {
@@ -324,8 +320,8 @@ type controller struct {
 	st      state
 	pending []effect
 	wake    chan struct{}
-	clock   Clock
-	runner  TaskRunner
+	clock   clock
+	runner  taskRunner
 	cfg     controllerConfig
 
 	tickInterval       time.Duration
@@ -342,7 +338,7 @@ type controller struct {
 	started  bool
 }
 
-func newController(cfg controllerConfig, clock Clock, runner TaskRunner, tickInterval time.Duration) *controller {
+func newController(cfg controllerConfig, clock clock, runner taskRunner, tickInterval time.Duration) *controller {
 	if tickInterval <= 0 {
 		tickInterval = config.H3UpgradeCheckInterval
 	}
@@ -413,9 +409,10 @@ func (c *controller) currentPhase() upgradePhase {
 	return c.st.upgrade
 }
 
-func (c *controller) sendFull(ev event) {
+// send 投递不需要空闲统计观测的事件：恢复与清理结果只做状态迁移。
+func (c *controller) send(ev event) {
 	now := c.clock.Now()
-	c.sendWithEnv(ev, c.observeFull(now))
+	c.sendWithEnv(ev, c.observe(now))
 }
 
 func (c *controller) sendWithEnv(ev event, en env) {
@@ -448,7 +445,7 @@ func (r *reducer) handle(ev event) {
 
 func (c *controller) loop() {
 	defer close(c.loopDone)
-	var timer Timer
+	var timer timer
 	defer func() {
 		if timer != nil {
 			timer.Stop()
@@ -538,22 +535,37 @@ func (c *controller) nextDeadlineLocked() time.Time {
 }
 
 func (c *controller) timeDue(now time.Time) {
-	en := c.observeFull(now)
-	c.mu.Lock()
-	if c.st.closed {
+	en := c.observe(now)
+	idleSampled := false
+	for {
+		c.mu.Lock()
+		if c.st.closed {
+			c.mu.Unlock()
+			return
+		}
+		tickDue := !c.st.nextTick.IsZero() && !c.st.nextTick.After(now)
+		if tickDue && !idleSampled {
+			// 空闲统计只在门禁时间已到且本轮不豁免时才会被 reducer 读取。
+			gate := probeLaunchGateOf(&c.st, c, en, c.st.probeUrgentPending)
+			if gate.ready && !gate.bypassIdle {
+				c.mu.Unlock()
+				en.idleBlock = c.runner.IdleBlock()
+				idleSampled = true
+				continue
+			}
+		}
+		r := &reducer{c: c, s: &c.st, env: en}
+		if tickDue {
+			r.tick()
+			for !c.st.nextTick.After(now) {
+				c.st.nextTick = c.st.nextTick.Add(c.tickInterval)
+			}
+		}
+		r.startDueRecovery()
+		c.pending = append(c.pending, r.effects...)
 		c.mu.Unlock()
 		return
 	}
-	r := &reducer{c: c, s: &c.st, env: en}
-	if !c.st.nextTick.IsZero() && !c.st.nextTick.After(now) {
-		r.tick()
-		for !c.st.nextTick.After(now) {
-			c.st.nextTick = c.st.nextTick.Add(c.tickInterval)
-		}
-	}
-	r.startDueRecovery()
-	c.pending = append(c.pending, r.effects...)
-	c.mu.Unlock()
 }
 
 func (c *controller) runEffects(effects []effect) {
@@ -663,13 +675,12 @@ func (c *controller) launchLiveness(task livenessTask) {
 		if c.ctx.Err() != nil {
 			return
 		}
-		c.sendFull(recoveryFinished{
-			taskID:  task.id,
-			kind:    task.kind,
-			epoch:   task.epoch,
-			attempt: task.attempt,
-			gen:     task.gen,
-			result:  res,
+		c.send(recoveryFinished{
+			taskID: task.id,
+			kind:   task.kind,
+			epoch:  task.epoch,
+			gen:    task.gen,
+			result: res,
 		})
 	})
 }
@@ -685,7 +696,7 @@ func (c *controller) launchCleanup(task cleanupTask) {
 		if c.ctx.Err() != nil {
 			return
 		}
-		c.sendFull(cleanupFinished{taskID: task.id, kind: task.kind})
+		c.send(cleanupFinished{taskID: task.id, kind: task.kind})
 	})
 }
 
@@ -710,14 +721,14 @@ func (c *controller) close() {
 }
 
 // route 在锁内调用路由判定并同步推进 canary 计数；h3 不可用导致退回 h2 时同时结束升级相位。
-func (c *controller) Route() RouteDecision {
+func (c *controller) Route() routeDecision {
 	now := c.clock.Now()
 	en := c.observe(now)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	s := &c.st
 	if s.closed {
-		return RouteDecision{err: errClosed}
+		return routeDecision{err: errClosed}
 	}
 	stamp := routeStamp{
 		h2Gen:        s.h2DownGen,
@@ -729,14 +740,14 @@ func (c *controller) Route() RouteDecision {
 	switch {
 	case s.h2Down:
 		if s.h3Unsupported || h3CoolingDownAt(s, now) {
-			return RouteDecision{stamp: stamp, err: errH2Unavailable}
+			return routeDecision{stamp: stamp, err: errH2Unavailable}
 		}
-		return RouteDecision{target: routeSecondary, stamp: stamp, rescue: true}
+		return routeDecision{target: routeSecondary, stamp: stamp, rescue: true}
 	case s.upgrade != upgradeOff:
 		if s.upgrade == upgradeTrial && s.upgradeReason == reasonOpportunity {
 			s.canaryCounter++
 			if s.canaryCounter%config.H3UpgradeCanaryDivisor != 0 {
-				return RouteDecision{target: routePrimary, stamp: stamp}
+				return routeDecision{target: routePrimary, stamp: stamp}
 			}
 		}
 		if s.h3Unsupported || h3CoolingDownAt(s, now) {
@@ -749,11 +760,11 @@ func (c *controller) Route() RouteDecision {
 				reason:       s.upgradeReason,
 			}
 			c.signal()
-			return RouteDecision{target: routePrimary, stamp: stamp}
+			return routeDecision{target: routePrimary, stamp: stamp}
 		}
-		return RouteDecision{target: routeSecondary, stamp: stamp}
+		return routeDecision{target: routeSecondary, stamp: stamp}
 	default:
-		return RouteDecision{target: routePrimary, stamp: stamp}
+		return routeDecision{target: routePrimary, stamp: stamp}
 	}
 }
 

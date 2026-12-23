@@ -265,11 +265,15 @@ func (r *reducer) maybeLaunchProbe() {
 
 func (r *reducer) probeFinished(ev probeFinished) {
 	s := r.s
-	if s.closed || !s.probeInFlight || s.probeTaskID != ev.taskID || ev.result.aborted {
+	if s.closed || !s.probeInFlight || s.probeTaskID != ev.taskID {
 		return
 	}
 	s.probeInFlight = false
 	s.probeTaskID = 0
+	if ev.result.aborted {
+		s.nextProbeAt = time.Time{}
+		return
+	}
 	if ev.result.h3Err != nil {
 		r.h3BecameUnavailable(ev.result.h3Err)
 	}
@@ -1073,7 +1077,7 @@ func (r *reducer) startDueRecovery() {
 		s.pathHealTaskID = id
 		s.pathHealDueAt = time.Time{}
 		s.pathHealEpoch = s.pathEpoch
-		r.add(launchLivenessEffect{task: livenessTask{id: id, kind: livenessPath, epoch: s.pathEpoch, attempt: s.pathHealAttempt}})
+		r.add(launchLivenessEffect{task: livenessTask{id: id, kind: livenessPath, epoch: s.pathEpoch}})
 	}
 }
 
@@ -1096,7 +1100,7 @@ func (r *reducer) recoveryFinished(ev recoveryFinished) {
 			s.h2RecoveryAttempt++
 			cleanupID := r.nextTaskID()
 			scope := idleScope{primary: true, secondary: true}
-			s.cleaning[recoveryH2] = &cleanupState{id: cleanupID, kind: recoveryH2, scope: scope, h2Gen: ev.gen}
+			s.cleaning[recoveryH2] = &cleanupState{id: cleanupID, h2Gen: ev.gen}
 			r.add(launchCleanupEffect{task: cleanupTask{id: cleanupID, kind: recoveryH2, scope: scope}})
 			return
 		}
@@ -1129,7 +1133,7 @@ func (r *reducer) recoveryFinished(ev recoveryFinished) {
 		if ev.result.ok {
 			cleanupID := r.nextTaskID()
 			scope := idleScope{secondary: true}
-			s.cleaning[recoveryH3] = &cleanupState{id: cleanupID, kind: recoveryH3, scope: scope, h3RescueEpoch: s.h3RescueEpoch}
+			s.cleaning[recoveryH3] = &cleanupState{id: cleanupID, h3RescueEpoch: s.h3RescueEpoch}
 			r.add(launchCleanupEffect{task: cleanupTask{id: cleanupID, kind: recoveryH3, scope: scope}})
 			return
 		}
@@ -1154,7 +1158,7 @@ func (r *reducer) recoveryFinished(ev recoveryFinished) {
 		if ev.result.h2OK || ev.result.h3OK {
 			cleanupID := r.nextTaskID()
 			scope := idleScope{primary: true, secondary: true}
-			s.cleaning[recoveryPath] = &cleanupState{id: cleanupID, kind: recoveryPath, scope: scope, pathEpoch: s.pathEpoch}
+			s.cleaning[recoveryPath] = &cleanupState{id: cleanupID, pathEpoch: s.pathEpoch}
 			r.add(launchCleanupEffect{task: cleanupTask{id: cleanupID, kind: recoveryPath, scope: scope}})
 			return
 		}

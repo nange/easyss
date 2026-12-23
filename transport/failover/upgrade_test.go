@@ -73,6 +73,7 @@ func phaseOf(tr *Transport) upgradePhase {
 	return tr.ctl.stateSnapshot().upgrade
 }
 
+// phaseOfLocked 只允许在已持有 c.ctl.mu 的断言块内调用；其他位置使用 phaseOf。
 func phaseOfLocked(tr *Transport) upgradePhase {
 	return tr.ctl.st.upgrade
 }
@@ -87,12 +88,7 @@ func (h *upgradeHarness) injectProbeFrom(at time.Time, h2, h3 probeOutcome, laun
 	if h3.status != probeInconclusive {
 		_, _ = h.tr.secondaryTransport()
 	}
-	h.tr.ctl.mu.Lock()
-	h.tr.ctl.st.probeRound++
-	round := h.tr.ctl.st.probeRound
-	h.tr.ctl.applyProbeRoundLocked(at, round, h2, h3, false, launch)
-	h.tr.ctl.evaluatePhaseLocked(at)
-	h.tr.ctl.mu.Unlock()
+	h.tr.ctl.injectProbeAt(at, h2, h3, false, launch)
 }
 
 func (h *upgradeHarness) waitProbeCalls(t *testing.T, calls *atomic.Int32, want int32) {
@@ -676,10 +672,8 @@ func TestUpgradeStreamFailureRequiresCurrentEpoch(t *testing.T) {
 		require.False(t, phase != upgradeUpgraded || streak != 0 || !next.IsZero(), "threshold phase = %v streak = %d next = %v, want upgraded with an immediate probe", phase, streak, next)
 	}
 
-	h.tr.ctl.mu.Lock()
-	h.tr.ctl.revertUpgradeLocked(time.Now(), "test exit", 0)
-	h.tr.ctl.st.nextProbeAt = time.Now().Add(time.Hour)
-	h.tr.ctl.mu.Unlock()
+	h.tr.ctl.revertUpgrade(time.Now(), "test exit", 0)
+	h.tr.ctl.updateState(func(s *state) { s.nextProbeAt = time.Now().Add(time.Hour) })
 	for range config.H3UpgradeStreamFailThreshold {
 		h.tr.ctl.observeUpgradeResult(epoch, false)
 	}
@@ -1763,10 +1757,9 @@ func TestOffPhaseH3ProbeRetryHonorsProbeCooldown(t *testing.T) {
 	h.tr.ctl.st.h3ProbeCooldownUntil = time.Unix(0, cooldownUntil.UnixNano())
 	h.tr.ctl.mu.Unlock()
 	h.injectProbe(at, outcomeOK(1<<20, 60*time.Millisecond), outcomeFailed())
-	h.tr.ctl.mu.Lock()
-	retryAt := h.tr.ctl.st.nextProbeAt
-	scheduled := h.tr.ctl.probeScheduleAtLocked(at)
-	h.tr.ctl.mu.Unlock()
+	retryAt := h.tr.ctl.stateSnapshot().nextProbeAt
+	st := h.tr.ctl.stateSnapshot()
+	scheduled := probeScheduleAtOf(&st, h.tr.ctl, h.tr.ctl.observe(at), at)
 	{
 		want := at.Add(config.H3UpgradeProbeRetryBase)
 		require.True(t, retryAt.Equal(want), "retry nextProbeAt = %v, want %v", retryAt, want)
@@ -2251,7 +2244,7 @@ func TestStaleEpochAbandonDoesNotAffectCurrentPhase(t *testing.T) {
 		require.Equal(t, upgradeTrial, phase, "phase = %v, want trial after stale abandon", phase)
 	}
 	h.secondary.openErr = errors.New("old open failure")
-	stale := RouteDecision{target: routeSecondary, stamp: routeStamp{
+	stale := routeDecision{target: routeSecondary, stamp: routeStamp{
 		h2Gen: h.tr.ctl.stateSnapshot().h2DownGen, upgradeEpoch: current - 1, phase: upgradeTrial, reason: reasonRepair,
 	}}
 	stream, err := h.tr.openSecondary(context.Background(), transport.OpenRequest{}, stale)
@@ -2261,9 +2254,7 @@ func TestStaleEpochAbandonDoesNotAffectCurrentPhase(t *testing.T) {
 		phase := phaseOf(h.tr)
 		require.Equal(t, upgradeTrial, phase, "phase = %v, want trial after stale h3 open failure", phase)
 	}
-	h.tr.ctl.mu.Lock()
-	h.tr.ctl.revertUpgradeLocked(time.Now(), "test abort", 0)
-	h.tr.ctl.mu.Unlock()
+	h.tr.ctl.revertUpgrade(time.Now(), "test abort", 0)
 	h.tr.ctl.abandonUpgrade(current, "late stale")
 	h.tr.ctl.mu.Lock()
 	cool := h.tr.ctl.st.cooldownUntil

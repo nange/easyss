@@ -30,7 +30,7 @@ func (c *fakeClock) Now() time.Time {
 	return c.now
 }
 
-func (c *fakeClock) NewTimer(d time.Duration) Timer {
+func (c *fakeClock) NewTimer(d time.Duration) timer {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	t := &fakeTimer{c: c, ch: make(chan time.Time, 1), deadline: c.now.Add(d), active: true}
@@ -914,5 +914,71 @@ func TestTrajectoryConcurrentRoutesKeepSingleProbe(t *testing.T) {
 				"step %d: more than one quality probe in flight", step)
 		}
 		require.Equal(t, int32(1), tr.runner.maxActiveProbes.Load(), "the trajectory must exercise at least one probe")
+	})
+}
+
+// 被取消（aborted）的探针结果必须释放 in-flight 槽位，否则调度会永久停摆；
+// 旧任务随后返回的结果按任务 ID 丢弃，下一次策略 tick 能正常发起新探针。
+func TestTrajectoryAbortedProbeResultClearsInFlight(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tr := newTrajectory(t, nil)
+		defer tr.ctl.close()
+		tr.advertise()
+
+		tr.advance(5 * time.Second)
+		call := tr.expectProbe()
+		tr.ctl.sendWithEnv(probeFinished{
+			taskID: call.task.id,
+			round:  call.task.round,
+			urgent: call.task.urgent,
+			launch: call.task.launch,
+			result: probeResult{aborted: true},
+		}, tr.ctl.observeFull(tr.clock.Now()))
+		synctest.Wait()
+		st, _, _ := tr.snapshot()
+		require.False(t, st.probeInFlight, "aborted result must release the in-flight slot")
+		require.Zero(t, st.probeTaskID)
+		require.True(t, st.nextProbeAt.IsZero(), "aborted probe must be retried at the next policy tick")
+
+		call.result <- probeResult{
+			h2: outcomeOK(1<<20, 60*time.Millisecond),
+			h3: outcomeOK(2<<20, 60*time.Millisecond),
+		}
+		synctest.Wait()
+		st, _, _ = tr.snapshot()
+		require.Equal(t, upgradeOff, st.upgrade, "late result from the aborted task must be dropped")
+		require.False(t, st.probeInFlight)
+
+		tr.advance(5 * time.Second)
+		next := tr.expectProbe()
+		require.NotEqual(t, call.task.id, next.task.id)
+		require.Equal(t, uint64(2), next.task.round)
+		tr.finishProbe(next, outcomeFailed(), outcomeFailed())
+	})
+}
+
+// 空闲统计只在门禁时间已到且本轮不豁免空闲检查时才采样：启动首轮与 trial 的强制探针
+// tick 不查询传输统计，避免每个策略 tick 都付这份成本。
+func TestTrajectoryTickSamplesIdleOnlyWhenGateNeedsIt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tr := newTrajectory(t, nil)
+		defer tr.ctl.close()
+		tr.runner.setIdle("client busy: upload above 64 KiB/s")
+		tr.advertise()
+
+		tr.advance(5 * time.Second)
+		call := tr.expectProbe()
+		require.True(t, call.task.bypassIdle)
+		require.Zero(t, tr.runner.idleReads.Load(), "forced startup tick must not sample idle stats")
+
+		tr.finishProbe(call, outcomeOK(20<<10, 60*time.Millisecond), outcomeOK(400<<10, 80*time.Millisecond))
+		reads := tr.runner.idleReads.Load()
+		require.EqualValues(t, 1, reads, "probe completion samples the environment once for phase evaluation")
+
+		tr.advance(15 * time.Second)
+		trialProbe := tr.expectProbe()
+		require.True(t, trialProbe.task.bypassIdle)
+		require.Equal(t, reads, tr.runner.idleReads.Load(), "trial tick with idle bypass must not sample idle stats")
+		tr.finishProbe(trialProbe, outcomeOK(20<<10, 60*time.Millisecond), outcomeOK(400<<10, 80*time.Millisecond))
 	})
 }

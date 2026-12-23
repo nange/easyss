@@ -124,17 +124,27 @@ func (r *autoRunner) CloseIdle(ctx context.Context, scope idleScope) {
 // 速度只含真实代理流；调用点都在探针流的生命周期之外，不会把探针自身算成活跃流。
 func (r *autoRunner) probeIdleBlock() string {
 	up, down := r.probeSpeed()
+	primary := r.t.cfg.Primary.Stats()
+	secondary := r.t.loadSecondary()
+	var h3 transport.TransportStats
+	if secondary != nil {
+		h3 = secondary.Stats()
+	}
+	return r.idleBlockForStats(up, down, primary, h3, secondary != nil)
+}
+
+// idleBlockForStats 用已采集的传输统计判断空闲门控，供 Stats 等路径复用同一份快照。
+func (r *autoRunner) idleBlockForStats(up, down int64, primary, secondary transport.TransportStats, hasSecondary bool) string {
 	if up > config.H3UpgradeIdleMaxUploadBPS {
 		return fmt.Sprintf("%supload above %d KiB/s", probeIdleBusyPrefix, config.H3UpgradeIdleMaxUploadBPS>>10)
 	}
 	if down > config.H3UpgradeIdleMaxDownloadBPS {
 		return fmt.Sprintf("%sdownload above %d KiB/s", probeIdleBusyPrefix, config.H3UpgradeIdleMaxDownloadBPS>>10)
 	}
-	if r.t.cfg.Primary.Stats().ActiveStreams > config.H3UpgradeIdleMaxStreams {
+	if primary.ActiveStreams > config.H3UpgradeIdleMaxStreams {
 		return fmt.Sprintf("%sh2 active streams above %d", probeIdleBusyPrefix, config.H3UpgradeIdleMaxStreams)
 	}
-	if secondary := r.t.loadSecondary(); secondary != nil &&
-		secondary.Stats().ActiveStreams > config.H3UpgradeIdleMaxStreams {
+	if hasSecondary && secondary.ActiveStreams > config.H3UpgradeIdleMaxStreams {
 		return fmt.Sprintf("%sh3 active streams above %d", probeIdleBusyPrefix, config.H3UpgradeIdleMaxStreams)
 	}
 	return ""

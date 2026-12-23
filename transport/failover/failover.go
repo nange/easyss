@@ -146,7 +146,7 @@ func (t *Transport) openPrimary(ctx context.Context, req transport.OpenRequest, 
 
 // openSecondary 在升级相位或 h2 判死的救援相位打开 h3 流。h3 不可用或开流失败时
 // 让本次请求回到 h2，是否撤销升级由控制器的升级流结果判定。
-func (t *Transport) openSecondary(ctx context.Context, req transport.OpenRequest, dec RouteDecision) (transport.Attempt, error) {
+func (t *Transport) openSecondary(ctx context.Context, req transport.OpenRequest, dec routeDecision) (transport.Attempt, error) {
 	if t.closing() {
 		return nil, errClosed
 	}
@@ -265,8 +265,15 @@ func (t *Transport) loadSecondary() transport.Transport {
 func (t *Transport) Stats() transport.TransportStats {
 	ts := t.cfg.Primary.Stats()
 	secondary := t.loadSecondary()
+	var h3 transport.TransportStats
+	if secondary != nil {
+		h3 = secondary.Stats()
+	}
 	now := t.ctl.clock.Now()
-	state, upgrade := t.ctl.snapshot(now, t.ctl.observeFull(now), secondary != nil)
+	up, down := t.runner.probeSpeed()
+	en := t.ctl.observe(now)
+	en.idleBlock = t.runner.idleBlockForStats(up, down, ts, h3, secondary != nil)
+	state, upgrade := t.ctl.snapshot(now, en, secondary != nil)
 	ts.H3Upgrade = upgrade
 	if secondary == nil {
 		// h3 池是惰性创建的：还没建就仍是待命状态。判死与冷却必须在提前返回之前判，
@@ -274,7 +281,6 @@ func (t *Transport) Stats() transport.TransportStats {
 		ts.H3State = state
 		return ts
 	}
-	h3 := secondary.Stats()
 	ts.H3Conns = h3.Conns
 	ts.H3ActiveStreams = h3.ActiveStreams
 	ts.H3ConnsStatus = h3.H3ConnsStatus

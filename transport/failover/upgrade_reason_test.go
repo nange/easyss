@@ -105,9 +105,7 @@ func TestUpgradeBlockedReasonCoversCooldown(t *testing.T) {
 		got := phaseOf(h.tr)
 		require.Equal(t, upgradeTrial, got, "phase = %v, want trial", got)
 	}
-	h.tr.ctl.mu.Lock()
-	h.tr.ctl.revertUpgradeLocked(base.Add(2*time.Second), "test exit", config.H3UpgradeCooldown)
-	h.tr.ctl.mu.Unlock()
+	h.tr.ctl.revertUpgrade(base.Add(2*time.Second), "test exit", config.H3UpgradeCooldown)
 	h.tr.ctl.upgradeTick(base.Add(3 * time.Second))
 	{
 		got := h.tr.Stats().H3Upgrade.BlockedReason
@@ -124,9 +122,7 @@ func TestUpgradeStatsBlockedReasonAfterTrialExit(t *testing.T) {
 		up := h.tr.Stats().H3Upgrade
 		require.False(t, up == nil || up.BlockedReason != "", "blocked reason in trial = %+v, want empty", up)
 	}
-	h.tr.ctl.mu.Lock()
-	h.tr.ctl.revertUpgradeLocked(start.Add(time.Second), "test exit", config.H3UpgradeCooldown)
-	h.tr.ctl.mu.Unlock()
+	h.tr.ctl.revertUpgrade(start.Add(time.Second), "test exit", config.H3UpgradeCooldown)
 	up := h.tr.Stats().H3Upgrade
 	require.False(t, up == nil || up.Phase != "off", "upgrade stats right after exit = %+v, want phase off", up)
 	require.Equal(t, "waiting for upgrade cooldown", up.BlockedReason, "blocked reason right after exit = %q, want waiting for upgrade cooldown", up.BlockedReason)
@@ -531,10 +527,8 @@ func TestUpgradeStatsNextProbeAtSurvivesUpgradeCooldown(t *testing.T) {
 	h := newUpgradeHarness(t)
 	start := h.startRepairTrial(t, base)
 	at := start.Add(time.Second)
-	h.tr.ctl.mu.Lock()
-	h.tr.ctl.revertUpgradeLocked(at, "test exit", config.H3UpgradeCooldown)
-	want := h.tr.ctl.st.nextProbeAt
-	h.tr.ctl.mu.Unlock()
+	h.tr.ctl.revertUpgrade(at, "test exit", config.H3UpgradeCooldown)
+	want := h.tr.ctl.stateSnapshot().nextProbeAt
 	h.tr.ctl.upgradeTick(at.Add(time.Second))
 	up := h.tr.Stats().H3Upgrade
 	require.NotNil(t, up, "upgrade stats missing")

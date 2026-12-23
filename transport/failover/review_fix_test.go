@@ -326,7 +326,7 @@ func TestBootstrapAwaitDeadlineDependsOnWaitContext(t *testing.T) {
 func TestStaleH2StreamSignalsIgnoredAfterRecovery(t *testing.T) {
 	primary := &fakeTransport{}
 	secondary := &fakeTransport{}
-	tr := newTestTransport(primary, secondary, []time.Duration{time.Hour})
+	tr := newProbeTestTransport(primary, secondary, []time.Duration{time.Millisecond})
 	t.Cleanup(func() { _ = tr.Close() })
 
 	s1, err := tr.Open(context.Background(), transport.OpenRequest{})
@@ -335,9 +335,8 @@ func TestStaleH2StreamSignalsIgnoredAfterRecovery(t *testing.T) {
 	require.NoError(t, err, "Open s2")
 	require.True(t, abortDead(s1), "current-generation invalidation must succeed")
 	require.True(t, tr.ctl.stateSnapshot().h2Down, "current-generation PathDead must mark h2 down")
-	gen := tr.ctl.stateSnapshot().h2DownGen
-	require.True(t, tr.ctl.finishH2Recovery(gen), "finishH2Recovery failed")
-	require.False(t, tr.ctl.stateSnapshot().h2Down, "h2 should be recovered")
+	require.Eventually(t, func() bool { return !tr.ctl.stateSnapshot().h2Down }, 3*time.Second, 2*time.Millisecond,
+		"h2 recovery must publish after the real cleanup path")
 
 	// 旧代流 S2 的迟到失效：PathDead 与 ErrConnRetired 都不能重新判死。
 	abortDead(s2)

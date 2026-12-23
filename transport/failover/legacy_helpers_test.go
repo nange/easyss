@@ -6,8 +6,9 @@ import (
 	"github.com/nange/easyss/v3/transport"
 )
 
-// 该文件提供旧测试沿用的锁内辅助入口：它们只是把测试构造的合成事件喂给同一套
-// reducer/纯函数，不参与生产路径。
+// 该文件提供旧测试沿用的合成事件入口：它们只把测试构造的事件喂给同一套 reducer，
+// 不参与生产路径。除 phaseOfLocked（调用方必须持 c.mu，仅用于已持锁的断言）外，
+// 所有辅助方法自行加锁，测试不得在持锁状态下调用它们。
 
 func (c *controller) stateSnapshot() state {
 	c.mu.Lock()
@@ -29,14 +30,6 @@ func (c *controller) setTuning(fn func(*controller)) {
 	c.signal()
 }
 
-func (c *controller) probeLaunchGateLocked(now time.Time, urgent bool) probeLaunchGate {
-	return probeLaunchGateOf(&c.st, c, c.observeFull(now), urgent)
-}
-
-func (c *controller) probeScheduleAtLocked(now time.Time) time.Time {
-	return probeScheduleAtOf(&c.st, c, c.observeFull(now), now)
-}
-
 func (c *controller) probeEndpointUnsupported(now time.Time) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -49,38 +42,42 @@ func (c *controller) h3ProbeCoolingDown(now time.Time) bool {
 	return h3ProbeCoolingDownAt(&c.st, now)
 }
 
-func (c *controller) revertUpgradeLocked(now time.Time, reason string, cooldown time.Duration) {
-	r := &reducer{c: c, s: &c.st, env: c.observe(now)}
-	r.revertUpgrade(now, reason, cooldown)
-	c.pending = append(c.pending, r.effects...)
+func (c *controller) revertUpgrade(now time.Time, reason string, cooldown time.Duration) {
+	en := c.observe(now)
+	c.mu.Lock()
+	if !c.st.closed {
+		r := &reducer{c: c, s: &c.st, env: en}
+		r.revertUpgrade(now, reason, cooldown)
+		c.pending = append(c.pending, r.effects...)
+	}
+	c.mu.Unlock()
 	c.signal()
 }
 
-func (c *controller) armH3RescueCooldownLocked(now time.Time) time.Duration {
-	r := &reducer{c: c, s: &c.st, env: c.observe(now)}
-	d := r.armH3RescueCooldown(now)
-	c.pending = append(c.pending, r.effects...)
-	return d
-}
-
-func (c *controller) clearH3RescueStateLocked() {
-	r := &reducer{c: c, s: &c.st, env: c.observe(c.clock.Now())}
-	r.clearH3RescueState()
-	c.pending = append(c.pending, r.effects...)
+func (c *controller) armH3RescueCooldown(now time.Time) time.Duration {
+	en := c.observe(now)
+	c.mu.Lock()
+	var backoff time.Duration
+	if !c.st.closed {
+		r := &reducer{c: c, s: &c.st, env: en}
+		backoff = r.armH3RescueCooldown(now)
+		c.pending = append(c.pending, r.effects...)
+	}
+	c.mu.Unlock()
 	c.signal()
+	return backoff
 }
 
-func (c *controller) applyProbeRoundLocked(now time.Time, round uint64, h2, h3 probeOutcome, urgent bool, launch probeRoundLaunch) {
-	r := &reducer{c: c, s: &c.st, env: c.observeFull(now)}
-	r.applyProbeRound(now, round, h2, h3, urgent, launch)
-	c.pending = append(c.pending, r.effects...)
-	c.signal()
-}
-
-func (c *controller) evaluatePhaseLocked(now time.Time) {
-	r := &reducer{c: c, s: &c.st, env: c.observeFull(now)}
-	r.evaluatePhase()
-	c.pending = append(c.pending, r.effects...)
+func (c *controller) clearH3RescueState() {
+	now := c.clock.Now()
+	en := c.observe(now)
+	c.mu.Lock()
+	if !c.st.closed {
+		r := &reducer{c: c, s: &c.st, env: en}
+		r.clearH3RescueState()
+		c.pending = append(c.pending, r.effects...)
+	}
+	c.mu.Unlock()
 	c.signal()
 }
 
@@ -127,30 +124,6 @@ func (c *controller) startPathHeal() {
 	c.pending = append(c.pending, r.effects...)
 	c.mu.Unlock()
 	c.signal()
-}
-
-func (c *controller) startH3Recovery() {
-	c.signal()
-}
-
-func (c *controller) finishH2Recovery(gen uint64) bool {
-	now := c.clock.Now()
-	en := c.observe(now)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.st.closed || !c.st.h2Down || c.st.h2DownGen != gen {
-		return false
-	}
-	c.st.h2Down = false
-	c.st.recovering = false
-	c.st.h2RecoveryTaskID = 0
-	c.st.h2RecoveryAttempt = 0
-	c.st.h2RecoveryDueAt = time.Time{}
-	r := &reducer{c: c, s: &c.st, env: en}
-	r.noteH2Recovered()
-	c.pending = append(c.pending, r.effects...)
-	c.signal()
-	return true
 }
 
 func (c *controller) runProbeRound(round uint64, urgent, bypassIdle bool, launch probeRoundLaunch) {

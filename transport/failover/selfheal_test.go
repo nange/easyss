@@ -88,9 +88,9 @@ func TestH2RecoveryRejectsStaleGeneration(t *testing.T) {
 	tr.ctl.st.h2Down = false
 	tr.ctl.mu.Unlock()
 	tr.ctl.markH2Down(errors.New("second outage"))
+	tr.ctl.updateState(func(s *state) { s.h3RescueBackoff = 2 * time.Second })
+	_ = tr.ctl.armH3RescueCooldown(time.Now())
 	tr.ctl.mu.Lock()
-	tr.ctl.st.h3RescueBackoff = 2 * time.Second
-	_ = tr.ctl.armH3RescueCooldownLocked(time.Now())
 	wantUntil := tr.ctl.st.h3CooldownUntil.UnixNano()
 	wantBackoff := tr.ctl.st.h3RescueBackoff
 	tr.ctl.mu.Unlock()
@@ -271,9 +271,10 @@ func TestBothProbeFailureRunsPathHealAndRevalidates(t *testing.T) {
 
 	// h3 修复前可能被海量流占用；恢复后的复核必须由 heal 标记豁免空闲门控。
 	h.primary.stats.ActiveStreams = config.H3UpgradeIdleMaxStreams + 1
-	h.tr.ctl.mu.Lock()
-	gate := h.tr.ctl.probeLaunchGateLocked(time.Now(), false)
-	h.tr.ctl.mu.Unlock()
+	now := time.Now()
+	st := h.tr.ctl.stateSnapshot()
+	en := h.tr.ctl.observe(now)
+	gate := probeLaunchGateOf(&st, h.tr.ctl, en, false)
 	require.False(t, !gate.ready || !gate.healForce || !gate.bypassIdle, "heal probe gate = %+v, want a ready probe bypassing the idle gate", gate)
 }
 
@@ -320,20 +321,15 @@ func TestH3RecoveryWakesOnRearmedCooldown(t *testing.T) {
 	t.Cleanup(func() { _ = tr.Close() })
 
 	tr.ctl.markH2Down(errors.New("network switch"))
-	tr.ctl.mu.Lock()
-	tr.ctl.st.h3RescueBackoff = 2500 * time.Millisecond
-	_ = tr.ctl.armH3RescueCooldownLocked(time.Now())
-	tr.ctl.mu.Unlock()
+	tr.ctl.updateState(func(s *state) { s.h3RescueBackoff = 2500 * time.Millisecond })
+	_ = tr.ctl.armH3RescueCooldown(time.Now())
 	// 先确认长冷却已排期但尚未到点。
 	time.Sleep(30 * time.Millisecond)
 	require.EqualValues(t, 0, secondary.opened.Load(), "liveness probe must wait for the armed cooldown")
 
-	tr.ctl.mu.Lock()
-	tr.ctl.clearH3RescueStateLocked()
-	tr.ctl.st.h3RescueBackoff = 5 * time.Millisecond
-	_ = tr.ctl.armH3RescueCooldownLocked(time.Now())
-	tr.ctl.mu.Unlock()
-	tr.ctl.startH3Recovery()
+	tr.ctl.clearH3RescueState()
+	tr.ctl.updateState(func(s *state) { s.h3RescueBackoff = 5 * time.Millisecond })
+	_ = tr.ctl.armH3RescueCooldown(time.Now())
 	waitForWithin(t, 500*time.Millisecond, "rearmed h3 cooldown to be probed", func() bool {
 		tr.ctl.mu.Lock()
 		defer tr.ctl.mu.Unlock()
@@ -387,9 +383,9 @@ func TestStalePathHealDoesNotClearNewCooldown(t *testing.T) {
 	waitFor(t, "path heal liveness probe", func() bool { return primary.opened.Load() > 0 })
 
 	tr.ctl.markH2Down(errors.New("network switch"))
+	tr.ctl.updateState(func(s *state) { s.h3RescueBackoff = 2 * time.Second })
+	_ = tr.ctl.armH3RescueCooldown(time.Now())
 	tr.ctl.mu.Lock()
-	tr.ctl.st.h3RescueBackoff = 2 * time.Second
-	_ = tr.ctl.armH3RescueCooldownLocked(time.Now())
 	wantUntil := tr.ctl.st.h3CooldownUntil.UnixNano()
 	wantBackoff := tr.ctl.st.h3RescueBackoff
 	tr.ctl.mu.Unlock()
