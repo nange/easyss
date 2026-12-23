@@ -57,14 +57,10 @@ func (s *h3Scheduler) Acquire(req acquireRequest) (*transportSlot, []schedEvent)
 // 存活槽位在换代前做一次空闲回收；被换下的旧代绑定在事件里的精确代上。
 func (s *h3Scheduler) CloseIdle() []schedEvent {
 	s.mu.Lock()
-	type idleEntry struct {
-		slot *transportSlot
-		gen  *slotTransport
-	}
-	var idle []idleEntry
+	var idle []idleSlot
 	for i := range s.live {
 		if sl := s.slots[i]; !sl.inUse() {
-			idle = append(idle, idleEntry{slot: sl, gen: sl.generation()})
+			idle = append(idle, idleSlot{slot: sl, gen: sl.generation()})
 		}
 	}
 	events := s.drainLocked()
@@ -87,7 +83,7 @@ func (s *h3Scheduler) CloseIdle() []schedEvent {
 		if entry.gen != nil && entry.slot.generation() != entry.gen {
 			continue // 旧代已随排空/缩容退役，由对应 retireGenEvent 做空闲回收
 		}
-		events = append(events, closeIdleEvent{slot: entry.slot})
+		events = append(events, closeIdleEvent(entry))
 	}
 	s.mu.Unlock()
 	return events

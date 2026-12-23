@@ -274,3 +274,143 @@ func TestH3GrowEventRecordedByEngine(t *testing.T) {
 }
 
 var _ Pool = (*blockingConnAlivePool)(nil)
+
+// 评审回归 1：槽位在空闲快照时仍 active、随后在 shrink 前释放并被换下时，shrink 返回的
+// 旧代仍必须产生 retireGenEvent，不能因为不在 idle 快照里而泄漏。
+func TestH2CloseIdleEventsCoverRetiredGenerationsMissingFromIdleSnapshot(t *testing.T) {
+	sch, f := newBlockingH2Scheduler(newBlockingPoolGate(), false, false, 1, 1, 1)
+	if pool, live := sch.grow(true); pool != sch.priority || live != 1 {
+		require.FailNowf(t, "unexpected initial grow", "grow(true) = %v, %d", pool, live)
+	}
+	slot := sch.priority.slots[0]
+	oldGen := slot.generation()
+	oldPool := f.pool(0)
+
+	// 直接模拟 CloseIdle 的中间状态：空闲快照未包含该槽位，shrink 却把它换下。
+	sch.mu.Lock()
+	retired := sch.shrinkIdleLocked()
+	sch.mu.Unlock()
+	require.Len(t, retired, 1, "shrink must retire the idle slot")
+	require.Same(t, oldGen, retired[0], "shrink retired generation")
+
+	events := h2CloseIdleEvents(nil, retired)
+	require.Len(t, events, 1, "events = %#v, want one retire event for the retired generation", events)
+	ev, ok := events[0].(retireGenEvent)
+	require.True(t, ok, "event = %T, want retireGenEvent", events[0])
+	require.Same(t, oldGen, ev.gen, "retire event generation")
+	require.False(t, ev.closeIdle, "a slot that was not idle at snapshot must not request an idle close")
+
+	applySchedEventsForTest(events)
+	require.Equal(t, int32(1), oldPool.retireDials.Load(), "RetireNewDials calls on the retired generation")
+	require.Zero(t, oldPool.idleCloses.Load(), "CloseIdleConnections calls on a slot that was not idle at snapshot")
+	waitFor(t, "retired pool closed after last lease", func() bool { return oldPool.closes.Load() == 1 })
+}
+
+// 评审回归 3：迟到的 closeIdleEvent 只能作用于决策时捕获的那一代，不能关闭后继代的空闲连接。
+func TestStaleCloseIdleEventDoesNotTouchSuccessorGeneration(t *testing.T) {
+	sch, _ := newBlockingH2Scheduler(newBlockingPoolGate(), false, false, 2, 1, 1)
+	if pool, live := sch.grow(true); pool != sch.priority || live != 1 {
+		require.FailNowf(t, "unexpected initial grow", "grow(true) = %v, %d", pool, live)
+	}
+	events := sch.CloseIdle()
+	var stale closeIdleEvent
+	found := false
+	for _, ev := range events {
+		if ce, ok := ev.(closeIdleEvent); ok {
+			stale = ce
+			found = true
+		}
+	}
+	require.True(t, found, "CloseIdle must emit a closeIdleEvent for the non-live idle slot: %#v", events)
+	bulkSlot := sch.bulk.slots[0]
+	require.Same(t, bulkSlot, stale.slot, "closeIdleEvent slot")
+	oldGen := stale.gen
+	require.Same(t, oldGen, bulkSlot.generation(), "closeIdleEvent generation must be captured at decision time")
+
+	// 事件尚未执行时槽位换了新一代：迟到事件不得碰后继代。
+	require.True(t, bulkSlot.advanceGenerationReset(oldGen), "install successor generation")
+	nextGen := bulkSlot.generation()
+	require.NotSame(t, oldGen, nextGen, "successor generation")
+	nextPool, ok := nextGen.pool.(*ownerPool)
+	require.True(t, ok, "successor pool = %T, want *ownerPool", nextGen.pool)
+
+	applySchedEventsForTest(events)
+	require.Same(t, nextGen, bulkSlot.generation(), "stale event replaced the successor generation")
+	require.Zero(t, nextPool.idleCloses.Load(), "stale closeIdleEvent ran CloseIdleConnections on the successor generation")
+}
+
+// 评审回归 2：owner 阻塞在 RetireNewDials / CloseIdleConnections 时，其他旧代流 Abort 或
+// 适配器自然 Retire 不得清除 finalizePending 或抢先启动 Pool.Close。
+func TestFinalizePendingBlocksNonOwnerClose(t *testing.T) {
+	gate := newBlockingPoolGate()
+	t.Cleanup(gate.releaseAll)
+	sch, f := newBlockingH2Scheduler(gate, true, true, 1, 1, 1)
+	if pool, live := sch.grow(true); pool != sch.priority || live != 1 {
+		require.FailNowf(t, "unexpected initial grow", "grow(true) = %v, %d", pool, live)
+	}
+	slot := sch.priority.slots[0]
+	oldGen := slot.generation()
+	oldPool := f.pool(0)
+	tok := oldGen.RegisterConn(&countingConn{})
+
+	events := sch.CloseIdle()
+	require.Len(t, events, 1, "events = %#v, want one retire event", events)
+	done := applySchedEventsAsync(events)
+	waitPoolSignal(t, "RetireNewDials during finalize", gate.retireEntered)
+
+	// 另一条旧代流 Abort(AbortUnresponsive) 与适配器自然关闭连接同时插进来。
+	require.True(t, slot.retireConnForRetry(oldGen), "a retiring generation must still report handled")
+	oldGen.Retire(tok)
+	require.Zero(t, oldPool.closes.Load(), "Pool.Close started while the owner was blocked in RetireNewDials")
+
+	gate.retireReleaseOnce.Do(func() { close(gate.retireRelease) })
+	waitPoolSignal(t, "CloseIdleConnections during finalize", gate.idleEntered)
+	require.True(t, slot.retireConnForRetry(oldGen), "non-owner Abort during idle close must report handled")
+	require.Zero(t, oldPool.closes.Load(), "Pool.Close started while the owner was blocked in CloseIdleConnections")
+
+	gate.idleReleaseOnce.Do(func() { close(gate.idleRelease) })
+	waitPoolSignal(t, "finalize complete", done)
+	waitFor(t, "pool closed after finalize", func() bool { return oldPool.closes.Load() == 1 })
+	require.Equal(t, int32(1), oldPool.retireDials.Load(), "RetireNewDials calls")
+	require.Equal(t, int32(1), oldPool.idleCloses.Load(), "CloseIdleConnections calls")
+	require.Equal(t, int32(1), oldPool.closes.Load(), "Pool.Close calls")
+}
+
+// 评审回归 3：h2 轮换在空闲回收事件执行完成前必须保持 expiring 与期限，槽位继续不可选；
+// 完成后才清除期限与字节预算。
+func TestH2RotationKeepsSlotExpiringUntilIdleCloseCompletes(t *testing.T) {
+	gate := newBlockingPoolGate()
+	t.Cleanup(gate.releaseAll)
+	sch, f := newBlockingH2Scheduler(gate, true, false, 3, 1, 2)
+	if pool, live := sch.grow(true); pool != sch.priority || live != 2 {
+		require.FailNowf(t, "unexpected initial grow", "grow(true) = %v, %d; want priority, 2", pool, live)
+	}
+	slot0, slot1 := sch.priority.slots[0], sch.priority.slots[1]
+	oldGen := slot0.generation()
+	oldPool := f.pool(0)
+	deadline := time.Now().Add(time.Minute).UnixNano()
+	slot0.expireAt.Store(deadline)
+	slot0.connBytes.Store(1024)
+	slot0.expiring.Store(true)
+	lc := &h2Health{sched: sch, connLifetime: time.Minute}
+
+	events := lc.evaluateRotation(0, slot0)
+	require.True(t, slot0.expiring.Load(), "rotation must keep the slot expiring until its event completes")
+	require.Equal(t, deadline, slot0.expireAt.Load(), "rotation must keep the deadline until its event completes")
+	done := applySchedEventsAsync(events)
+	waitPoolSignal(t, "CloseIdleConnections during rotation", gate.idleEntered)
+	require.True(t, slot0.expiring.Load(), "slot must stay expiring while CloseIdleConnections is in flight")
+	require.Equal(t, deadline, slot0.expireAt.Load(), "deadline must stay until CloseIdleConnections returns")
+
+	acquired := acquireSlot(sch, true)
+	require.Same(t, slot1, acquired, "new streams must avoid the rotating slot while its idle close is in flight")
+	acquired.releaseStream()
+
+	gate.idleReleaseOnce.Do(func() { close(gate.idleRelease) })
+	waitPoolSignal(t, "rotation event completion", done)
+	require.False(t, slot0.expiring.Load(), "expiring must clear after the exact generation's idle close completed")
+	require.Zero(t, slot0.expireAt.Load(), "expireAt after rotation completion")
+	require.Zero(t, slot0.connBytes.Load(), "connBytes after rotation completion")
+	require.Equal(t, int32(1), oldPool.idleCloses.Load(), "CloseIdleConnections calls")
+	require.Same(t, oldGen, slot0.generation(), "rotation without successor must keep the same generation")
+}

@@ -550,16 +550,45 @@ func (s *h2Scheduler) Acquire(req acquireRequest) (*transportSlot, []schedEvent)
 	return slot, events
 }
 
+type idleSlot struct {
+	slot *transportSlot
+	gen  *slotTransport
+}
+
+// h2CloseIdleEvents 以 shrink 实际换下的旧代作为退役事件的真相源：空闲快照只用于决定
+// 是否补一次空闲回收，以及为未被换下的空闲槽位产生精确代的 closeIdleEvent。
+func h2CloseIdleEvents(idle []idleSlot, retired []*slotTransport) []schedEvent {
+	idleGens := make(map[*slotTransport]struct{}, len(idle))
+	for _, entry := range idle {
+		if entry.gen != nil {
+			idleGens[entry.gen] = struct{}{}
+		}
+	}
+	retiredSet := make(map[*slotTransport]struct{}, len(retired))
+	events := make([]schedEvent, 0, len(retired)+len(idle))
+	for _, gen := range retired {
+		retiredSet[gen] = struct{}{}
+		_, closeIdle := idleGens[gen]
+		events = append(events, retireGenEvent{gen: gen, closeIdle: closeIdle})
+	}
+	for _, entry := range idle {
+		if entry.gen == nil {
+			continue
+		}
+		if _, ok := retiredSet[entry.gen]; ok {
+			continue
+		}
+		events = append(events, closeIdleEvent(entry))
+	}
+	return events
+}
+
 // CloseIdle 实现 scheduler：找出空闲连接与可收缩的空闲槽位，只做状态变更，返回锁外
 // 要关闭的对象。存活区间内的空闲槽位换下旧代（旧代退役前做一次空闲回收）；区间外的
 // 空闲槽位（例如只承载过探针连接）只关闭其空闲连接。
 func (s *h2Scheduler) CloseIdle() []schedEvent {
 	s.mu.Lock()
-	type idleEntry struct {
-		slot *transportSlot
-		gen  *slotTransport
-	}
-	var idle []idleEntry
+	var idle []idleSlot
 	for _, pool := range []*slotPool{s.priority, s.bulk} {
 		for _, sl := range pool.slots {
 			// 空闲回收只处理既无业务流也无探针的槽位：h3 只认响应头是否回来就判空闲，
@@ -568,24 +597,13 @@ func (s *h2Scheduler) CloseIdle() []schedEvent {
 			if sl.inUse() {
 				continue
 			}
-			idle = append(idle, idleEntry{slot: sl, gen: sl.generation()})
+			idle = append(idle, idleSlot{slot: sl, gen: sl.generation()})
 		}
 	}
+	// releaseStream 不持调度锁：快照后被释放为 idle 的槽位也可能在这里被 shrink 换下，
+	// 所以事件必须覆盖 shrink 返回的全部 retired，而不能只遍历上面的 idle 快照。
 	retired := s.shrinkIdleLocked()
-	retiredSet := make(map[*slotTransport]struct{}, len(retired))
-	for _, gen := range retired {
-		retiredSet[gen] = struct{}{}
-	}
-	events := make([]schedEvent, 0, len(idle)+len(retired))
-	for _, entry := range idle {
-		if entry.gen != nil {
-			if _, ok := retiredSet[entry.gen]; ok {
-				events = append(events, retireGenEvent{gen: entry.gen, closeIdle: true})
-				continue
-			}
-		}
-		events = append(events, closeIdleEvent{slot: entry.slot})
-	}
+	events := h2CloseIdleEvents(idle, retired)
 	s.mu.Unlock()
 	return events
 }

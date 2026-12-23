@@ -340,6 +340,40 @@ func (s *transportSlot) closeIdleConnections() {
 	}
 }
 
+// closeIdleGen 对事件携带的精确代领取临时租约执行空闲回收：迟到的事件不会落到后继代，
+// 已经开始关闭或已封存的代直接跳过。调用方不得持有调度锁或 genMu。
+func (s *transportSlot) closeIdleGen(gen *slotTransport) {
+	if gen == nil || gen.pool == nil {
+		return
+	}
+	s.genMu.Lock()
+	if gen.slot != s || gen.state == genClosing || gen.state == genClosed || s.sealed {
+		s.genMu.Unlock()
+		return
+	}
+	s.adoptLocked(gen)
+	gen.leases++
+	s.genMu.Unlock()
+	defer s.releaseLease(gen)
+	gen.pool.CloseIdleConnections()
+}
+
+// finishRotation 在精确代的空闲回收完成后清除轮换标记与预算；代已不是当前代时只丢弃。
+func (s *transportSlot) finishRotation(gen *slotTransport) {
+	if gen == nil {
+		return
+	}
+	s.genMu.Lock()
+	current := s.gen.Load() == gen && !s.sealed && gen.state != genClosed
+	s.genMu.Unlock()
+	if !current {
+		return
+	}
+	s.expiring.Store(false)
+	s.expireAt.Store(0)
+	s.connBytes.Store(0)
+}
+
 // releaseLease 释放一个流租约；退役代归零后由这里认领关闭并交给 closeGen 执行。
 func (s *transportSlot) releaseLease(gen *slotTransport) {
 	if gen == nil {
@@ -393,15 +427,26 @@ func (s *transportSlot) swapGeneration(gen *slotTransport, reset bool) *slotTran
 	return old
 }
 
-// finalizeRetiredGen 封住旧代的新拨号入口并在租约归零时认领关闭；Pool 调用不在 genMu 内。
-// closeIdle 为真时先在退役代上领取临时租约做一次空闲回收，再允许租约归零启动关闭。
+// finalizeRetiredGen 是换代 owner 的收尾入口：封住旧代的新拨号入口，按需领取临时租约
+// 做空闲回收，最后清除 finalizePending 并允许租约归零时启动关闭；Pool 调用不在 genMu 内。
+// 重复投递或非 owner 调用不会抢先关闭或重复执行 Pool 调用。
 func (s *transportSlot) finalizeRetiredGen(gen *slotTransport, closeIdle bool) {
 	if gen == nil {
 		return
 	}
+	s.genMu.Lock()
+	state, pending := gen.state, gen.finalizePending
+	s.genMu.Unlock()
+	if state == genClosing || state == genClosed || (state == genRetiring && !pending) {
+		return
+	}
 	s.retireDials(gen)
 	if closeIdle {
-		s.closeIdleRetiring(gen)
+		s.closeIdleGen(gen)
+	}
+	if state == genRetiring {
+		s.finishRetireFinalize(gen)
+		return
 	}
 	s.maybeStartClose(gen)
 }
@@ -464,9 +509,26 @@ func (s *transportSlot) retireDials(gen *slotTransport) {
 	gen.pool.RetireNewDials()
 }
 
-// maybeStartClose 在退役代没有租约时认领关闭并异步执行。异步保证适配器的连接关闭
-// 回调（可能位于 net/http 的锁内）不会同步重入 Pool.Close。
+// maybeStartClose 在退役代已由 owner 完成收尾且没有租约时认领关闭并异步执行。异步保证
+// 适配器的连接关闭回调（可能位于 net/http 的锁内）不会同步重入 Pool.Close。
 func (s *transportSlot) maybeStartClose(gen *slotTransport) {
+	if gen == nil {
+		return
+	}
+	s.genMu.Lock()
+	if gen.state != genRetiring || gen.leases != 0 || gen.finalizePending {
+		s.genMu.Unlock()
+		return
+	}
+	gen.state = genClosing
+	gen.closeDone = make(chan struct{})
+	s.genMu.Unlock()
+	go s.runClose(gen)
+}
+
+// finishRetireFinalize 只由完成收尾的 owner 调用：清除 finalizePending，并在租约归零时
+// 认领关闭。非 owner 路径不得调用它。
+func (s *transportSlot) finishRetireFinalize(gen *slotTransport) {
 	if gen == nil {
 		return
 	}
@@ -580,40 +642,41 @@ func (s *transportSlot) retireClaimedGeneration(gen *slotTransport, closeIdle bo
 		return
 	}
 	s.genMu.Lock()
-	old := s.retireClaimedLocked(gen)
+	old, owner := s.retireClaimedLocked(gen)
 	s.genMu.Unlock()
-	s.finishClaimedRetire(gen, old, closeIdle)
+	s.finishClaimedRetire(gen, old, closeIdle, owner)
 }
 
-// retireClaimedLocked 必须在已持 genMu 且连接身份已认领后调用，返回被换下的代。
-func (s *transportSlot) retireClaimedLocked(gen *slotTransport) *slotTransport {
+// retireClaimedLocked 必须在已持 genMu 且连接身份已认领后调用，返回被换下的代与本次
+// 调用是否成为该代的收尾 owner。
+func (s *transportSlot) retireClaimedLocked(gen *slotTransport) (*slotTransport, bool) {
 	old := s.replaceCurrentLocked(gen, true)
-	if old == nil {
-		s.adoptLocked(gen)
-		if s.gen.Load() != gen && gen.state == genActive {
-			gen.state = genRetiring
-		}
+	if old != nil {
+		return old, true
 	}
-	return old
+	s.adoptLocked(gen)
+	if s.gen.Load() != gen && gen.state == genActive {
+		gen.state = genRetiring
+		gen.finalizePending = true
+		return nil, true
+	}
+	return nil, false
 }
 
 // finishClaimedRetire 在锁外封住新拨号入口并按需启动租约归零后的关闭。
-func (s *transportSlot) finishClaimedRetire(gen, old *slotTransport, closeIdle bool) {
-	s.finalizeRetiredGen(gen, old != nil && closeIdle)
-}
-
-// closeIdleRetiring 只在退役代尚未被认领关闭时加一个临时租约执行空闲回收；
-// 租约覆盖 Pool.CloseIdleConnections，防止最后一个流/探针租约释放时并发启动 Pool.Close。
-func (s *transportSlot) closeIdleRetiring(gen *slotTransport) {
-	s.genMu.Lock()
-	if gen == nil || gen.pool == nil || gen.state != genRetiring {
-		s.genMu.Unlock()
+func (s *transportSlot) finishClaimedRetire(gen, old *slotTransport, closeIdle, owner bool) {
+	if owner {
+		s.finalizeRetiredGen(gen, old != nil && closeIdle)
 		return
 	}
-	gen.leases++
+	s.genMu.Lock()
+	pending := gen.finalizePending
 	s.genMu.Unlock()
-	defer s.releaseLease(gen)
-	gen.pool.CloseIdleConnections()
+	if pending {
+		return
+	}
+	s.retireDials(gen)
+	s.maybeStartClose(gen)
 }
 
 // retireConnForRetry 退役本流提交时所用的那一代但不硬关连接：仍是当前代就换成新代并
@@ -625,16 +688,24 @@ func (s *transportSlot) retireConnForRetry(gen *slotTransport) bool {
 	}
 	s.genMu.Lock()
 	old := s.replaceCurrentLocked(gen, true)
+	owner := old != nil
 	if old == nil {
 		s.adoptLocked(gen)
 		if s.gen.Load() != gen && gen.state == genActive {
 			gen.state = genRetiring
+			gen.finalizePending = true
+			owner = true
 		}
 	}
 	retired := old != nil || gen.state == genRetiring || gen.state == genClosing || gen.state == genClosed || s.gen.Load() != gen
+	pending := gen.finalizePending
 	s.genMu.Unlock()
-	s.retireDials(gen)
-	if retired {
+	if owner {
+		s.finalizeRetiredGen(gen, false)
+		return true
+	}
+	if retired && !pending {
+		s.retireDials(gen)
 		s.maybeStartClose(gen)
 	}
 	return retired
@@ -659,9 +730,9 @@ func (s *transportSlot) invalidateConnIf(gen *slotTransport, expect *Conn, reaso
 		s.genMu.Unlock()
 		_ = expect.Close()
 	} else {
-		old := s.retireClaimedLocked(gen)
+		old, owner := s.retireClaimedLocked(gen)
 		s.genMu.Unlock()
-		s.finishClaimedRetire(gen, old, true)
+		s.finishClaimedRetire(gen, old, true, owner)
 		_ = sc.Close()
 	}
 	log.Info("[TRANSPORT] connection invalidated",
@@ -684,8 +755,7 @@ func (s *transportSlot) invalidatePool(gen *slotTransport, reason string) bool {
 	if old == nil {
 		return false
 	}
-	s.retireDials(old)
-	s.maybeStartClose(old)
+	s.finalizeRetiredGen(old, false)
 	log.Info("[TRANSPORT] connection invalidated",
 		"slot", s.idx,
 		"active_streams", s.active.Load(),
@@ -705,7 +775,11 @@ func (s *transportSlot) retireIdleConn(gen *slotTransport) (retireGenEvent, bool
 		s.genMu.Unlock()
 		return retireGenEvent{}, false
 	}
-	old := s.retireClaimedLocked(gen)
+	old, owner := s.retireClaimedLocked(gen)
 	s.genMu.Unlock()
+	if !owner {
+		s.maybeStartClose(gen)
+		return retireGenEvent{}, false
+	}
 	return retireGenEvent{gen: gen, closeIdle: old != nil}, true
 }

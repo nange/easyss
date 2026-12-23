@@ -295,14 +295,22 @@ func (lc *h2Health) probeSlot(idx int, s *transportSlot, now time.Time) {
 func (lc *h2Health) evaluateRotation(idx int, s *transportSlot) []schedEvent {
 	if s.expiring.Load() {
 		if !s.inUse() {
-			s.expiring.Store(false)
-			// 清零截止时间与字节数，否则 rotationDue 会因旧连接的状态每周期反复触发。
-			s.expireAt.Store(0)
-			s.connBytes.Store(0)
+			gen := s.generation()
+			if gen == nil {
+				s.expiring.Store(false)
+				s.expireAt.Store(0)
+				s.connBytes.Store(0)
+				return []schedEvent{
+					schedStatEvent{kind: statConnRotated},
+					schedLogEvent{level: schedLogInfo, msg: "[TRANSPORT] connection rotated", args: []any{"slot", idx}},
+				}
+			}
+			// 轮换标记与期限保留到精确代的空闲回收执行完毕，期间槽位继续不可选。
 			return []schedEvent{
+				closeIdleEvent{slot: s, gen: gen},
+				finishRotationEvent{slot: s, gen: gen},
 				schedStatEvent{kind: statConnRotated},
 				schedLogEvent{level: schedLogInfo, msg: "[TRANSPORT] connection rotated", args: []any{"slot", idx}},
-				closeIdleEvent{slot: s},
 			}
 		}
 		return nil
@@ -321,7 +329,7 @@ func (lc *h2Health) rotationDue(s *transportSlot, now time.Time) bool {
 func (lc *h2Health) retire(idx int, s *transportSlot) []schedEvent {
 	old := lc.sched.retireSlot(s)
 	if old == nil {
-		return []schedEvent{closeIdleEvent{slot: s}}
+		return []schedEvent{closeIdleEvent{slot: s, gen: s.generation()}}
 	}
 	// 退役的槽位留在预分配数组里等下次扩容；旧代由槽位所有者关闭。
 	return []schedEvent{

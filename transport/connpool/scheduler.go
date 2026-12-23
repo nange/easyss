@@ -44,9 +44,11 @@ type growEvent struct {
 	attributed bool
 }
 
-// closeIdleEvent 对槽位的当前活动代执行一次空闲连接回收（经临时租约）。
+// closeIdleEvent 对决策时捕获的精确代执行一次空闲连接回收（经临时租约）；迟到事件不会
+// 作用到后继代。
 type closeIdleEvent struct {
 	slot *transportSlot
+	gen  *slotTransport
 }
 
 // retireGenEvent 携带换代时换下的精确旧代；closeIdle 表示退役前还要做一次空闲回收，
@@ -96,19 +98,26 @@ type healthProbeEvent struct {
 	now    time.Time
 }
 
+// finishRotationEvent 在精确代的空闲回收完成后清除轮换标记与预算，使槽位恢复可选。
+type finishRotationEvent struct {
+	slot *transportSlot
+	gen  *slotTransport
+}
+
 // suspendEvent 是 OnSuspend 的计数摘要，供引擎记录同一条挂起日志。
 type suspendEvent struct {
 	armed   int
 	retired int
 }
 
-func (growEvent) isSchedEvent()        {}
-func (closeIdleEvent) isSchedEvent()   {}
-func (retireGenEvent) isSchedEvent()   {}
-func (schedStatEvent) isSchedEvent()   {}
-func (schedLogEvent) isSchedEvent()    {}
-func (healthProbeEvent) isSchedEvent() {}
-func (suspendEvent) isSchedEvent()     {}
+func (growEvent) isSchedEvent()           {}
+func (closeIdleEvent) isSchedEvent()      {}
+func (retireGenEvent) isSchedEvent()      {}
+func (schedStatEvent) isSchedEvent()      {}
+func (schedLogEvent) isSchedEvent()       {}
+func (healthProbeEvent) isSchedEvent()    {}
+func (finishRotationEvent) isSchedEvent() {}
+func (suspendEvent) isSchedEvent()        {}
 
 // PoolSnapshot 是一个调度池的中性视图。Name 由协议决定（h2: priority/bulk；h3: primary）；
 // Live 是活跃槽位数，Conns 只数当前代持有连接信号的槽位，Status 列出全部 Live 槽位

@@ -610,18 +610,18 @@ func TestEvaluateRotation(t *testing.T) {
 		s.connBytes.Store(1024)
 		s.active.Store(1)
 		// 第一轮：仍然忙碌，只标记 expiring。
-		lc.evaluateRotation(0, s)
+		applySchedEventsForTest(lc.evaluateRotation(0, s))
 		require.True(t, s.expiring.Load(), "expected expiring mark")
 		// 第二轮：现在空闲，轮换完成并清除标记。
 		// 截止时间与字节数也被清零，因此已完成的轮换不会
 		// 在复用连接的状态上再次触发。
 		s.active.Store(0)
-		lc.evaluateRotation(0, s)
+		applySchedEventsForTest(lc.evaluateRotation(0, s))
 		require.False(t, s.expiring.Load(), "expected expiring cleared after rotation")
 		require.Zero(t, s.expireAt.Load(), "expireAt = %d, want 0 after rotation completed", s.expireAt.Load())
 		require.Zero(t, s.connBytes.Load(), "connBytes = %d, want 0 after rotation completed", s.connBytes.Load())
 		// 第三轮：槽位已无连接，因此每次 tick 都不得再次标记 expiring。
-		lc.evaluateRotation(0, s)
+		applySchedEventsForTest(lc.evaluateRotation(0, s))
 		require.False(t, s.expiring.Load(), "expected no expiring mark after rotation completed")
 	})
 
@@ -629,7 +629,7 @@ func TestEvaluateRotation(t *testing.T) {
 		lc := &h2Health{connLifetime: time.Hour}
 		s := slotWithPool()
 		s.expireAt.Store(time.Now().Add(time.Hour).UnixNano())
-		lc.evaluateRotation(0, s)
+		applySchedEventsForTest(lc.evaluateRotation(0, s))
 		require.False(t, s.expiring.Load(), "fresh connection must not expire")
 	})
 }

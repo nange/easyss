@@ -568,7 +568,9 @@ func (t *poolTransport) applySchedEvents(events []schedEvent, req transport.Open
 				stats.RecordTierRetiringSkipped()
 			}
 		case closeIdleEvent:
-			ev.slot.closeIdleConnections()
+			ev.slot.closeIdleGen(ev.gen)
+		case finishRotationEvent:
+			ev.slot.finishRotation(ev.gen)
 		case retireGenEvent:
 			if ev.rotated {
 				stats.RecordConnRotated()
