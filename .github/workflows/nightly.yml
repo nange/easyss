@@ -16,6 +16,11 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version-file: 'go.mod'
+          # 与 Dev 重型 Linux 共用完整缓存；默认 go.mod key 会被快速 Ubuntu job 抢先写入。
+          cache-dependency-path: |
+            go.mod
+            go.sum
+            Makefile
 
       - name: Set up Java
         uses: actions/setup-java@v6
