@@ -1,4 +1,4 @@
-package proxy
+package session
 
 import (
 	"context"
@@ -35,8 +35,8 @@ func TestIsLocalSendResourceError(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			{
-				got := isLocalSendResourceError(tt.err)
-				assert.Equal(t, tt.want, got, "isLocalSendResourceError(%v) = %v, want %v", tt.err, got, tt.want)
+				got := IsLocalSendResourceError(tt.err)
+				assert.Equal(t, tt.want, got, "IsLocalSendResourceError(%v) = %v, want %v", tt.err, got, tt.want)
 			}
 		})
 	}

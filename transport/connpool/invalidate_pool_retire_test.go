@@ -5,6 +5,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/nange/easyss/v3/transport"
 	"github.com/stretchr/testify/require"
 )
 
@@ -45,7 +46,7 @@ func TestInvalidatePoolRetiresWithoutHardClosingGeneration(t *testing.T) {
 	s := &poolStream{slot: slot}
 	s.gen.Store(oldGen) // 流尚未拿到 GotConn 身份
 	s.beginAttempt(oldGen)
-	require.True(t, s.InvalidateConn(), "no-identity invalidation on a live pool must be handled")
+	require.True(t, s.Abort(transport.AbortDead), "no-identity invalidation on a live pool must be handled")
 	{
 		got := oldPool.closed.Load()
 		require.Zero(t, got, "old pool hard-closed %d times, want 0: in-flight streams on other conns must survive", got)

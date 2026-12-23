@@ -95,7 +95,7 @@ func TestGoAwayRedialKeepsOldStreamAlive(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = tr.Close() })
 
-	open := func(salt string) transport.Stream {
+	open := func(salt string) transport.Attempt {
 		t.Helper()
 		stream, err := tr.Open(context.Background(), transport.OpenRequest{
 			Endpoint:     config.EndpointTCP,
@@ -110,7 +110,7 @@ func TestGoAwayRedialKeepsOldStreamAlive(t *testing.T) {
 		require.NoError(t, stream.AwaitResponse(waitCtx))
 		return stream
 	}
-	openBestEffort := func(salt string) (transport.Stream, error) {
+	openBestEffort := func(salt string) (transport.Attempt, error) {
 		stream, err := tr.Open(context.Background(), transport.OpenRequest{
 			Endpoint:     config.EndpointTCP,
 			Salt:         salt,
@@ -139,7 +139,7 @@ func TestGoAwayRedialKeepsOldStreamAlive(t *testing.T) {
 	go func() { _ = srvOld.Shutdown(context.Background()) }()
 	useNew.Store(true)
 
-	var streamB transport.Stream
+	var streamB transport.Attempt
 	timeout := time.NewTimer(5 * time.Second)
 	defer timeout.Stop()
 	retry := time.NewTicker(100 * time.Millisecond)
@@ -517,7 +517,7 @@ func TestInvalidateNewConnKeepsOldStreamAlive(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = tr.Close() })
 
-	open := func(salt string) transport.Stream {
+	open := func(salt string) transport.Attempt {
 		t.Helper()
 		stream, err := tr.Open(context.Background(), transport.OpenRequest{
 			Endpoint:     config.EndpointTCP,
@@ -532,7 +532,7 @@ func TestInvalidateNewConnKeepsOldStreamAlive(t *testing.T) {
 		require.NoError(t, stream.AwaitResponse(waitCtx))
 		return stream
 	}
-	openBestEffort := func(salt string) (transport.Stream, error) {
+	openBestEffort := func(salt string) (transport.Attempt, error) {
 		stream, err := tr.Open(context.Background(), transport.OpenRequest{
 			Endpoint:     config.EndpointTCP,
 			Salt:         salt,
@@ -560,7 +560,7 @@ func TestInvalidateNewConnKeepsOldStreamAlive(t *testing.T) {
 
 	go func() { _ = srvOld.Shutdown(context.Background()) }()
 	useNew.Store(true)
-	var streamB transport.Stream
+	var streamB transport.Attempt
 	timeout := time.NewTimer(5 * time.Second)
 	defer timeout.Stop()
 	retry := time.NewTicker(100 * time.Millisecond)
@@ -585,7 +585,7 @@ waitForRedial:
 	t.Cleanup(func() { _ = streamB.Close() })
 	require.Equal(t, []byte("pong"), readWithinTimeout(t, streamB, 4))
 
-	require.True(t, streamB.InvalidateConn(), "new stream must resolve its own connection token")
+	require.True(t, streamB.Abort(transport.AbortDead), "new stream must resolve its own connection token")
 	release()
 	require.Equal(t, []byte("tail"), readWithinTimeout(t, streamA, 4))
 }

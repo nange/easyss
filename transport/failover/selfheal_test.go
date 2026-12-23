@@ -115,7 +115,7 @@ type switchingTransport struct {
 	opens       atomic.Int32
 }
 
-func (s *switchingTransport) Open(context.Context, transport.OpenRequest) (transport.Stream, error) {
+func (s *switchingTransport) Open(context.Context, transport.OpenRequest) (transport.Attempt, error) {
 	if s.opens.Add(1) == 1 {
 		return s.first, nil
 	}

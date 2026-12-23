@@ -68,7 +68,7 @@ type ServerAddrDescriber interface {
 	ServerAddr() string
 }
 
-// ErrConnRetired 表示流所属的连接代已作废。代理层据此把"连接被换掉"与真正的目标错误区分开，
+// ErrConnRetired 表示流所属的连接代已作废。调用方据此把"连接被换掉"与真正的目标错误区分开，
 // 不必匹配 stdlib 的错误文本。
 var ErrConnRetired = errors.New("transport: connection retired")
 
@@ -90,32 +90,24 @@ type Stream interface {
 	io.Writer
 	CloseWrite() error
 	Close() error
-	StreamCapabilities
 }
 
-// PathEvent 是上层在生命周期动作成功后显式交给流包装层（failover）的路径结论；零值
-// PathEventUnknown 没有结论，消费方必须忽略。RetireConn/InvalidateConn 本身不再隐式上报。
-type PathEvent uint8
+// AbortDisposition 是一次尝试得出结论后要做的连接治理动作。
+type AbortDisposition uint8
 
 const (
-	// PathEventUnknown 没有路径结论，消费方忽略。
-	PathEventUnknown PathEvent = iota
-	// PathHealthy 路径确认可用（如同连接判活成功）：清掉旧失败。
-	PathHealthy
-	// PathUnresponsive 连接无法确认存活，只软退役本代换连接重试：计入路径不可用。
-	PathUnresponsive
-	// PathDead 同连接判活确认连接不可用并已硬失效本代连接：计入路径死亡。
-	PathDead
+	// AbortUnresponsive 软退役本流所用的一代：新流换连接，旧连接继续承载其他在飞流。
+	AbortUnresponsive AbortDisposition = iota
+	// AbortDead 硬失效本流实际使用的连接。
+	AbortDead
 )
 
-// StreamCapabilities 是包装层必须一起转发的流级能力集合。把它纳入 Stream 让新增能力在
-// 编译期暴露给所有实现与包装层，调用方无需按方法集合做类型断言。
-type StreamCapabilities interface {
-	// SlotDraining 报告槽位是否即将被驱逐；代理层据此提前排空空闲流，使残留的 keep-alive
-	// 与半关闭连接无法把轮换推迟到完整的中继空闲超时。
-	SlotDraining() bool
-	// MarkBootstrapSent 标记 bootstrap 记录已冲刷，用于采样纯 client<->server 路径 RTT；
-	// 传输层在响应头到达时记录往返（服务器在拨号源站之前就提交响应，源站延迟不进入样本）。
+// Attempt 是一次尚未结束的传输尝试：数据面流加 bootstrap、判活与连接治理。
+// 所有方法对传输实现都是必选语义，调用权归会话层及其包装层。
+type Attempt interface {
+	Stream
+
+	// MarkBootstrapSent 标记 bootstrap 记录已冲刷：既是 RTT 起点，也是“已经写可能已送达”的界限。
 	MarkBootstrapSent()
 	// AwaitResponse 在不消费响应体的情况下等待响应就绪。响应已就绪（含以非 200 拒绝握手，
 	// 已转成 HandshakeRejectedError）返回 nil；"200 但返回网页"（ServerAnsweredWithPageError）
@@ -123,45 +115,14 @@ type StreamCapabilities interface {
 	AwaitResponse(ctx context.Context) error
 	// ConnAlive 在本流所在连接上做存活探测：响应头迟到既可能是连接已死，也可能是服务端仍在
 	// 解析目标域名。ok=false 表示无法判定，调用方按原样返回超时错误。
-	ConnAlive(ctx context.Context) (alive, ok bool)
-	// RetireConn 把本流提交时所用的连接代退役：若它仍是当前代就换到新一代并封住旧池的
-	// 新拨号入口，本流换新流重试会落到新一代；不关闭仍在承载其他流的旧连接。用于
-	// DeliverySentUnknown 的恢复路径；只治理连接、不隐式上报，返回 false 时仍需 CloseIdle 兜底。
-	RetireConn() bool
-	// InvalidateConn 强制关闭本流底层连接：仅用于 DeliveryConfirmedDead 且该代仍是当前
-	// 活动代的路径；已软退役的代返回 false，调用方按 unknown/兜底处理。只治理连接、不隐式
-	// 上报；返回 false 表示没有实际失效任何连接，调用方仍需走 CloseIdle 兜底。
-	InvalidateConn() bool
-	// ReportPathEvent 由上层在生命周期动作（退役/失效连接）成功后显式上报路径结论，交给
-	// 流包装层（failover）消费；RetireConn/InvalidateConn 本身不隐式上报，未知事件必须忽略。
-	ReportPathEvent(PathEvent)
+	ConnAlive(ctx context.Context) (alive, known bool)
+	// Draining 报告槽位是否即将被驱逐，中继据此提前排空空闲流。
+	Draining() bool
+	// Abort 按 disposition 治理连接并返回 handled：true 表示这次尝试已被处理，不要走全局回收兜底；
+	// 另一条流可能已治理过同一代或连接，此时同样返回 true，不代表本调用首次认领治理权。
+	// false 表示没有实际治理到连接，会话层按契约等待本流收敛后 CloseIdle。
+	Abort(disposition AbortDisposition) bool
 }
-
-// StreamBase 为不支持流级扩展能力的实现提供默认语义。嵌入它即可满足 StreamCapabilities；
-// 新增能力时已有嵌入者自动获得安全的默认行为，而不是静默漏转发。包装层应嵌入内层 Stream，
-// 让未拦截的能力继续自动转发。
-type StreamBase struct{}
-
-// SlotDraining 默认报告不排空。
-func (StreamBase) SlotDraining() bool { return false }
-
-// MarkBootstrapSent 默认不记录 bootstrap 时刻。
-func (StreamBase) MarkBootstrapSent() {}
-
-// AwaitResponse 默认视为无需等待；不支持响应等待的流按原行为继续。
-func (StreamBase) AwaitResponse(context.Context) error { return nil }
-
-// ConnAlive 默认无法判定。
-func (StreamBase) ConnAlive(context.Context) (alive, ok bool) { return false, false }
-
-// RetireConn 默认没有可退役的连接代。
-func (StreamBase) RetireConn() bool { return false }
-
-// InvalidateConn 默认没有实际失效任何连接。
-func (StreamBase) InvalidateConn() bool { return false }
-
-// ReportPathEvent 默认忽略路径事件。
-func (StreamBase) ReportPathEvent(PathEvent) {}
 
 type OpenRequest struct {
 	Endpoint     string
@@ -210,7 +171,7 @@ type TransportStats struct {
 }
 
 type Transport interface {
-	Open(ctx context.Context, req OpenRequest) (Stream, error)
+	Open(ctx context.Context, req OpenRequest) (Attempt, error)
 	CloseIdle()
 	Stats() TransportStats
 	Close() error

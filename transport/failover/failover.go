@@ -50,8 +50,8 @@ type probeRoundModeKey struct{}
 // h3 明确更优时试用并保留 h3（见 upgrade.go）。
 //
 // Open 绝不等响应头。响应头依赖调用方写出 bootstrap 记录，而 bootstrap 只能在 Open 返回
-// 之后写——在 Open 里等会与协议本身死锁（服务端读完首记录才提交 200）。判死因此放在流的
-// 路径事件上：代理层确认连接已死并成功失效连接后显式上报 PathDead，这里据此切换到 h3。
+// 之后写——在 Open 里等会与协议本身死锁（服务端读完首记录才提交 200）。判死因此放在尝试的
+// Abort 上：会话层确认连接已死并成功失效连接后调用 Abort(AbortDead)，这里据此切换到 h3。
 type Transport struct {
 	cfg Config
 
@@ -180,7 +180,7 @@ func (t *Transport) closing() bool {
 	}
 }
 
-func (t *Transport) Open(ctx context.Context, req transport.OpenRequest) (transport.Stream, error) {
+func (t *Transport) Open(ctx context.Context, req transport.OpenRequest) (transport.Attempt, error) {
 	// 关闭后不再开流：并发的 Open 会惰性建出 h3 传输，而 Close 已经跑完，那个传输
 	// 与它的 UDP socket 永远不会被关闭。
 	if t.closing() {
@@ -202,9 +202,9 @@ func (t *Transport) Open(ctx context.Context, req transport.OpenRequest) (transp
 	}
 }
 
-// openPrimary 在 h2 上开流：开流阶段失败就是 h2 不可用，本次把错误如实返回，代理层按自己的
+// openPrimary 在 h2 上开流：开流阶段失败就是 h2 不可用，本次把错误如实返回，会话层按自己的
 // 重试预算重来时会直接走 h3。
-func (t *Transport) openPrimary(ctx context.Context, req transport.OpenRequest, gen uint64) (transport.Stream, error) {
+func (t *Transport) openPrimary(ctx context.Context, req transport.OpenRequest, gen uint64) (transport.Attempt, error) {
 	stream, err := t.cfg.Primary.Open(ctx, req)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -214,7 +214,7 @@ func (t *Transport) openPrimary(ctx context.Context, req transport.OpenRequest, 
 		return nil, err
 	}
 	dead := func(err error) { t.markH2DownForGen(gen, err) }
-	return &watchStream{Stream: stream, callerCtx: ctx, onDead: dead, onWriteError: dead}, nil
+	return &watchAttempt{Attempt: stream, callerCtx: ctx, onDead: dead, onWriteError: dead}, nil
 }
 
 // shouldRouteH2 决定 trial 里的新流是否仍走 h2：机会型 trial 只把 1/4 新流作为 canary 交给
@@ -228,7 +228,7 @@ func (t *Transport) shouldRouteH2() bool {
 
 // openUpgraded 在升级到 h3 的相位里开流：机会型 trial 的 h2 canary 走主传输；h3 不可用或
 // 开流失败时让本次请求回到 h2。开流失败计入真实流失败信号，是否撤销升级由成对探针判定。
-func (t *Transport) openUpgraded(ctx context.Context, req transport.OpenRequest, epoch, gen uint64) (transport.Stream, error) {
+func (t *Transport) openUpgraded(ctx context.Context, req transport.OpenRequest, epoch, gen uint64) (transport.Attempt, error) {
 	if t.shouldRouteH2() {
 		return t.openPrimary(ctx, req, gen)
 	}
@@ -251,14 +251,14 @@ func (t *Transport) openUpgraded(ctx context.Context, req transport.OpenRequest,
 		t.observeUpgradeResult(epoch, false)
 		return t.openPrimary(ctx, req, gen)
 	}
-	return &watchStream{
-		Stream:    stream,
+	return &watchAttempt{
+		Attempt:   stream,
 		callerCtx: ctx,
 		onRescue:  func(ok bool) { t.observeUpgradeResult(epoch, ok) },
 	}, nil
 }
 
-func (t *Transport) openSecondary(ctx context.Context, req transport.OpenRequest, cause error) (transport.Stream, error) {
+func (t *Transport) openSecondary(ctx context.Context, req transport.OpenRequest, cause error) (transport.Attempt, error) {
 	if t.closing() {
 		return nil, errClosed
 	}
@@ -285,8 +285,8 @@ func (t *Transport) openSecondary(ctx context.Context, req transport.OpenRequest
 	}
 	// 这里不挂 onDead：某条 QUIC 连接死掉由连接池自己换代重拨，判成"服务端不支持 h3"
 	// 会让一次网络切换永久关掉救援路径。onRescue 只消费首个真实结果。
-	return &watchStream{
-		Stream:    stream,
+	return &watchAttempt{
+		Attempt:   stream,
 		callerCtx: ctx,
 		onRescue:  func(ok bool) { t.observeRescue(gen, ok) },
 	}, nil
@@ -329,7 +329,7 @@ func (t *Transport) markH2Down(cause error) {
 }
 
 // markH2DownForGen 只接受属于 gen 这一代的失效信号：h2 恢复后，旧代流迟到的
-// 路径事件/ErrConnRetired 不能把新代重新判死。
+// Abort 或 ErrConnRetired 不能把新代重新判死。
 func (t *Transport) markH2DownForGen(gen uint64, cause error) {
 	t.h2DownMu.Lock()
 	if t.h2Down.Load() || t.h2DownGen.Load() != gen {
@@ -742,15 +742,15 @@ func (t *Transport) ServerAddr() string {
 	return ""
 }
 
-// watchStream 把底层流的错误信号与代理层显式上报的路径事件转成降级判定：生命周期动作
-// 成功后由代理通过 ReportPathEvent 上报 PathUnresponsive/PathDead，读写错误里带
-// transport.ErrConnRetired 说明这一代连接已作废。
-type watchStream struct {
-	transport.Stream
+// watchAttempt 把底层尝试的错误信号与 Abort 结论转成降级判定：Abort 已处理时按
+// disposition 上报路径不可用或死亡，读写错误里带 transport.ErrConnRetired 说明这一代
+// 连接已作废。每条尝试的首结果只上报一次，h2 的代迁移由控制器按路由代去重。
+type watchAttempt struct {
+	transport.Attempt
 	// callerCtx 是 Open 时的调用方上下文：只有它已结束时，写错误里的 context 取消/超时
 	// 才是调用方收尾；否则是传输内部超时（如 http2 dialCtx），必须按路径故障处理。
 	callerCtx context.Context
-	// onDead 由路径事件（PathUnresponsive / PathDead）或 ErrConnRetired 读错误触发；nil
+	// onDead 由 Abort（AbortUnresponsive / AbortDead）或 ErrConnRetired 读错误触发；nil
 	// 表示这一侧没有降级动作。
 	onDead func(error)
 	// onWriteError 只在 h2 侧设置，且只在 bootstrap 记录写出去之前生效：那时还写不进去，
@@ -759,33 +759,33 @@ type watchStream struct {
 	onWriteError func(error)
 	// onRescue 只在 h3 流上设置：消费首个真实结果（是否拿到响应）给救援负反馈/触发升级探测用。
 	onRescue func(ok bool)
-	// bootstrapped 由代理层在首记录冲刷完成后标记。
+	// bootstrapped 由会话层在首记录冲刷完成后标记。
 	bootstrapped atomic.Bool
-	// reported 让一条流只上报首个结果：代理层会对同一条流等两次响应（引导窗口与
-	// 判死前的收尾），第二次的结论属于同一条流。
+	// reported 让一条尝试只上报首个结果：会话层会对同一条流等两次响应（引导窗口与
+	// 判死前的收尾），第二次的结论属于同一条尝试。
 	reported atomic.Bool
 }
 
-func (s *watchStream) Read(p []byte) (int, error) {
-	n, err := s.Stream.Read(p)
+func (s *watchAttempt) Read(p []byte) (int, error) {
+	n, err := s.Attempt.Read(p)
 	s.observe(err)
 	return n, err
 }
 
-func (s *watchStream) Write(p []byte) (int, error) {
-	n, err := s.Stream.Write(p)
+func (s *watchAttempt) Write(p []byte) (int, error) {
+	n, err := s.Attempt.Write(p)
 	if err != nil && !s.bootstrapped.Load() && !s.isTeardown(err) {
-		// 服务端明确拒绝不是传输层失败：原样返回交给代理层分类。判死会永久关掉这条传输，
+		// 服务端明确拒绝不是传输层失败：原样返回交给会话层分类。判死会永久关掉这条传输，
 		// 而恢复探测打的是同一个服务端，拒绝的原因不会自己消失。
 		if transport.IsHandshakeRejected(err) || transport.IsServerAnsweredWithPage(err) {
-			s.ReportPathEvent(transport.PathHealthy)
+			s.reportRescue(true)
 			return n, err
 		}
 		if s.onWriteError != nil {
 			s.onWriteError(err)
 		}
 		s.reportRescue(false)
-		// 首记录都写不出去，说明这一代连接建不起来。报成 io.ErrClosedPipe 让代理层换一条流
+		// 首记录都写不出去，说明这一代连接建不起来。报成 io.ErrClosedPipe 让会话层换一条流
 		// 重试，而 h2 已判死，重试自然落到 h3。错误原文保留在包装里。
 		return n, fmt.Errorf("%w: %w", io.ErrClosedPipe, err)
 	}
@@ -796,12 +796,12 @@ func (s *watchStream) Write(p []byte) (int, error) {
 // isTeardown 报告写错误是否只是流在收尾（对端关闭、调用方取消/超时），与连接可用性无关。
 // 调用方 ctx 已结束时任何写错误都可能是收尾（取消同时关闭连接）；调用方 ctx 仍存活时
 // 只有对端正常关闭算收尾，DeadlineExceeded 等可能是内部拨号预算（http2 dialCtx）到期。
-func (s *watchStream) isTeardown(err error) bool {
+func (s *watchAttempt) isTeardown(err error) bool {
 	if errors.Is(err, io.EOF) {
 		return true
 	}
 	// 连接池换代把尚未发出的请求拒之门外（入口拒绝或拨号阶段被拒）：请求没有到达
-	// 服务端，不是路径故障，由代理层换一条新流重试即可。
+	// 服务端，不是路径故障，由会话层换一条新流重试即可。
 	if errors.Is(err, transport.ErrPoolRetired) || errors.Is(err, transport.ErrDialRetired) {
 		return true
 	}
@@ -818,14 +818,14 @@ func (s *watchStream) isTeardown(err error) bool {
 }
 
 // reportRescue 上报 h3 流的首个结果；无回调与重复调用都是空操作。
-func (s *watchStream) reportRescue(ok bool) {
+func (s *watchAttempt) reportRescue(ok bool) {
 	if s.onRescue == nil || s.reported.Swap(true) {
 		return
 	}
 	s.onRescue(ok)
 }
 
-func (s *watchStream) observe(err error) {
+func (s *watchAttempt) observe(err error) {
 	if err == nil || errors.Is(err, io.EOF) {
 		return
 	}
@@ -837,19 +837,19 @@ func (s *watchStream) observe(err error) {
 	}
 }
 
-func (s *watchStream) AwaitResponse(ctx context.Context) error {
-	err := s.Stream.AwaitResponse(ctx)
+func (s *watchAttempt) AwaitResponse(ctx context.Context) error {
+	err := s.Attempt.AwaitResponse(ctx)
 	switch {
 	case err == nil || transport.IsServerAnsweredWithPage(err):
 		// 拿到任何响应都证明救援通路可用：网页应答是配置问题，不是传输问题。
-		s.ReportPathEvent(transport.PathHealthy)
+		s.reportRescue(true)
 	case errors.Is(err, transport.ErrPoolRetired) || errors.Is(err, transport.ErrDialRetired):
-		// 连接池换代把未发出的请求拒之门外，不是路径结论；代理层会换新流重试，
+		// 连接池换代把未发出的请求拒之门外，不是路径结论；会话层会换新流重试，
 		// settleDeadStream 再次调用本方法时也不得据此上报负反馈。
 	case errors.Is(err, context.Canceled) || isContextDone(ctx):
 		// 调用方取消/超时（含 bootstrap 响应窗口到期）不是路径失败，与 Write 路径的
 		// isTeardown 口径一致。awaiter 自己返回的 DeadlineExceeded 仍按失败计；
-		// 等待窗口到期后的真实结论由随后 ConnAlive 的首个 known 结果或代理显式上报的路径事件给出。
+		// 等待窗口到期后的真实结论由随后 ConnAlive 的首个 known 结果或 Abort 已处理时的路径结论给出。
 	case !transport.IsHandshakeRejected(err):
 		s.reportRescue(false)
 	}
@@ -861,14 +861,14 @@ func isContextDone(ctx context.Context) bool {
 	return errors.Is(ctx.Err(), context.Canceled) || errors.Is(ctx.Err(), context.DeadlineExceeded)
 }
 
-func (s *watchStream) ConnAlive(ctx context.Context) (alive, ok bool) {
+func (s *watchAttempt) ConnAlive(ctx context.Context) (alive, ok bool) {
 	if ctx.Err() != nil {
 		return false, false
 	}
-	alive, ok = s.Stream.ConnAlive(ctx)
+	alive, ok = s.Attempt.ConnAlive(ctx)
 	if !ok || ctx.Err() != nil {
 		// 探测 ctx 已结束（调用方超时或判活预算到期）不是已知结论，不上报失败；
-		// 结论由后续退役/失效动作成功后的 PathUnresponsive/PathDead 事件补报。
+		// 结论由后续 Abort 已处理时的路径结论补报。
 		return false, false
 	}
 	// bootstrap 等待窗口到期后，调用方会问同连接是否存活：这是首个真实结论，
@@ -877,18 +877,20 @@ func (s *watchStream) ConnAlive(ctx context.Context) (alive, ok bool) {
 	return alive, ok
 }
 
-// ReportPathEvent 消费代理层在生命周期动作成功后显式上报的路径结论：路径死亡或无法
-// 确认存活时驱动降级/救援负反馈，路径健康时清掉旧失败；未知事件忽略。
-func (s *watchStream) ReportPathEvent(event transport.PathEvent) {
-	switch event {
-	case transport.PathHealthy:
-		s.reportRescue(true)
-	case transport.PathUnresponsive:
+// Abort 先执行底层治理；已处理时把这次尝试的首个真实结果交给策略：软退役计入路径
+// 不可用，硬失效计入路径死亡。返回 true 不代表本调用首次认领治理权，尝试首结果由
+// reportRescue 的 one-shot 保证只上报一次。
+func (s *watchAttempt) Abort(disposition transport.AbortDisposition) bool {
+	if !s.Attempt.Abort(disposition) {
+		return false
+	}
+	switch disposition {
+	case transport.AbortUnresponsive:
 		if s.onDead != nil {
 			s.onDead(errRetiredForRetry)
 		}
 		s.reportRescue(false)
-	case transport.PathDead:
+	case transport.AbortDead:
 		if s.onDead != nil {
 			s.onDead(errInvalidated)
 		}
@@ -896,11 +898,12 @@ func (s *watchStream) ReportPathEvent(event transport.PathEvent) {
 		// 路径拿不到响应。reported 保证与 ConnAlive/AwaitResponse 的首个结论 one-shot。
 		s.reportRescue(false)
 	}
+	return true
 }
 
-func (s *watchStream) MarkBootstrapSent() {
+func (s *watchAttempt) MarkBootstrapSent() {
 	s.bootstrapped.Store(true)
-	s.Stream.MarkBootstrapSent()
+	s.Attempt.MarkBootstrapSent()
 }
 
 var (
@@ -909,5 +912,5 @@ var (
 )
 
 var (
-	_ transport.Stream = (*watchStream)(nil)
+	_ transport.Attempt = (*watchAttempt)(nil)
 )

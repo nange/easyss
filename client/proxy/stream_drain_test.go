@@ -12,16 +12,13 @@ import (
 	"github.com/nange/easyss/v3/protocol"
 	"github.com/nange/easyss/v3/shaper"
 	"github.com/nange/easyss/v3/stats"
-	"github.com/nange/easyss/v3/transport"
 	"github.com/stretchr/testify/require"
 )
 
 // drainMockStream 是一个 transport.Stream，其 Read 会阻塞直到 Close 被调用，
-// 并带有可配置的 SlotDraining 判定结果，这样测试无需真实的 HTTP/2 传输层
+// 并带有可配置的 Draining 判定结果，这样测试无需真实的 HTTP/2 传输层
 // 即可覆盖中继的排空（drain）逻辑。
 type drainMockStream struct {
-	transport.StreamBase
-
 	slotDraining bool
 	closedCh     chan struct{}
 	closeOnce    sync.Once
@@ -43,7 +40,7 @@ func (s *drainMockStream) Close() error {
 	return nil
 }
 
-func (s *drainMockStream) SlotDraining() bool { return s.slotDraining }
+func (s *drainMockStream) Draining() bool { return s.slotDraining }
 
 func (s *drainMockStream) closed() bool {
 	select {
@@ -87,7 +84,6 @@ func newDrainHandler(stream *drainMockStream, drainIdle time.Duration) (*StreamH
 	lc, lcPeer := net.Pipe()
 	h := &StreamHandler{
 		transport:         &mockTransport{},
-		masterKey:         key,
 		shaperCfg:         shaper.Config{},
 		streamIdleTimeout: time.Minute, // 结束中继的必须是 drain，而不是空闲超时
 		drainIdle:         drainIdle,
@@ -105,7 +101,7 @@ func TestStreamRelayDrainsIdleStreamOnDrainingSlot(t *testing.T) {
 	defer lcPeer.Close() //nolint:errcheck
 
 	done := make(chan error, 1)
-	go func() { done <- h.relay("example.com:443", lc, tx, rx, stream) }()
+	go func() { done <- h.relay("example.com:443", lc, tx, rx, stream, stream.Draining) }()
 
 	select {
 	case err := <-done:
@@ -128,7 +124,7 @@ func TestStreamRelayKeepsIdleStreamOnHealthySlot(t *testing.T) {
 	defer lcPeer.Close() //nolint:errcheck
 
 	done := make(chan error, 1)
-	go func() { done <- h.relay("example.com:443", lc, tx, rx, stream) }()
+	go func() { done <- h.relay("example.com:443", lc, tx, rx, stream, stream.Draining) }()
 
 	select {
 	case err := <-done:

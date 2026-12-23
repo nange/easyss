@@ -13,10 +13,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// fakeStream 只有代理层真正用到的能力：失效信号与等待响应，便于验证降级判定。
+// fakeStream 是底层 Attempt 的假实现：失效信号、等待响应与治理结果可注入，便于验证降级判定。
 type fakeStream struct {
-	transport.StreamBase
-
 	writeErr      error
 	readErr       error
 	awaitErr      error
@@ -31,6 +29,7 @@ type fakeStream struct {
 	retired       atomic.Int32
 	retireOK      bool
 	retireSet     bool
+	draining      bool
 }
 
 func (s *fakeStream) Read([]byte) (int, error) {
@@ -59,20 +58,22 @@ func (s *fakeStream) AwaitResponse(ctx context.Context) error {
 	return s.awaitErr
 }
 
-func (s *fakeStream) RetireConn() bool {
-	s.retired.Add(1)
-	if s.retireSet {
-		return s.retireOK
+func (s *fakeStream) Abort(d transport.AbortDisposition) bool {
+	switch d {
+	case transport.AbortDead:
+		s.invalidated.Add(1)
+		if s.invalidateSet {
+			return s.invalidateOK
+		}
+		return true
+	case transport.AbortUnresponsive:
+		s.retired.Add(1)
+		if s.retireSet {
+			return s.retireOK
+		}
+		return true
 	}
-	return true
-}
-
-func (s *fakeStream) InvalidateConn() bool {
-	s.invalidated.Add(1)
-	if s.invalidateSet {
-		return s.invalidateOK
-	}
-	return true
+	return false
 }
 func (s *fakeStream) ConnAlive(context.Context) (bool, bool) {
 	if s.aliveSet {
@@ -81,7 +82,7 @@ func (s *fakeStream) ConnAlive(context.Context) (bool, bool) {
 	return true, true
 }
 func (s *fakeStream) MarkBootstrapSent() { s.bootstrapped.Add(1) }
-func (s *fakeStream) SlotDraining() bool { return false }
+func (s *fakeStream) Draining() bool     { return s.draining }
 
 type fakeTransport struct {
 	openErr     error
@@ -93,7 +94,7 @@ type fakeTransport struct {
 	stats       transport.TransportStats
 }
 
-func (f *fakeTransport) Open(context.Context, transport.OpenRequest) (transport.Stream, error) {
+func (f *fakeTransport) Open(context.Context, transport.OpenRequest) (transport.Attempt, error) {
 	f.opened.Add(1)
 	if f.openErr != nil {
 		return nil, f.openErr
@@ -126,22 +127,11 @@ func newTestTransport(primary, secondary *fakeTransport, backoff []time.Duration
 	})
 }
 
-// proxyInvalidateConn 模拟代理层：仅当底层失效动作真正成功后才显式上报 PathDead。
-func proxyInvalidateConn(stream transport.Stream) bool {
-	if !stream.InvalidateConn() {
-		return false
-	}
-	stream.ReportPathEvent(transport.PathDead)
-	return true
-}
+// abortDead/abortUnresponsive 模拟会话层：底层治理与路径结论由 Abort 一次完成。
+func abortDead(attempt transport.Attempt) bool { return attempt.Abort(transport.AbortDead) }
 
-// proxyRetireConn 模拟代理层：仅当底层软退役真正成功后才显式上报 PathUnresponsive。
-func proxyRetireConn(stream transport.Stream) bool {
-	if !stream.RetireConn() {
-		return false
-	}
-	stream.ReportPathEvent(transport.PathUnresponsive)
-	return true
+func abortUnresponsive(attempt transport.Attempt) bool {
+	return attempt.Abort(transport.AbortUnresponsive)
 }
 
 // Close 与惰性构造竞态时，已经进入 BuildSecondary 的 h3 传输仍会被 Close 收走；之后的构造请求直接失败。
@@ -210,7 +200,7 @@ func TestInvalidateSwitchesToH3(t *testing.T) {
 
 	stream, err := tr.Open(context.Background(), transport.OpenRequest{})
 	require.NoError(t, err, "Open")
-	require.True(t, proxyInvalidateConn(stream), "proxy invalidate should succeed")
+	require.True(t, abortDead(stream), "proxy invalidate should succeed")
 
 	before := primary.opened.Load()
 	{
@@ -230,7 +220,7 @@ func TestRetireConnSwitchesToH3WithoutInvalidating(t *testing.T) {
 
 	stream, err := tr.Open(context.Background(), transport.OpenRequest{})
 	require.NoError(t, err, "Open")
-	require.True(t, proxyRetireConn(stream), "proxy retire should succeed")
+	require.True(t, abortUnresponsive(stream), "proxy retire should succeed")
 	{
 		got := primary.stream.retired.Load()
 		require.EqualValues(t, 1, got, "underlying RetireConn calls = %d, want 1", got)
@@ -258,7 +248,7 @@ func TestRetireConnFalseDoesNotMarkH2Down(t *testing.T) {
 
 	opened, err := tr.Open(context.Background(), transport.OpenRequest{})
 	require.NoError(t, err, "Open")
-	require.False(t, proxyRetireConn(opened), "proxy retire = true, want false")
+	require.False(t, abortUnresponsive(opened), "proxy retire = true, want false")
 	require.False(t, tr.h2Down.Load(), "a no-op RetireConn must not mark h2 down")
 	{
 		_, err := tr.Open(context.Background(), transport.OpenRequest{})
@@ -267,69 +257,35 @@ func TestRetireConnFalseDoesNotMarkH2Down(t *testing.T) {
 	require.EqualValues(t, 2, primary.opened.Load(), "h2 opens = %d, want 2 (must stay on h2)", primary.opened.Load())
 }
 
-// 单独调用 RetireConn/InvalidateConn 只治理连接，不再隐式触发降级；代理显式上报路径事件才降级。
-func TestLifecycleMethodsAloneDoNotDegrade(t *testing.T) {
+// Abort 的映射：已处理时软退役携带 errRetiredForRetry、硬失效携带 errInvalidated，并各报一次
+// 负面结果；底层报告未处理时不上报任何路径结论且返回 false。
+func TestAbortMapping(t *testing.T) {
 	tests := []struct {
-		name  string
-		apply func(transport.Stream) bool
-		event transport.PathEvent
+		name        string
+		disposition transport.AbortDisposition
+		handled     bool
+		wantDead    error
+		wantRescue  []bool
 	}{
-		{name: "retire", apply: func(s transport.Stream) bool { return s.RetireConn() }, event: transport.PathUnresponsive},
-		{name: "invalidate", apply: func(s transport.Stream) bool { return s.InvalidateConn() }, event: transport.PathDead},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			primary := &fakeTransport{}
-			secondary := &fakeTransport{}
-			tr := newTestTransport(primary, secondary, []time.Duration{time.Hour})
-			t.Cleanup(func() { _ = tr.Close() })
-
-			stream, err := tr.Open(context.Background(), transport.OpenRequest{})
-			require.NoError(t, err, "Open")
-			require.True(t, tc.apply(stream), "%s lifecycle action = false, want true", tc.name)
-			require.False(t, tr.h2Down.Load(), "%s alone must not mark h2 down", tc.name)
-			before := primary.opened.Load()
-			{
-				_, err := tr.Open(context.Background(), transport.OpenRequest{})
-				require.NoError(t, err, "second Open")
-			}
-			require.False(t, primary.opened.Load() != before+1 || secondary.opened.Load() != 0, "%s alone must stay on h2: primary=%d secondary=%d", tc.name, primary.opened.Load(), secondary.opened.Load())
-
-			stream.ReportPathEvent(tc.event)
-			require.True(t, tr.h2Down.Load(), "explicit %v must mark h2 down", tc.event)
-			{
-				_, err := tr.Open(context.Background(), transport.OpenRequest{})
-				require.NoError(t, err, "rescue Open")
-			}
-			require.EqualValues(t, 1, secondary.opened.Load(), "h3 opened %d times, want 1 after %v", secondary.opened.Load(), tc.event)
-		})
-	}
-}
-
-// ReportPathEvent 的映射：健康只报成功；不可用/死亡分别携带既有原因并报负面结果；未知值忽略。
-func TestReportPathEventMapping(t *testing.T) {
-	tests := []struct {
-		name       string
-		event      transport.PathEvent
-		wantDead   error
-		wantRescue []bool
-	}{
-		{name: "healthy", event: transport.PathHealthy, wantRescue: []bool{true}},
-		{name: "unresponsive", event: transport.PathUnresponsive, wantDead: errRetiredForRetry, wantRescue: []bool{false}},
-		{name: "dead", event: transport.PathDead, wantDead: errInvalidated, wantRescue: []bool{false}},
-		{name: "unknown", event: transport.PathEventUnknown},
-		{name: "unrecognized", event: transport.PathEvent(99)},
+		{name: "unresponsive", disposition: transport.AbortUnresponsive, handled: true, wantDead: errRetiredForRetry, wantRescue: []bool{false}},
+		{name: "dead", disposition: transport.AbortDead, handled: true, wantDead: errInvalidated, wantRescue: []bool{false}},
+		{name: "unhandled", disposition: transport.AbortDead, handled: false},
+		{name: "unrecognized", disposition: transport.AbortDisposition(99), handled: false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			var deadCalls []error
 			var rescueCalls []bool
-			stream := &watchStream{
-				Stream:   &fakeStream{},
+			inner := &fakeStream{
+				invalidateSet: true, invalidateOK: tc.handled,
+				retireSet: true, retireOK: tc.handled,
+			}
+			stream := &watchAttempt{
+				Attempt:  inner,
 				onDead:   func(err error) { deadCalls = append(deadCalls, err) },
 				onRescue: func(ok bool) { rescueCalls = append(rescueCalls, ok) },
 			}
-			stream.ReportPathEvent(tc.event)
+			require.Equal(t, tc.handled, stream.Abort(tc.disposition), "Abort handled = %v, want %v", !tc.handled, tc.handled)
 			if tc.wantDead == nil {
 				require.Empty(t, deadCalls, "onDead calls = %v, want none", deadCalls)
 			} else {
@@ -343,29 +299,29 @@ func TestReportPathEventMapping(t *testing.T) {
 	}
 }
 
-// h3 流没有 onDead：PathUnresponsive/PathDead 不得对 nil 回调求值，仍消费一次救援负反馈。
-func TestReportPathEventWithoutOnDeadIsSafe(t *testing.T) {
+// h3 流没有 onDead：AbortUnresponsive/AbortDead 不得对 nil 回调求值，仍消费一次救援负反馈。
+func TestAbortWithoutOnDeadIsSafe(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		event transport.PathEvent
+		name        string
+		disposition transport.AbortDisposition
 	}{
-		{name: "unresponsive", event: transport.PathUnresponsive},
-		{name: "dead", event: transport.PathDead},
+		{name: "unresponsive", disposition: transport.AbortUnresponsive},
+		{name: "dead", disposition: transport.AbortDead},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var rescueCalls []bool
-			stream := &watchStream{
-				Stream:   &fakeStream{},
+			stream := &watchAttempt{
+				Attempt:  &fakeStream{},
 				onRescue: func(ok bool) { rescueCalls = append(rescueCalls, ok) },
 			}
-			stream.ReportPathEvent(tc.event)
+			require.True(t, stream.Abort(tc.disposition), "Abort handled = false, want true")
 			require.False(t, len(rescueCalls) != 1 || rescueCalls[0], "onRescue calls = %v, want [false]", rescueCalls)
 		})
 	}
 }
 
-// PathHealthy 给 h3 救援流上报成功，清掉此前累计的失败。
-func TestReportPathEventHealthyClearsH3Failures(t *testing.T) {
+// 健康响应给 h3 救援流上报成功，清掉此前累计的失败。
+func TestAwaitResponseHealthyClearsH3Failures(t *testing.T) {
 	primary := &fakeTransport{openErr: errors.New("tcp blocked")}
 	secondary := &fakeTransport{stream: &fakeStream{}}
 	tr := newTestTransport(primary, secondary, []time.Duration{time.Hour})
@@ -377,21 +333,21 @@ func TestReportPathEventHealthyClearsH3Failures(t *testing.T) {
 	tr.h3Failures.Store(1)
 	stream, err := tr.Open(context.Background(), transport.OpenRequest{})
 	require.NoError(t, err, "rescue Open")
-	stream.ReportPathEvent(transport.PathHealthy)
+	require.NoError(t, stream.AwaitResponse(context.Background()), "healthy AwaitResponse")
 	{
 		got := tr.h3Failures.Load()
-		require.EqualValues(t, 0, got, "h3Failures after PathHealthy = %d, want 0", got)
+		require.EqualValues(t, 0, got, "h3Failures after a healthy response = %d, want 0", got)
 	}
 }
 
-// PathUnresponsive/PathDead 都会给 h3 救援流记一次负面结果，且同一条流只消费首个结论。
-func TestReportPathEventNegativeIsOneShotForH3(t *testing.T) {
+// AbortUnresponsive/AbortDead 都会给 h3 救援流记一次负面结果，且同一条尝试只消费首个结论。
+func TestAbortNegativeIsOneShotPerAttempt(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		event transport.PathEvent
+		name        string
+		disposition transport.AbortDisposition
 	}{
-		{name: "unresponsive", event: transport.PathUnresponsive},
-		{name: "dead", event: transport.PathDead},
+		{name: "unresponsive", disposition: transport.AbortUnresponsive},
+		{name: "dead", disposition: transport.AbortDead},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			primary := &fakeTransport{openErr: errors.New("tcp blocked")}
@@ -404,18 +360,97 @@ func TestReportPathEventNegativeIsOneShotForH3(t *testing.T) {
 			}
 			stream, err := tr.Open(context.Background(), transport.OpenRequest{})
 			require.NoError(t, err, "rescue Open")
-			stream.ReportPathEvent(tc.event)
+			require.True(t, stream.Abort(tc.disposition), "Abort handled = false, want true")
 			{
 				got := tr.h3Failures.Load()
-				require.EqualValues(t, 1, got, "h3Failures after %v = %d, want 1", tc.event, got)
+				require.EqualValues(t, 1, got, "h3Failures after %v = %d, want 1", tc.disposition, got)
 			}
-			stream.ReportPathEvent(tc.event)
-			stream.ReportPathEvent(transport.PathHealthy)
+			require.True(t, stream.Abort(tc.disposition), "repeated Abort on the same attempt must still report handled")
+			require.NoError(t, stream.AwaitResponse(context.Background()), "late healthy AwaitResponse")
 			{
 				got := tr.h3Failures.Load()
-				require.EqualValues(t, 1, got, "h3 negative feedback must be one-shot: h3Failures = %d, want 1", got)
+				require.EqualValues(t, 1, got, "h3 negative feedback must be one-shot per attempt: h3Failures = %d, want 1", got)
 			}
 			require.False(t, tr.h3CoolingDown(), "one negative result must not arm the h3 rescue cooldown")
+		})
+	}
+}
+
+// 跨流重复 Abort：另一条流已治理过同一代时底层仍返回已处理（true），会话层因此不走全局
+// CloseIdle 兜底；h2 的路由代迁移只推进一次。
+func TestRepeatedAbortAcrossH2StreamsAdvancesGenerationOnce(t *testing.T) {
+	primary := &fakeTransport{}
+	secondary := &fakeTransport{}
+	tr := newTestTransport(primary, secondary, nil)
+	t.Cleanup(func() { _ = tr.Close() })
+
+	first, err := tr.Open(context.Background(), transport.OpenRequest{})
+	require.NoError(t, err, "first Open")
+	second, err := tr.Open(context.Background(), transport.OpenRequest{})
+	require.NoError(t, err, "second Open")
+
+	genBefore := tr.h2DownGen.Load()
+	require.True(t, first.Abort(transport.AbortDead), "first Abort handled = false, want true")
+	require.True(t, tr.h2Down.Load(), "first handled Abort must mark h2 down")
+	require.True(t, second.Abort(transport.AbortDead), "second Abort on the same generation must also report handled")
+	require.Equal(t, genBefore+1, tr.h2DownGen.Load(), "h2DownGen = %d, want %d (repeated Aborts advance the generation once)", tr.h2DownGen.Load(), genBefore+1)
+	require.EqualValues(t, 0, primary.idleClosed.Load(), "handled Aborts must not trigger a global CloseIdle fallback")
+}
+
+// 跨流重复 Abort 不能丢掉每条尝试自己的 h3 首结果：两条救援尝试各自计入一次失败。
+func TestRepeatedAbortAcrossH3AttemptsKeepsEachAttemptFirstResult(t *testing.T) {
+	primary := &fakeTransport{openErr: errors.New("tcp blocked")}
+	secondary := &fakeTransport{stream: &fakeStream{}}
+	tr := newTestTransport(primary, secondary, nil)
+	t.Cleanup(func() { _ = tr.Close() })
+	{
+		_, err := tr.Open(context.Background(), transport.OpenRequest{})
+		require.Error(t, err, "first h2 Open must fail")
+	}
+
+	first, err := tr.Open(context.Background(), transport.OpenRequest{})
+	require.NoError(t, err, "first rescue Open")
+	second, err := tr.Open(context.Background(), transport.OpenRequest{})
+	require.NoError(t, err, "second rescue Open")
+
+	require.True(t, first.Abort(transport.AbortDead), "first Abort handled = false, want true")
+	require.True(t, second.Abort(transport.AbortDead), "second Abort handled = false, want true")
+	// 阈值是 2：两次失败都被计入才会进入冷却（只计一次时 h3Failures 停在 1 且不冷却）。
+	require.True(t, tr.h3CoolingDown(), "both attempts' first results must count: reaching the rescue fail threshold arms the cooldown")
+	require.EqualValues(t, 0, secondary.idleClosed.Load(), "handled Aborts must not trigger a global CloseIdle fallback")
+}
+
+// h2 首响应成功之后连接后来失效（ErrConnRetired 或 Abort 已处理）仍要报告有效失效，
+// 不受 h3 那种尝试级 one-shot 的限制。
+func TestH2EffectiveFailureAfterHealthyResponseStillReports(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		fail func(stream transport.Attempt)
+	}{
+		{
+			name: "err conn retired read",
+			fail: func(stream transport.Attempt) {
+				_, _ = stream.Read(make([]byte, 4))
+			},
+		},
+		{
+			name: "abort dead",
+			fail: func(stream transport.Attempt) {
+				require.True(t, stream.Abort(transport.AbortDead), "Abort handled = false, want true")
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inner := &fakeStream{readErr: transport.ErrConnRetired}
+			tr := newTestTransport(&fakeTransport{stream: inner}, &fakeTransport{}, nil)
+			t.Cleanup(func() { _ = tr.Close() })
+
+			stream, err := tr.Open(context.Background(), transport.OpenRequest{})
+			require.NoError(t, err, "Open")
+			require.NoError(t, stream.AwaitResponse(context.Background()), "healthy first response")
+			require.False(t, tr.h2Down.Load(), "a healthy first response must not mark h2 down")
+			tc.fail(stream)
+			require.True(t, tr.h2Down.Load(), "an effective failure after the first response must still mark h2 down")
 		})
 	}
 }
@@ -433,7 +468,7 @@ func TestStatsCarriesH3Congestion(t *testing.T) {
 
 	stream, err := tr.Open(context.Background(), transport.OpenRequest{})
 	require.NoError(t, err, "Open")
-	require.True(t, proxyInvalidateConn(stream), "proxy invalidate should succeed")
+	require.True(t, abortDead(stream), "proxy invalidate should succeed")
 	{
 		_, err := tr.Open(context.Background(), transport.OpenRequest{})
 		require.NoError(t, err, "second Open")
@@ -535,6 +570,13 @@ func TestBootstrapSentIsForwarded(t *testing.T) {
 	require.EqualValues(t, 1, inner.bootstrapped.Load(), "inner MarkBootstrapSent called %d times, want 1", inner.bootstrapped.Load())
 }
 
+// 包装层必须把排空信号原样转发给中继。
+func TestWatchAttemptForwardsDraining(t *testing.T) {
+	stream := &watchAttempt{Attempt: &fakeStream{draining: true}}
+	require.True(t, stream.Draining(), "Draining = false, want true")
+	require.False(t, (&watchAttempt{Attempt: &fakeStream{}}).Draining(), "Draining = true for a healthy slot, want false")
+}
+
 // h2 恢复后要能切回：退避探测成功即清掉判死状态，下一次 Open 重新走 h2。
 func TestRecoverySwitchesBack(t *testing.T) {
 	primary := &fakeTransport{}
@@ -544,7 +586,7 @@ func TestRecoverySwitchesBack(t *testing.T) {
 
 	stream, err := tr.Open(context.Background(), transport.OpenRequest{})
 	require.NoError(t, err, "Open")
-	require.True(t, proxyInvalidateConn(stream), "proxy invalidate should succeed")
+	require.True(t, abortDead(stream), "proxy invalidate should succeed")
 	require.True(t, tr.h2Down.Load(), "h2 must be marked down after PathDead")
 
 	require.Eventually(t, func() bool { return !tr.h2Down.Load() }, 3*time.Second, 5*time.Millisecond, "h2 was never marked recovered")
@@ -612,7 +654,7 @@ func TestH3StreamDeathDoesNotDisableH3(t *testing.T) {
 	}
 	stream, err := tr.Open(context.Background(), transport.OpenRequest{})
 	require.NoError(t, err, "rescue Open")
-	require.True(t, proxyInvalidateConn(stream), "proxy invalidate should succeed")
+	require.True(t, abortDead(stream), "proxy invalidate should succeed")
 
 	require.False(t, tr.h3Unsupported.Load(), "a dead QUIC connection must not disable h3 for the process")
 	{
@@ -653,7 +695,7 @@ func TestRecoveryStopsOnClose(t *testing.T) {
 
 	stream, err := tr.Open(context.Background(), transport.OpenRequest{})
 	require.NoError(t, err, "Open")
-	require.True(t, proxyInvalidateConn(stream), "proxy invalidate should succeed")
+	require.True(t, abortDead(stream), "proxy invalidate should succeed")
 
 	// 先确认探测确实在跑，否则"Close 后不再增加"没有意义。
 	require.Eventually(t, func() bool { return primary.opened.Load() >= 2 }, 2*time.Second, 5*time.Millisecond, "recovery probing never started")

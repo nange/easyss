@@ -597,7 +597,7 @@ func TestMaybeSuspendArmsFromTheOpenPath(t *testing.T) {
 	htr := tr.(*poolTransport)
 	slot := h2Sched(t, htr).priority.slots[0]
 
-	open := func() transport.Stream {
+	open := func() transport.Attempt {
 		t.Helper()
 		stream, err := tr.Open(context.Background(), transport.OpenRequest{
 			Endpoint:     config.EndpointTCP,
@@ -673,7 +673,7 @@ func TestHTTP2Transport_ReverifyKeepsLiveConnection(t *testing.T) {
 
 	slot := h2Sched(t, htr).priority.slots[0]
 
-	open := func() transport.Stream {
+	open := func() transport.Attempt {
 		t.Helper()
 		stream, err := tr.Open(context.Background(), transport.OpenRequest{
 			Endpoint:     config.EndpointTCP,
@@ -732,7 +732,7 @@ func TestHTTP2Transport_ReverifyReplacesUnreachableConnection(t *testing.T) {
 
 	slot := h2Sched(t, htr).priority.slots[0]
 
-	open := func() transport.Stream {
+	open := func() transport.Attempt {
 		t.Helper()
 		stream, err := tr.Open(context.Background(), transport.OpenRequest{
 			Endpoint:     config.EndpointTCP,

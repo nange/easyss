@@ -210,7 +210,7 @@ func TestHTTP2Stream_InvalidateConnClosesExactlyOnce(t *testing.T) {
 
 	var wg sync.WaitGroup
 	for _, s := range streamsOnConn {
-		wg.Go(func() { s.InvalidateConn() })
+		wg.Go(func() { s.Abort(transport.AbortDead) })
 	}
 	wg.Wait()
 
@@ -238,7 +238,7 @@ func TestHTTP2Stream_InvalidateConnDoesNotKillNewConnection(t *testing.T) {
 	s := &poolStream{slot: slot}
 	s.gen.Store(oldGen)
 	s.conn.Store(staleSC)
-	require.True(t, s.InvalidateConn(), "a stream on an already invalidated connection must report handled instead of falling back to global CloseIdle")
+	require.True(t, s.Abort(transport.AbortDead), "a stream on an already invalidated connection must report handled instead of falling back to global CloseIdle")
 
 	{
 		got := stale.closes.Load()
@@ -267,7 +267,7 @@ func TestHTTP2Stream_InvalidateConnClosesOnlySameGenerationOldIdentity(t *testin
 	replacement := &countingConn{}
 	replacementID := attachConn(slot, replacement)
 
-	require.True(t, s.InvalidateConn(), "the old stream must be able to invalidate the connection it actually used")
+	require.True(t, s.Abort(transport.AbortDead), "the old stream must be able to invalidate the connection it actually used")
 
 	{
 		got := replacement.closes.Load()
@@ -318,7 +318,7 @@ func TestHTTP2Stream_InvalidateConnClosesRetriedConnection(t *testing.T) {
 	s.noteConn(httptrace.GotConnInfo{Conn: &trackedConnForTest{self: firstID}})
 	s.noteConn(httptrace.GotConnInfo{Conn: &trackedConnForTest{self: retriedID}})
 
-	s.InvalidateConn()
+	s.Abort(transport.AbortDead)
 
 	{
 		got := retried.closes.Load()
@@ -339,18 +339,18 @@ func TestHTTP2Stream_InvalidateConnWithoutIdentityIsNoOp(t *testing.T) {
 	gen := slot.generation()
 
 	s := &poolStream{slot: slot} // gen 为 nil：请求还没提交
-	s.InvalidateConn()
+	s.Abort(transport.AbortDead)
 	require.Zero(t, conn.closes.Load(), "no connection may be closed before the request is submitted")
 	require.Same(t, sc, slot.connIdentity(), "the connection identity must be untouched")
 
 	noConn := &poolStream{slot: slot}
 	noConn.gen.Store(gen)
-	noConn.InvalidateConn()
+	noConn.Abort(transport.AbortDead)
 	require.Zero(t, conn.closes.Load(), "a stream that never got a connection must not close the generation's connection")
 	require.False(t, slot.generation() != gen || slot.connIdentity() != sc, "the generation and its connection must be untouched")
 
 	noSlot := &poolStream{}
-	noSlot.InvalidateConn()
+	noSlot.Abort(transport.AbortDead)
 }
 
 // "代 == 连接"：net/http 回收连接后这一代连同连接身份一起作废，下一条流只能拨号。
@@ -515,7 +515,7 @@ func TestHTTP2Transport_InvalidateConnForcesNewConnection(t *testing.T) {
 	srv, conns := newH2Server(t)
 	tr := newRecoveryTransport(t, srv.URL, "")
 
-	open := func() transport.Stream {
+	open := func() transport.Attempt {
 		t.Helper()
 		stream, err := tr.Open(context.Background(), transport.OpenRequest{
 			Endpoint:     config.EndpointTCP,
@@ -531,7 +531,7 @@ func TestHTTP2Transport_InvalidateConnForcesNewConnection(t *testing.T) {
 		_, err := first.Write([]byte("abcd"))
 		require.NoError(t, err, "write bootstrap record")
 	}
-	first.InvalidateConn()
+	first.Abort(transport.AbortDead)
 	_ = first.Close()
 
 	// 判死换连接已由 InvalidateConn 换池保证，这一步只是照生产顺序收敛本流。
@@ -552,7 +552,7 @@ func TestHTTP2Transport_InvalidateConnForcesNewConnection(t *testing.T) {
 	}
 }
 
-func awaitResponse(t *testing.T, stream transport.Stream, timeout time.Duration) {
+func awaitResponse(t *testing.T, stream transport.Attempt, timeout time.Duration) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
@@ -777,7 +777,7 @@ func TestHTTP2Transport_InvalidateConnReplacesPool(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { unblock(); _ = tr.Close() })
 
-	open := func() transport.Stream {
+	open := func() transport.Attempt {
 		t.Helper()
 		stream, err := tr.Open(context.Background(), transport.OpenRequest{
 			Endpoint:     config.EndpointTCP,
@@ -798,7 +798,7 @@ func TestHTTP2Transport_InvalidateConnReplacesPool(t *testing.T) {
 	}
 	awaitResponse(t, dead, time.Second)
 
-	dead.InvalidateConn()
+	dead.Abort(transport.AbortDead)
 	// 照生产判死路径调用 CloseIdle()，但它对这条已死的连接无能为力（上面还有流）。
 	tr.CloseIdle()
 
@@ -885,7 +885,7 @@ func TestHTTP2Transport_SecondConnInGenerationIsObservable(t *testing.T) {
 	stats.ResetCounters()
 	tr := newRecoveryTransport(t, srv.URL, "")
 
-	open := func() transport.Stream {
+	open := func() transport.Attempt {
 		t.Helper()
 		stream, err := tr.Open(context.Background(), transport.OpenRequest{
 			Endpoint:     config.EndpointTCP,

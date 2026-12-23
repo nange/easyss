@@ -1,4 +1,4 @@
-package proxy
+package session
 
 import (
 	"context"
@@ -16,33 +16,31 @@ import (
 
 var errLocalSendFault = errors.New(windowsSendBufferErr)
 
-func newSendFaultTestHandler(tr transport.Transport, backoff time.Duration) *StreamHandler {
-	return newSendFaultTestHandlerWith(tr, backoff, backoff)
+func newSendFaultTestOpener(tr transport.Transport, backoff time.Duration) *Opener {
+	return newSendFaultTestOpenerWith(tr, backoff, backoff)
 }
 
-func newSendFaultTestHandlerWith(tr transport.Transport, base, max time.Duration) *StreamHandler {
-	h := newTestStreamHandler(tr)
-	h.sendFault = &sendFaultBreaker{base: base, max: max}
-	return h
+func newSendFaultTestOpenerWith(tr transport.Transport, base, max time.Duration) *Opener {
+	o := newTestOpener(tr)
+	o.sendFault = &sendFaultBreaker{base: base, max: max}
+	return o
 }
 
-func failingBootstrapStream() *awaitableStream {
-	s := &awaitableStream{}
-	s.writeErr = errLocalSendFault
-	return s
+func failingBootstrapAttempt() *mockAttempt {
+	return &mockAttempt{writeErr: errLocalSendFault}
 }
 
 // 本机发不出去时只软退役并退避：换连接重试、旧连接不关，也不再整池 CloseIdle，
 // 重拨排在熔断窗之后。
-func TestOpenAndBootstrap_LocalSendFaultRetiresAndBacksOff(t *testing.T) {
-	first := failingBootstrapStream()
-	tr := &mockTransport{streams: []transport.Stream{first, &awaitableStream{}}}
-	h := newSendFaultTestHandler(tr, 20*time.Millisecond)
+func TestOpen_LocalSendFaultRetiresAndBacksOff(t *testing.T) {
+	first := failingBootstrapAttempt()
+	tr := &mockTransport{attempts: []transport.Attempt{first, &mockAttempt{}}}
+	o := newSendFaultTestOpener(tr, 20*time.Millisecond)
 
 	start := time.Now()
-	bs, err := h.openAndBootstrap(context.Background(), testTCPRequest("example.com:443"))
+	bs, err := o.Open(context.Background(), testTCPRequest("example.com:443"))
 	require.NoError(t, err, "expected success after the fault window, got")
-	defer bs.stream.Close() //nolint:errcheck
+	defer bs.Stream.Close() //nolint:errcheck
 
 	{
 		elapsed := time.Since(start)
@@ -58,67 +56,68 @@ func TestOpenAndBootstrap_LocalSendFaultRetiresAndBacksOff(t *testing.T) {
 	}
 	{
 		_, _, invalidates, closes := first.counters()
-		assert.False(t, invalidates != 0 || closes != 1, "first stream: invalidates=%d closes=%d, want 0/1 (local send exhaustion is not a confirmed dead connection)", invalidates, closes)
+		assert.False(t, invalidates != 0 || closes != 1, "first attempt: invalidates=%d closes=%d, want 0/1 (local send exhaustion is not a confirmed dead connection)", invalidates, closes)
 	}
 	{
 		got := first.retireCount()
-		assert.Equal(t, 1, got, "first stream retires = %d, want 1", got)
+		assert.Equal(t, 1, got, "first attempt retires = %d, want 1", got)
 	}
-	assertPathEvents(t, first, 1, 0)
+	assertAborts(t, first, 1, 0)
 }
 
-// 传输层不支持按代失效时退回全局回收：否则这次重拨会拿回同一条死连接。
-func TestOpenAndBootstrap_LocalSendFaultFallsBackToCloseIdle(t *testing.T) {
-	first := &mockStream{writeErr: errLocalSendFault}
-	tr := &mockTransport{streams: []transport.Stream{first, &mockStream{}}}
-	h := newSendFaultTestHandler(tr, 5*time.Millisecond)
+// 没有实际治理到连接时退回全局回收：否则这次重拨会拿回同一条死连接。
+func TestOpen_LocalSendFaultFallsBackToCloseIdle(t *testing.T) {
+	first := &mockAttempt{writeErr: errLocalSendFault, retireFails: true}
+	tr := &mockTransport{attempts: []transport.Attempt{first, &mockAttempt{}}}
+	o := newSendFaultTestOpener(tr, 5*time.Millisecond)
 
-	bs, err := h.openAndBootstrap(context.Background(), testTCPRequest("example.com:443"))
+	bs, err := o.Open(context.Background(), testTCPRequest("example.com:443"))
 	require.NoError(t, err, "expected success after retry, got")
-	defer bs.stream.Close() //nolint:errcheck
+	defer bs.Stream.Close() //nolint:errcheck
 
 	{
 		got := tr.closeIdleCalls()
-		assert.Equal(t, 1, got, "CloseIdle calls = %d, want 1 (fallback when the stream only has default invalidation)", got)
+		assert.Equal(t, 1, got, "CloseIdle calls = %d, want 1 (fallback when abort reports unhandled)", got)
 	}
 }
 
 // 按代退役返回 false（连接已换代或没有对象）时，同样必须走全局回收兜底。
-func TestOpenAndBootstrap_RetireNoOpFallsBackToCloseIdle(t *testing.T) {
-	first := failingBootstrapStream()
+func TestOpen_RetireNoOpFallsBackToCloseIdle(t *testing.T) {
+	first := failingBootstrapAttempt()
 	first.retireFails = true
-	tr := &mockTransport{streams: []transport.Stream{first, &awaitableStream{}}}
-	h := newSendFaultTestHandler(tr, 5*time.Millisecond)
+	tr := &mockTransport{attempts: []transport.Attempt{first, &mockAttempt{}}}
+	o := newSendFaultTestOpener(tr, 5*time.Millisecond)
 
-	bs, err := h.openAndBootstrap(context.Background(), testTCPRequest("example.com:443"))
+	bs, err := o.Open(context.Background(), testTCPRequest("example.com:443"))
 	require.NoError(t, err, "expected success after retry, got")
-	defer bs.stream.Close() //nolint:errcheck
+	defer bs.Stream.Close() //nolint:errcheck
 
 	{
 		got := tr.closeIdleCalls()
-		require.Equal(t, 1, got, "CloseIdle calls = %d, want 1 when RetireConn reports no-op", got)
+		require.Equal(t, 1, got, "CloseIdle calls = %d, want 1 when Abort reports unhandled", got)
 	}
 	{
 		_, _, invalidates, closes := first.counters()
-		require.False(t, invalidates != 0 || closes != 1, "first stream: invalidates=%d closes=%d, want 0/1", invalidates, closes)
+		require.False(t, invalidates != 0 || closes != 1, "first attempt: invalidates=%d closes=%d, want 0/1", invalidates, closes)
 	}
 	{
 		got := first.retireCount()
-		require.Equal(t, 1, got, "first stream retires = %d, want 1", got)
+		require.Equal(t, 1, got, "first attempt retires = %d, want 1", got)
 	}
-	assertPathEvents(t, first, 0, 0)
+	// 会话层仍调用了一次软退役，只是底层报告未处理（因此没有路径结论、走了 CloseIdle 兜底）。
+	assertAborts(t, first, 1, 0)
 }
 
 // 堵点在本机时第三次拨号不会更好：一次重试后就放弃，别把重试预算烧成 socket 风暴。
-func TestOpenAndBootstrap_LocalSendFaultStopsAfterOneRetry(t *testing.T) {
-	tr := &mockTransport{streams: []transport.Stream{
-		failingBootstrapStream(),
-		failingBootstrapStream(),
-		failingBootstrapStream(),
+func TestOpen_LocalSendFaultStopsAfterOneRetry(t *testing.T) {
+	tr := &mockTransport{attempts: []transport.Attempt{
+		failingBootstrapAttempt(),
+		failingBootstrapAttempt(),
+		failingBootstrapAttempt(),
 	}}
-	h := newSendFaultTestHandler(tr, 5*time.Millisecond)
+	o := newSendFaultTestOpener(tr, 5*time.Millisecond)
 
-	_, err := h.openAndBootstrap(context.Background(), testTCPRequest("example.com:443"))
+	_, err := o.Open(context.Background(), testTCPRequest("example.com:443"))
 	require.Error(t, err, "expected an error, got nil")
 	require.ErrorContains(t, err, "write handshake", "error = %v, want it to wrap the write failure", err)
 	{
@@ -132,15 +131,15 @@ func TestOpenAndBootstrap_LocalSendFaultStopsAfterOneRetry(t *testing.T) {
 }
 
 // 熔断窗是跨流共享的：抖动期间新到的流也要等，而不是立刻再拨一条。
-func TestOpenAndBootstrap_WaitsOutSharedFaultWindow(t *testing.T) {
-	tr := &mockTransport{streams: []transport.Stream{&mockStream{}}}
-	h := newSendFaultTestHandler(tr, 30*time.Millisecond)
-	h.sendFault.arm() // 另一条流刚撞上本机发送资源枯竭
+func TestOpen_WaitsOutSharedFaultWindow(t *testing.T) {
+	tr := &mockTransport{attempts: []transport.Attempt{&mockAttempt{}}}
+	o := newSendFaultTestOpener(tr, 30*time.Millisecond)
+	o.sendFault.arm() // 另一条流刚撞上本机发送资源枯竭
 
 	start := time.Now()
-	bs, err := h.openAndBootstrap(context.Background(), testTCPRequest("example.com:443"))
+	bs, err := o.Open(context.Background(), testTCPRequest("example.com:443"))
 	require.NoError(t, err, "unexpected error")
-	defer bs.stream.Close() //nolint:errcheck
+	defer bs.Stream.Close() //nolint:errcheck
 
 	{
 		elapsed := time.Since(start)
@@ -153,23 +152,23 @@ func TestOpenAndBootstrap_WaitsOutSharedFaultWindow(t *testing.T) {
 }
 
 // 有流写成功（clear）之后，正在等窗口的流应当立刻放行，而不是等满整窗。
-func TestOpenAndBootstrap_RecoveryReleasesWaitingStream(t *testing.T) {
+func TestOpen_RecoveryReleasesWaitingStream(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		tr := &mockTransport{streams: []transport.Stream{&mockStream{}}}
-		h := newSendFaultTestHandler(tr, time.Second)
-		h.sendFault.arm()
+		tr := &mockTransport{attempts: []transport.Attempt{&mockAttempt{}}}
+		o := newSendFaultTestOpener(tr, time.Second)
+		o.sendFault.arm()
 
 		done := make(chan error, 1)
 		go func() {
-			bs, err := h.openAndBootstrap(context.Background(), testTCPRequest("example.com:443"))
+			bs, err := o.Open(context.Background(), testTCPRequest("example.com:443"))
 			if err == nil {
-				bs.stream.Close() //nolint:errcheck
+				bs.Stream.Close() //nolint:errcheck
 			}
 			done <- err
 		}()
 
 		synctest.Wait() // 流已经在等熔断窗
-		h.sendFault.clear()
+		o.sendFault.clear()
 
 		select {
 		case err := <-done:
@@ -184,14 +183,14 @@ func TestOpenAndBootstrap_RecoveryReleasesWaitingStream(t *testing.T) {
 	})
 }
 
-func TestOpenAndBootstrap_FaultWaitHonorsContext(t *testing.T) {
+func TestOpen_FaultWaitHonorsContext(t *testing.T) {
 	tr := &mockTransport{}
-	h := newSendFaultTestHandler(tr, time.Second)
-	h.sendFault.arm()
+	o := newSendFaultTestOpener(tr, time.Second)
+	o.sendFault.arm()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, err := h.openAndBootstrap(ctx, testTCPRequest("example.com:443"))
+	_, err := o.Open(ctx, testTCPRequest("example.com:443"))
 	require.ErrorIs(t, err, context.Canceled, "error = %v, want context.Canceled", err)
 	{
 		got := tr.openCalls()
@@ -199,21 +198,21 @@ func TestOpenAndBootstrap_FaultWaitHonorsContext(t *testing.T) {
 	}
 }
 
-// 非本机发送类写失败维持原逻辑：无法断言连接已死，只能等 RoundTrip 收敛后全局回收。
-func TestOpenAndBootstrap_UnclassifiedWriteErrorKeepsGlobalFallback(t *testing.T) {
-	tr := &mockTransport{streams: []transport.Stream{
-		&mockStream{writeErr: io.ErrClosedPipe},
-		&mockStream{},
+// 非本机发送类写失败维持原逻辑：没有实际治理到连接时只能等 RoundTrip 收敛后全局回收。
+func TestOpen_UnclassifiedWriteErrorKeepsGlobalFallback(t *testing.T) {
+	tr := &mockTransport{attempts: []transport.Attempt{
+		&mockAttempt{writeErr: io.ErrClosedPipe, retireFails: true},
+		&mockAttempt{},
 	}}
-	h := newTestStreamHandler(tr)
+	o := newTestOpener(tr)
 
-	bs, err := h.openAndBootstrap(context.Background(), testTCPRequest("example.com:443"))
+	bs, err := o.Open(context.Background(), testTCPRequest("example.com:443"))
 	require.NoError(t, err, "expected success after retry, got")
-	defer bs.stream.Close() //nolint:errcheck
+	defer bs.Stream.Close() //nolint:errcheck
 
 	{
 		got := tr.closeIdleCalls()
-		assert.Equal(t, 1, got, "CloseIdle calls = %d, want 1 (unchanged fallback for unclassified write errors)", got)
+		assert.Equal(t, 1, got, "CloseIdle calls = %d, want 1 (unchanged fallback for unhandled abort)", got)
 	}
 }
 
@@ -235,7 +234,7 @@ func newSendFaultBurstTransport(wave int) *sendFaultBurstTransport {
 	return t
 }
 
-func (t *sendFaultBurstTransport) Open(context.Context, transport.OpenRequest) (transport.Stream, error) {
+func (t *sendFaultBurstTransport) Open(context.Context, transport.OpenRequest) (transport.Attempt, error) {
 	t.mu.Lock()
 	t.opens++
 	if t.arrived < t.wave {
@@ -246,10 +245,10 @@ func (t *sendFaultBurstTransport) Open(context.Context, transport.OpenRequest) (
 		released := t.released
 		t.mu.Unlock()
 		<-released
-		return failingBootstrapStream(), nil
+		return failingBootstrapAttempt(), nil
 	}
 	t.mu.Unlock()
-	return &awaitableStream{}, nil
+	return &mockAttempt{}, nil
 }
 
 func (t *sendFaultBurstTransport) CloseIdle() {
@@ -268,7 +267,7 @@ func (t *sendFaultBurstTransport) counts() (opens, closeIdles int) {
 }
 
 // runBootstrapBurst 让 wave 条流在同一毫秒失败，等它们全部重拨完成后返回耗时。
-func runBootstrapBurst(t *testing.T, h *StreamHandler, tr *sendFaultBurstTransport, wave int) time.Duration {
+func runBootstrapBurst(t *testing.T, o *Opener, tr *sendFaultBurstTransport, wave int) time.Duration {
 	t.Helper()
 	// 并发全由测试自己构造：万一 Open 没凑齐一波，栅栏不能把测试挂死。
 	watchdog := time.AfterFunc(5*time.Second, tr.release)
@@ -279,9 +278,9 @@ func runBootstrapBurst(t *testing.T, h *StreamHandler, tr *sendFaultBurstTranspo
 	errs := make(chan error, wave)
 	for range wave {
 		wg.Go(func() {
-			bs, err := h.openAndBootstrap(context.Background(), testTCPRequest("example.com:443"))
+			bs, err := o.Open(context.Background(), testTCPRequest("example.com:443"))
 			if err == nil {
-				bs.stream.Close() //nolint:errcheck
+				bs.Stream.Close() //nolint:errcheck
 			}
 			errs <- err
 		})
@@ -296,12 +295,12 @@ func runBootstrapBurst(t *testing.T, h *StreamHandler, tr *sendFaultBurstTranspo
 
 // 抖动会让一条连接上的所有流同时失败。各流各自重拨三次是实测的 socket 风暴来源：熔断窗
 // 共享之后每条流只多拨一次，且不再整池 CloseIdle。
-func TestOpenAndBootstrap_ConcurrentLocalSendFaultSharesOneWindow(t *testing.T) {
+func TestOpen_ConcurrentLocalSendFaultSharesOneWindow(t *testing.T) {
 	const streams = 16
 	tr := newSendFaultBurstTransport(streams)
-	h := newSendFaultTestHandler(tr, 20*time.Millisecond)
+	o := newSendFaultTestOpener(tr, 20*time.Millisecond)
 
-	runBootstrapBurst(t, h, tr, streams)
+	runBootstrapBurst(t, o, tr, streams)
 
 	{
 		opens, _ := tr.counts()
@@ -315,12 +314,12 @@ func TestOpenAndBootstrap_ConcurrentLocalSendFaultSharesOneWindow(t *testing.T) 
 
 // 同一波里的并发失败要抬高档位：重试预算只有一次，重试等多久完全由窗口决定，窗口停在
 // 首档（20ms）就等于放弃这次抖动里的所有请求。
-func TestOpenAndBootstrap_ConcurrentLocalSendFaultExtendsWindow(t *testing.T) {
+func TestOpen_ConcurrentLocalSendFaultExtendsWindow(t *testing.T) {
 	const streams = 16
 	tr := newSendFaultBurstTransport(streams)
-	h := newSendFaultTestHandlerWith(tr, 20*time.Millisecond, 200*time.Millisecond)
+	o := newSendFaultTestOpenerWith(tr, 20*time.Millisecond, 200*time.Millisecond)
 
-	elapsed := runBootstrapBurst(t, h, tr, streams)
+	elapsed := runBootstrapBurst(t, o, tr, streams)
 
 	assert.GreaterOrEqual(t, elapsed, 150*time.Millisecond, "burst recovered after %v, want the window extended past the first tier", elapsed)
 	{
@@ -351,7 +350,7 @@ func newSendFaultOutageTransport(wave int, outage time.Duration) *sendFaultOutag
 	return t
 }
 
-func (t *sendFaultOutageTransport) Open(context.Context, transport.OpenRequest) (transport.Stream, error) {
+func (t *sendFaultOutageTransport) Open(context.Context, transport.OpenRequest) (transport.Attempt, error) {
 	t.mu.Lock()
 	t.opens++
 	blocking := t.arrived < t.wave
@@ -367,9 +366,9 @@ func (t *sendFaultOutageTransport) Open(context.Context, transport.OpenRequest) 
 		<-released
 	}
 	if time.Now().Before(t.outageEnd) {
-		return failingBootstrapStream(), nil
+		return failingBootstrapAttempt(), nil
 	}
-	return &awaitableStream{}, nil
+	return &mockAttempt{}, nil
 }
 
 func (t *sendFaultOutageTransport) CloseIdle() {}
@@ -386,20 +385,20 @@ func (t *sendFaultOutageTransport) openCount() int {
 }
 
 // 重试必须落在抖动结束之后：窗口若停在首档，重拨就在过渡期里再失败一次，用户的 CONNECT
-// 就永远好不了（openAndBootstrap 是最后一层，没有更高层的重试）。
-func TestOpenAndBootstrap_SendFaultOutlastsShortOutage(t *testing.T) {
+// 就永远好不了（Opener.Open 是最后一层，没有更高层的重试）。
+func TestOpen_SendFaultOutlastsShortOutage(t *testing.T) {
 	const streams = 8
 	const outage = 150 * time.Millisecond
 	tr := newSendFaultOutageTransport(streams, outage)
-	h := newSendFaultTestHandlerWith(tr, 30*time.Millisecond, time.Second)
+	o := newSendFaultTestOpenerWith(tr, 30*time.Millisecond, time.Second)
 
 	var wg sync.WaitGroup
 	errs := make(chan error, streams)
 	for range streams {
 		wg.Go(func() {
-			bs, err := h.openAndBootstrap(context.Background(), testTCPRequest("example.com:443"))
+			bs, err := o.Open(context.Background(), testTCPRequest("example.com:443"))
 			if err == nil {
-				bs.stream.Close() //nolint:errcheck
+				bs.Stream.Close() //nolint:errcheck
 			}
 			errs <- err
 		})

@@ -28,8 +28,6 @@ import (
 
 // scriptedUDPStream 是 transport.Stream：Write 追加到可回读缓冲，Read 从注入缓冲读取。
 type scriptedUDPStream struct {
-	transport.StreamBase
-
 	mu       sync.Mutex
 	written  []byte
 	injected bytes.Buffer
@@ -197,7 +195,7 @@ func TestUDPProxyRelayCountsRawBytes(t *testing.T) {
 		require.NoError(t, err, "proxyUDPRelay(follow)")
 	}
 
-	codec := newUDPSessionCodec(t, h.masterKey, tr.salts[0])
+	codec := newUDPSessionCodec(t, testStreamMasterKey(), tr.salts[0])
 	stream.inject(codec.serverRecord(t, reply))
 
 	waitFor(t, 5*time.Second, func() bool {
@@ -239,7 +237,7 @@ func TestUDPProxyRelayTunnelsEachPayloadOnce(t *testing.T) {
 		require.NoError(t, err, "flush shaper")
 	}
 
-	codec := newUDPSessionCodec(t, h.masterKey, tr.salts[0])
+	codec := newUDPSessionCodec(t, testStreamMasterKey(), tr.salts[0])
 	var got [][]byte
 	// shaper 异步冲刷且首个数据报由引导记录承载，只能轮询到全部数据报出现。
 	require.Eventually(t, func() bool {
@@ -369,7 +367,7 @@ func TestUDPProxyDNSRepliesCountRawBytes(t *testing.T) {
 		require.NoError(t, err, "proxyUDPQuery")
 	}
 
-	codec := newUDPSessionCodec(t, h.masterKey, tr.salts[0])
+	codec := newUDPSessionCodec(t, testStreamMasterKey(), tr.salts[0])
 	stream.inject(codec.serverRecord(t, packed))
 
 	select {
