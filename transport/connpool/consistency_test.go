@@ -104,6 +104,19 @@ func parseIndices(s string) []int {
 	return idxs
 }
 
+func TestH2StatsConnsCountConnectedSlots(t *testing.T) {
+	slots := []*transportSlot{{idx: 0}, {idx: 1}, {idx: 2}, {idx: 3}}
+	slots[0].gen.Store(&slotTransport{})
+	slots[0].gen.Load().conn.Store(NewConn(nil))
+	sch := newH2Scheduler(4, slots, 2, 2)
+	sch.priority.liveCount.Store(2)
+	sch.bulk.liveCount.Store(2)
+
+	st := sch.Stats()
+	require.Equal(t, PoolStats{Live: 2, Conns: 1, Status: "[0:0:idle, 1:0:idle]"}, st.Priority)
+	require.Equal(t, PoolStats{Live: 2, Status: "[0:0:idle, 1:0:idle]"}, st.Bulk)
+}
+
 // TestGrowEventRingOrderAndCap 验证增长事件环形缓冲：最新在前、
 // 上限为 maxGrowEvents、携带触发请求的 endpoint 与 target。
 func TestGrowEventRingOrderAndCap(t *testing.T) {
