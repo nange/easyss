@@ -8,6 +8,7 @@ import (
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/log"
 	"github.com/nange/easyss/v3/stats"
+	"github.com/nange/easyss/v3/transport"
 )
 
 // suspendOrigin 必须由 time.Now() 产生：time.Time.Sub 只在两边都带单调读数时才走单调钟，
@@ -60,7 +61,14 @@ func (t *poolTransport) observeSuspend(now time.Time) {
 	}
 	stats.RecordSuspendDetected()
 
-	armed, retired := t.sched.OnSuspend(now)
+	var armed, retired int
+	for _, ev := range t.sched.OnSuspend(now) {
+		if summary, ok := ev.(suspendEvent); ok {
+			armed, retired = summary.armed, summary.retired
+			continue
+		}
+		t.applySchedEvents([]schedEvent{ev}, transport.OpenRequest{})
+	}
 	if armed > 0 {
 		log.Info("[TRANSPORT] suspend detected, slots marked for reverify",
 			"divergence", divergence.Round(time.Second),
@@ -88,7 +96,7 @@ func (t *poolTransport) runHealth(ctx context.Context) {
 		case <-ticker.C:
 			now := time.Now()
 			t.observeSuspend(now)
-			t.sched.Tick(now, interval)
+			t.applySchedEvents(t.sched.Tick(now, interval), transport.OpenRequest{})
 			// 突发后没有新样本触发窗口滚动，被压掉的最后一批只能靠这里交代。
 			t.slowRTT.flushDue(now)
 		case <-ctx.Done():

@@ -90,33 +90,40 @@ func waitPoolSignal(t *testing.T, what string, ch <-chan struct{}) {
 	}
 }
 
+// applySchedEventsAsync 模拟引擎在调度锁外异步执行策略事件；阻塞的 Pool 调用只能卡住这里。
+func applySchedEventsAsync(events []schedEvent) <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		applySchedEventsForTest(events)
+	}()
+	return done
+}
+
 func TestH2CloseIdleRunsPoolCallsOutsideSchedulerLock(t *testing.T) {
 	t.Run("retire old generation", func(t *testing.T) {
 		gate := newBlockingPoolGate()
 		t.Cleanup(gate.releaseAll)
 		sch, f := newBlockingH2Scheduler(gate, false, true, 2, 1, 1)
-		if pool, live := sch.Grow(true); pool != "priority" || live != 1 {
-			require.FailNowf(t, "unexpected initial grow", "Grow(true) = %q, %d; want priority, 1", pool, live)
+		if pool, live := sch.grow(true); pool != sch.priority || live != 1 {
+			require.FailNowf(t, "unexpected initial grow", "grow(true) = %v, %d; want priority, 1", pool, live)
 		}
 		slot := sch.priority.slots[0]
 		oldGen := slot.generation()
 		oldPool := f.pool(0)
 
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			sch.CloseIdle()
-		}()
+		events := sch.CloseIdle()
+		require.NotSame(t, oldGen, slot.generation(), "the successor generation must be installed before the engine retires the old pool")
+		done := applySchedEventsAsync(events)
 		waitPoolSignal(t, "RetireNewDials during CloseIdle", gate.retireEntered)
 
-		require.NotSame(t, oldGen, slot.generation(), "the successor generation must be installed before the old pool is retired")
 		var acquired *transportSlot
 		mustFinishWhileBlocked(t, "Acquire", func() {
-			acquired = sch.Acquire(true)
+			acquired = acquireSlot(sch, true)
 			acquired.releaseStream()
 		})
 		require.NotSame(t, oldGen, acquired.generation(), "a new stream must not land on the retiring generation")
-		mustFinishWhileBlocked(t, "Stats", func() { _ = sch.Stats() })
+		mustFinishWhileBlocked(t, "Snapshot", func() { _ = sch.Snapshot() })
 
 		gate.retireReleaseOnce.Do(func() { close(gate.retireRelease) })
 		waitPoolSignal(t, "CloseIdle after the pool was unblocked", done)
@@ -128,33 +135,30 @@ func TestH2CloseIdleRunsPoolCallsOutsideSchedulerLock(t *testing.T) {
 		gate := newBlockingPoolGate()
 		t.Cleanup(gate.releaseAll)
 		sch, f := newBlockingH2Scheduler(gate, true, false, 2, 1, 1)
-		if pool, live := sch.Grow(true); pool != "priority" || live != 1 {
-			require.FailNowf(t, "unexpected initial grow", "Grow(true) = %q, %d; want priority, 1", pool, live)
+		if pool, live := sch.grow(true); pool != sch.priority || live != 1 {
+			require.FailNowf(t, "unexpected initial grow", "grow(true) = %v, %d; want priority, 1", pool, live)
+		}
+		if pool, live := sch.grow(false); pool != sch.bulk || live != 1 {
+			require.FailNowf(t, "unexpected bulk grow", "grow(false) = %v, %d; want bulk, 1", pool, live)
 		}
 		oldGen := sch.priority.slots[0].generation()
+		oldBulkGen := sch.bulk.slots[0].generation()
 
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			sch.CloseIdle()
-		}()
+		events := sch.CloseIdle()
+		require.NotSame(t, oldGen, sch.priority.slots[0].generation(), "CloseIdle must shrink the idle priority slot when deciding")
+		require.NotSame(t, oldBulkGen, sch.bulk.slots[0].generation(), "CloseIdle must shrink the idle bulk slot when deciding")
+		done := applySchedEventsAsync(events)
 		waitPoolSignal(t, "CloseIdleConnections during CloseIdle", gate.idleEntered)
 
-		// CloseIdle 关闭空闲连接时不能仍持有调度读锁，否则 Grow 这样的写路径会被卡住。
-		var grown string
-		mustFinishWhileBlocked(t, "Grow", func() {
-			grown, _ = sch.Grow(false)
-		})
-		require.Equal(t, "bulk", grown, "Grow pool while CloseIdle is closing idle connections")
+		// 引擎阻塞在旧池的空闲回收上时，调度器的选择/扩容/快照都不能被卡住。
 		mustFinishWhileBlocked(t, "Acquire", func() {
-			slot := sch.Acquire(true)
+			slot := acquireSlot(sch, false)
 			slot.releaseStream()
 		})
-		mustFinishWhileBlocked(t, "Stats", func() { _ = sch.Stats() })
+		mustFinishWhileBlocked(t, "Snapshot", func() { _ = sch.Snapshot() })
 
 		gate.idleReleaseOnce.Do(func() { close(gate.idleRelease) })
 		waitPoolSignal(t, "CloseIdle after the pool was unblocked", done)
-		require.NotSame(t, oldGen, sch.priority.slots[0].generation(), "CloseIdle must still shrink the idle slot after closing connections")
 		require.Equal(t, int32(1), f.pool(0).retireDials.Load(), "RetireNewDials calls on the priority pool")
 		require.Equal(t, int32(1), f.pool(1).retireDials.Load(), "RetireNewDials calls on the bulk pool")
 		waitFor(t, "old priority pool closed", func() bool { return f.pool(0).closes.Load() == 1 })
@@ -162,7 +166,7 @@ func TestH2CloseIdleRunsPoolCallsOutsideSchedulerLock(t *testing.T) {
 	})
 }
 
-// h2 健康周期里的退化退役必须在释放调度锁之后才调用旧池的 RetireNewDials。
+// h2 健康周期里的退化退役必须在调度决策返回之后、在调度锁之外才调用旧池的 RetireNewDials。
 func TestH2TickRunsHealthRetirePoolCallOutsideSchedulerLock(t *testing.T) {
 	stats.ResetCounters()
 	t.Cleanup(stats.ResetCounters)
@@ -171,27 +175,24 @@ func TestH2TickRunsHealthRetirePoolCallOutsideSchedulerLock(t *testing.T) {
 	t.Cleanup(gate.releaseAll)
 	sch, f := newBlockingH2Scheduler(gate, false, true, 2, 1, 1)
 	sch.health = &h2Health{sched: sch, probeUnsupported: true}
-	if pool, live := sch.Grow(true); pool != "priority" || live != 1 {
-		require.FailNowf(t, "unexpected initial grow", "Grow(true) = %q, %d; want priority, 1", pool, live)
+	if pool, live := sch.grow(true); pool != sch.priority || live != 1 {
+		require.FailNowf(t, "unexpected initial grow", "grow(true) = %v, %d; want priority, 1", pool, live)
 	}
 	slot := sch.priority.slots[0]
 	slot.degraded.Store(true)
 	oldGen := slot.generation()
 	oldPool := f.pool(0)
 
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		sch.Tick(time.Now(), config.HealthCheckInterval)
-	}()
+	events := sch.Tick(time.Now(), config.HealthCheckInterval)
+	require.NotSame(t, oldGen, slot.generation(), "the successor generation must be installed before the engine retires the old pool")
+	done := applySchedEventsAsync(events)
 	waitPoolSignal(t, "RetireNewDials during h2 Tick", gate.retireEntered)
 
-	require.NotSame(t, oldGen, slot.generation(), "the successor generation must be installed before the old pool is retired")
 	mustFinishWhileBlocked(t, "Acquire", func() {
-		acquired := sch.Acquire(true)
+		acquired := acquireSlot(sch, true)
 		acquired.releaseStream()
 	})
-	mustFinishWhileBlocked(t, "Stats", func() { _ = sch.Stats() })
+	mustFinishWhileBlocked(t, "Snapshot", func() { _ = sch.Snapshot() })
 
 	gate.retireReleaseOnce.Do(func() { close(gate.retireRelease) })
 	waitPoolSignal(t, "h2 Tick after the pool was unblocked", done)
@@ -208,21 +209,18 @@ func TestH3TickRunsPoolCallsOutsideSchedulerLock(t *testing.T) {
 	oldGen := slot.generation()
 	oldPool := f.pool(0)
 
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		sch.Tick(time.Now(), time.Second)
-	}()
+	events := sch.Tick(time.Now(), time.Second)
+	require.NotSame(t, oldGen, slot.generation(), "draining the only slot must install the successor before the engine retires the old pool")
+	done := applySchedEventsAsync(events)
 	waitPoolSignal(t, "RetireNewDials during h3 Tick", gate.retireEntered)
 
-	require.NotSame(t, oldGen, slot.generation(), "draining the only slot must install the successor before retiring the old pool")
 	var acquired *transportSlot
 	mustFinishWhileBlocked(t, "Acquire", func() {
-		acquired = sch.Acquire(false)
+		acquired = acquireSlot(sch, false)
 		acquired.releaseStream()
 	})
 	require.NotSame(t, oldGen, acquired.generation(), "a new stream must not land on the retiring generation")
-	mustFinishWhileBlocked(t, "Stats", func() { _ = sch.Stats() })
+	mustFinishWhileBlocked(t, "Snapshot", func() { _ = sch.Snapshot() })
 
 	gate.retireReleaseOnce.Do(func() { close(gate.retireRelease) })
 	waitPoolSignal(t, "h3 Tick after the pool was unblocked", done)
@@ -239,19 +237,16 @@ func TestH3CloseIdleRunsPoolCallsOutsideSchedulerLock(t *testing.T) {
 	oldGen := slot.generation()
 	oldPool := f.pool(0)
 
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		sch.CloseIdle()
-	}()
+	events := sch.CloseIdle()
+	require.NotSame(t, oldGen, slot.generation(), "CloseIdle must install the successor before the engine retires the old pool")
+	done := applySchedEventsAsync(events)
 	waitPoolSignal(t, "RetireNewDials during h3 CloseIdle", gate.retireEntered)
 
-	require.NotSame(t, oldGen, slot.generation(), "CloseIdle must install the successor before retiring the old pool")
 	mustFinishWhileBlocked(t, "Acquire", func() {
-		acquired := sch.Acquire(false)
+		acquired := acquireSlot(sch, false)
 		acquired.releaseStream()
 	})
-	mustFinishWhileBlocked(t, "Stats", func() { _ = sch.Stats() })
+	mustFinishWhileBlocked(t, "Snapshot", func() { _ = sch.Snapshot() })
 
 	gate.retireReleaseOnce.Do(func() { close(gate.retireRelease) })
 	waitPoolSignal(t, "h3 CloseIdle after the pool was unblocked", done)

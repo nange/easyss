@@ -2,6 +2,7 @@ package connpool
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -53,6 +54,7 @@ func (p *reviewPool) Close() error {
 }
 
 func (p *reviewPool) ConnAlive() bool            { return p.alive.Load() }
+func (p *reviewPool) ResolveConn(net.Conn) *Conn { return nil }
 func (p *reviewPool) SameGenerationRedial() bool { return false }
 func (p *reviewPool) RetireNewDials()            {}
 
@@ -357,9 +359,10 @@ func TestH2RetireRemovesAndAdvancesUnderSchedulerLock(t *testing.T) {
 
 	entered, release := f.blockNext()
 	retireDone := make(chan struct{})
+	var retireEvents []schedEvent
 	go func() {
 		defer close(retireDone)
-		sch.health.retire(0, slot)
+		retireEvents = sch.health.retire(0, slot)
 	}()
 	select {
 	case <-entered:
@@ -378,8 +381,7 @@ func TestH2RetireRemovesAndAdvancesUnderSchedulerLock(t *testing.T) {
 
 	acquired := make(chan *transportSlot, 1)
 	go func() {
-		sch.Grow(true)
-		acquired <- sch.Acquire(true)
+		acquired <- acquireSlot(sch, true)
 	}()
 	select {
 	case s := <-acquired:
@@ -395,6 +397,7 @@ func TestH2RetireRemovesAndAdvancesUnderSchedulerLock(t *testing.T) {
 	case <-time.After(time.Second):
 		require.Fail(t, "retire did not finish")
 	}
+	applySchedEventsForTest(retireEvents)
 	var next *transportSlot
 	select {
 	case next = <-acquired:
@@ -418,15 +421,15 @@ func TestH2RetireRemovesAndAdvancesUnderSchedulerLock(t *testing.T) {
 
 // h3：连接消失（池不再存活）时，轮换截止时间与字节预算都必须作废，不能凭旧字节误触发轮换。
 func TestH3DisappearedConnResetsDeadlineAndByteBudget(t *testing.T) {
-	sched, f := newH3Fixture(t, 8)
+	sched, _ := newH3Fixture(t, 8)
 	s := sched.slots[0]
 	base := time.Now()
-	f.pool(0).alive.Store(true)
-	sched.Tick(base, time.Second)
+	setPoolAlive(sched.slots[0], true)
+	tickSched(sched, base, time.Second)
 	require.NotZero(t, s.expireAt.Load(), "a live pool must arm the rotation deadline")
 	s.connBytes.Store(config.HTTP3ConnMaxBytes)
-	f.pool(0).alive.Store(false)
-	sched.Tick(base.Add(2*time.Minute), time.Second)
+	setPoolAlive(sched.slots[0], false)
+	tickSched(sched, base.Add(2*time.Minute), time.Second)
 
 	{
 		got := s.expireAt.Load()
@@ -439,9 +442,9 @@ func TestH3DisappearedConnResetsDeadlineAndByteBudget(t *testing.T) {
 	require.False(t, s.expiring.Load(), "a disappeared connection must not be rotated by the old byte budget")
 	require.Equal(t, 1, sched.live, "live slots = %d, want 1 (no successor for a dead connection)", sched.live)
 
-	f.pool(0).alive.Store(true)
+	setPoolAlive(sched.slots[0], true)
 	nextNow := base.Add(2*time.Minute + time.Second)
-	sched.Tick(nextNow, time.Second)
+	tickSched(sched, nextNow, time.Second)
 	{
 		got := s.expireAt.Load()
 		require.Greater(t, got, nextNow.UnixNano(), "redialed connection deadline = %d, want after %d", got, nextNow.UnixNano())
@@ -496,7 +499,7 @@ func TestH3RegisterConnOnRetiredGenerationIsIgnored(t *testing.T) {
 func TestH3LateOldConnRetireKeepsNewGeneration(t *testing.T) {
 	sched, f := newH3Fixture(t, 8)
 	s := sched.slots[0]
-	f.pool(0).alive.Store(true)
+	setPoolAlive(sched.slots[0], true)
 	oldGen := s.generation()
 	oldTok := oldGen.RegisterConn(&countingConn{})
 
@@ -507,7 +510,7 @@ func TestH3LateOldConnRetireKeepsNewGeneration(t *testing.T) {
 	sched.mu.Lock()
 	retired := sched.drainLocked()
 	sched.mu.Unlock()
-	finalizeRetired(retired)
+	applySchedEventsForTest(retired)
 	require.NotSame(t, oldGen, s.generation(), "draining the only slot must rotate it in place")
 	waitFor(t, "old generation pool closed", func() bool { return f.closed()-closedBefore == 1 })
 	{
@@ -591,6 +594,7 @@ func (p *probeReviewPool) CloseIdleConnections()      { p.idle.Add(1) }
 func (p *probeReviewPool) RetireNewDials()            {}
 func (p *probeReviewPool) Close() error               { p.closed.Add(1); return nil }
 func (p *probeReviewPool) ConnAlive() bool            { return true }
+func (p *probeReviewPool) ResolveConn(net.Conn) *Conn { return nil }
 func (p *probeReviewPool) SameGenerationRedial() bool { return false }
 
 type probeReviewFactory struct {
@@ -695,8 +699,8 @@ func TestProbeOccupancyProtectsH2SlotFromReclaimAndRetire(t *testing.T) {
 	oldGen := slot.generation()
 	oldPool := oldGen.pool.(*reviewPool)
 
-	got := sch.AcquireProbe(true)
-	require.Same(t, slot, got, "AcquireProbe returned slot %p, want %p", got, slot)
+	got := acquireProbeSlot(sch, true)
+	require.Same(t, slot, got, "probe Acquire returned slot %p, want %p", got, slot)
 	require.False(t, slot.active.Load() != 0 || slot.probeActive.Load() != 1, "probe counters: active=%d probe=%d, want 0/1", slot.active.Load(), slot.probeActive.Load())
 	{
 		live := sch.priority.liveCount.Load()
@@ -715,7 +719,7 @@ func TestProbeOccupancyProtectsH2SlotFromReclaimAndRetire(t *testing.T) {
 	}
 
 	// 健康循环的退化退役必须被探针位挡住。
-	lc.retire(0, slot)
+	applySchedEventsForTest(lc.retire(0, slot))
 	require.False(t, sch.priority.liveCount.Load() != 1 || slot.generation() != oldGen, "retire removed/replaced a probe-held slot")
 	{
 		got := oldPool.closed.Load()
@@ -726,7 +730,7 @@ func TestProbeOccupancyProtectsH2SlotFromReclaimAndRetire(t *testing.T) {
 	lc.idleTimeout = time.Minute
 	slot.idleSince.Store(time.Now().Add(-2 * time.Minute).UnixNano())
 	{
-		n := lc.retireIdlePastH2Timeout(time.Now())
+		_, n := lc.retireIdlePastH2Timeout(time.Now())
 		require.Equal(t, 0, n, "suspend idle sweep retired %d probe-held slots, want 0", n)
 	}
 	require.Same(t, oldGen, slot.generation(), "suspend idle sweep replaced the probe-held generation")
@@ -737,18 +741,18 @@ func TestProbeOccupancyProtectsH2SlotFromReclaimAndRetire(t *testing.T) {
 	slot.probeActive.Store(0)
 	slot.active.Store(4)
 	liveBefore := sch.priority.liveCount.Load()
-	probe := sch.AcquireProbe(true)
+	probe := acquireProbeSlot(sch, true)
 	probe.releaseProbe()
-	require.Equal(t, liveBefore, sch.priority.liveCount.Load(), "AcquireProbe grew the pool")
+	require.Equal(t, liveBefore, sch.priority.liveCount.Load(), "probe Acquire grew the pool")
 	snap := stats.Collect()
 	require.False(t, snap.PriorityFallback != 0 || snap.SlotGrownPriority != 0 || snap.TierDegradedScheduled != 0 ||
-		snap.TierRetiringSkipped != 0, "AcquireProbe recorded business scheduling stats: %+v", snap.DispatchStats)
+		snap.TierRetiringSkipped != 0, "probe Acquire recorded business scheduling stats: %+v", snap.DispatchStats)
 
 	// 释放后退役路径恢复：槽位被移除、换代并关掉旧池。
 	slot.active.Store(0)
 	slot.probeActive.Store(1)
 	slot.releaseProbe()
-	lc.retire(0, slot)
+	applySchedEventsForTest(lc.retire(0, slot))
 	require.Zero(t, sch.priority.liveCount.Load(), "liveCount = %d after releasing the probe and retiring, want 0", sch.priority.liveCount.Load())
 	require.NotSame(t, oldGen, slot.generation(), "retire after probe release must advance the generation")
 	waitFor(t, "degraded slot pool closed", func() bool { return oldPool.closed.Load() == 1 })
@@ -761,18 +765,18 @@ func TestProbeOccupancyProtectsH2SlotFromReclaimAndRetire(t *testing.T) {
 // h3：探针不触发拥挤生长/生长统计，且在飞探针阻止到期槽位被原地轮换或缩掉。
 func TestH3ProbeIsolatedAndProtectsSlot(t *testing.T) {
 	sched, f := newH3Fixture(t, 1)
-	f.pool(0).alive.Store(true)
-	f.pool(1).alive.Store(true)
+	setPoolAlive(sched.slots[0], true)
+	setPoolAlive(sched.slots[1], true)
 
 	stats.ResetCounters()
 	t.Cleanup(stats.ResetCounters)
 
-	first := sched.AcquireProbe(true)
+	first := acquireProbeSlot(sched, true)
 	require.Same(t, sched.slots[0], first, "the first probe must land on the only live slot")
 	require.False(t, first.active.Load() != 0 || first.probeActive.Load() != 1, "probe counters: active=%d probe=%d, want 0/1", first.active.Load(), first.probeActive.Load())
 	require.Equal(t, 1, sched.live, "live slots = %d after a probe, want 1 (no growth)", sched.live)
 	// 业务流进来时探针不参与拥挤判定：active 从 0 起算，不会因此生长第二个槽位。
-	biz := sched.Acquire(false)
+	biz := acquireSlot(sched, false)
 	sched.mu.Lock()
 	live := sched.live
 	sched.mu.Unlock()
@@ -797,7 +801,7 @@ func TestH3ProbeIsolatedAndProtectsSlot(t *testing.T) {
 	sched.mu.Lock()
 	retired = sched.drainLocked()
 	sched.mu.Unlock()
-	finalizeRetired(retired)
+	applySchedEventsForTest(retired)
 	require.NotSame(t, oldGen, first.generation(), "expiring slot must rotate in place once the probe released it")
 	waitFor(t, "rotated pool closed", func() bool { return oldPool.closes.Load() == 1 })
 	{
@@ -808,16 +812,16 @@ func TestH3ProbeIsolatedAndProtectsSlot(t *testing.T) {
 	// CloseIdle 不关闭也不缩掉探针占用的槽位。
 	stats.ResetCounters()
 	sched2, f2 := newH3Fixture(t, 1)
-	f2.pool(0).alive.Store(true)
-	f2.pool(1).alive.Store(true)
-	s1 := sched2.Acquire(false)
-	s2 := sched2.Acquire(false)
+	setPoolAlive(sched2.slots[0], true)
+	setPoolAlive(sched2.slots[1], true)
+	s1 := acquireSlot(sched2, false)
+	s2 := acquireSlot(sched2, false)
 	require.Equal(t, 2, sched2.live, "live slots = %d, want 2 after crowding", sched2.live)
 	s1.releaseStream()
 	s2.releaseStream()
-	held := sched2.AcquireProbe(false)
+	held := acquireProbeSlot(sched2, false)
 	require.Same(t, sched2.slots[0], held, "probe landed on slot %p, want slot0 %p", held, sched2.slots[0])
-	sched2.CloseIdle()
+	closeIdleSched(sched2)
 	require.False(t, sched2.live != 1 || sched2.slots[0] != held, "CloseIdle dropped a probe-held slot: live=%d, slot0=%p", sched2.live, sched2.slots[0])
 	{
 		got := f2.pool(0).idleCloses.Load()

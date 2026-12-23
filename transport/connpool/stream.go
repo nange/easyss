@@ -48,8 +48,8 @@ type poolStream struct {
 	attemptActive bool
 	ended         bool
 
-	// trace 由本流独占。适配器在写出请求之前回报身份（h2 经 IdentityConn，h3 经池按
-	// GotConn 的 LocalAddr 解析），因此这条流实际落在哪条连接上不靠猜。
+	// trace 由本流独占。适配器在写出请求之前经池的 ResolveConn 回报身份，这条流实际
+	// 落在哪条连接上不靠猜。
 	trace httptrace.ClientTrace
 	// conn 是 trace 记录的身份；nil 表示这条流尚未拿到连接，或适配器无法解析身份。
 	conn atomic.Pointer[Conn]
@@ -114,9 +114,11 @@ func (s *poolStream) trackWrite(n int) {
 	s.accumulate(n)
 }
 
-// 连接令牌支持连接级统计时优先记到该连接，避免同代旧连接上的流污染新连接的字节预算。
+// 拿到连接身份后记到该连接令牌，避免同代旧连接上的流污染新连接的字节预算；拿到身份前
+// 的字节只记在槽位上，作为无法归属时的轮换兜底。
 func (s *poolStream) countConnBytes(n int) {
-	if conn := s.conn.Load(); conn != nil && conn.AddBytes(int64(n)) {
+	if conn := s.conn.Load(); conn != nil {
+		conn.AddBytes(int64(n))
 		return
 	}
 	s.slot.connBytes.Add(int64(n))
@@ -352,24 +354,17 @@ func (s *poolStream) ConnAlive(ctx context.Context) (alive, ok bool) {
 }
 
 // GotConn 在写出请求前触发。一次 RoundTrip 可能因 errClientConnUnusable 带未读 body
-// 重试并再次触发，记最后一条：那才是这条流实际承载在的那条连接。h3 的 GotConn 回报
-// 适配器自己的 net.Conn，由该代的池按连接身份解析出令牌。
+// 重试并再次触发，记最后一条：那才是这条流实际承载在的那条连接。连接身份只经池的
+// ResolveConn 一个通道解析，h2 由 trackedConn 返回令牌，h3 按 fakeConn 解析。
 func (s *poolStream) noteConn(info httptrace.GotConnInfo) {
-	if ic, ok := info.Conn.(IdentityConn); ok {
-		if tok := ic.TransportConn(); tok != nil {
-			s.conn.Store(tok)
-		}
+	if info.Conn == nil {
 		return
 	}
 	gen := s.gen.Load()
 	if gen == nil || gen.pool == nil {
 		return
 	}
-	resolver, ok := gen.pool.(ConnResolver)
-	if !ok {
-		return
-	}
-	if tok := resolver.ResolveConn(info.Conn); tok != nil {
+	if tok := gen.pool.ResolveConn(info.Conn); tok != nil {
 		s.conn.Store(tok)
 	}
 }

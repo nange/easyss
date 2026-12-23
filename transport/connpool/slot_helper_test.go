@@ -28,7 +28,13 @@ func (p stubPool) CloseIdleConnections()                           {}
 func (p stubPool) RetireNewDials()                                 {}
 func (p stubPool) Close() error                                    { return nil }
 func (p stubPool) ConnAlive() bool                                 { return p.alive }
-func (p stubPool) SameGenerationRedial() bool                      { return false }
+func (p stubPool) ResolveConn(c net.Conn) *Conn {
+	if tc, ok := c.(*trackedConnForTest); ok {
+		return tc.self
+	}
+	return nil
+}
+func (p stubPool) SameGenerationRedial() bool { return false }
 
 // realPool 让探测测试在环跑真实的 net/http 往返；连接身份由测试自己 attachConn。
 type realPool struct {
@@ -45,7 +51,14 @@ func (p *realPool) Close() error {
 }
 
 // ConnAlive 报告池是否拨出过连接：引擎只在观测不到连接身份时用它，语义与 h3 适配器一致。
-func (p *realPool) ConnAlive() bool            { return p.alive.Load() }
+func (p *realPool) ConnAlive() bool { return p.alive.Load() }
+func (p *realPool) ResolveConn(c net.Conn) *Conn {
+	tc, ok := c.(*realTrackedConn)
+	if !ok {
+		return nil
+	}
+	return tc.tok
+}
 func (p *realPool) SameGenerationRedial() bool { return false }
 func (p *realPool) RetireNewDials()            {}
 
@@ -87,8 +100,6 @@ type realTrackedConn struct {
 	net.Conn
 	tok *Conn
 }
-
-func (c *realTrackedConn) TransportConn() *Conn { return c.tok }
 
 // slotWithPool 返回一个池已就绪、但没有池工厂的槽位：判死路径只清空连接身份
 // （那一代的 conn CAS），不会动池——没有工厂时 advanceGeneration 直接返回，既不
@@ -151,6 +162,3 @@ func (c *trackedConnForTest) Close() error {
 	c.gen.Retire(c.self)
 	return c.Conn.Close()
 }
-
-// TransportConn 实现 IdentityConn：GotConn 回报的连接经它映射回身份。
-func (c *trackedConnForTest) TransportConn() *Conn { return c.self }

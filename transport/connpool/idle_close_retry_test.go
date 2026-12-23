@@ -3,6 +3,7 @@ package connpool
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -14,28 +15,19 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// idleRetirePool 模拟 net/http 池：RoundTrip 入口检查拨号门禁；CloseIdleConnections 关闭
-// 空闲 persistConn 时经 Gen.Retire 换代。idleGo 让测试把关闭停在"已通过 !inUse() 检查"之后。
+// idleRetirePool 模拟连接在取得租约后被池退役：第一次 RoundTrip 触发换代并返回
+// ErrPoolRetired（入口拒绝），引擎应换到新一代重试同一条流。
 type idleRetirePool struct {
-	gen     Gen
-	tok     *Conn
-	retired atomic.Bool
-	idleIn  chan struct{}
-	idleGo  chan struct{}
-	idleOne sync.Once
-
-	rtCalls   atomic.Int32
-	rtBlock   chan struct{}
-	rtEntered chan struct{}
+	gen         Gen
+	tok         *Conn
+	retireFirst atomic.Bool
+	rtCalls     atomic.Int32
 }
 
 func (p *idleRetirePool) RoundTrip(req *http.Request) (*http.Response, error) {
 	n := p.rtCalls.Add(1)
-	if p.rtBlock != nil && n == 2 {
-		close(p.rtEntered)
-		<-p.rtBlock
-	}
-	if p.retired.Load() {
+	if p.retireFirst.CompareAndSwap(true, false) && n == 1 {
+		p.gen.Retire(p.tok)
 		return nil, fmt.Errorf("%w: use of closed network connection", transport.ErrPoolRetired)
 	}
 	return &http.Response{
@@ -47,17 +39,11 @@ func (p *idleRetirePool) RoundTrip(req *http.Request) (*http.Response, error) {
 	}, nil
 }
 
-func (p *idleRetirePool) CloseIdleConnections() {
-	p.idleOne.Do(func() {
-		close(p.idleIn)
-		<-p.idleGo
-	})
-	p.gen.Retire(p.tok)
-}
-
-func (p *idleRetirePool) RetireNewDials()            { p.retired.Store(true) }
-func (p *idleRetirePool) Close() error               { p.retired.Store(true); return nil }
-func (p *idleRetirePool) ConnAlive() bool            { return !p.retired.Load() }
+func (p *idleRetirePool) CloseIdleConnections()      {}
+func (p *idleRetirePool) RetireNewDials()            {}
+func (p *idleRetirePool) Close() error               { return nil }
+func (p *idleRetirePool) ConnAlive() bool            { return true }
+func (p *idleRetirePool) ResolveConn(net.Conn) *Conn { return nil }
 func (p *idleRetirePool) SameGenerationRedial() bool { return false }
 
 type idleRetireFactory struct {
@@ -66,7 +52,7 @@ type idleRetireFactory struct {
 }
 
 func (f *idleRetireFactory) NewPool(g Gen) Pool {
-	p := &idleRetirePool{gen: g, idleIn: make(chan struct{}), idleGo: make(chan struct{})}
+	p := &idleRetirePool{gen: g}
 	f.mu.Lock()
 	f.pools = append(f.pools, p)
 	f.mu.Unlock()
@@ -79,9 +65,9 @@ func (f *idleRetireFactory) pool(i int) *idleRetirePool {
 	return f.pools[i]
 }
 
-// CloseIdle 通过 !inUse() 后并发 Acquire 把槽位占给新流：空闲关闭把这一代退役并封死
-// 拨号入口，新流必须在槽位的新一代上重试成功，而不是把这次竞态报成连接故障。
-func TestOpenRetriesOnNextGenerationAfterIdleCloseRace(t *testing.T) {
+// 流取得旧代租约后该代被退役并在池入口拒绝（ErrPoolRetired）：请求体尚未被读取，
+// 引擎必须改投槽位新一代重试成功，而不是把这次竞态报成连接故障。
+func TestOpenRetriesOnNextGenerationAfterPoolRetired(t *testing.T) {
 	f := &idleRetireFactory{}
 	tr, err := NewH2(H2Config{
 		Factory:         f,
@@ -96,58 +82,26 @@ func TestOpenRetriesOnNextGenerationAfterIdleCloseRace(t *testing.T) {
 	slot := h2Sched(t, pt).priority.slots[0]
 	p0 := f.pool(0)
 	p0.tok = p0.gen.RegisterConn(p0)
+	p0.retireFirst.Store(true)
 
-	streamA, err := tr.Open(context.Background(), transport.OpenRequest{Endpoint: config.EndpointTCP, Salt: "a", HighPriority: true})
-	require.NoError(t, err, "Open A")
-	go func() { _, _ = streamA.Write([]byte("x")) }()
-	{
-		err := streamA.AwaitResponse(context.Background())
-		require.NoError(t, err, "AwaitResponse A")
-	}
-	_ = streamA.Close()
-	require.Eventually(t, func() bool { return !slot.inUse() }, 2*time.Second, time.Millisecond,
-		"stream A did not release the slot")
-	genBefore := slot.generation()
-
-	p0.rtBlock = make(chan struct{})
-	p0.rtEntered = make(chan struct{})
-	idleDone := make(chan struct{})
-	go func() { tr.CloseIdle(); close(idleDone) }()
-	select {
-	case <-p0.idleIn:
-	case <-time.After(2 * time.Second):
-		require.Fail(t, "CloseIdleConnections not entered")
-	}
-
-	streamB, err := tr.Open(context.Background(), transport.OpenRequest{Endpoint: config.EndpointTCP, Salt: "b", HighPriority: true})
-	require.NoError(t, err, "Open B")
-	t.Cleanup(func() { _ = streamB.Close() })
-	go func() { _, _ = streamB.Write([]byte("x")) }()
-	select {
-	case <-p0.rtEntered:
-	case <-time.After(2 * time.Second):
-		require.Fail(t, "stream B did not reach the old generation's pool")
-	}
-	require.Equal(t, int32(1), slot.active.Load(), "active = %d, want 1", slot.active.Load())
-
-	// 放行空闲关闭：旧连接关闭 -> Retire -> 换代 + 旧池封门禁，随后放行 B 的旧代 RoundTrip。
-	close(p0.idleGo)
-	<-idleDone
-	close(p0.rtBlock)
-
+	stream, err := tr.Open(context.Background(), transport.OpenRequest{Endpoint: config.EndpointTCP, Salt: "b", HighPriority: true})
+	require.NoError(t, err, "Open")
+	t.Cleanup(func() { _ = stream.Close() })
+	go func() { _, _ = stream.Write([]byte("x")) }()
 	waitCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	{
-		err := streamB.AwaitResponse(waitCtx)
-		require.NoError(t, err, "stream B should transparently move to the new generation, got %v", err)
+		err := stream.AwaitResponse(waitCtx)
+		require.NoError(t, err, "stream should transparently move to the new generation, got %v", err)
 	}
-	require.NotSame(t, genBefore, slot.generation(), "expected the slot generation to advance after the idle close")
+	require.NotSame(t, p0.gen, slot.generation(), "expected the slot generation to advance after the retire")
 	p1 := f.pool(1)
 	{
 		got := p1.rtCalls.Load()
 		require.Equal(t, int32(1), got, "new generation RoundTrip calls = %d, want 1", got)
 	}
-	require.True(t, slot.inUse(), "stream B should still hold the slot")
+	require.Equal(t, int32(1), p0.rtCalls.Load(), "old generation RoundTrip calls = %d, want 1 (rejected at entry)", p0.rtCalls.Load())
+	require.True(t, slot.inUse(), "the stream should still hold the slot")
 }
 
 type dialRetiredPool struct {
@@ -173,6 +127,7 @@ func (p *dialRetiredPool) CloseIdleConnections()      {}
 func (p *dialRetiredPool) RetireNewDials()            {}
 func (p *dialRetiredPool) Close() error               { return nil }
 func (p *dialRetiredPool) ConnAlive() bool            { return true }
+func (p *dialRetiredPool) ResolveConn(net.Conn) *Conn { return nil }
 func (p *dialRetiredPool) SameGenerationRedial() bool { return false }
 
 type dialRetiredFactory struct {

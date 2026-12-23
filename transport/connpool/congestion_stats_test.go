@@ -13,7 +13,7 @@ func TestH3StatsReportsCongestion(t *testing.T) {
 	sched, factory := newH3Fixture(t, 4)
 	factory.setCongestion(&diag.CongestionStats{Mode: "auto", Active: "brutal", TargetBPS: 1000})
 
-	slot := sched.Acquire(true)
+	slot := acquireSlot(sched, true)
 	defer slot.releaseStream()
 
 	st := (&poolTransport{protocol: config.ProtocolH3, sched: sched}).Stats()
@@ -25,9 +25,9 @@ func TestH3StatsReportsCongestion(t *testing.T) {
 func TestH3StatsPrefersLiveSuccessor(t *testing.T) {
 	sched, factory := newH3Fixture(t, 1)
 
-	first := sched.Acquire(true)
+	first := acquireSlot(sched, true)
 	defer first.releaseStream()
-	second := sched.Acquire(true) // 拥挤：生长继任槽位
+	second := acquireSlot(sched, true) // 拥挤：生长继任槽位
 	defer second.releaseStream()
 	require.Equal(t, 2, sched.live, "live slots = %d, want 2", sched.live)
 
@@ -51,7 +51,7 @@ func TestH3StatsPrefersLiveSuccessor(t *testing.T) {
 func TestH3StatsWithoutSnapshot(t *testing.T) {
 	sched, _ := newH3Fixture(t, 4)
 
-	slot := sched.Acquire(true)
+	slot := acquireSlot(sched, true)
 	defer slot.releaseStream()
 
 	{

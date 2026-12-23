@@ -1,6 +1,7 @@
 package connpool
 
 import (
+	"net"
 	"net/http"
 	"sync/atomic"
 	"testing"
@@ -23,6 +24,7 @@ func (p *retireOnlyPool) CloseIdleConnections()      {}
 func (p *retireOnlyPool) RetireNewDials()            { p.retired.Add(1) }
 func (p *retireOnlyPool) Close() error               { p.closed.Add(1); p.alive.Store(false); return nil }
 func (p *retireOnlyPool) ConnAlive() bool            { return p.alive.Load() }
+func (p *retireOnlyPool) ResolveConn(net.Conn) *Conn { return nil }
 func (p *retireOnlyPool) SameGenerationRedial() bool { return true }
 
 // 无身份流的兜底失效只换代并封住旧池的拨号入口，让旧连接按各自的在飞流排空，

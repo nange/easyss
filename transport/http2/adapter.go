@@ -220,6 +220,15 @@ func (p *netHTTPPool) SameGenerationRedial() bool { return false }
 // "当前连接"的视图，因此引擎把"没有身份"当成无法判定，而不是当成池已死。
 func (p *netHTTPPool) ConnAlive() bool { return false }
 
+// ResolveConn 把 net/http 交给 GotConn 的连接经 trackedConn 映射回身份令牌。
+func (p *netHTTPPool) ResolveConn(c net.Conn) *connpool.Conn {
+	tc, ok := c.(*trackedConn)
+	if !ok {
+		return nil
+	}
+	return tc.tok
+}
+
 // buildTransport 构建一代连接池（MaxConnsPerHost=1）及其拨号路径，并把连接身份登记到
 // 这一代上，使身份与池同源。判死会重建一代，因此这里必须是纯配置。
 func buildTransport(g connpool.Gen, utlsCfg *utls.Config, timeouts config.Timeouts, dialContext func(context.Context, string, string) (net.Conn, error)) *http.Transport {
@@ -336,9 +345,6 @@ func (c *trackedConn) forceClose() error {
 	_ = c.SetWriteDeadline(time.Now())
 	return c.Close()
 }
-
-// TransportConn 实现 connpool.IdentityConn：httptrace.GotConn 回报的连接经它映射回身份。
-func (c *trackedConn) TransportConn() *connpool.Conn { return c.tok }
 
 func defaultDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	dialer := &net.Dialer{

@@ -3,6 +3,7 @@ package connpool
 import (
 	"fmt"
 	"math/rand/v2"
+	"net"
 	"net/http"
 	"runtime"
 	"strings"
@@ -214,6 +215,8 @@ func (p *modelPool) CloseIdleConnections() {
 func (p *modelPool) ConnAlive() bool {
 	return p.alive.Load()
 }
+
+func (p *modelPool) ResolveConn(net.Conn) *Conn { return nil }
 
 func (p *modelPool) SameGenerationRedial() bool {
 	return false

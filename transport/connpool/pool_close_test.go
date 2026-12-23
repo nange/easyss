@@ -1,6 +1,7 @@
 package connpool
 
 import (
+	"net"
 	"net/http"
 	"sync/atomic"
 	"testing"
@@ -27,6 +28,7 @@ func (p *closeTrackPool) Close() error {
 }
 
 func (p *closeTrackPool) ConnAlive() bool            { return p.alive }
+func (p *closeTrackPool) ResolveConn(net.Conn) *Conn { return nil }
 func (p *closeTrackPool) SameGenerationRedial() bool { return false }
 func (p *closeTrackPool) RetireNewDials()            {}
 

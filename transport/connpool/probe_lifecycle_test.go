@@ -3,6 +3,7 @@ package connpool
 import (
 	"context"
 	"io"
+	"net"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -109,6 +110,7 @@ func (p *probeResponsePool) RetireNewDials()            {}
 func (p *probeResponsePool) CloseIdleConnections()      {}
 func (p *probeResponsePool) SameGenerationRedial() bool { return false }
 func (p *probeResponsePool) ConnAlive() bool            { return p.alive.Load() }
+func (p *probeResponsePool) ResolveConn(net.Conn) *Conn { return nil }
 func (p *probeResponsePool) Close() error {
 	p.closes.Add(1)
 	p.alive.Store(false)

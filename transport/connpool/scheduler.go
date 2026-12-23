@@ -7,45 +7,131 @@ import (
 	"time"
 )
 
-// Scheduler 决定"哪条流落到哪个槽位"，以及连接形状与连接健康策略。
-// 流的记账、代与连接身份的失效/回收是协议无关的，留在引擎里。
-type Scheduler interface {
-	// Acquire 选槽位并把 active 加一：选择与计数必须在实现内部的临界区完成，
-	// 否则并发的收缩会把流放到正在被移除的槽位上。
-	Acquire(highPriority bool) *transportSlot
-	// AcquireProbe 选槽位并只占探针位：探针不是业务流，不计入 active 或调度统计，
-	// 也不触发 Grow，但在释放前同样阻止槽位被回收或退役。
-	AcquireProbe(highPriority bool) *transportSlot
-	// Grow 判定饱和后扩容一个槽位，返回池名与扩容后的存活槽位数；未扩容返回 ""、0。
-	Grow(highPriority bool) (pool string, live int32)
-	// CloseIdle 回收空闲连接、收缩空闲槽位；被换下的代由槽位所有者负责关闭。
-	CloseIdle()
+// scheduler 是包内的槽位策略接口：只做状态判定，把增长记账、关闭与退役收尾作为事件
+// 交给引擎在策略锁外执行。调用者只有 poolTransport。
+type scheduler interface {
+	// Acquire 选槽位并把业务流 active 加一，或只占探针位；扩容判定也在实现内部完成并
+	// 以事件返回，选择与计数必须在同一临界区内。
+	Acquire(acquireRequest) (*transportSlot, []schedEvent)
 	// Tick 是一个健康周期（config.HealthCheckInterval）。
-	Tick(now time.Time, interval time.Duration)
-	// OnSuspend 在识别到系统挂起后调用，返回被标记复核与被直接退役的槽位数。
-	OnSuspend(now time.Time) (armed, retired int)
-	// Stats 返回连接数与存活槽位状态摘要：状态串列出全部 Live 槽位，Conns 只数有连接信号的子集。
-	Stats() SchedStats
-	// LiveSlots 返回存活槽位快照。
-	LiveSlots() []LiveSlot
+	Tick(now time.Time, interval time.Duration) []schedEvent
+	// CloseIdle 回收空闲连接、收缩空闲槽位，返回锁外待执行的收尾事件。
+	CloseIdle() []schedEvent
+	// OnSuspend 在识别到系统挂起后调用，返回挂起事件与需要收尾的退役代。
+	OnSuspend(now time.Time) []schedEvent
+	// Snapshot 返回中性池视图；只读槽位缓存信号，不调用适配器。
+	Snapshot() schedSnapshot
 	// Slots 返回全部预分配槽位的快照：实现必须在自己的锁内拷贝，调用方会与其他调度
 	// 操作（收缩/生长/移除）并发。
 	Slots() []*transportSlot
 }
 
-// PoolStats 是一个调度池的视图：Live 是存活槽位数，Conns 是有连接信号的槽位子集；
-// Status 列出全部 Live 槽位（含尚无连接的 idle 槽），两者不能互推。
-type PoolStats struct {
+type acquireRequest struct {
+	priority bool
+	probe    bool
+}
+
+// schedEvent 是调度策略交给引擎在锁外执行的副作用。策略状态在产生事件前已落定。
+type schedEvent interface{ isSchedEvent() }
+
+// growEvent 是一次槽位增长。attributed 表示由当前请求触发（h2）；h3 的内部增长带 reason，
+// 归因到触发它的策略原因而不是某条请求。
+type growEvent struct {
+	pool       string // h2: priority/bulk；h3 留空，由引擎按协议标签记账
+	slotIdx    int
+	live       int
+	reason     string
+	attributed bool
+}
+
+// closeIdleEvent 对决策时捕获的精确代执行一次空闲连接回收（经临时租约）；迟到事件不会
+// 作用到后继代。
+type closeIdleEvent struct {
+	slot *transportSlot
+	gen  *slotTransport
+}
+
+// retireGenEvent 携带换代时换下的精确旧代；closeIdle 表示退役前还要做一次空闲回收，
+// rotated 表示这次退役来自轮换（用于记 ConnRotated）。
+type retireGenEvent struct {
+	gen       *slotTransport
+	closeIdle bool
+	rotated   bool
+}
+
+type schedStatKind uint8
+
+const (
+	statConnRotated schedStatKind = iota
+	statSlotRetiredDegraded
+	statPriorityFallback
+	statBulkFallback
+	statTierExpiring
+	statTierHeavy
+	statTierDegraded
+	statTierRetiringSkipped
+)
+
+type schedStatEvent struct {
+	kind schedStatKind
+}
+
+type schedLogLevel uint8
+
+const (
+	schedLogDebug schedLogLevel = iota
+	schedLogInfo
+)
+
+type schedLogEvent struct {
+	level schedLogLevel
+	msg   string
+	args  []any
+}
+
+// healthProbeEvent 是一次槽位健康探测：Tick 只判定该探测哪个槽位，探测的网络往返与
+// 结论落盘由引擎在锁外执行，避免调度方法阻塞在 Pool.RoundTrip 上。
+type healthProbeEvent struct {
+	health *h2Health
+	idx    int
+	slot   *transportSlot
+	now    time.Time
+}
+
+// finishRotationEvent 在精确代的空闲回收完成后清除轮换标记与预算，使槽位恢复可选。
+type finishRotationEvent struct {
+	slot *transportSlot
+	gen  *slotTransport
+}
+
+// suspendEvent 是 OnSuspend 的计数摘要，供引擎记录同一条挂起日志。
+type suspendEvent struct {
+	armed   int
+	retired int
+}
+
+func (growEvent) isSchedEvent()           {}
+func (closeIdleEvent) isSchedEvent()      {}
+func (retireGenEvent) isSchedEvent()      {}
+func (schedStatEvent) isSchedEvent()      {}
+func (schedLogEvent) isSchedEvent()       {}
+func (healthProbeEvent) isSchedEvent()    {}
+func (finishRotationEvent) isSchedEvent() {}
+func (suspendEvent) isSchedEvent()        {}
+
+// PoolSnapshot 是一个调度池的中性视图。Name 由协议决定（h2: priority/bulk；h3: primary）；
+// Live 是活跃槽位数，Conns 只数当前代持有连接信号的槽位，Status 列出全部 Live 槽位
+// （含尚无连接的 idle 槽），两者不能互推。
+type PoolSnapshot struct {
+	Name   string
 	Live   int
 	Conns  int
 	Active int
 	Status string
 }
 
-// SchedStats 是调度器快照；不区分池的协议把全部数字填进 Priority，Bulk 留零。
-type SchedStats struct {
-	Priority PoolStats
-	Bulk     PoolStats
+type schedSnapshot struct {
+	Pools []PoolSnapshot
 }
 
 // LiveSlot 是快照里的一个存活槽位及其所属池名。
@@ -62,7 +148,7 @@ func armSuspects(live []LiveSlot, canReverify bool) (armed int) {
 	}
 	for _, ls := range live {
 		s := ls.Slot
-		if (s.connIdentity() != nil || s.poolAlive()) && !s.reverify.Swap(true) {
+		if s.hasConnSignal() && !s.reverify.Swap(true) {
 			armed++
 		}
 	}

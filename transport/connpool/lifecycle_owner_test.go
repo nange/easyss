@@ -2,6 +2,7 @@ package connpool
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -17,6 +18,7 @@ import (
 type ownerPool struct {
 	closes      atomic.Int32
 	retireDials atomic.Int32
+	idleCloses  atomic.Int32
 	alive       atomic.Bool
 
 	rtEntered chan struct{}
@@ -49,6 +51,7 @@ func (p *ownerPool) RetireNewDials() {
 }
 
 func (p *ownerPool) CloseIdleConnections() {
+	p.idleCloses.Add(1)
 	if p.idleEntered != nil {
 		p.idleOnce.Do(func() { close(p.idleEntered) })
 		<-p.idleRelease
@@ -62,6 +65,7 @@ func (p *ownerPool) Close() error {
 }
 
 func (p *ownerPool) ConnAlive() bool            { return p.alive.Load() }
+func (p *ownerPool) ResolveConn(net.Conn) *Conn { return nil }
 func (p *ownerPool) SameGenerationRedial() bool { return false }
 
 type ownerFactory struct {

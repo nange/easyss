@@ -69,7 +69,7 @@ func New(cfg Config) (transport.Transport, error) {
 	log.Info("[TRANSPORT] h3 congestion control", "mode", cc.Mode(), "max_tx_mbps", config.BPSToMbps(cc.EffectiveMaxTxBPS()), "max_rx_mbps", config.BPSToMbps(cc.MaxRxBPS()))
 
 	f := &factory{cfg: cfg, timeouts: timeouts, cc: cc}
-	// h3 没有字节轮换预算：ConnMaxBytes 在这里不参与调度。
+	// h3 的字节预算固定取 config.HTTP3ConnMaxBytes，不读 Config.ConnMaxBytes。
 	return connpool.NewH3(connpool.Config{
 		Factory:    f,
 		ServerURL:  cfg.ServerURL,
@@ -127,7 +127,6 @@ type managedQuicConn struct {
 	tok  *connpool.Conn
 	// localAddr 是 GotConn 回报的 fakeConn 对应的连接地址，用来反查这条连接的身份。
 	localAddr string
-	bytes     atomic.Int64
 	// inflight 是仍实际使用这条连接的请求数（含响应体读取）；旧连接靠它独立排空，
 	// 不能被同代新连接上的长流拖住。closing 在回收前原子置位，拒绝再挂新请求。
 	inflight atomic.Int64
@@ -173,14 +172,6 @@ func (m *managedQuicConn) watch() {
 	<-m.conn.Context().Done()
 	m.pool.connEnded(m)
 }
-
-func (m *managedQuicConn) AddBytes(n int64) {
-	if n > 0 {
-		m.bytes.Add(n)
-	}
-}
-
-func (m *managedQuicConn) BytesUsed() int64 { return m.bytes.Load() }
 
 // quicPool 是一代 QUIC 连接池：一个 http3.Transport（每 host 一条当前连接），但同代内可因
 // 重试并存多条连接，每条连接各自持有一套 quic.Transport/UDP socket，直到该连接结束。
@@ -788,7 +779,5 @@ func (p *quicPool) serverAddrs(ctx context.Context) ([]*net.UDPAddr, error) {
 }
 
 var (
-	_ connpool.Pool         = (*quicPool)(nil)
-	_ connpool.ByteUsage    = (*managedQuicConn)(nil)
-	_ connpool.ConnResolver = (*quicPool)(nil)
+	_ connpool.Pool = (*quicPool)(nil)
 )
