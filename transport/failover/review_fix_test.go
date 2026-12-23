@@ -530,6 +530,42 @@ func TestStatsMergesSecondaryGrowEvents(t *testing.T) {
 	require.Len(t, primary.stats.GrowEvents, 1, "merging must not mutate the primary's slice")
 }
 
+// h2/h3 各自保留上限内的完整历史，汇总后仍只能返回全局最新 MaxGrowEvents 条。
+func TestStatsMergesSecondaryGrowEventsCapsGlobally(t *testing.T) {
+	base := time.Now()
+	primaryEvents := make([]diag.GrowEvent, 0, transport.MaxGrowEvents)
+	secondaryEvents := make([]diag.GrowEvent, 0, transport.MaxGrowEvents)
+	for i := range transport.MaxGrowEvents {
+		primaryEvents = append(primaryEvents, diag.GrowEvent{
+			Time: base.Add(time.Duration(2*i) * time.Second),
+			Pool: "priority",
+			Live: i,
+		})
+		secondaryEvents = append(secondaryEvents, diag.GrowEvent{
+			Time: base.Add(time.Duration(2*i+1) * time.Second),
+			Pool: "h3",
+			Live: i,
+		})
+	}
+	primary := &fakeTransport{stats: transport.TransportStats{GrowEvents: primaryEvents}}
+	secondary := &fakeTransport{stats: transport.TransportStats{GrowEvents: secondaryEvents}}
+	tr := newTestTransport(primary, secondary, nil)
+	t.Cleanup(func() { _ = tr.Close() })
+	{
+		_, err := tr.secondaryTransport()
+		require.NoError(t, err, "build secondary")
+	}
+
+	got := tr.Stats().GrowEvents
+	require.Len(t, got, transport.MaxGrowEvents, "GrowEvents = %d, want global cap %d", len(got), transport.MaxGrowEvents)
+	for i := range transport.MaxGrowEvents {
+		want := base.Add(time.Duration(2*transport.MaxGrowEvents-1-i) * time.Second)
+		require.True(t, got[i].Time.Equal(want), "GrowEvents[%d].Time = %v, want %v", i, got[i].Time, want)
+	}
+	require.Equal(t, "h3", got[0].Pool, "newest event = %+v, want h3", got[0])
+	require.Equal(t, "priority", got[len(got)-1].Pool, "oldest retained event = %+v, want h2", got[len(got)-1])
+}
+
 // 待办 urgent 探针的短退避必须反映在 NextProbeAt，而不是被周期探针的排期遮住。
 func TestStatsNextProbeAtShowsPendingUrgentBackoff(t *testing.T) {
 	h := newUpgradeHarness(t)

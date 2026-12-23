@@ -20,8 +20,6 @@ import (
 	"github.com/nange/easyss/v3/transport/internal/probeutil"
 )
 
-const maxGrowEvents = 16
-
 // poolTransport 是协议无关的多路复用传输：分层调度若干连接池，每条代理流占用一条
 // HTTP 请求。具体协议（net/http 或 http3）由 Factory 注入。
 type poolTransport struct {
@@ -547,8 +545,8 @@ func (t *poolTransport) appendGrowEvent(ev diag.GrowEvent) {
 	t.growMu.Lock()
 	defer t.growMu.Unlock()
 	t.growEvents = append(t.growEvents, ev)
-	if len(t.growEvents) > maxGrowEvents {
-		t.growEvents = append([]diag.GrowEvent(nil), t.growEvents[len(t.growEvents)-maxGrowEvents:]...)
+	if len(t.growEvents) > transport.MaxGrowEvents {
+		t.growEvents = append([]diag.GrowEvent(nil), t.growEvents[len(t.growEvents)-transport.MaxGrowEvents:]...)
 	}
 }
 

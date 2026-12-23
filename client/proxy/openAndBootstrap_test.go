@@ -591,6 +591,7 @@ type mockTransport struct {
 	closeIdleCount int
 	streams        []transport.Stream
 	openErrs       []error
+	transportStats transport.TransportStats
 	// onCloseIdle 在计数递增后回调，供用例断言无按代失效时的回退顺序。
 	onCloseIdle func()
 }
@@ -620,7 +621,7 @@ func (m *mockTransport) CloseIdle() {
 	}
 }
 
-func (m *mockTransport) Stats() transport.TransportStats { return transport.TransportStats{} }
+func (m *mockTransport) Stats() transport.TransportStats { return m.transportStats }
 func (m *mockTransport) Close() error                    { return nil }
 
 func (m *mockTransport) openCalls() int {
