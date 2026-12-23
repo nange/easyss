@@ -566,13 +566,13 @@ func TestUpgradeStreamLivenessFeedback(t *testing.T) {
 		awaitH3(context.Canceled)
 	}
 	{
-		phase := phaseOfLocked(h.tr)
+		phase := phaseOf(h.tr)
 		require.False(t, phase != upgradeTrial || streak() != 0, "phase = %v streak = %d, want trial with no failure for canceled streams", phase, streak())
 	}
 
 	awaitH3(context.DeadlineExceeded)
 	{
-		phase := phaseOfLocked(h.tr)
+		phase := phaseOf(h.tr)
 		require.False(t, phase != upgradeTrial || streak() != 1, "phase = %v streak = %d, want trial with one failure", phase, streak())
 	}
 	awaitH3(nil)
@@ -581,11 +581,11 @@ func TestUpgradeStreamLivenessFeedback(t *testing.T) {
 	awaitH3(context.DeadlineExceeded)
 	awaitH3(context.DeadlineExceeded)
 	{
-		phase := phaseOfLocked(h.tr)
+		phase := phaseOf(h.tr)
 		require.Equal(t, upgradeTrial, phase, "phase = %v, want trial after consecutive h3 first-response failures", phase)
 	}
 	{
-		got := h.tr.ctl.st.h3Failures
+		got := h.tr.ctl.stateSnapshot().h3Failures
 		require.Equal(t, 0, got, "h3Failures = %d, want 0; liveness failures are not rescue failures", got)
 	}
 	require.False(t, h.tr.ctl.h3CoolingDown() || h.tr.ctl.h3ProbeCoolingDown(time.Now()), "upgrade stream failures must not trigger rescue or quality-probe cooldown")

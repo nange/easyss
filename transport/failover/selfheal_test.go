@@ -192,7 +192,8 @@ func TestH3RescueLivenessClearsCooldown(t *testing.T) {
 		return !h3CoolingDownAt(&tr.ctl.st, time.Now()) && tr.ctl.st.h3RescueBackoff == 0 && secondary.idleClosed.Load() > 0
 	})
 	require.NotEqualValues(t, 0, secondary.opened.Load(), "the h3 cooldown must be retried by a liveness probe")
-	require.Equal(t, 0, tr.ctl.st.h3Failures, "h3 rescue failures = %d, want cleared by liveness success", tr.ctl.st.h3Failures)
+	failures := tr.ctl.stateSnapshot().h3Failures
+	require.Equal(t, 0, failures, "h3 rescue failures = %d, want cleared by liveness success", failures)
 	require.False(t, wrongOrder.Load(), "h3 liveness success cleared the cooldown before recycling idle connections")
 }
 
@@ -253,10 +254,9 @@ func TestBothProbeFailureRunsPathHealAndRevalidates(t *testing.T) {
 	h.tr.ctl.upgradeTick(time.Now())
 	waitFor(t, "path heal and revalidation request", func() bool {
 		h.tr.ctl.mu.Lock()
-		pending := h.tr.ctl.st.healProbePending
-		inFlight := h.tr.ctl.st.probeInFlight
-		h.tr.ctl.mu.Unlock()
-		return !inFlight && !h.tr.ctl.st.pathDown && pending && !h.tr.ctl.st.pathHealRunning
+		defer h.tr.ctl.mu.Unlock()
+		return !h.tr.ctl.st.probeInFlight && !h.tr.ctl.st.pathDown &&
+			h.tr.ctl.st.healProbePending && !h.tr.ctl.st.pathHealRunning
 	})
 	{
 		got := calls.Load()
