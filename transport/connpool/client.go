@@ -315,7 +315,8 @@ func (t *poolTransport) Open(ctx context.Context, req transport.OpenRequest) (tr
 		cancel:     cancel,
 		done:       doneOnce,
 		slot:       slot,
-		parentCtx:  parentCtx,
+		failureCh:  make(chan struct{}),
+		watchDone:  make(chan struct{}),
 		probe:      req.Probe,
 		liveness:   t.liveness,
 		onResponse: t.onResponse,
@@ -332,7 +333,7 @@ func (t *poolTransport) Open(ctx context.Context, req transport.OpenRequest) (tr
 	// AfterFunc 只注册回调，不像每流一个 goroutine 那样常驻；流的 done 会 stop 它们。
 	stopTransportCancel = context.AfterFunc(t.ctx, cancel)
 	stopParentCancel = context.AfterFunc(parentCtx, func() {
-		stream.localStop.Store(true)
+		stream.endLocally()
 		cancel()
 	})
 

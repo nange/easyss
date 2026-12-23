@@ -327,6 +327,24 @@ type trackedConn struct {
 	closeErr  error
 }
 
+// Read/Write 是 h2 读循环最先观察到连接失效的位置；先登记故障证据，避免流被唤醒时
+// trackedConn.Close 尚未执行而把这次断连当成普通 I/O 错误。
+func (c *trackedConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if err != nil {
+		c.tok.MarkClosed()
+	}
+	return n, err
+}
+
+func (c *trackedConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if err != nil {
+		c.tok.MarkClosed()
+	}
+	return n, err
+}
+
 func (c *trackedConn) Close() error {
 	// 先换届再关：uTLS 的 Close 会先发 close_notify，对端不响应时最坏要等到写截止时间
 	// （5s）。这期间旧身份若还在，迟到的拨号会在同一代里再拨一条。

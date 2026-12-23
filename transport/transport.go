@@ -68,9 +68,31 @@ type ServerAddrDescriber interface {
 	ServerAddr() string
 }
 
-// ErrConnRetired 表示流所属的连接代已作废。调用方据此把"连接被换掉"与真正的目标错误区分开，
-// 不必匹配 stdlib 的错误文本。
-var ErrConnRetired = errors.New("transport: connection retired")
+// ConnectionFailureError 由实际观察到连接失效的生产者返回。流收尾、调用方取消和代际变化
+// 本身都不构成这个错误；消费者据此把连接故障与普通 I/O 错误区分开。
+type ConnectionFailureError struct {
+	Cause error
+}
+
+func (e *ConnectionFailureError) Error() string {
+	if e == nil || e.Cause == nil {
+		return "transport: connection failed"
+	}
+	return "transport: connection failed: " + e.Cause.Error()
+}
+
+func (e *ConnectionFailureError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Cause
+}
+
+// IsConnectionFailure 报告错误是否由实际观察到的连接失效产生。
+func IsConnectionFailure(err error) bool {
+	var target *ConnectionFailureError
+	return errors.As(err, &target)
+}
 
 // ErrPoolRetired 表示连接池这一代已退役，请求在池入口即被拒绝：请求体尚未被读取，引擎
 // 可安全地改投新一代重试。ClassifyDelivery 将其归为 DeliveryNotSent，不是路径故障。

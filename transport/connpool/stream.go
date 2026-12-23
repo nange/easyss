@@ -26,10 +26,13 @@ type poolStream struct {
 	cancel context.CancelFunc
 	done   func()
 	slot   *transportSlot
-	// parentCtx 是调用方上下文；done 只会取消派生上下文，不会误报调用方已结束。
-	parentCtx context.Context
-	// localStop 记录 Close 或父上下文结束，done 因普通 I/O 错误取消流时不会置位。
-	localStop atomic.Bool
+	// terminal 由首次结束尝试的路径决定：本地收尾与连接故障互斥，后续错误不改写归因。
+	terminal atomic.Uint32
+	// failureCh 在已绑定的连接被确认失效时关闭；Close 会停止订阅，避免正常收尾后误报。
+	failureCh   chan struct{}
+	failureOnce sync.Once
+	watchDone   chan struct{}
+	watchOnce   sync.Once
 
 	// respReady 在 RoundTrip 结果落定后关闭：Read 与 AwaitResponse 都等它，但只有 Read 消费响应体。
 	respReady chan struct{}
@@ -91,6 +94,13 @@ const (
 	heavyIdle     int32 = iota // 流从未够格成为 heavy
 	heavyMarked                // 已够格：slot.heavy 已递增
 	heavyReleased              // 已关闭：若曾标记则 slot.heavy 已递减
+)
+
+const (
+	streamActive uint32 = iota
+	streamEndedLocally
+	streamEndedByError
+	streamFailed
 )
 
 // 累计下载字节数：计入槽位（健康与轮换信号）和 heavy 检测器；探针流不参与这些统计。
@@ -176,9 +186,97 @@ func (s *poolStream) MarkBootstrapSent() {
 	s.bootstrapSentAt.Store(time.Now().UnixNano())
 }
 
-// locallyStopped 必须在 done 前调用：它区分本地收尾与连接本身产生的 I/O 错误。
-func (s *poolStream) locallyStopped() bool {
-	return s.localStop.Load() || (s.parentCtx != nil && s.parentCtx.Err() != nil)
+// ConnectionFailure 返回连接失效通知通道；未初始化订阅的裸测试流返回 nil。
+func (s *poolStream) ConnectionFailure() <-chan struct{} {
+	return s.failureCh
+}
+
+func (s *poolStream) signalConnectionFailure() {
+	if s.failureCh != nil {
+		s.failureOnce.Do(func() { close(s.failureCh) })
+	}
+}
+
+func (s *poolStream) stopWatching() {
+	if s.watchDone != nil {
+		s.watchOnce.Do(func() { close(s.watchDone) })
+	}
+}
+
+// endLocally 在取消请求前登记本地收尾，后续由取消触发的 I/O 错误不能成为连接故障证据。
+func (s *poolStream) endLocally() {
+	for {
+		state := s.terminal.Load()
+		if state == streamEndedLocally || state == streamFailed {
+			s.stopWatching()
+			return
+		}
+		if s.terminal.CompareAndSwap(state, streamEndedLocally) {
+			s.stopWatching()
+			return
+		}
+	}
+}
+
+// failIfNotLocal 把活跃或普通 I/O 错误中的尝试提升为连接故障；本地收尾的流不会被提升。
+func (s *poolStream) failIfNotLocal() bool {
+	for {
+		state := s.terminal.Load()
+		if state == streamEndedLocally {
+			return false
+		}
+		if state == streamFailed {
+			s.signalConnectionFailure()
+			return true
+		}
+		if s.terminal.CompareAndSwap(state, streamFailed) {
+			s.signalConnectionFailure()
+			return true
+		}
+	}
+}
+
+// failEndedError 只提升已经以非本地 I/O 错误结束的尝试；仍活跃的流可能只是服务端发完
+// END_STREAM 后关闭连接，数据仍在缓冲 pipe 中，不能仅凭连接关闭就判为故障。
+func (s *poolStream) failEndedError() {
+	if s.terminal.CompareAndSwap(streamEndedByError, streamFailed) {
+		s.signalConnectionFailure()
+		return
+	}
+	if s.terminal.Load() == streamFailed {
+		s.signalConnectionFailure()
+	}
+}
+
+// finishError 只在尝试仍活跃且实际连接已关闭时产生连接故障结果；首次结束者决定归因。
+func (s *poolStream) finishError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, transport.ErrPoolRetired) ||
+		errors.Is(err, transport.ErrDialRetired) || transport.IsConnectionFailure(err) {
+		s.endLocally()
+		return err
+	}
+	conn := s.conn.Load()
+	if conn != nil && conn.closed.Load() && s.failIfNotLocal() {
+		return &transport.ConnectionFailureError{Cause: err}
+	}
+	s.terminal.CompareAndSwap(streamActive, streamEndedByError)
+	return err
+}
+
+func (s *poolStream) watchConnClosed(tok *Conn) {
+	if tok == nil || s.watchDone == nil {
+		return
+	}
+	select {
+	case <-tok.ClosedChan():
+		if s.conn.Load() == tok {
+			s.failEndedError()
+		}
+	case <-s.watchDone:
+	}
 }
 
 func (s *poolStream) Read(p []byte) (int, error) {
@@ -197,14 +295,13 @@ func (s *poolStream) Read(p []byte) (int, error) {
 	s.mu.Unlock()
 
 	if r == nil {
-		locallyStopped := s.locallyStopped()
-		s.done()
 		if respErr != nil {
-			if locallyStopped {
-				return 0, respErr
-			}
-			return 0, s.wrapRetired(respErr)
+			err := s.finishError(respErr)
+			s.done()
+			return 0, err
 		}
+		s.endLocally()
+		s.done()
 		return 0, io.EOF
 	}
 
@@ -213,11 +310,12 @@ func (s *poolStream) Read(p []byte) (int, error) {
 		s.trackRead(n)
 	}
 	if err != nil {
-		locallyStopped := s.locallyStopped()
-		s.done()
-		if !locallyStopped {
-			err = s.wrapRetired(err)
+		if errors.Is(err, io.EOF) {
+			s.endLocally()
+		} else {
+			err = s.finishError(err)
 		}
+		s.done()
 	}
 	return n, err
 }
@@ -228,22 +326,15 @@ func (s *poolStream) Write(p []byte) (int, error) {
 		s.trackWrite(n)
 	}
 	if err != nil {
-		locallyStopped := s.locallyStopped()
-		s.done()
 		if errors.Is(err, io.ErrClosedPipe) {
 			if rtErr := s.awaitRoundTripErr(); rtErr != nil {
 				// 同时包裹两个错误，调用方仍能匹配 io.ErrClosedPipe 做重试决策。
 				err = fmt.Errorf("%w: %w", io.ErrClosedPipe, rtErr)
-				if locallyStopped {
-					return n, err
-				}
-				return n, s.wrapRetired(err)
 			}
 		}
-		if locallyStopped {
-			return n, err
-		}
-		return n, s.wrapRetired(err)
+		err = s.finishError(err)
+		s.done()
+		return n, err
 	}
 	return n, err
 }
@@ -267,20 +358,6 @@ func (s *poolStream) awaitRoundTripErr() error {
 	s.rtErrMu.Lock()
 	defer s.rtErrMu.Unlock()
 	return s.rtErr
-}
-
-// 给连接代已作废的读写错误加上 transport.ErrConnRetired：判死与池的自然回收都会换代，
-// 代不一致即说明这条流不可能再健康。io.EOF 是正常结束，不能包装。
-func (s *poolStream) wrapRetired(err error) error {
-	if err == nil || errors.Is(err, io.EOF) || errors.Is(err, transport.ErrConnRetired) ||
-		errors.Is(err, transport.ErrPoolRetired) || errors.Is(err, transport.ErrDialRetired) {
-		return err
-	}
-	gen := s.gen.Load()
-	if gen == nil || s.slot == nil || s.slot.generation() == gen {
-		return err
-	}
-	return fmt.Errorf("%w: %w", transport.ErrConnRetired, err)
 }
 
 // 流若已在上层被放弃，响应体不会有人读取，必须在这里关闭，避免遗留一条无人读取的流。
@@ -327,10 +404,7 @@ func (s *poolStream) deliver(res roundTripResult) {
 func (s *poolStream) roundTripErr() error {
 	s.rtErrMu.Lock()
 	defer s.rtErrMu.Unlock()
-	if s.localStop.Load() || (s.parentCtx != nil && s.parentCtx.Err() != nil) {
-		return s.rtErr
-	}
-	return s.wrapRetired(s.rtErr)
+	return s.rtErr
 }
 
 // 服务端以非 200 拒绝握手同样是结果已就绪，重试决策不应把它当作网络故障。
@@ -392,7 +466,10 @@ func (s *poolStream) noteConn(info httptrace.GotConnInfo) {
 		return
 	}
 	if tok := gen.pool.ResolveConn(info.Conn); tok != nil {
-		s.conn.Store(tok)
+		if old := s.conn.Swap(tok); old != tok && s.failureCh != nil && s.watchDone != nil &&
+			!gen.pool.SameGenerationRedial() {
+			go s.watchConnClosed(tok)
+		}
 	}
 }
 
@@ -492,7 +569,8 @@ func (s *poolStream) CloseWrite() error {
 }
 
 func (s *poolStream) Close() error {
-	s.localStop.Store(true)
+	s.endLocally()
+	s.stopWatching()
 	defer s.done()
 	s.cancel()
 	_ = s.w.Close()

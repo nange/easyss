@@ -92,9 +92,15 @@ type fakeTransport struct {
 	idleClosed  atomic.Int32
 	onCloseIdle func()
 	stats       transport.TransportStats
+	openStarted chan struct{}
+	openRelease chan struct{}
 }
 
 func (f *fakeTransport) Open(context.Context, transport.OpenRequest) (transport.Attempt, error) {
+	if f.openStarted != nil {
+		close(f.openStarted)
+		<-f.openRelease
+	}
 	f.opened.Add(1)
 	if f.openErr != nil {
 		return nil, f.openErr
@@ -112,6 +118,75 @@ func (f *fakeTransport) CloseIdle() {
 }
 func (f *fakeTransport) Close() error                    { f.closed.Add(1); return nil }
 func (f *fakeTransport) Stats() transport.TransportStats { return f.stats }
+
+func TestCloseWaitsForAdmittedOpen(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	primary := &fakeTransport{openStarted: started, openRelease: release}
+	tr := newTestTransport(primary, &fakeTransport{}, nil)
+
+	openDone := make(chan error, 1)
+	go func() {
+		_, err := tr.Open(context.Background(), transport.OpenRequest{})
+		openDone <- err
+	}()
+	<-started
+
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- tr.Close() }()
+	require.Eventually(t, tr.closing, time.Second, time.Millisecond, "Close must close admission first")
+	require.Zero(t, primary.closed.Load(), "Close returned to the underlying transport while an admitted Open was running")
+	select {
+	case err := <-closeDone:
+		require.FailNow(t, "Close returned before admitted Open finished", "err=%v", err)
+	default:
+	}
+
+	close(release)
+	require.NoError(t, <-openDone)
+	require.NoError(t, <-closeDone)
+	require.EqualValues(t, 1, primary.closed.Load())
+
+	_, err := tr.Open(context.Background(), transport.OpenRequest{})
+	require.ErrorIs(t, err, errClosed)
+	require.EqualValues(t, 1, primary.opened.Load(), "an Open after Close must not call the underlying transport")
+}
+
+type signalAttempt struct {
+	transport.Attempt
+	failed chan struct{}
+}
+
+func (a *signalAttempt) ConnectionFailure() <-chan struct{} { return a.failed }
+
+type signalTransport struct {
+	*fakeTransport
+	attempt transport.Attempt
+}
+
+func (t *signalTransport) Open(context.Context, transport.OpenRequest) (transport.Attempt, error) {
+	t.opened.Add(1)
+	return t.attempt, nil
+}
+
+// 连接失效通知独立于流 I/O 返回：h2 内部判定 lost ping 后先唤醒流、后关连接，
+// 流即使已经返回普通错误，迟到的连接关闭仍要触发 h2 判死。
+func TestWatchAttemptReportsLateConnectionFailureSignal(t *testing.T) {
+	failed := make(chan struct{})
+	primary := &signalTransport{
+		fakeTransport: &fakeTransport{},
+		attempt:       &signalAttempt{Attempt: &fakeStream{}, failed: failed},
+	}
+	tr := New(Config{Primary: primary})
+	t.Cleanup(func() { _ = tr.Close() })
+
+	stream, err := tr.Open(context.Background(), transport.OpenRequest{})
+	require.NoError(t, err)
+	require.False(t, tr.ctl.stateSnapshot().h2Down)
+	close(failed)
+	require.Eventually(t, func() bool { return tr.ctl.stateSnapshot().h2Down }, time.Second, time.Millisecond)
+	require.NoError(t, stream.Close())
+}
 
 func newTestTransport(primary, secondary *fakeTransport, backoff []time.Duration) *Transport {
 	return New(Config{
@@ -435,7 +510,7 @@ func TestRepeatedAbortAcrossH3AttemptsKeepsEachAttemptFirstResult(t *testing.T) 
 	require.EqualValues(t, 0, secondary.idleClosed.Load(), "handled Aborts must not trigger a global CloseIdle fallback")
 }
 
-// h2 首响应成功之后连接后来失效（ErrConnRetired 或 Abort 已处理）仍要报告有效失效，
+// h2 首响应成功之后连接后来失效（显式连接故障或 Abort 已处理）仍要报告有效失效，
 // 不受 h3 那种尝试级 one-shot 的限制。
 func TestH2EffectiveFailureAfterHealthyResponseStillReports(t *testing.T) {
 	for _, tc := range []struct {
@@ -456,7 +531,7 @@ func TestH2EffectiveFailureAfterHealthyResponseStillReports(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			inner := &fakeStream{readErr: transport.ErrConnRetired}
+			inner := &fakeStream{readErr: &transport.ConnectionFailureError{Cause: errors.New("connection closed")}}
 			tr := newTestTransport(&fakeTransport{stream: inner}, &fakeTransport{}, nil)
 			t.Cleanup(func() { _ = tr.Close() })
 
@@ -678,10 +753,10 @@ func TestH3StreamDeathDoesNotDisableH3(t *testing.T) {
 }
 
 // h3 流不带 onDead（连接换代由池重拨）：兄弟流判死让整代作废后，其余流读到的
-// ErrConnRetired 必须只是错误，不能让客户端 panic。
+// 显式连接故障必须只是错误，不能让客户端 panic。
 func TestH3RetiredReadDoesNotPanic(t *testing.T) {
 	primary := &fakeTransport{openErr: errors.New("tcp blocked")}
-	retired := &fakeStream{readErr: transport.ErrConnRetired}
+	retired := &fakeStream{readErr: &transport.ConnectionFailureError{Cause: errors.New("connection closed")}}
 	secondary := &fakeTransport{stream: retired}
 	tr := newTestTransport(primary, secondary, nil)
 
@@ -693,7 +768,7 @@ func TestH3RetiredReadDoesNotPanic(t *testing.T) {
 	require.NoError(t, err, "rescue Open")
 	{
 		_, readErr := stream.Read(make([]byte, 4))
-		require.ErrorIs(t, readErr, transport.ErrConnRetired, "read error = %v, want ErrConnRetired to pass through", readErr)
+		require.True(t, transport.IsConnectionFailure(readErr), "read error = %v, want explicit connection failure", readErr)
 	}
 	require.False(t, tr.ctl.stateSnapshot().h3Unsupported, "a retired QUIC generation must not disable h3")
 }

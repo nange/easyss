@@ -49,6 +49,11 @@ type Conn struct {
 	bytes     atomic.Int64
 	closeOnce sync.Once
 	closeErr  error
+	// closed 由适配器在底层连接关闭或确认失效时置位，流只把它当作故障证据。
+	closed atomic.Bool
+	// notifyMu 保护 closedCh；closedCh 在连接首次标记失效时关闭，供已绑定的流订阅。
+	notifyMu sync.Mutex
+	closedCh chan struct{}
 	// invalidated 认领按连接身份的失效，保证同一令牌只触发一次关闭/换代。
 	invalidated atomic.Bool
 }
@@ -61,8 +66,44 @@ func (c *Conn) Close() error {
 	if c == nil || c.closer == nil {
 		return nil
 	}
-	c.closeOnce.Do(func() { c.closeErr = c.closer.Close() })
+	c.closeOnce.Do(func() {
+		c.MarkClosed()
+		c.closeErr = c.closer.Close()
+	})
 	return c.closeErr
+}
+
+// MarkClosed 由实际观察到连接失效的适配器调用；它只登记故障证据，不关闭底层连接。
+func (c *Conn) MarkClosed() {
+	if c == nil {
+		return
+	}
+	c.closed.Store(true)
+	c.notifyMu.Lock()
+	if c.closedCh != nil {
+		select {
+		case <-c.closedCh:
+		default:
+			close(c.closedCh)
+		}
+	}
+	c.notifyMu.Unlock()
+}
+
+// ClosedChan 返回在连接被标记失效时关闭的通道；nil 令牌返回 nil。
+func (c *Conn) ClosedChan() <-chan struct{} {
+	if c == nil {
+		return nil
+	}
+	c.notifyMu.Lock()
+	defer c.notifyMu.Unlock()
+	if c.closedCh == nil {
+		c.closedCh = make(chan struct{})
+		if c.closed.Load() {
+			close(c.closedCh)
+		}
+	}
+	return c.closedCh
 }
 
 func (c *Conn) claimInvalidation() bool {

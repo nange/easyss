@@ -86,7 +86,7 @@ func TestIsTransientStreamError(t *testing.T) {
 		ErrServerRejectedHandshake,
 		fmt.Errorf("wrapped: %w", ErrServerRejectedHandshake),
 		&transport.HandshakeRejectedError{StatusCode: 408},
-		fmt.Errorf("read: %w", transport.ErrConnRetired),
+		fmt.Errorf("read: %w", &transport.ConnectionFailureError{Cause: io.ErrClosedPipe}),
 		fmt.Errorf("write: %w", transport.ErrPoolRetired),
 		fmt.Errorf("write: %w", transport.ErrDialRetired),
 		fmt.Errorf("write: %w: %w", io.ErrClosedPipe, transport.ErrDialRetired),

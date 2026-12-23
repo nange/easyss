@@ -128,9 +128,9 @@ type managedQuicConn struct {
 	// localAddr 是 GotConn 回报的 fakeConn 对应的连接地址，用来反查这条连接的身份。
 	localAddr string
 	// inflight 是仍实际使用这条连接的请求数（含响应体读取）；旧连接靠它独立排空，
-	// 不能被同代新连接上的长流拖住。closing 在回收前原子置位，拒绝再挂新请求。
+	// 不能被同代新连接上的长流拖住。state 由 pool.mu 保护，所有转换经同一入口。
 	inflight atomic.Int64
-	closing  atomic.Bool
+	state    connState
 	// cc 与 peerBPS 归连接所有，避免旧连接的协商改到替代连接。peerMu 串行化同一连接
 	// 的协商去重与控制器写入，使 peerBPS 只用于日志去重且与 cc 的最终值一致。
 	cc      *congestion.Conn
@@ -141,16 +141,25 @@ type managedQuicConn struct {
 	retireOnce sync.Once
 }
 
+type connState uint8
+
+const (
+	connActive connState = iota
+	connDraining
+	connClosing
+	connClosed
+)
+
 // Close 是 Gen 持有的连接身份：按身份关闭只影响这一条连接，同代更新的连接不会被连带关闭。
 func (m *managedQuicConn) Close() error {
-	m.closing.Store(true)
+	if m.tok != nil {
+		m.tok.MarkClosed()
+	}
 	if m.pool != nil {
 		p := m.pool
 		p.mu.Lock()
-		if p.connMgr == m {
-			p.connMgr = nil
-			p.udp, p.pc, p.conn = nil, nil, nil
-			p.retired = true
+		if m.state == connActive || m.state == connDraining {
+			p.transitionConnLocked(m, connClosing, true)
 		}
 		p.mu.Unlock()
 	}
@@ -174,7 +183,54 @@ func (m *managedQuicConn) closeResources() {
 
 func (m *managedQuicConn) watch() {
 	<-m.conn.Context().Done()
+	if m.tok != nil {
+		m.tok.MarkClosed()
+	}
 	m.pool.connEnded(m)
+}
+
+// transitionConnLocked 是连接状态的唯一转换入口，调用方必须持有 p.mu。
+func (p *quicPool) transitionConnLocked(m *managedQuicConn, next connState, force bool) bool {
+	if m == nil {
+		return false
+	}
+	allowed := false
+	switch m.state {
+	case connActive:
+		allowed = next == connDraining || next == connClosing
+	case connDraining:
+		allowed = next == connClosing
+	case connClosing:
+		allowed = next == connClosed
+	}
+	if !allowed || (next == connClosing && !force && m.inflight.Load() != 0) {
+		return false
+	}
+	m.state = next
+	if next != connActive && p.connMgr == m {
+		p.connMgr = nil
+	}
+	return true
+}
+
+// drainConnLocked 把不再接收新请求的连接转入 draining 或 closing；返回是否开始关闭。
+func (p *quicPool) drainConnLocked(m *managedQuicConn) bool {
+	if m == nil {
+		return false
+	}
+	switch m.state {
+	case connActive:
+		if m.inflight.Load() > 0 {
+			p.transitionConnLocked(m, connDraining, false)
+			return false
+		}
+		return p.transitionConnLocked(m, connClosing, false)
+	case connDraining:
+		if m.inflight.Load() == 0 {
+			return p.transitionConnLocked(m, connClosing, false)
+		}
+	}
+	return false
 }
 
 // quicPool 是一代 QUIC 连接池：一个 http3.Transport（每 host 一条当前连接），但同代内可因
@@ -188,10 +244,7 @@ type quicPool struct {
 	// rt 是 RoundTrip 的入口；生产路径等于 tr，测试可注入 stub 验证头协商契约。
 	rt http.RoundTripper
 
-	mu   sync.Mutex
-	udp  *quic.Transport
-	pc   net.PacketConn
-	conn *quic.Conn
+	mu sync.Mutex
 	// conns 保存这一代所有尚存活连接（包括已被新连接顶替但仍承载旧流的连接）。
 	conns   map[*managedQuicConn]struct{}
 	connMgr *managedQuicConn
@@ -204,12 +257,10 @@ type quicPool struct {
 	dialCtx    context.Context
 	dialCancel context.CancelFunc
 	dials      sync.WaitGroup
-	// retired 表示这一代已被槽位换代退役，或当前连接已结束；inflight 归零后残余连接必须关闭。
+	// retired 表示这一代已被槽位换代退役；仍可能有请求在旧连接上收尾。
 	retired bool
 	// identityMu 串行化登记新连接与退役旧身份：两者都调用 connpool.Gen，先后顺序决定换代归属。
 	identityMu sync.Mutex
-	// retireGuard 让 Retire 同步回调 CloseIdleConnections 时直接返回，避免等待正在 install 的拨号。
-	retireGuard atomic.Int32
 	// inflight 是这一代还在飞的请求数：从 RoundTrip 开始，到响应体读完、关闭或请求
 	// 上下文结束为止。
 	// http3.Transport 用 useCount 判空闲，而它在 RoundTrip 一返回（响应头到达）就归零，
@@ -242,22 +293,28 @@ func (p *quicPool) RoundTrip(req *http.Request) (*http.Response, error) {
 		rt = p.tr
 	}
 	tracker := &requestConnTracker{pool: p}
-	req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{GotConn: tracker.gotConn}))
+	req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
+		GetConn: tracker.getConn,
+		GotConn: tracker.gotConn,
+	}))
 	// 调用方既不读也不关时，请求上下文结束必须兜底归还：否则这一代的空闲回收永久失效。
 	var once sync.Once
 	release := func() {
 		once.Do(func() {
 			tracker.release()
 			if p.inflight.Add(-1) == 0 {
-				p.maybeDrain()
+				p.closeDrained()
 			}
 		})
 	}
 	stopCancel := context.AfterFunc(req.Context(), release)
 	resp, err := rt.RoundTrip(req)
 	p.dialWait.Add(-1)
-	p.maybeDrain()
+	p.closeDrained()
 	if err != nil || resp == nil {
+		if err != nil {
+			tracker.evictIfSingleAttempt(err)
+		}
 		stopCancel()
 		release()
 		return resp, err
@@ -286,7 +343,15 @@ type requestConnTracker struct {
 	pool     *quicPool
 	mu       sync.Mutex
 	conn     *managedQuicConn
+	bindings int
+	attempts int
 	released bool
+}
+
+func (t *requestConnTracker) getConn(string) {
+	t.mu.Lock()
+	t.attempts++
+	t.mu.Unlock()
 }
 
 func (t *requestConnTracker) gotConn(info httptrace.GotConnInfo) {
@@ -298,6 +363,9 @@ func (t *requestConnTracker) gotConn(info httptrace.GotConnInfo) {
 	old := t.conn
 	m := t.pool.bindManagedConn(info.Conn, old)
 	t.conn = m
+	if m != old && m != nil {
+		t.bindings++
+	}
 	t.mu.Unlock()
 	if m != old {
 		t.pool.closeDrained()
@@ -316,6 +384,23 @@ func (t *requestConnTracker) release() {
 	t.mu.Unlock()
 	t.pool.releaseRequestRef(m)
 	t.pool.closeDrained()
+}
+
+// evictIfSingleAttempt 处理 quic-go 在第一次请求失败时移除 client 的路径。GetConn 次数
+// 说明发生过内部重试；纯取消错误不能说明上游已移除连接。
+func (t *requestConnTracker) evictIfSingleAttempt(err error) {
+	t.mu.Lock()
+	if t.released || t.bindings != 1 || t.conn == nil {
+		t.mu.Unlock()
+		return
+	}
+	retried := t.attempts > 1
+	m := t.conn
+	t.mu.Unlock()
+	if !retried && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+		return
+	}
+	t.pool.evictConn(m)
 }
 
 func (t *requestConnTracker) applyPeerBPS(bps uint64) {
@@ -370,7 +455,7 @@ func (p *quicPool) CloseIdleConnections() {
 	// 有流在飞时这一代不空闲：http3.Transport 的 useCount 在响应头到达时就归零，
 	// 交给它会把承载流式响应体的连接整条关掉（CONNECTION_CLOSE 0x0）。判死与退役
 	// 路径不经过引擎的 active 守卫，这里是那些调用唯一的防线。
-	if p.inflight.Load() != 0 || p.retireGuard.Load() != 0 {
+	if p.inflight.Load() != 0 {
 		return
 	}
 	p.tr.CloseIdleConnections()
@@ -408,12 +493,11 @@ func (p *quicPool) Close() error {
 	cancelDials := p.dialCancel
 	conns := make([]*managedQuicConn, 0, len(p.conns))
 	for m := range p.conns {
-		m.closing.Store(true)
+		p.transitionConnLocked(m, connClosing, true)
 		conns = append(conns, m)
 	}
 	p.conns = nil
 	p.connMgr = nil
-	p.udp, p.pc, p.conn = nil, nil, nil
 	p.mu.Unlock()
 	cancelDials()
 	p.dials.Wait()
@@ -422,6 +506,9 @@ func (p *quicPool) Close() error {
 		m.closeResources()
 		p.identityMu.Lock()
 		m.retireLocked()
+		p.mu.Lock()
+		p.transitionConnLocked(m, connClosed, true)
+		p.mu.Unlock()
 		p.identityMu.Unlock()
 	}
 	p.mu.Lock()
@@ -436,7 +523,8 @@ func (p *quicPool) Close() error {
 func (p *quicPool) ConnAlive() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.conn != nil && p.conn.Context().Err() == nil
+	m := p.connMgr
+	return m != nil && m.state == connActive && m.conn != nil && m.conn.Context().Err() == nil
 }
 
 // CongestionStats 实现 connpool.CongestionReporter：只报告池当前连接自己的控制器；
@@ -444,8 +532,9 @@ func (p *quicPool) ConnAlive() bool {
 func (p *quicPool) CongestionStats() (diag.CongestionStats, bool) {
 	p.mu.Lock()
 	m := p.connMgr
+	active := m != nil && m.state == connActive
 	p.mu.Unlock()
-	if m == nil || m.cc == nil {
+	if !active || m.cc == nil {
 		return diag.CongestionStats{}, false
 	}
 	s := m.cc.Snapshot()
@@ -477,45 +566,53 @@ func durationMs(d time.Duration) float64 {
 	return float64(d) / float64(time.Millisecond)
 }
 
-// retireLocked 由持有 identityMu 的调用方执行：Retire 会在当前代仍有效时同步回调
-// CloseIdleConnections，retireGuard 使该回调不进入可能等待 install 的路径。
+// retireLocked 由持有 identityMu 的调用方执行：只有仍是当前身份的令牌才会换代。
 func (m *managedQuicConn) retireLocked() {
 	m.retireOnce.Do(func() {
 		if m.pool.g == nil || m.tok == nil {
 			return
 		}
-		m.pool.retireGuard.Add(1)
-		defer m.pool.retireGuard.Add(-1)
 		m.pool.g.Retire(m.tok)
 	})
 }
 
-// connEnded 在连接上下文结束后回收该连接独占的 transport/socket，并把旧身份交给 Gen
-// 做 CAS：只有仍是当前身份时才会换代，迟到的旧连接关闭不会淘汰新连接所在的新代。
+// connEnded 在连接上下文结束后先停止接收新请求，再关闭资源并通知 Gen 换代。换代完成前
+// 池不能先以 retired 拒绝新请求，否则引擎重试仍会命中同一个旧代。
 func (p *quicPool) connEnded(m *managedQuicConn) {
+	p.mu.Lock()
+	if m.state == connActive || m.state == connDraining {
+		p.transitionConnLocked(m, connClosing, true)
+	}
+	p.mu.Unlock()
+	p.finishConn(m)
+}
+
+func (p *quicPool) finishConn(m *managedQuicConn) {
 	p.identityMu.Lock()
 	p.mu.Lock()
-	m.closing.Store(true)
-	if p.connMgr == m {
-		p.connMgr = nil
-		p.udp, p.pc, p.conn = nil, nil, nil
-		p.retired = true
+	if m.state == connClosed {
+		p.mu.Unlock()
+		p.identityMu.Unlock()
+		return
 	}
+	p.transitionConnLocked(m, connClosing, true)
 	p.mu.Unlock()
 
 	m.closeResources()
 	m.retireLocked()
 	p.mu.Lock()
 	delete(p.conns, m)
+	p.transitionConnLocked(m, connClosed, true)
+	if p.connMgr == nil && !p.closed {
+		p.retired = true
+	}
 	p.mu.Unlock()
 	p.identityMu.Unlock()
 	p.closeDrained()
 }
 
-// closeDrained 按每条连接自己的在飞数回收不再用于新请求的连接：正常代只清掉被顶替且
-// 自身已排空的旧连接，已退役的代则连当前连接也收走；同代其他连接上的长流不再拖住它。
-// 尚未绑定连接的请求可能被 http3.Transport 选中任意连接，unbound 未归零时不回收。
-// 退役池里还有请求在等待连接（同代重拨未 GotConn）时，当前连接也仍会被它们使用。
+// closeDrained 回收已排空的连接；退役池还要在无请求等待拨号时驱逐当前连接。
+// unbound 未归零时可能仍有请求已选中某条连接但尚未触发 GotConn，不能关闭任何连接。
 func (p *quicPool) closeDrained() {
 	p.mu.Lock()
 	if p.closed || p.unbound > 0 {
@@ -524,17 +621,17 @@ func (p *quicPool) closeDrained() {
 	}
 	waiting := p.retired && p.dialWait.Load() > 0
 	var closers []*managedQuicConn
+	if p.retired && !waiting {
+		if m := p.connMgr; m != nil && p.drainConnLocked(m) {
+			closers = append(closers, m)
+		}
+	}
 	for m := range p.conns {
-		if m == p.connMgr && (!p.retired || waiting) {
-			continue
+		if m.state == connDraining && m.inflight.Load() == 0 {
+			if p.transitionConnLocked(m, connClosing, false) {
+				closers = append(closers, m)
+			}
 		}
-		if m.inflight.Load() != 0 {
-			continue
-		}
-		if !m.closing.CompareAndSwap(false, true) {
-			continue
-		}
-		closers = append(closers, m)
 	}
 	p.mu.Unlock()
 	for _, m := range closers {
@@ -657,6 +754,24 @@ func (p *quicPool) resolveManagedConnLocked(c net.Conn) *managedQuicConn {
 	return fallback
 }
 
+// evictConn 标记上游已不再使用这条连接；仍被请求引用的连接先排空，空闲后由 closeDrained 关闭。
+func (p *quicPool) evictConn(m *managedQuicConn) {
+	var closeNow bool
+	p.mu.Lock()
+	if m != nil && m.state == connActive {
+		if m.inflight.Load() > 0 || p.unbound > 0 {
+			p.transitionConnLocked(m, connDraining, false)
+		} else {
+			closeNow = p.transitionConnLocked(m, connClosing, false)
+		}
+	}
+	p.mu.Unlock()
+	if closeNow {
+		m.closeResources()
+	}
+	p.closeDrained()
+}
+
 // bindManagedConn 在 p.mu 下把请求引用从旧连接或池级 unbound 转到新连接，转移中途不会
 // 出现连接与池两边都不计数的窗口；closeDrained 也在此锁下先置 closing 再回收。
 func (p *quicPool) bindManagedConn(c net.Conn, old *managedQuicConn) *managedQuicConn {
@@ -664,7 +779,7 @@ func (p *quicPool) bindManagedConn(c net.Conn, old *managedQuicConn) *managedQui
 	defer p.mu.Unlock()
 	m := p.resolveManagedConnLocked(c)
 	if m != nil {
-		if m.closing.Load() {
+		if m.state != connActive && m.state != connDraining {
 			m = nil
 		} else if _, ok := p.conns[m]; !ok {
 			m = nil
@@ -735,42 +850,37 @@ func (p *quicPool) install(qt *quic.Transport, pc net.PacketConn, conn *quic.Con
 		p.identityMu.Unlock()
 		return false
 	}
-	retired := p.retired
 	localAddr := ""
 	if conn != nil && conn.LocalAddr() != nil {
 		localAddr = conn.LocalAddr().String()
 	}
-	m := &managedQuicConn{pool: p, qt: qt, pc: pc, conn: conn, localAddr: localAddr, cc: cc}
+	m := &managedQuicConn{pool: p, qt: qt, pc: pc, conn: conn, localAddr: localAddr, cc: cc, state: connActive}
 	if p.g != nil {
 		m.tok = p.g.RegisterConn(m)
 	}
 	if p.conns == nil {
 		p.conns = make(map[*managedQuicConn]struct{})
 	}
+	var closers []*managedQuicConn
+	if old := p.connMgr; old != nil && old != m {
+		if old.inflight.Load() > 0 || p.unbound > 0 {
+			p.transitionConnLocked(old, connDraining, false)
+		} else if p.transitionConnLocked(old, connClosing, false) {
+			closers = append(closers, old)
+		}
+	}
 	p.conns[m] = struct{}{}
 	p.connMgr = m
-	p.udp, p.pc, p.conn = qt, pc, conn
 	p.mu.Unlock()
 	p.identityMu.Unlock()
-	// 新连接成为当前身份后，已经没有自身在飞流的旧连接可以立即回收；仍有旧流的
-	// 连接会在各自最后一个请求释放时由 requestConnTracker 触发 closeDrained。
-	// 退役池里的新连接还没有 GotConn 归属，此刻排空会把它连同触发重拨的请求一起关掉。
-	if !retired {
-		p.closeDrained()
+	for _, old := range closers {
+		old.closeResources()
 	}
+	p.closeDrained()
 	if conn != nil {
 		go m.watch()
 	}
 	return true
-}
-
-// maybeDrain 在池已退役且既没有在飞请求也没有等待连接的请求时回收全部连接：退役后装进来
-// 的同代重拨没有其他排空触发点，必须由这里兜底。
-func (p *quicPool) maybeDrain() {
-	if p.inflight.Load() != 0 || p.dialWait.Load() != 0 {
-		return
-	}
-	p.closeDrained()
 }
 
 // listenPacket 造 QUIC 用的未连接 UDP socket。回环目标必须绕开绑定物理网卡的拨号器：

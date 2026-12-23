@@ -371,7 +371,7 @@ func isTransientStreamError(err error) bool {
 		transport.IsServerAnsweredWithPage(err) {
 		return true
 	}
-	if errors.Is(err, transport.ErrConnRetired) ||
+	if transport.IsConnectionFailure(err) ||
 		transport.ClassifyDelivery(err, false) == transport.DeliveryNotSent ||
 		session.IsLocalSendResourceError(err) {
 		return true

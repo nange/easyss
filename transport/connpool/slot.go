@@ -161,6 +161,7 @@ func (g *slotTransport) Retire(expect *Conn) {
 	if g == nil {
 		return
 	}
+	expect.MarkClosed()
 	g.slot.retireGeneration(g, expect)
 }
 

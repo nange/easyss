@@ -321,7 +321,7 @@ func TestBootstrapAwaitDeadlineDependsOnWaitContext(t *testing.T) {
 	})
 }
 
-// h2 恢复后，恢复前打开的旧 watchAttempt 迟到的 PathDead 事件 / ErrConnRetired 不能再把
+// h2 恢复后，恢复前打开的旧 watchAttempt 迟到的 PathDead 事件 / 连接故障不能再把
 // 新代 h2 判死；新代流自己的失效信号仍然有效。
 func TestStaleH2StreamSignalsIgnoredAfterRecovery(t *testing.T) {
 	primary := &fakeTransport{}
@@ -338,22 +338,22 @@ func TestStaleH2StreamSignalsIgnoredAfterRecovery(t *testing.T) {
 	require.Eventually(t, func() bool { return !tr.ctl.stateSnapshot().h2Down }, 3*time.Second, 2*time.Millisecond,
 		"h2 recovery must publish after the real cleanup path")
 
-	// 旧代流 S2 的迟到失效：PathDead 与 ErrConnRetired 都不能重新判死。
+	// 旧代流 S2 的迟到失效：PathDead 与连接故障都不能重新判死。
 	abortDead(s2)
 	require.False(t, tr.ctl.stateSnapshot().h2Down, "a pre-recovery watchAttempt must not re-mark recovered h2 down via PathDead")
-	primary.stream.readErr = transport.ErrConnRetired
+	primary.stream.readErr = &transport.ConnectionFailureError{Cause: errors.New("connection closed")}
 	{
 		_, err := s2.Read(make([]byte, 4))
-		require.ErrorIs(t, err, transport.ErrConnRetired, "old stream Read = %v, want ErrConnRetired", err)
+		require.True(t, transport.IsConnectionFailure(err), "old stream Read = %v, want connection failure", err)
 	}
-	require.False(t, tr.ctl.stateSnapshot().h2Down, "a pre-recovery watchAttempt must not re-mark recovered h2 down via ErrConnRetired")
+	require.False(t, tr.ctl.stateSnapshot().h2Down, "a pre-recovery watchAttempt must not re-mark recovered h2 down via connection failure")
 
 	// 新代流（恢复后 Open）仍能触发判死。
 	s3, err := tr.Open(context.Background(), transport.OpenRequest{})
 	require.NoError(t, err, "Open s3")
 	{
 		_, err := s3.Read(make([]byte, 4))
-		require.ErrorIs(t, err, transport.ErrConnRetired, "new stream Read = %v, want ErrConnRetired", err)
+		require.True(t, transport.IsConnectionFailure(err), "new stream Read = %v, want connection failure", err)
 	}
 	require.True(t, tr.ctl.stateSnapshot().h2Down, "a current-generation stream signal must still mark h2 down")
 }
@@ -702,7 +702,7 @@ func TestBootstrapWritePoolRetiredDoesNotMarkH2Down(t *testing.T) {
 	}{
 		{"dial retired", fmt.Errorf("%w: %w: %w", io.ErrClosedPipe, transport.ErrDialRetired, io.ErrClosedPipe)},
 		{"entry retired", fmt.Errorf("%w: %w", io.ErrClosedPipe, transport.ErrPoolRetired)},
-		{"dial retired wrapped with conn retired", fmt.Errorf("%w: %w: %w", io.ErrClosedPipe, transport.ErrDialRetired, transport.ErrConnRetired)},
+		{"dial retired wrapped with connection failure", fmt.Errorf("%w: %w", io.ErrClosedPipe, &transport.ConnectionFailureError{Cause: transport.ErrDialRetired})},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			primary := &fakeTransport{stream: &fakeStream{writeErr: tc.err}}
