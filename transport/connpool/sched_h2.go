@@ -593,7 +593,7 @@ func h2CloseIdleEvents(idle []idleSlot, retired []*slotTransport) []schedEvent {
 		if _, ok := retiredSet[entry.gen]; ok {
 			continue
 		}
-		events = append(events, closeIdleEvent(entry))
+		events = append(events, closeIdleEvent{slot: entry.slot, gen: entry.gen})
 	}
 	return events
 }

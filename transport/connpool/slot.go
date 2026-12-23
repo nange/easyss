@@ -349,13 +349,18 @@ func (s *transportSlot) closeIdleConnections() {
 }
 
 // closeIdleGen 对事件携带的精确代领取临时租约执行空闲回收：迟到的事件不会落到后继代，
-// 已经开始关闭或已封存的代直接跳过。调用方不得持有调度锁或 genMu。
-func (s *transportSlot) closeIdleGen(gen *slotTransport) {
+// 已经开始关闭或已封存的代直接跳过；connSeq 非零时还要求同代内没有重拨。调用方不得
+// 持有调度锁或 genMu。
+func (s *transportSlot) closeIdleGen(gen *slotTransport, connSeq uint64) {
 	if gen == nil || gen.pool == nil {
 		return
 	}
 	s.genMu.Lock()
 	if gen.slot != s || gen.state == genClosing || gen.state == genClosed || s.sealed {
+		s.genMu.Unlock()
+		return
+	}
+	if connSeq != 0 && (s.gen.Load() != gen || s.connSeq.Load() != connSeq) {
 		s.genMu.Unlock()
 		return
 	}
@@ -377,13 +382,13 @@ func (s *transportSlot) rotationSnapshot() (seq uint64, idle bool) {
 // finishRotation 在精确代的空闲回收完成后清除轮换标记与预算。检查与清零必须在同一个
 // genMu 临界区，并在 idleMu 下确认清理期间没有新流复用该槽位：换代与同代重拨都在
 // genMu 下安装新连接并重设期限，中间解锁会让旧事件抹掉新连接的期限。
-func (s *transportSlot) finishRotation(gen *slotTransport, seq uint64) {
+func (s *transportSlot) finishRotation(gen *slotTransport, connSeq, seq uint64) {
 	if gen == nil {
 		return
 	}
 	s.genMu.Lock()
 	defer s.genMu.Unlock()
-	if s.gen.Load() != gen || s.sealed || gen.state == genClosed || !s.expiring.Load() {
+	if s.gen.Load() != gen || s.sealed || gen.state == genClosed || s.connSeq.Load() != connSeq || !s.expiring.Load() {
 		return
 	}
 	s.idleMu.Lock()
@@ -465,7 +470,7 @@ func (s *transportSlot) finalizeRetiredGen(gen *slotTransport, closeIdle bool) {
 	}
 	s.retireDials(gen)
 	if closeIdle {
-		s.closeIdleGen(gen)
+		s.closeIdleGen(gen, 0)
 	}
 	if state == genRetiring {
 		s.finishRetireFinalize(gen)

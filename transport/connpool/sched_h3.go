@@ -83,7 +83,7 @@ func (s *h3Scheduler) CloseIdle() []schedEvent {
 		if entry.gen != nil && entry.slot.generation() != entry.gen {
 			continue // 旧代已随排空/缩容退役，由对应 retireGenEvent 做空闲回收
 		}
-		events = append(events, closeIdleEvent(entry))
+		events = append(events, closeIdleEvent{slot: entry.slot, gen: entry.gen})
 	}
 	s.mu.Unlock()
 	return events

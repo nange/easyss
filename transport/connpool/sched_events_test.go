@@ -549,6 +549,97 @@ func TestH2DegradedRetireRejectsSameGenerationRedial(t *testing.T) {
 	require.Zero(t, sch.priority.liveCount.Load(), "fresh degraded decision must remove the slot")
 }
 
+// 健康评估的写入端同样绑定捕获的版本：旧连接上累计的降级结论不能在 resetConn 之后
+// 重新写到同代新连接上。
+func TestH2HealthEvaluationDiscardsStaleConnectionAfterRedial(t *testing.T) {
+	lc := &h2Health{probeUnsupported: true}
+	s := slotWithPool()
+	s.heavy.Store(1)
+	gen := s.generation()
+	gen.RegisterConn(&countingConn{})
+	s.lastHeavy = 1
+	s.lastBytes = 0
+	s.bytesRecv.Store(10 * 1024)
+	s.lowCycles = config.DegradedPersistCycles - 1
+	staleGen := s.generation()
+	staleSeq := s.connSeq.Load()
+
+	// 同代重拨：清除旧连接的 degraded、重设期限并递增连接版本。
+	gen.RegisterConn(&countingConn{})
+	require.Same(t, staleGen, s.generation(), "same-generation redial must keep the generation")
+	require.NotEqual(t, staleSeq, s.connSeq.Load(), "same-generation redial must advance the connection version")
+	require.False(t, s.degraded.Load())
+
+	lc.evaluateSlotHealthAt(0, s, staleGen, staleSeq, config.HealthCheckInterval, true)
+	require.False(t, s.degraded.Load(), "stale health evaluation must not mark the redialed connection degraded")
+
+	lc.evaluateSlotHealthAt(0, s, s.generation(), s.connSeq.Load(), config.HealthCheckInterval, true)
+	require.True(t, s.degraded.Load(), "fresh health evaluation with the current version must still be able to mark degraded")
+}
+
+// 探测结论的写入端也绑定代与连接版本：旧连接上的慢探测结果不能在重拨后污染新连接。
+func TestH2ProbeResultWriteRejectsSameGenerationRedial(t *testing.T) {
+	lc := &h2Health{}
+	s := slotWithPool()
+	gen := s.generation()
+	oldTok := gen.RegisterConn(&countingConn{})
+	staleGen := s.generation()
+	staleSeq := s.connSeq.Load()
+
+	gen.RegisterConn(&countingConn{})
+	require.Same(t, staleGen, s.generation(), "same-generation redial must keep the generation")
+	require.NotEqual(t, staleSeq, s.connSeq.Load(), "same-generation redial must advance the connection version")
+	s.probeLowCycles = config.ProbeConfirmCycles - 1
+
+	lc.applyProbeResult(0, s, staleGen, staleSeq, oldTok, time.Now(), 1024, probeSlow)
+	require.False(t, s.degraded.Load(), "stale probe result must not mark the redialed connection degraded")
+	require.Nil(t, s.probeConn, "stale probe result must not attach probe state to the new connection")
+
+	s.probeLowCycles = config.ProbeConfirmCycles - 1
+	lc.applyProbeResult(0, s, s.generation(), s.connSeq.Load(), s.connIdentity(), time.Now(), 1024, probeSlow)
+	require.True(t, s.degraded.Load(), "fresh probe result with the current version must still be able to mark degraded")
+}
+
+// 轮换标记与轮换事件同样绑定连接版本：同代重拨后旧判定不能给新连接打 expiring，也不能
+// 让旧 expiring 快照产生针对新连接的关闭事件。
+func TestH2RotationWriteRejectsStaleConnectionVersion(t *testing.T) {
+	f := &ownerFactory{}
+	slots := newSlots(f, config.Timeouts{Base: time.Second}.Normalize(), 1)
+	sch := newH2Scheduler(1, slots, 2, 1)
+	if pool, live := sch.grow(true); pool != sch.priority || live != 1 {
+		require.FailNowf(t, "unexpected initial grow", "grow(true) = %v, %d; want priority, 1", pool, live)
+	}
+	slot := sch.priority.slots[0]
+	gen := slot.generation()
+	gen.RegisterConn(&countingConn{})
+	staleGen := slot.generation()
+	staleSeq := slot.connSeq.Load()
+	lc := &h2Health{sched: sch, connLifetime: time.Minute}
+
+	// 同代重拨并让新连接处于已到期状态：版本不匹配时旧判定仍不能写 expiring。
+	gen.RegisterConn(&countingConn{})
+	require.Same(t, staleGen, slot.generation())
+	require.NotEqual(t, staleSeq, slot.connSeq.Load())
+	slot.expireAt.Store(time.Now().Add(-time.Minute).UnixNano())
+
+	events := lc.evaluateRotationAt(0, slot, staleGen, staleSeq, false)
+	require.Empty(t, events, "stale rotation decision must not produce events")
+	require.False(t, slot.expiring.Load(), "stale rotation decision must not mark the new connection expiring")
+
+	// 当前版本且确实到期才允许标记。
+	events = lc.evaluateRotationAt(0, slot, slot.generation(), slot.connSeq.Load(), false)
+	require.NotEmpty(t, events)
+	require.True(t, slot.expiring.Load())
+
+	// 已带 expiring 快照的旧判定在再次同代重拨后也不能产生关闭/收尾事件。
+	expiringGen := slot.generation()
+	expiringSeq := slot.connSeq.Load()
+	gen.RegisterConn(&countingConn{})
+	require.False(t, slot.expiring.Load(), "same-generation redial reset the old expiring mark")
+	events = lc.evaluateRotationAt(0, slot, expiringGen, expiringSeq, true)
+	require.Empty(t, events, "stale expiring snapshot must not produce rotation events for the new connection")
+}
+
 // 复审回归：finishRotation 的检查与清零必须在同一临界区，并且不能抹掉换代或同代重拨
 // 已经登记的新连接期限。
 func TestFinishRotationKeepsNewConnectionDeadline(t *testing.T) {
@@ -573,7 +664,7 @@ func TestFinishRotationKeepsNewConnectionDeadline(t *testing.T) {
 		newDeadline := slot.expireAt.Load()
 		require.Greater(t, newDeadline, time.Now().UnixNano(), "RegisterConn must arm a new deadline")
 
-		slot.finishRotation(gen, 0)
+		slot.finishRotation(gen, slot.connSeq.Load(), 0)
 		require.Equal(t, newDeadline, slot.expireAt.Load(), "late finishRotation cleared the new connection deadline")
 		require.False(t, slot.expiring.Load(), "expiring must stay cleared after the redial")
 	})
@@ -591,7 +682,7 @@ func TestFinishRotationKeepsNewConnectionDeadline(t *testing.T) {
 		newDeadline := slot.expireAt.Load()
 		require.Greater(t, newDeadline, time.Now().UnixNano(), "successor RegisterConn must arm a new deadline")
 
-		slot.finishRotation(oldGen, 0)
+		slot.finishRotation(oldGen, slot.connSeq.Load(), 0)
 		require.Equal(t, newDeadline, slot.expireAt.Load(), "stale finishRotation cleared the successor connection deadline")
 		require.Same(t, nextGen, slot.generation(), "stale finishRotation replaced the successor generation")
 	})

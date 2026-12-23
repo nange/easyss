@@ -91,7 +91,7 @@ func (lc *h2Health) evaluate(interval time.Duration) []schedEvent {
 			// 旧连接的决定作用到并发安装的后继代上。
 			gen := s.generation()
 			connSeq := s.connSeq.Load()
-			lc.evaluateSlotHealth(i, s, interval, linkOK)
+			lc.evaluateSlotHealthAt(i, s, gen, connSeq, interval, linkOK)
 			events = append(events, lc.evaluateRotation(i, s)...)
 			if linkOK && s.degraded.Load() && !s.inUse() {
 				events = append(events, lc.retire(i, s, gen, connSeq)...)
@@ -124,8 +124,24 @@ func (s *transportSlot) clearProbeProgress() {
 }
 
 func (lc *h2Health) evaluateSlotHealth(idx int, s *transportSlot, interval time.Duration, linkOK bool) {
+	gen := s.generation()
+	connSeq := s.connSeq.Load()
+	lc.evaluateSlotHealthAt(idx, s, gen, connSeq, interval, linkOK)
+}
+
+// evaluateSlotHealthAt 应用指定代/连接版本的采样结论；版本已被并发换代或同代重拨改变时，
+// 整轮评估作废，不能在 reset 之后再写入旧结论。
+func (lc *h2Health) evaluateSlotHealthAt(idx int, s *transportSlot, gen *slotTransport, connSeq uint64, interval time.Duration, linkOK bool) {
 	s.sampleMu.Lock()
 	defer s.sampleMu.Unlock()
+	// 降级结论属于评估时的那一代、那条连接：写入前在同一把 genMu 下校验，
+	// 防止换代或同代重拨 reset 之后又被旧评估的结论重新标脏。
+	s.genMu.Lock()
+	defer s.genMu.Unlock()
+	if gen == nil || s.sealed || s.gen.Load() != gen || gen.state != genActive ||
+		s.connSeq.Load() != connSeq {
+		return
+	}
 	if s.probeStateStale() {
 		s.resetProbeState()
 	}
@@ -243,20 +259,33 @@ func probeCooldown(backoff int) time.Duration {
 
 // unsupported 累计两次才回退为仅被动检测：单次可能是服务端的瞬时故障。
 func (lc *h2Health) probeSlot(idx int, s *transportSlot, now time.Time) {
+	s.genMu.Lock()
+	gen := s.gen.Load()
+	connSeq := s.connSeq.Load()
 	conn := s.connIdentity()
-	if !s.hasConnSignal() {
+	if gen == nil || gen.state != genActive || s.sealed || !s.hasConnSignal() {
 		s.resetProbeState()
+		s.genMu.Unlock()
 		return
 	}
-	gen := s.generation()
+	s.genMu.Unlock()
 
 	ctx, cancel := context.WithTimeout(context.Background(), config.ProbeTimeout)
 	defer cancel()
 
 	speed, verdict := lc.probeFunc(ctx, s)
 	stats.RecordSlotProbeGet()
-	if s.generation() != gen || s.connIdentity() != conn {
-		// 探测期间换了连接或换代：结论属于旧对象，不能记到新对象头上。
+	lc.applyProbeResult(idx, s, gen, connSeq, conn, now, speed, verdict)
+}
+
+// applyProbeResult 把探测结论写回槽位；写入前在 genMu 下复核代、连接版本与连接身份，
+// 避免旧连接的结论污染同代重拨或换代后的新连接状态。
+func (lc *h2Health) applyProbeResult(idx int, s *transportSlot, gen *slotTransport, connSeq uint64, conn *Conn, now time.Time, speed float64, verdict probeVerdict) {
+	s.genMu.Lock()
+	defer s.genMu.Unlock()
+	if s.sealed || gen == nil || s.gen.Load() != gen || gen.state != genActive ||
+		s.connSeq.Load() != connSeq || s.connIdentity() != conn {
+		// 探测期间换了连接、同代重拨或换代：结论属于旧对象，不能写入新对象的状态。
 		s.resetProbeState()
 		return
 	}
@@ -297,35 +326,59 @@ func (lc *h2Health) probeSlot(idx int, s *transportSlot, now time.Time) {
 
 // 标记 expiring 后只在 idle 时收尾，绝不打断在飞流。
 func (lc *h2Health) evaluateRotation(idx int, s *transportSlot) []schedEvent {
-	// 先捕获代再读槽位状态：产生的关闭/收尾事件必须属于做出判定时的那一代。
-	gen := s.generation()
-	if s.expiring.Load() {
+	// 代、连接版本与 expiring 必须来自同一份快照；写入标记与产生的事件也必须绑定它。
+	s.genMu.Lock()
+	gen := s.gen.Load()
+	connSeq := s.connSeq.Load()
+	expiring := s.expiring.Load()
+	s.genMu.Unlock()
+	return lc.evaluateRotationAt(idx, s, gen, connSeq, expiring)
+}
+
+func (lc *h2Health) evaluateRotationAt(idx int, s *transportSlot, gen *slotTransport, connSeq uint64, expiring bool) []schedEvent {
+	if expiring {
 		if gen == nil {
 			if s.inUse() {
+				return nil
+			}
+			s.genMu.Lock()
+			if s.gen.Load() != nil || !s.expiring.Load() || s.inUse() {
+				s.genMu.Unlock()
 				return nil
 			}
 			s.expiring.Store(false)
 			s.expireAt.Store(0)
 			s.connBytes.Store(0)
+			s.genMu.Unlock()
 			return []schedEvent{
 				schedStatEvent{kind: statConnRotated},
 				schedLogEvent{level: schedLogInfo, msg: "[TRANSPORT] connection rotated", args: []any{"slot", idx}},
 			}
 		}
 		seq, idle := s.rotationSnapshot()
-		if !idle || !s.isCurrentActive(gen) {
+		if !idle {
+			return nil
+		}
+		s.genMu.Lock()
+		valid := !s.sealed && s.gen.Load() == gen && gen.state == genActive &&
+			s.connSeq.Load() == connSeq && s.expiring.Load()
+		s.genMu.Unlock()
+		if !valid {
 			return nil
 		}
 		// 轮换标记与期限保留到精确代的空闲回收执行完毕，期间槽位继续不可选；若有新流
 		// 在清理期间获取槽位，完成事件会因序号变化而放弃清除，等下一轮空闲再收尾。
 		return []schedEvent{
-			closeIdleEvent{slot: s, gen: gen},
-			finishRotationEvent{slot: s, gen: gen, seq: seq},
+			closeIdleEvent{slot: s, gen: gen, connSeq: connSeq},
+			finishRotationEvent{slot: s, gen: gen, connSeq: connSeq, seq: seq},
 			schedStatEvent{kind: statConnRotated},
 			schedLogEvent{level: schedLogInfo, msg: "[TRANSPORT] connection rotated", args: []any{"slot", idx}},
 		}
 	}
-	if gen == nil || !s.isCurrentActive(gen) {
+	s.genMu.Lock()
+	defer s.genMu.Unlock()
+	if gen == nil || s.sealed || s.gen.Load() != gen || gen.state != genActive ||
+		s.connSeq.Load() != connSeq || s.expiring.Load() {
 		return nil
 	}
 	if lc.rotationDue(s, time.Now()) {
