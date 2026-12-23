@@ -597,8 +597,11 @@ func poolStats(pool *slotPool) PoolStats {
 	live := min(int(pool.liveCount.Load()), pool.maxSlots)
 	slots := make([]*transportSlot, live)
 	copy(slots, pool.slots[:live])
-	st := PoolStats{Live: live, Conns: live, Status: slotStatusString(slots)}
+	st := PoolStats{Live: live, Status: slotStatusString(slots)}
 	for _, sl := range slots {
+		if sl.connIdentity() != nil || sl.poolAlive() {
+			st.Conns++
+		}
 		st.Active += int(sl.active.Load())
 	}
 	return st

@@ -24,7 +24,7 @@ type Scheduler interface {
 	Tick(now time.Time, interval time.Duration)
 	// OnSuspend 在识别到系统挂起后调用，返回被标记复核与被直接退役的槽位数。
 	OnSuspend(now time.Time) (armed, retired int)
-	// Stats 返回连接数与逐连接状态摘要。
+	// Stats 返回连接数与存活槽位状态摘要：状态串列出全部 Live 槽位，Conns 只数有连接信号的子集。
 	Stats() SchedStats
 	// LiveSlots 返回存活槽位快照。
 	LiveSlots() []LiveSlot
@@ -33,7 +33,8 @@ type Scheduler interface {
 	Slots() []*transportSlot
 }
 
-// PoolStats 是一个调度池的视图：Live 是存活槽位数，Conns 是实际持有连接的槽位数。
+// PoolStats 是一个调度池的视图：Live 是存活槽位数，Conns 是有连接信号的槽位子集；
+// Status 列出全部 Live 槽位（含尚无连接的 idle 槽），两者不能互推。
 type PoolStats struct {
 	Live   int
 	Conns  int
@@ -89,7 +90,8 @@ func slotStatus(s *transportSlot, active int) string {
 }
 
 // slotStatusString 渲染 "[0:3:degraded, 1:2:expiring]"；slots 必须来自调度器锁下的存活
-// 槽位快照，条目数才与连接数一致。
+// 槽位快照，条目数才与 Live 一致。状态串列出全部存活槽位（含尚无连接的 idle 槽），
+// Conns 只是其中有连接信号的子集。
 func slotStatusString(slots []*transportSlot) string {
 	if len(slots) == 0 {
 		return "[]"
