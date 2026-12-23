@@ -105,7 +105,7 @@ func parseIndices(s string) []int {
 }
 
 // TestGrowEventRingOrderAndCap 验证增长事件环形缓冲：最新在前、
-// 上限为 maxGrowEvents、携带触发请求的 endpoint 与 target。
+// 上限为 transport.MaxGrowEvents、携带触发请求的 endpoint 与 target。
 func TestGrowEventRingOrderAndCap(t *testing.T) {
 	slots := make([]*transportSlot, 4)
 	for i := range slots {
@@ -113,7 +113,7 @@ func TestGrowEventRingOrderAndCap(t *testing.T) {
 	}
 	tr := &poolTransport{sched: newH2Scheduler(4, slots, 4, 2)}
 
-	for i := range maxGrowEvents + 4 {
+	for i := range transport.MaxGrowEvents + 4 {
 		tr.recordGrowEvent("bulk", int32(i), transport.OpenRequest{
 			Endpoint: config.EndpointUDP,
 			Target:   "8.8.8.8:53",
@@ -121,10 +121,10 @@ func TestGrowEventRingOrderAndCap(t *testing.T) {
 	}
 
 	evs := tr.Stats().GrowEvents
-	require.Len(t, evs, maxGrowEvents, "GrowEvents = %d, want %d (ring bound)", len(evs), maxGrowEvents)
-	// 最新在前：最后记录的事件（live = maxGrowEvents+3）位于快照头部，
+	require.Len(t, evs, transport.MaxGrowEvents, "GrowEvents = %d, want %d (ring bound)", len(evs), transport.MaxGrowEvents)
+	// 最新在前：最后记录的事件（live = transport.MaxGrowEvents+3）位于快照头部，
 	// 存留最久的（live = 4）位于尾部。
-	require.Equal(t, maxGrowEvents+3, evs[0].Live, "head event live = %d, want %d (newest first)", evs[0].Live, maxGrowEvents+3)
+	require.Equal(t, transport.MaxGrowEvents+3, evs[0].Live, "head event live = %d, want %d (newest first)", evs[0].Live, transport.MaxGrowEvents+3)
 	require.False(t, evs[0].Pool != "bulk" || evs[0].Endpoint != config.EndpointUDP || evs[0].Target != "8.8.8.8:53", "head event fields wrong: %+v", evs[0])
 	require.Equal(t, 4, evs[len(evs)-1].Live, "tail event live = %d, want 4 (oldest surviving)", evs[len(evs)-1].Live)
 }
@@ -199,6 +199,6 @@ func TestGrowEventRingConcurrent(t *testing.T) {
 
 	{
 		got := len(tr.Stats().GrowEvents)
-		require.LessOrEqual(t, got, maxGrowEvents, "GrowEvents = %d, want <= %d", got, maxGrowEvents)
+		require.LessOrEqual(t, got, transport.MaxGrowEvents, "GrowEvents = %d, want <= %d", got, transport.MaxGrowEvents)
 	}
 }

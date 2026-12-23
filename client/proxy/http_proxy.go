@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -22,6 +23,8 @@ import (
 	"github.com/nange/easyss/v3/util/bytespool"
 	xproxy "golang.org/x/net/proxy"
 )
+
+const statsDetailQueryParam = "detail"
 
 type reverseProxyBufferPool struct{}
 
@@ -215,7 +218,7 @@ func (s *HTTPProxyServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if r.URL.Host == "" && r.URL.Path == "/stats" {
-		s.serveStats(w)
+		s.serveStats(w, r)
 		return
 	}
 
@@ -234,9 +237,13 @@ func (s *HTTPProxyServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.rp.ServeHTTP(w, r)
 }
 
-func (s *HTTPProxyServer) serveStats(w http.ResponseWriter) {
+func (s *HTTPProxyServer) serveStats(w http.ResponseWriter, r *http.Request) {
 	snap := stats.Collect()
 	snap.TransportStats = s.handler.Transport().Stats()
+	detail, _ := strconv.ParseBool(r.URL.Query().Get(statsDetailQueryParam))
+	if !detail {
+		snap.GrowEvents = nil
+	}
 
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(snap); err != nil {

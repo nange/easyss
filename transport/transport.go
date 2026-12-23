@@ -174,6 +174,10 @@ type OpenRequest struct {
 	Target string
 }
 
+// MaxGrowEvents 是 recent_grow_events 的全局上限。每条传输各保留至多这么多，
+// failover 合并后再按时间截断，避免 h2/h3 相加突破上限。
+const MaxGrowEvents = 16
+
 type TransportStats struct {
 	Conns                 int `json:"conns"`
 	ActiveStreams         int `json:"active_streams"`
@@ -197,7 +201,8 @@ type TransportStats struct {
 	H3Congestion *diag.CongestionStats `json:"h3_congestion,omitempty"`
 	// H3Upgrade 是 auto 模式 h3 升级判定的时点依据；显式 h2/h3 模式没有该快照。
 	H3Upgrade *diag.H3UpgradeStats `json:"h3_upgrade,omitempty"`
-	// GrowEvents 是最近的槽位增长事件，最新在前，使连接数的突然跳升可以归因到触发它的流量。
+	// GrowEvents 是最近的槽位增长事件，最新在前且至多 MaxGrowEvents 条，使连接数的突然
+	// 跳升可以归因到触发它的流量。
 	GrowEvents []diag.GrowEvent `json:"recent_grow_events,omitempty"`
 }
 

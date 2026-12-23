@@ -721,6 +721,9 @@ func (t *Transport) Stats() transport.TransportStats {
 		})
 		ts.GrowEvents = merged
 	}
+	if len(ts.GrowEvents) > transport.MaxGrowEvents {
+		ts.GrowEvents = ts.GrowEvents[:transport.MaxGrowEvents]
+	}
 	switch {
 	case t.h3Unsupported.Load():
 		ts.H3State = diag.H3StateUnsupported
