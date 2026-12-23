@@ -249,7 +249,7 @@ func TestRetireConnFalseDoesNotMarkH2Down(t *testing.T) {
 	opened, err := tr.Open(context.Background(), transport.OpenRequest{})
 	require.NoError(t, err, "Open")
 	require.False(t, abortUnresponsive(opened), "proxy retire = true, want false")
-	require.False(t, tr.h2Down.Load(), "a no-op RetireConn must not mark h2 down")
+	require.False(t, tr.ctl.stateSnapshot().h2Down, "a no-op RetireConn must not mark h2 down")
 	{
 		_, err := tr.Open(context.Background(), transport.OpenRequest{})
 		require.NoError(t, err, "second Open")
@@ -330,13 +330,13 @@ func TestAwaitResponseHealthyClearsH3Failures(t *testing.T) {
 		_, err := tr.Open(context.Background(), transport.OpenRequest{})
 		require.Error(t, err, "expected the h2 open error")
 	}
-	tr.h3Failures.Store(1)
+	tr.ctl.updateState(func(s *state) { s.h3Failures = 1 })
 	stream, err := tr.Open(context.Background(), transport.OpenRequest{})
 	require.NoError(t, err, "rescue Open")
 	require.NoError(t, stream.AwaitResponse(context.Background()), "healthy AwaitResponse")
 	{
-		got := tr.h3Failures.Load()
-		require.EqualValues(t, 0, got, "h3Failures after a healthy response = %d, want 0", got)
+		got := tr.ctl.stateSnapshot().h3Failures
+		require.Equal(t, 0, got, "h3Failures after a healthy response = %d, want 0", got)
 	}
 }
 
@@ -362,16 +362,16 @@ func TestAbortNegativeIsOneShotPerAttempt(t *testing.T) {
 			require.NoError(t, err, "rescue Open")
 			require.True(t, stream.Abort(tc.disposition), "Abort handled = false, want true")
 			{
-				got := tr.h3Failures.Load()
-				require.EqualValues(t, 1, got, "h3Failures after %v = %d, want 1", tc.disposition, got)
+				got := tr.ctl.stateSnapshot().h3Failures
+				require.Equal(t, 1, got, "h3Failures after %v = %d, want 1", tc.disposition, got)
 			}
 			require.True(t, stream.Abort(tc.disposition), "repeated Abort on the same attempt must still report handled")
 			require.NoError(t, stream.AwaitResponse(context.Background()), "late healthy AwaitResponse")
 			{
-				got := tr.h3Failures.Load()
-				require.EqualValues(t, 1, got, "h3 negative feedback must be one-shot per attempt: h3Failures = %d, want 1", got)
+				got := tr.ctl.stateSnapshot().h3Failures
+				require.Equal(t, 1, got, "h3 negative feedback must be one-shot per attempt: h3Failures = %d, want 1", got)
 			}
-			require.False(t, tr.h3CoolingDown(), "one negative result must not arm the h3 rescue cooldown")
+			require.False(t, tr.ctl.h3CoolingDown(), "one negative result must not arm the h3 rescue cooldown")
 		})
 	}
 }
@@ -389,11 +389,11 @@ func TestRepeatedAbortAcrossH2StreamsAdvancesGenerationOnce(t *testing.T) {
 	second, err := tr.Open(context.Background(), transport.OpenRequest{})
 	require.NoError(t, err, "second Open")
 
-	genBefore := tr.h2DownGen.Load()
+	genBefore := tr.ctl.stateSnapshot().h2DownGen
 	require.True(t, first.Abort(transport.AbortDead), "first Abort handled = false, want true")
-	require.True(t, tr.h2Down.Load(), "first handled Abort must mark h2 down")
+	require.True(t, tr.ctl.stateSnapshot().h2Down, "first handled Abort must mark h2 down")
 	require.True(t, second.Abort(transport.AbortDead), "second Abort on the same generation must also report handled")
-	require.Equal(t, genBefore+1, tr.h2DownGen.Load(), "h2DownGen = %d, want %d (repeated Aborts advance the generation once)", tr.h2DownGen.Load(), genBefore+1)
+	require.Equal(t, genBefore+1, tr.ctl.stateSnapshot().h2DownGen, "h2DownGen = %d, want %d (repeated Aborts advance the generation once)", tr.ctl.stateSnapshot().h2DownGen, genBefore+1)
 	require.EqualValues(t, 0, primary.idleClosed.Load(), "handled Aborts must not trigger a global CloseIdle fallback")
 }
 
@@ -416,7 +416,7 @@ func TestRepeatedAbortAcrossH3AttemptsKeepsEachAttemptFirstResult(t *testing.T) 
 	require.True(t, first.Abort(transport.AbortDead), "first Abort handled = false, want true")
 	require.True(t, second.Abort(transport.AbortDead), "second Abort handled = false, want true")
 	// 阈值是 2：两次失败都被计入才会进入冷却（只计一次时 h3Failures 停在 1 且不冷却）。
-	require.True(t, tr.h3CoolingDown(), "both attempts' first results must count: reaching the rescue fail threshold arms the cooldown")
+	require.True(t, tr.ctl.h3CoolingDown(), "both attempts' first results must count: reaching the rescue fail threshold arms the cooldown")
 	require.EqualValues(t, 0, secondary.idleClosed.Load(), "handled Aborts must not trigger a global CloseIdle fallback")
 }
 
@@ -448,9 +448,9 @@ func TestH2EffectiveFailureAfterHealthyResponseStillReports(t *testing.T) {
 			stream, err := tr.Open(context.Background(), transport.OpenRequest{})
 			require.NoError(t, err, "Open")
 			require.NoError(t, stream.AwaitResponse(context.Background()), "healthy first response")
-			require.False(t, tr.h2Down.Load(), "a healthy first response must not mark h2 down")
+			require.False(t, tr.ctl.stateSnapshot().h2Down, "a healthy first response must not mark h2 down")
 			tc.fail(stream)
-			require.True(t, tr.h2Down.Load(), "an effective failure after the first response must still mark h2 down")
+			require.True(t, tr.ctl.stateSnapshot().h2Down, "an effective failure after the first response must still mark h2 down")
 		})
 	}
 }
@@ -580,16 +580,14 @@ func TestWatchAttemptForwardsDraining(t *testing.T) {
 // h2 恢复后要能切回：退避探测成功即清掉判死状态，下一次 Open 重新走 h2。
 func TestRecoverySwitchesBack(t *testing.T) {
 	primary := &fakeTransport{}
-	tr := newTestTransport(primary, &fakeTransport{}, []time.Duration{10 * time.Millisecond, 10 * time.Millisecond})
-	tr.cfg.ProbeEndpoint = "/v3/probe"
-	tr.cfg.ProbeToken = "token"
+	tr := newProbeTestTransport(primary, &fakeTransport{}, []time.Duration{10 * time.Millisecond, 10 * time.Millisecond})
 
 	stream, err := tr.Open(context.Background(), transport.OpenRequest{})
 	require.NoError(t, err, "Open")
 	require.True(t, abortDead(stream), "proxy invalidate should succeed")
-	require.True(t, tr.h2Down.Load(), "h2 must be marked down after PathDead")
+	require.True(t, tr.ctl.stateSnapshot().h2Down, "h2 must be marked down after PathDead")
 
-	require.Eventually(t, func() bool { return !tr.h2Down.Load() }, 3*time.Second, 5*time.Millisecond, "h2 was never marked recovered")
+	require.Eventually(t, func() bool { return !tr.ctl.stateSnapshot().h2Down }, 3*time.Second, 5*time.Millisecond, "h2 was never marked recovered")
 
 	before := primary.opened.Load()
 	{
@@ -611,7 +609,7 @@ func TestPrimaryWriteFailureRetriesOnH3(t *testing.T) {
 	require.NoError(t, err, "Open")
 	_, writeErr := stream.Write([]byte("bootstrap"))
 	require.ErrorIs(t, writeErr, io.ErrClosedPipe, "write error = %v, want it to wrap io.ErrClosedPipe so the proxy retries", writeErr)
-	require.True(t, tr.h2Down.Load(), "a failed bootstrap write must mark h2 down")
+	require.True(t, tr.ctl.stateSnapshot().h2Down, "a failed bootstrap write must mark h2 down")
 	{
 		_, err := tr.Open(context.Background(), transport.OpenRequest{})
 		require.NoError(t, err, "retry Open")
@@ -633,7 +631,7 @@ func TestLateWriteDoesNotJudgeH2(t *testing.T) {
 
 	_, writeErr := stream.Write([]byte("late"))
 	require.NotErrorIs(t, writeErr, io.ErrClosedPipe, "a post-bootstrap write error must keep its original type")
-	require.False(t, tr.h2Down.Load(), "a post-bootstrap write failure must not mark h2 down")
+	require.False(t, tr.ctl.stateSnapshot().h2Down, "a post-bootstrap write failure must not mark h2 down")
 	{
 		_, err := tr.Open(context.Background(), transport.OpenRequest{})
 		require.NoError(t, err, "second Open")
@@ -656,7 +654,7 @@ func TestH3StreamDeathDoesNotDisableH3(t *testing.T) {
 	require.NoError(t, err, "rescue Open")
 	require.True(t, abortDead(stream), "proxy invalidate should succeed")
 
-	require.False(t, tr.h3Unsupported.Load(), "a dead QUIC connection must not disable h3 for the process")
+	require.False(t, tr.ctl.stateSnapshot().h3Unsupported, "a dead QUIC connection must not disable h3 for the process")
 	{
 		_, err := tr.Open(context.Background(), transport.OpenRequest{})
 		require.NoError(t, err, "second Open")
@@ -682,16 +680,14 @@ func TestH3RetiredReadDoesNotPanic(t *testing.T) {
 		_, readErr := stream.Read(make([]byte, 4))
 		require.ErrorIs(t, readErr, transport.ErrConnRetired, "read error = %v, want ErrConnRetired to pass through", readErr)
 	}
-	require.False(t, tr.h3Unsupported.Load(), "a retired QUIC generation must not disable h3")
+	require.False(t, tr.ctl.stateSnapshot().h3Unsupported, "a retired QUIC generation must not disable h3")
 }
 
 // 恢复探测必须在 Close 时退出：h2 判死期间关闭客户端，不能让 goroutine 一直对已关闭的
 // 传输重试（默认退避最长 5 分钟，等于永久泄漏）。
 func TestRecoveryStopsOnClose(t *testing.T) {
 	primary := &fakeTransport{}
-	tr := newTestTransport(primary, &fakeTransport{}, []time.Duration{10 * time.Millisecond})
-	tr.cfg.ProbeEndpoint = "/v3/probe"
-	tr.cfg.ProbeToken = "token"
+	tr := newProbeTestTransport(primary, &fakeTransport{}, []time.Duration{10 * time.Millisecond})
 
 	stream, err := tr.Open(context.Background(), transport.OpenRequest{})
 	require.NoError(t, err, "Open")

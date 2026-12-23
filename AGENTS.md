@@ -45,7 +45,7 @@ transport/connpool/                连接池引擎 + Scheduler 接口：h2 分�
 transport/http2/                    HTTP/2 适配器（uTLS Chrome 指纹；代/连接不变量见 docs/architecture.md）
 transport/http3/                    HTTP/3 适配器（apernet/quic-go，ChromeParrot，实验性）
 transport/http3/congestion/        h3 拥塞控制（auto/bbr/brutal；BBR 移植自 hysteria，pacer 子包共用）
-transport/failover/                 出站协议选择与 auto 状态机（h2 判死切 h3 救援、恢复切回；按路径质量升级 h3）
+transport/failover/                 出站协议选择与 auto 单循环控制器（h2 判死切 h3 救援、恢复切回；按路径质量升级 h3；单管理循环/单状态锁/单定时器）
 protocol/                           应用帧协议：HANDSHAKE/DATA/DATAGRAM/FIN/RST/PADDING/COVER 编解码
 crypto/                             加密层：PBKDF2 KDF + HKDF key 派生 + 计数器 nonce AEAD（两阶段）
 shaper/                             流量整形：分桶 padding + cover traffic 注入 + 批处理

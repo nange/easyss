@@ -46,90 +46,26 @@ const (
 // probeRoundModeKey 将整轮测量模式随 ctx 传入默认 probeFn；测试替换的 probeFn 可忽略。
 type probeRoundModeKey struct{}
 
-// Transport 是 auto 模式的状态机：h2 判死后走 h3，h2 恢复后切回；按路径质量在 h2 劣化或
-// h3 明确更优时试用并保留 h3（见 upgrade.go）。
+// Transport 是 auto 模式的门面：持有 h2、惰性创建的 h3 与控制器，负责资源生命周期。
+// 路由、升级、探针排期与恢复等策略状态全部由 controller 独占。
 //
 // Open 绝不等响应头。响应头依赖调用方写出 bootstrap 记录，而 bootstrap 只能在 Open 返回
 // 之后写——在 Open 里等会与协议本身死锁（服务端读完首记录才提交 200）。判死因此放在尝试的
 // Abort 上：会话层确认连接已死并成功失效连接后调用 Abort(AbortDead)，这里据此切换到 h3。
 type Transport struct {
-	cfg Config
+	cfg    Config
+	ctl    *controller
+	runner *autoRunner
 
 	mu           sync.Mutex
 	secondary    transport.Transport
 	secondaryErr error
 
-	// done 在 Close 时关闭，用来打断恢复探测的退避睡眠：否则 h2 判死期间关闭客户端会
-	// 留下一个永远对已关闭传输重试的 goroutine。
+	// done 在 Close 时关闭：Open 与惰性构造据此拒绝新工作，避免关闭后再建出 h3。
 	done      chan struct{}
 	closeOnce sync.Once
-	ctx       context.Context
-	cancel    context.CancelFunc
 
-	h2Down        atomic.Bool
-	h2DownMu      sync.Mutex
-	h2DownGen     atomic.Uint64
-	h3Unsupported atomic.Bool
-	recovering    atomic.Bool
-	warnedH3      atomic.Bool
-
-	// h3Failures 是救援路径的连续 h3 失败次数，达到阈值后按 h3CooldownUntil 暂停 h3：
-	// 流的 Open 只表示"流已交出"，握手失败在首写/等响应时才出现（见 observeRescue）。
-	h3Failures           atomic.Int32
-	h3CooldownUntil      atomic.Int64
-	h3ProbeCooldownUntil atomic.Int64
-	recoveringH3         atomic.Bool
-	pathDown             atomic.Bool
-	pathHealRunning      atomic.Bool
-	h3RecoveryWake       chan struct{}
-	pathHealWake         chan struct{}
-
-	// 升级到 h3 的状态：upgrade/upgradeReason/probeUnsupportedUntil 是原子镜像（Open/Stats 只读），
-	// 其余字段由 stateMu 保护。
-	upgrade                 atomic.Int32
-	upgradeReason           atomic.Int32
-	upgradeEpoch            atomic.Uint64
-	probeUnsupportedUntil   atomic.Int64
-	canaryCounter           atomic.Uint64
-	stateMu                 sync.Mutex
-	cooldownUntil           time.Time
-	trial                   trialState
-	lastTrial               trialState // 最近一次结束的 trial；保留开始时间与确认/拒绝计数供退出后诊断
-	upgraded                upgradedState
-	quality                 qualityTracker
-	upgradeFailStreak       int // 升级流首响应传输失败连续次数；达到阈值只请求即时探针
-	probeInFlight           bool
-	startupProbePending     bool   // 启动后首轮质量探针绕过空闲门控；发起即消费
-	retryProbePending       bool   // 试用失败进入冷却后的下一次质量探针绕过空闲门控；发起或进入新 trial 即消费
-	probeRound              uint64 // 最近一轮探针（含故障归因探针）的轮次
-	nextProbeAt             time.Time
-	lastProbeAt             time.Time // 最近一轮探针（含故障归因探针）发起时间，用于节流真实流失败触发的探测
-	probeUrgentPending      bool      // 真实流失败请求的故障归因探针，等待下一判定周期发起
-	probeBackoffUntil       time.Time // 周期探针的端点限流退避截止，独立于可被提前的 nextProbeAt
-	probeUrgentBackoffUntil time.Time // 故障归因探针的短限流退避截止，不随复核周期放大
-	probeBackoff            time.Duration
-	// off 相位单侧 h3 质量探针失败的短退避状态，由 stateMu 保护。
-	probeRetryCount   int
-	probeRetryQuality bool // 本次短退避序列由启动首轮质量不达标触发
-	h3ProbeFailStreak int
-	h3RescueBackoff   time.Duration
-	h3RescueEpoch     uint64
-	healProbePending  bool // 故障恢复后的下一次质量探针绕过空闲门控；发起即消费
-	pathHealAttempt   int
-	pathHealBackoff   []time.Duration
-	pathEpoch         uint64
-	probeIdleSkips    uint64
-	lastExitReason    string
-	blockedReason     string
-	// upgradeCheck 是升级判定循环的周期（测试可传大值让循环只由手动 tick 驱动）。
-	upgradeCheck       time.Duration
-	probeInterval      time.Duration
-	trialProbeInterval time.Duration
-	reviewInterval     time.Duration
-	// probeFn 执行单条传输的质量测量或故障归因探针；测试可替换为确定性桩，生产默认走 probeTransport。
-	probeFn func(context.Context, transport.Transport) probeOutcome
-	// probeSpeed 返回当前隧道上传/下载速度（字节/秒），只含真实代理流；测试可注入。
-	probeSpeed func() (uploadBPS, downloadBPS int64)
+	warnedH3 atomic.Bool
 }
 
 func New(cfg Config) *Transport {
@@ -141,32 +77,29 @@ func newTransport(cfg Config, upgradeCheck time.Duration) *Transport {
 	if upgradeCheck <= 0 {
 		upgradeCheck = config.H3UpgradeCheckInterval
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	t := &Transport{
-		cfg:                 cfg,
-		done:                make(chan struct{}),
-		ctx:                 ctx,
-		cancel:              cancel,
-		upgradeCheck:        upgradeCheck,
-		probeInterval:       config.H3UpgradeProbeInterval,
-		trialProbeInterval:  config.H3UpgradeTrialProbeInterval,
-		reviewInterval:      config.H3UpgradeReviewInterval,
-		startupProbePending: true,
-		pathHealBackoff:     config.H3PathHealBackoff,
-		h3RecoveryWake:      make(chan struct{}, 1),
-		pathHealWake:        make(chan struct{}, 1),
-	}
-	t.probeFn = func(ctx context.Context, tr transport.Transport) probeOutcome {
+	t := &Transport{cfg: cfg, done: make(chan struct{})}
+	r := &autoRunner{t: t}
+	r.probeFn = func(ctx context.Context, tr transport.Transport) probeOutcome {
 		if mode, _ := ctx.Value(probeRoundModeKey{}).(probeRoundMode); mode == probeRoundTrial {
 			return probeTransport(ctx, tr, cfg.ProbeEndpoint, cfg.ProbeToken)
 		}
 		return probePeriodicTransport(ctx, tr, cfg.ProbeEndpoint, cfg.ProbeToken)
 	}
-	t.probeSpeed = func() (int64, int64) {
+	r.probeSpeed = func() (int64, int64) {
 		snap := stats.Collect()
 		return snap.UploadSpeed, snap.DownloadSpeed
 	}
-	go t.runUpgrade()
+	t.runner = r
+	t.ctl = newController(controllerConfig{
+		probeEndpoint:     cfg.ProbeEndpoint,
+		probeToken:        cfg.ProbeToken,
+		rescueTimeout:     cfg.RescueTimeout,
+		probeBackoff:      cfg.ProbeBackoff,
+		altSvc:            cfg.AltSvc,
+		canBuildSecondary: cfg.BuildSecondary != nil,
+	}, systemClock{}, r, upgradeCheck)
+	r.c = t.ctl
+	t.ctl.start()
 	return t
 }
 
@@ -186,109 +119,82 @@ func (t *Transport) Open(ctx context.Context, req transport.OpenRequest) (transp
 	if t.closing() {
 		return nil, errClosed
 	}
-	// 代次与 epoch 都在相位读取前捕获：期间若判死/相位切换，旧代流的结果只作用在旧代上，
-	// 不会撤销新相位或把已恢复的 h2 再次判死。
-	gen := t.h2DownGen.Load()
-	// epoch 在相位读取前捕获：期间若相位切换，旧 epoch 的结果/失败只会被忽略，
-	// 不会撤销新相位。
-	epoch := t.upgradeEpoch.Load()
-	switch {
-	case t.h2Down.Load():
-		return t.openSecondary(ctx, req, errH2Unavailable)
-	case upgradePhase(t.upgrade.Load()) != upgradeOff:
-		return t.openUpgraded(ctx, req, epoch, gen)
-	default:
-		return t.openPrimary(ctx, req, gen)
+	dec := t.ctl.Route()
+	if dec.err != nil {
+		return nil, dec.err
 	}
+	if dec.target == routeSecondary {
+		return t.openSecondary(ctx, req, dec)
+	}
+	return t.openPrimary(ctx, req, dec.stamp)
 }
 
 // openPrimary 在 h2 上开流：开流阶段失败就是 h2 不可用，本次把错误如实返回，会话层按自己的
 // 重试预算重来时会直接走 h3。
-func (t *Transport) openPrimary(ctx context.Context, req transport.OpenRequest, gen uint64) (transport.Attempt, error) {
+func (t *Transport) openPrimary(ctx context.Context, req transport.OpenRequest, stamp routeStamp) (transport.Attempt, error) {
 	stream, err := t.cfg.Primary.Open(ctx, req)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, err
 		}
-		t.markH2DownForGen(gen, err)
+		t.ctl.reportH2Failure(stamp, err)
 		return nil, err
 	}
-	dead := func(err error) { t.markH2DownForGen(gen, err) }
+	dead := func(err error) { t.ctl.reportH2Failure(stamp, err) }
 	return &watchAttempt{Attempt: stream, callerCtx: ctx, onDead: dead, onWriteError: dead}, nil
 }
 
-// shouldRouteH2 决定 trial 里的新流是否仍走 h2：机会型 trial 只把 1/4 新流作为 canary 交给
-// h3，其余留在 h2 控制影响面。
-func (t *Transport) shouldRouteH2() bool {
-	if upgradePhase(t.upgrade.Load()) != upgradeTrial || upgradeReason(t.upgradeReason.Load()) != reasonOpportunity {
-		return false
-	}
-	return t.canaryCounter.Add(1)%config.H3UpgradeCanaryDivisor != 0
-}
-
-// openUpgraded 在升级到 h3 的相位里开流：机会型 trial 的 h2 canary 走主传输；h3 不可用或
-// 开流失败时让本次请求回到 h2。开流失败计入真实流失败信号，是否撤销升级由成对探针判定。
-func (t *Transport) openUpgraded(ctx context.Context, req transport.OpenRequest, epoch, gen uint64) (transport.Attempt, error) {
-	if t.shouldRouteH2() {
-		return t.openPrimary(ctx, req, gen)
-	}
-	if t.h3Skipped() {
-		t.abandonUpgrade(epoch, "h3 unavailable during the upgrade")
-		return t.openPrimary(ctx, req, gen)
-	}
-	secondary, err := t.secondaryTransport()
-	if err != nil {
-		t.markH3Unsupported(err)
-		t.abandonUpgrade(epoch, "h3 transport unavailable")
-		return t.openPrimary(ctx, req, gen)
-	}
-	t.warnH3Once()
-	stream, err := secondary.Open(ctx, req)
-	if err != nil {
-		if ctx.Err() != nil {
-			return nil, err
-		}
-		t.observeUpgradeResult(epoch, false)
-		return t.openPrimary(ctx, req, gen)
-	}
-	return &watchAttempt{
-		Attempt:   stream,
-		callerCtx: ctx,
-		onRescue:  func(ok bool) { t.observeUpgradeResult(epoch, ok) },
-	}, nil
-}
-
-func (t *Transport) openSecondary(ctx context.Context, req transport.OpenRequest, cause error) (transport.Attempt, error) {
+// openSecondary 在升级相位或 h2 判死的救援相位打开 h3 流。h3 不可用或开流失败时
+// 让本次请求回到 h2，是否撤销升级由控制器的升级流结果判定。
+func (t *Transport) openSecondary(ctx context.Context, req transport.OpenRequest, dec routeDecision) (transport.Attempt, error) {
 	if t.closing() {
 		return nil, errClosed
 	}
-	// 服务端明确没有 h3，或连续救援失败后的冷却期内：按 h2 不可用直接报错。继续尝试
-	// 会让每个请求都白等一次握手超时（最长 5s），负反馈的全部意义就在于此。
-	gen := t.h2DownGen.Load()
-	if t.h3Skipped() {
-		return nil, cause
+	stamp := dec.stamp
+	if dec.rescue {
+		if t.ctl.rescueSkipped() {
+			return nil, errH2Unavailable
+		}
+		secondary, err := t.secondaryTransport()
+		if err != nil {
+			t.ctl.reportH3Unavailable(err)
+			return nil, errH2Unavailable
+		}
+		stats.RecordH3Rescue()
+		t.warnH3Once()
+		stream, err := secondary.Open(ctx, req)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, err
+			}
+			t.ctl.reportH3Unavailable(err)
+			return nil, errH2Unavailable
+		}
+		return &watchAttempt{
+			Attempt:   stream,
+			callerCtx: ctx,
+			onRescue:  func(ok bool) { t.ctl.reportRescue(stamp, ok) },
+		}, nil
 	}
 	secondary, err := t.secondaryTransport()
 	if err != nil {
-		t.markH3Unsupported(err)
-		return nil, cause
+		t.ctl.reportH3Unavailable(err)
+		t.ctl.abandonUpgrade(stamp.upgradeEpoch, "h3 transport unavailable")
+		return t.openPrimary(ctx, req, stamp)
 	}
-	stats.RecordH3Rescue()
 	t.warnH3Once()
 	stream, err := secondary.Open(ctx, req)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, err
 		}
-		t.markH3Unsupported(err)
-		return nil, cause
+		t.ctl.reportUpgradeResult(stamp, false)
+		return t.openPrimary(ctx, req, stamp)
 	}
-	// 这里不挂 onDead：某条 QUIC 连接死掉由连接池自己换代重拨，判成"服务端不支持 h3"
-	// 会让一次网络切换永久关掉救援路径。onRescue 只消费首个真实结果。
 	return &watchAttempt{
 		Attempt:   stream,
 		callerCtx: ctx,
-		onRescue:  func(ok bool) { t.observeRescue(gen, ok) },
+		onRescue:  func(ok bool) { t.ctl.reportUpgradeResult(stamp, ok) },
 	}, nil
 }
 
@@ -324,333 +230,8 @@ func (t *Transport) warnH3Once() {
 	}
 }
 
-func (t *Transport) markH2Down(cause error) {
-	t.markH2DownForGen(t.h2DownGen.Load(), cause)
-}
-
-// markH2DownForGen 只接受属于 gen 这一代的失效信号：h2 恢复后，旧代流迟到的
-// Abort 或 ErrConnRetired 不能把新代重新判死。
-func (t *Transport) markH2DownForGen(gen uint64, cause error) {
-	t.h2DownMu.Lock()
-	if t.h2Down.Load() || t.h2DownGen.Load() != gen {
-		t.h2DownMu.Unlock()
-		return
-	}
-	t.h2DownGen.Add(1)
-	t.h2Down.Store(true)
-	t.h2DownMu.Unlock()
-	t.stateMu.Lock()
-	t.cooldownUntil = time.Time{}
-	t.pathEpoch++
-	t.pathDown.Store(false)
-	t.revertUpgradeLocked(time.Now(), "h2 transport failed", 0)
-	t.stateMu.Unlock()
-	stats.RecordH2Down()
-	log.Warn("[TRANSPORT] h2 transport failed, falling back to h3", "err", cause.Error())
-	t.startRecovery()
-	t.startH3Recovery()
-	t.wakePathHeal()
-}
-
-func (t *Transport) markH3Unsupported(cause error) {
-	if !t.h3Unsupported.CompareAndSwap(false, true) {
-		return
-	}
-	stats.RecordH3Unsupported()
-	log.Warn("[TRANSPORT] h3 transport unavailable on this server, not retrying", "err", cause.Error())
-}
-
-// h3CoolingDown 报告连续救援失败后的暂停期是否还没过。
-func (t *Transport) h3CoolingDown() bool {
-	until := t.h3CooldownUntil.Load()
-	return until != 0 && time.Now().UnixNano() < until
-}
-
-func (t *Transport) h3Skipped() bool {
-	return t.h3Unsupported.Load() || t.h3CoolingDown()
-}
-
-func (t *Transport) hasProbeEndpoint() bool {
-	return t.cfg.ProbeEndpoint != "" && t.cfg.ProbeToken != ""
-}
-
-func (t *Transport) wakeH3Recovery() {
-	select {
-	case t.h3RecoveryWake <- struct{}{}:
-	default:
-	}
-}
-
-func (t *Transport) wakePathHeal() {
-	select {
-	case t.pathHealWake <- struct{}{}:
-	default:
-	}
-}
-
-// observeRescue 把救援流的首个结果变成 h3 的可用性信号：拿到响应即清零，连续失败
-// 达到阈值就暂停 h3。救援流的 Open 不等握手，没有这一层的话服务端没开 h3 或 UDP 被
-// 封锁时，负缓存永远不生效。
-func (t *Transport) observeRescue(gen uint64, ok bool) {
-	// 相位、h2Down 与代次检查必须和计数在同一把锁内完成：否则旧 h2Down 阶段的救援结果
-	// 会插进新 trial 计数，或在 h2 恢复后累加失败并触发救援冷却。
-	now := time.Now()
-	t.stateMu.Lock()
-	if upgradePhase(t.upgrade.Load()) != upgradeOff || !t.h2Down.Load() || t.h2DownGen.Load() != gen {
-		t.stateMu.Unlock()
-		return
-	}
-	if ok {
-		t.clearH3RescueStateLocked()
-		stats.RecordH3RescueOK()
-		t.stateMu.Unlock()
-		t.wakeH3Recovery()
-		return
-	}
-	stats.RecordH3RescueFail()
-	if t.h3Failures.Add(1) < config.HTTP3RescueFailThreshold {
-		t.stateMu.Unlock()
-		return
-	}
-	t.h3Failures.Store(0)
-	cooldown := t.armH3RescueCooldownLocked(now)
-	t.stateMu.Unlock()
-	log.Warn("[TRANSPORT] h3 rescue keeps failing, pausing h3",
-		"cooldown", cooldown)
-	t.startH3Recovery()
-}
-
-func nextH3RescueCooldown(prev time.Duration) time.Duration {
-	if prev <= 0 {
-		return config.HTTP3RescueCooldownBase
-	}
-	return min(prev*2, config.HTTP3RescueCooldown)
-}
-
-func (t *Transport) armH3RescueCooldownLocked(now time.Time) time.Duration {
-	t.h3RescueEpoch++
-	t.h3RescueBackoff = nextH3RescueCooldown(t.h3RescueBackoff)
-	t.h3CooldownUntil.Store(now.Add(t.h3RescueBackoff).UnixNano())
-	return t.h3RescueBackoff
-}
-
-func (t *Transport) clearH3RescueStateLocked() {
-	t.h3RescueEpoch++
-	t.h3Failures.Store(0)
-	t.h3RescueBackoff = 0
-	t.h3CooldownUntil.Store(0)
-}
-
-// startH3Recovery 在 h2 判死、h3 又因连续救援失败暂停时，在冷却结束后用轻量存活探测复核
-// 并续期：不依赖用户请求触发，恢复成功后立即允许请求再次尝试 h3。
-func (t *Transport) startH3Recovery() {
-	if t.closing() {
-		return
-	}
-	if !t.h2Down.Load() || !t.h3CoolingDown() || t.h3Unsupported.Load() || !t.hasProbeEndpoint() {
-		t.wakeH3Recovery()
-		return
-	}
-	if !t.recoveringH3.CompareAndSwap(false, true) {
-		t.wakeH3Recovery()
-		return
-	}
-	go t.h3RecoveryLoop()
-}
-
-func (t *Transport) h3RecoveryLoop() {
-	for !t.closing() && t.h2Down.Load() {
-		t.stateMu.Lock()
-		until := t.h3CooldownUntil.Load()
-		t.stateMu.Unlock()
-		if until == 0 {
-			break
-		}
-		if wait := time.Until(time.Unix(0, until)); wait > 0 {
-			timer := time.NewTimer(wait)
-			select {
-			case <-timer.C:
-			case <-t.h3RecoveryWake:
-				timer.Stop()
-				continue
-			case <-t.done:
-				timer.Stop()
-				t.recoveringH3.Store(false)
-				return
-			}
-		}
-		if t.closing() || !t.h2Down.Load() || t.h3Unsupported.Load() {
-			break
-		}
-		t.stateMu.Lock()
-		until = t.h3CooldownUntil.Load()
-		epoch := t.h3RescueEpoch
-		t.stateMu.Unlock()
-		if until == 0 {
-			break
-		}
-		if time.Now().Before(time.Unix(0, until)) {
-			continue
-		}
-		ok := t.probeH3Liveness()
-		t.stateMu.Lock()
-		if t.closing() || !t.h2Down.Load() || t.h3Unsupported.Load() {
-			t.stateMu.Unlock()
-			break
-		}
-		if t.h3RescueEpoch != epoch {
-			t.stateMu.Unlock()
-			continue
-		}
-		if ok {
-			t.stateMu.Unlock()
-			t.recycleSecondaryIdle()
-			t.stateMu.Lock()
-			if t.closing() || !t.h2Down.Load() || t.h3Unsupported.Load() {
-				t.stateMu.Unlock()
-				break
-			}
-			if t.h3RescueEpoch != epoch {
-				t.stateMu.Unlock()
-				continue
-			}
-			t.clearH3RescueStateLocked()
-			t.stateMu.Unlock()
-			log.Info("[TRANSPORT] h3 rescue liveness recovered, clearing cooldown")
-			break
-		}
-		if t.h3CooldownUntil.Load() != 0 {
-			t.armH3RescueCooldownLocked(time.Now())
-		}
-		t.stateMu.Unlock()
-		t.recycleSecondaryIdle()
-	}
-	t.recoveringH3.Store(false)
-	if !t.closing() && t.h2Down.Load() && t.h3CoolingDown() {
-		t.startH3Recovery()
-	}
-}
-
-func (t *Transport) probeH3Liveness() bool {
-	secondary, err := t.secondaryTransport()
-	if err != nil {
-		t.markH3Unsupported(err)
-		return false
-	}
-	return t.probeLiveness(secondary)
-}
-
-// startRecovery 在 h2 判死期间按退避序列探测它是否恢复。退出与判死的竞态由
-// recoveryLoop 尾部复查处理：清掉 recovering 之后若 h2Down 又变回 true，重新起一轮。
-func (t *Transport) startRecovery() {
-	if !t.hasProbeEndpoint() {
-		// 没有探测令牌就只能等进程重启：盲试会让每个请求都多付一次握手超时。
-		return
-	}
-	if t.closing() || !t.recovering.CompareAndSwap(false, true) {
-		return
-	}
-	go t.recoveryLoop()
-}
-
-func (t *Transport) recoveryLoop() {
-	backoff := t.cfg.ProbeBackoff
-	if len(backoff) == 0 {
-		backoff = config.H3ProbeBackoff
-	}
-	for i := 0; t.h2Down.Load() && !t.closing(); i++ {
-		delay := backoff[len(backoff)-1]
-		if i < len(backoff) {
-			delay = backoff[i]
-		}
-		timer := time.NewTimer(delay)
-		select {
-		case <-timer.C:
-		case <-t.done:
-			timer.Stop()
-			t.recovering.Store(false)
-			return
-		}
-		if !t.h2Down.Load() {
-			break
-		}
-		gen := t.h2DownGen.Load()
-		if t.probePrimary() {
-			if t.finishH2Recovery(gen) {
-				stats.RecordH2Recovered()
-				log.Info("[TRANSPORT] h2 transport recovered, switching back")
-				break
-			}
-			if t.closing() || !t.h2Down.Load() {
-				break
-			}
-			continue
-		}
-		t.recyclePrimaryIdle()
-	}
-	// 先清标志再复查：清标志与判死之间的窗口里若又发生一次 markH2Down，它的
-	// startRecovery 会因为 recovering 仍为 true 而退出，h2 就永久停在 down。
-	t.recovering.Store(false)
-	if t.h2Down.Load() && !t.closing() {
-		t.startRecovery()
-	}
-}
-
-func (t *Transport) finishH2Recovery(gen uint64) bool {
-	t.h2DownMu.Lock()
-	defer t.h2DownMu.Unlock()
-	if t.closing() || !t.h2Down.Load() || t.h2DownGen.Load() != gen {
-		return false
-	}
-	// 旧空闲连接必须先于恢复状态发布回收，否则窗口内的新请求可能拿到刚判定故障的连接。
-	t.CloseIdle()
-	t.h2Down.Store(false)
-	t.noteH2Recovered()
-	return true
-}
-
-func (t *Transport) probePrimary() bool {
-	return t.probeLiveness(t.cfg.Primary)
-}
-
-func (t *Transport) probeLiveness(tr transport.Transport) bool {
-	timeout := t.cfg.RescueTimeout
-	if timeout <= 0 {
-		timeout = config.HTTP3RescueTimeout
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	stream, err := tr.Open(ctx, transport.OpenRequest{
-		Endpoint:     t.cfg.ProbeEndpoint,
-		Salt:         t.cfg.ProbeToken,
-		HighPriority: true,
-		Probe:        true,
-		Target:       "probe",
-	})
-	if err != nil {
-		return false
-	}
-	defer stream.Close() //nolint:errcheck
-	return stream.AwaitResponse(ctx) == nil
-}
-
 func (t *Transport) CloseIdle() {
 	t.cfg.Primary.CloseIdle()
-	if secondary := t.loadSecondary(); secondary != nil {
-		secondary.CloseIdle()
-	}
-}
-
-func (t *Transport) recyclePrimaryIdle() {
-	if !t.closing() {
-		t.cfg.Primary.CloseIdle()
-	}
-}
-
-func (t *Transport) recycleSecondaryIdle() {
-	if t.closing() {
-		return
-	}
 	if secondary := t.loadSecondary(); secondary != nil {
 		secondary.CloseIdle()
 	}
@@ -659,8 +240,10 @@ func (t *Transport) recycleSecondaryIdle() {
 func (t *Transport) Close() error {
 	t.closeOnce.Do(func() {
 		close(t.done)
-		t.cancel()
 	})
+	// 先停止接收新路由并等待管理循环与在途任务退出，再关闭两条传输：否则任务可能
+	// 在关闭后惰性建出 h3，或向已关闭的传输写探针。
+	t.ctl.close()
 	t.mu.Lock()
 	secondary := t.secondary
 	t.mu.Unlock()
@@ -681,16 +264,23 @@ func (t *Transport) loadSecondary() transport.Transport {
 
 func (t *Transport) Stats() transport.TransportStats {
 	ts := t.cfg.Primary.Stats()
-	ts.H3Upgrade = t.upgradeStats()
 	secondary := t.loadSecondary()
-	phase := upgradePhase(t.upgrade.Load())
+	var h3 transport.TransportStats
+	if secondary != nil {
+		h3 = secondary.Stats()
+	}
+	now := t.ctl.clock.Now()
+	up, down := t.runner.probeSpeed()
+	en := t.ctl.observe(now)
+	en.idleBlock = t.runner.idleBlockForStats(up, down, ts, h3, secondary != nil)
+	state, upgrade := t.ctl.snapshot(now, en, secondary != nil)
+	ts.H3Upgrade = upgrade
 	if secondary == nil {
 		// h3 池是惰性创建的：还没建就仍是待命状态。判死与冷却必须在提前返回之前判，
 		// 否则它们恰好发生在池没建出来的时候（构建立即失败、救援先失败）会被遮成 standby。
-		ts.H3State = t.h3State(phase, false)
+		ts.H3State = state
 		return ts
 	}
-	h3 := secondary.Stats()
 	ts.H3Conns = h3.Conns
 	ts.H3ActiveStreams = h3.ActiveStreams
 	ts.H3ConnsStatus = h3.H3ConnsStatus
@@ -709,28 +299,8 @@ func (t *Transport) Stats() transport.TransportStats {
 	if len(ts.GrowEvents) > transport.MaxGrowEvents {
 		ts.GrowEvents = ts.GrowEvents[:transport.MaxGrowEvents]
 	}
-	ts.H3State = t.h3State(phase, true)
+	ts.H3State = state
 	return ts
-}
-
-// h3State 是 H3State 的唯一推导；hasSecondary 为假表示 h3 池尚未惰性建出。
-func (t *Transport) h3State(phase upgradePhase, hasSecondary bool) diag.H3State {
-	switch {
-	case t.h3Unsupported.Load():
-		return diag.H3StateUnsupported
-	case t.h3CoolingDown():
-		return diag.H3StateCooling
-	case !hasSecondary && t.cfg.BuildSecondary == nil:
-		return diag.H3StateOff
-	case t.h2Down.Load():
-		return diag.H3StateActive
-	case phase == upgradeTrial:
-		return diag.H3StateTrial
-	case phase == upgradeUpgraded:
-		return diag.H3StateUpgraded
-	default:
-		return diag.H3StateStandby
-	}
 }
 
 // ServerAddr 实现 transport.ServerAddrDescriber：auto 的两条传输面向同一服务端，
@@ -742,9 +312,9 @@ func (t *Transport) ServerAddr() string {
 	return ""
 }
 
-// watchAttempt 把底层尝试的错误信号与 Abort 结论转成降级判定：Abort 已处理时按
-// disposition 上报路径不可用或死亡，读写错误里带 transport.ErrConnRetired 说明这一代
-// 连接已作废。每条尝试的首结果只上报一次，h2 的代迁移由控制器按路由代去重。
+// watchAttempt 把底层尝试的错误信号与 Abort 结论转成观测：Abort 已处理时按 disposition
+// 投递该尝试的首结果，读写错误里带 transport.ErrConnRetired 说明这一代连接已作废。
+// 每条尝试的首结果只上报一次，h2 的代迁移由控制器按路由戳去重。
 type watchAttempt struct {
 	transport.Attempt
 	// callerCtx 是 Open 时的调用方上下文：只有它已结束时，写错误里的 context 取消/超时

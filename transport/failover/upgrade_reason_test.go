@@ -24,7 +24,7 @@ func TestUpgradeBlockedReasonFollowsDecision(t *testing.T) {
 	}
 
 	h.advertise()
-	h.tr.upgradeTick(base.Add(time.Second))
+	h.tr.ctl.upgradeTick(base.Add(time.Second))
 	{
 		got := h.tr.Stats().H3Upgrade.BlockedReason
 		require.Equal(t, "waiting for a fresh h2 probe", got, "blocked reason before probes = %q", got)
@@ -44,11 +44,11 @@ func TestUpgradeBlockedReasonFollowsDecision(t *testing.T) {
 	}
 
 	expired := time.Now().Add(-config.H3UpgradeProbeTTL - time.Second)
-	h.tr.stateMu.Lock()
-	h.tr.quality.h2.probe.at = expired
-	h.tr.quality.h3.probe.at = expired
-	h.tr.stateMu.Unlock()
-	h.tr.upgradeTick(time.Now())
+	h.tr.ctl.mu.Lock()
+	h.tr.ctl.st.quality.h2.probe.at = expired
+	h.tr.ctl.st.quality.h3.probe.at = expired
+	h.tr.ctl.mu.Unlock()
+	h.tr.ctl.upgradeTick(time.Now())
 	{
 		got := h.tr.Stats().H3Upgrade.BlockedReason
 		require.Equal(t, "waiting for a fresh h2 probe", got, "blocked reason after probe expiry = %q", got)
@@ -105,10 +105,8 @@ func TestUpgradeBlockedReasonCoversCooldown(t *testing.T) {
 		got := phaseOf(h.tr)
 		require.Equal(t, upgradeTrial, got, "phase = %v, want trial", got)
 	}
-	h.tr.stateMu.Lock()
-	h.tr.revertUpgradeLocked(base.Add(2*time.Second), "test exit", config.H3UpgradeCooldown)
-	h.tr.stateMu.Unlock()
-	h.tr.upgradeTick(base.Add(3 * time.Second))
+	h.tr.ctl.revertUpgrade(base.Add(2*time.Second), "test exit", config.H3UpgradeCooldown)
+	h.tr.ctl.upgradeTick(base.Add(3 * time.Second))
 	{
 		got := h.tr.Stats().H3Upgrade.BlockedReason
 		require.Equal(t, "waiting for upgrade cooldown", got, "blocked reason during cooldown = %q", got)
@@ -124,9 +122,7 @@ func TestUpgradeStatsBlockedReasonAfterTrialExit(t *testing.T) {
 		up := h.tr.Stats().H3Upgrade
 		require.False(t, up == nil || up.BlockedReason != "", "blocked reason in trial = %+v, want empty", up)
 	}
-	h.tr.stateMu.Lock()
-	h.tr.revertUpgradeLocked(start.Add(time.Second), "test exit", config.H3UpgradeCooldown)
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.revertUpgrade(start.Add(time.Second), "test exit", config.H3UpgradeCooldown)
 	up := h.tr.Stats().H3Upgrade
 	require.False(t, up == nil || up.Phase != "off", "upgrade stats right after exit = %+v, want phase off", up)
 	require.Equal(t, "waiting for upgrade cooldown", up.BlockedReason, "blocked reason right after exit = %q, want waiting for upgrade cooldown", up.BlockedReason)
@@ -156,12 +152,12 @@ func TestUpgradeBlockedReasonWhenH2DownAndH3Unavailable(t *testing.T) {
 	}{
 		{
 			name:    "h3 unsupported",
-			breakH3: func(h *upgradeHarness) { h.tr.markH3Unsupported(errors.New("h3 unsupported")) },
+			breakH3: func(h *upgradeHarness) { h.tr.ctl.markH3Unsupported(errors.New("h3 unsupported")) },
 		},
 		{
 			name: "h3 cooling down",
 			breakH3: func(h *upgradeHarness) {
-				h.tr.h3CooldownUntil.Store(time.Now().Add(time.Minute).UnixNano())
+				h.tr.ctl.updateState(func(s *state) { s.h3CooldownUntil = time.Unix(0, time.Now().Add(time.Minute).UnixNano()) })
 			},
 		},
 	} {
@@ -170,7 +166,7 @@ func TestUpgradeBlockedReasonWhenH2DownAndH3Unavailable(t *testing.T) {
 			h := newUpgradeHarness(t)
 			h.prime(base)
 			h.advertise()
-			h.tr.markH2Down(errors.New("h2 failed"))
+			h.tr.ctl.markH2Down(errors.New("h2 failed"))
 			tt.breakH3(h)
 			up := h.tr.Stats().H3Upgrade
 			require.False(t, up == nil || up.Phase != "off", "upgrade stats = %+v, want phase off", up)
@@ -186,13 +182,13 @@ func TestUpgradeStatsNextProbeAt(t *testing.T) {
 	up := h.tr.Stats().H3Upgrade
 	require.False(t, up == nil || up.NextProbeAt == nil, "upgrade stats next probe = %+v, want scheduled time", up)
 	{
-		want := start.Add(h.tr.trialProbeInterval)
+		want := start.Add(h.tr.ctl.trialProbeInterval)
 		require.True(t, up.NextProbeAt.Equal(want), "next probe = %v, want %v", up.NextProbeAt, want)
 	}
 
-	h.tr.stateMu.Lock()
-	h.tr.nextProbeAt = time.Time{}
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	h.tr.ctl.st.nextProbeAt = time.Time{}
+	h.tr.ctl.mu.Unlock()
 	{
 		up := h.tr.Stats().H3Upgrade
 		require.False(t, up == nil || up.NextProbeAt != nil, "unset next probe must be omitted, got %+v", up)
@@ -204,9 +200,9 @@ func TestUpgradeStatsNextProbeAtUsesChinaTimezone(t *testing.T) {
 	h := newUpgradeHarness(t)
 	h.startRepairTrial(t, time.Now())
 	want := time.Now().Add(time.Hour).UTC()
-	h.tr.stateMu.Lock()
-	h.tr.nextProbeAt = want
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	h.tr.ctl.st.nextProbeAt = want
+	h.tr.ctl.mu.Unlock()
 
 	up := h.tr.Stats().H3Upgrade
 	require.False(t, up == nil || up.NextProbeAt == nil, "upgrade stats next probe = %+v, want scheduled time", up)
@@ -239,10 +235,10 @@ func TestUpgradeStatsTrialDiagnosticsTimezoneAndProbeRound(t *testing.T) {
 	start := time.Now().UTC()
 	h.startRepairTrial(t, start.Add(-time.Second))
 	probeAt := start.Add(time.Minute).UTC()
-	h.tr.stateMu.Lock()
-	h.tr.lastProbeAt = probeAt
-	h.tr.probeRound = 7
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	h.tr.ctl.st.lastProbeAt = probeAt
+	h.tr.ctl.st.probeRound = 7
+	h.tr.ctl.mu.Unlock()
 
 	up := h.tr.Stats().H3Upgrade
 	require.False(t, up == nil || up.TrialStartedAt == nil || up.LastProbeAt == nil, "upgrade stats trial diagnostics = %+v, want trial_started_at and last_probe_at", up)
@@ -283,15 +279,15 @@ func TestUpgradeStatsNextProbeAtHiddenWhenProbeIdleGateBlocks(t *testing.T) {
 	h := newUpgradeHarness(t)
 	h.prime(base)
 	h.advertise()
-	h.tr.startupProbePending = false
-	h.tr.probeSpeed = func() (int64, int64) {
+	h.tr.ctl.updateState(func(s *state) { s.startupProbePending = false })
+	h.tr.runner.probeSpeed = func() (int64, int64) {
 		return config.H3UpgradeIdleMaxUploadBPS + 1, 0
 	}
-	h.tr.stateMu.Lock()
-	h.tr.nextProbeAt = base.Add(-time.Minute)
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	h.tr.ctl.st.nextProbeAt = base.Add(-time.Minute)
+	h.tr.ctl.mu.Unlock()
 
-	h.tr.upgradeTick(base.Add(time.Second))
+	h.tr.ctl.upgradeTick(base.Add(time.Second))
 	up := h.tr.Stats().H3Upgrade
 	require.False(t, up == nil || up.ProbeIdleSkips != 1, "upgrade stats after idle skip = %+v, want 1 idle skip", up)
 	require.Nil(t, up.NextProbeAt, "next probe while idle-gated, want nil")
@@ -303,19 +299,19 @@ func TestUpgradeStatsNextProbeAtHiddenWhileProbeInFlight(t *testing.T) {
 	h := newUpgradeHarness(t)
 	h.startRepairTrial(t, base)
 	release := make(chan struct{})
-	h.tr.probeFn = func(context.Context, transport.Transport) probeOutcome {
+	h.tr.runner.probeFn = func(context.Context, transport.Transport) probeOutcome {
 		<-release
 		return probeOutcome{status: probeInconclusive}
 	}
-	h.tr.stateMu.Lock()
-	h.tr.nextProbeAt = time.Time{}
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	h.tr.ctl.st.nextProbeAt = time.Time{}
+	h.tr.ctl.mu.Unlock()
 
-	h.tr.upgradeTick(time.Now())
-	h.tr.stateMu.Lock()
-	inFlight := h.tr.probeInFlight
-	next := h.tr.nextProbeAt
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.upgradeTick(time.Now())
+	h.tr.ctl.mu.Lock()
+	inFlight := h.tr.ctl.st.probeInFlight
+	next := h.tr.ctl.st.nextProbeAt
+	h.tr.ctl.mu.Unlock()
 	require.False(t, !inFlight || next.IsZero(), "test setup: inFlight=%v nextProbeAt=%v, want a running probe with an internal throttle", inFlight, next)
 	{
 		up := h.tr.Stats().H3Upgrade
@@ -324,9 +320,9 @@ func TestUpgradeStatsNextProbeAtHiddenWhileProbeInFlight(t *testing.T) {
 
 	close(release)
 	require.Eventually(t, func() bool {
-		h.tr.stateMu.Lock()
-		defer h.tr.stateMu.Unlock()
-		return !h.tr.probeInFlight
+		h.tr.ctl.mu.Lock()
+		defer h.tr.ctl.mu.Unlock()
+		return !h.tr.ctl.st.probeInFlight
 	}, 3*time.Second, 5*time.Millisecond, "probe round did not finish")
 }
 
@@ -356,14 +352,14 @@ func TestUpgradeStatsNextProbeAtHiddenWhenProbeBlocked(t *testing.T) {
 		{
 			name: "h2 down",
 			block: func(h *upgradeHarness, base time.Time) {
-				h.tr.markH2Down(errors.New("h2 failed"))
+				h.tr.ctl.markH2Down(errors.New("h2 failed"))
 			},
 			wantBlocked: "h2 is down; using h3 rescue",
 		},
 		{
 			name: "h3 unsupported",
 			block: func(h *upgradeHarness, base time.Time) {
-				h.tr.markH3Unsupported(errors.New("h3 unsupported"))
+				h.tr.ctl.markH3Unsupported(errors.New("h3 unsupported"))
 			},
 			wantBlocked: "h3 is unavailable",
 		},
@@ -373,11 +369,11 @@ func TestUpgradeStatsNextProbeAtHiddenWhenProbeBlocked(t *testing.T) {
 			h := newUpgradeHarness(t)
 			h.prime(base)
 			h.advertise()
-			h.tr.stateMu.Lock()
-			h.tr.nextProbeAt = base.Add(time.Hour)
-			h.tr.stateMu.Unlock()
+			h.tr.ctl.mu.Lock()
+			h.tr.ctl.st.nextProbeAt = base.Add(time.Hour)
+			h.tr.ctl.mu.Unlock()
 			tt.block(h, base)
-			h.tr.upgradeTick(base.Add(time.Second))
+			h.tr.ctl.upgradeTick(base.Add(time.Second))
 			up := h.tr.Stats().H3Upgrade
 			require.NotNil(t, up, "upgrade stats missing")
 			require.Equal(t, tt.wantBlocked, up.BlockedReason, "blocked reason = %q, want %q", up.BlockedReason, tt.wantBlocked)
@@ -394,17 +390,17 @@ func TestUpgradeStatsNextProbeAtRequiresProbeConfig(t *testing.T) {
 		ProbeEndpoint:  "/v3/probe",
 		AltSvc:         NewAltSvc(443),
 	}, time.Hour)
-	tr.probeInterval = time.Hour
-	tr.trialProbeInterval = time.Hour
-	tr.probeSpeed = func() (int64, int64) { return 0, 0 }
+	tr.ctl.setTuning(func(c *controller) { c.probeInterval = time.Hour })
+	tr.ctl.setTuning(func(c *controller) { c.trialProbeInterval = time.Hour })
+	tr.runner.probeSpeed = func() (int64, int64) { return 0, 0 }
 	t.Cleanup(func() { _ = tr.Close() })
 
 	base := time.Now()
 	tr.cfg.AltSvc.Observe(altSvcResponse(`h3=":443"; ma=3600`))
-	tr.stateMu.Lock()
-	tr.nextProbeAt = base.Add(time.Hour)
-	tr.stateMu.Unlock()
-	tr.upgradeTick(base.Add(time.Second))
+	tr.ctl.mu.Lock()
+	tr.ctl.st.nextProbeAt = base.Add(time.Hour)
+	tr.ctl.mu.Unlock()
+	tr.ctl.upgradeTick(base.Add(time.Second))
 	up := tr.Stats().H3Upgrade
 	require.NotNil(t, up, "upgrade stats missing")
 	require.Nil(t, up.NextProbeAt, "next probe without probe config, want nil")
@@ -421,31 +417,45 @@ func TestUpgradeStatsNextProbeAtUsesProbeCooldownDeadline(t *testing.T) {
 	}{
 		{
 			name: "endpoint cooldown later than throttle", throttle: 10 * time.Minute, deadline: 30 * time.Minute, want: 30 * time.Minute,
-			set: func(tr *Transport, until time.Time) { tr.probeUnsupportedUntil.Store(until.UnixNano()) },
+			set: func(tr *Transport, until time.Time) {
+				tr.ctl.updateState(func(s *state) { s.probeUnsupportedUntil = time.Unix(0, until.UnixNano()) })
+			},
 		},
 		{
 			name: "throttle later than endpoint cooldown", throttle: 40 * time.Minute, deadline: 30 * time.Minute, want: 40 * time.Minute,
-			set: func(tr *Transport, until time.Time) { tr.probeUnsupportedUntil.Store(until.UnixNano()) },
+			set: func(tr *Transport, until time.Time) {
+				tr.ctl.updateState(func(s *state) { s.probeUnsupportedUntil = time.Unix(0, until.UnixNano()) })
+			},
 		},
 		{
 			name: "endpoint cooldown without throttle", throttle: 0, deadline: 30 * time.Minute, want: 30 * time.Minute,
-			set: func(tr *Transport, until time.Time) { tr.probeUnsupportedUntil.Store(until.UnixNano()) },
+			set: func(tr *Transport, until time.Time) {
+				tr.ctl.updateState(func(s *state) { s.probeUnsupportedUntil = time.Unix(0, until.UnixNano()) })
+			},
 		},
 		{
 			name: "h3 rescue cooldown", throttle: 0, deadline: 2 * time.Minute, want: 2 * time.Minute,
-			set: func(tr *Transport, until time.Time) { tr.h3CooldownUntil.Store(until.UnixNano()) },
+			set: func(tr *Transport, until time.Time) {
+				tr.ctl.updateState(func(s *state) { s.h3CooldownUntil = time.Unix(0, until.UnixNano()) })
+			},
 		},
 		{
 			name: "h3 probe cooldown", throttle: time.Minute, deadline: 5 * time.Minute, want: 5 * time.Minute,
-			set: func(tr *Transport, until time.Time) { tr.h3ProbeCooldownUntil.Store(until.UnixNano()) },
+			set: func(tr *Transport, until time.Time) {
+				tr.ctl.updateState(func(s *state) { s.h3ProbeCooldownUntil = time.Unix(0, until.UnixNano()) })
+			},
 		},
 		{
 			name: "expired cooldown without throttle", throttle: 0, deadline: -time.Minute, want: 0,
-			set: func(tr *Transport, until time.Time) { tr.probeUnsupportedUntil.Store(until.UnixNano()) },
+			set: func(tr *Transport, until time.Time) {
+				tr.ctl.updateState(func(s *state) { s.probeUnsupportedUntil = time.Unix(0, until.UnixNano()) })
+			},
 		},
 		{
 			name: "expired cooldown keeps throttle", throttle: 10 * time.Minute, deadline: -time.Minute, want: 10 * time.Minute,
-			set: func(tr *Transport, until time.Time) { tr.probeUnsupportedUntil.Store(until.UnixNano()) },
+			set: func(tr *Transport, until time.Time) {
+				tr.ctl.updateState(func(s *state) { s.probeUnsupportedUntil = time.Unix(0, until.UnixNano()) })
+			},
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -453,12 +463,12 @@ func TestUpgradeStatsNextProbeAtUsesProbeCooldownDeadline(t *testing.T) {
 			h := newUpgradeHarness(t)
 			h.prime(base)
 			h.advertise()
-			h.tr.stateMu.Lock()
-			h.tr.nextProbeAt = time.Time{}
+			h.tr.ctl.mu.Lock()
+			h.tr.ctl.st.nextProbeAt = time.Time{}
 			if tt.throttle > 0 {
-				h.tr.nextProbeAt = base.Add(tt.throttle)
+				h.tr.ctl.st.nextProbeAt = base.Add(tt.throttle)
 			}
-			h.tr.stateMu.Unlock()
+			h.tr.ctl.mu.Unlock()
 			tt.set(h.tr, base.Add(tt.deadline))
 			up := h.tr.Stats().H3Upgrade
 			require.NotNil(t, up, "upgrade stats missing")
@@ -517,11 +527,9 @@ func TestUpgradeStatsNextProbeAtSurvivesUpgradeCooldown(t *testing.T) {
 	h := newUpgradeHarness(t)
 	start := h.startRepairTrial(t, base)
 	at := start.Add(time.Second)
-	h.tr.stateMu.Lock()
-	h.tr.revertUpgradeLocked(at, "test exit", config.H3UpgradeCooldown)
-	want := h.tr.nextProbeAt
-	h.tr.stateMu.Unlock()
-	h.tr.upgradeTick(at.Add(time.Second))
+	h.tr.ctl.revertUpgrade(at, "test exit", config.H3UpgradeCooldown)
+	want := h.tr.ctl.stateSnapshot().nextProbeAt
+	h.tr.ctl.upgradeTick(at.Add(time.Second))
 	up := h.tr.Stats().H3Upgrade
 	require.NotNil(t, up, "upgrade stats missing")
 	require.Equal(t, "waiting for upgrade cooldown", up.BlockedReason, "blocked reason = %q, want waiting for upgrade cooldown", up.BlockedReason)

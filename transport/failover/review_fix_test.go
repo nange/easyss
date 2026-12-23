@@ -30,7 +30,7 @@ func TestBootstrapWriteInternalDeadlineMarksH2Down(t *testing.T) {
 	_, err = stream.Write([]byte("bootstrap"))
 	require.ErrorIs(t, err, io.ErrClosedPipe, "write error = %v, want both ErrClosedPipe (retryable) and DeadlineExceeded", err)
 	require.ErrorIs(t, err, context.DeadlineExceeded, "write error = %v, want both ErrClosedPipe (retryable) and DeadlineExceeded", err)
-	require.True(t, tr.h2Down.Load(), "an internal deadline while the caller ctx is alive must mark h2 down")
+	require.True(t, tr.ctl.stateSnapshot().h2Down, "an internal deadline while the caller ctx is alive must mark h2 down")
 	{
 		_, err := tr.Open(context.Background(), transport.OpenRequest{})
 		require.NoError(t, err, "rescue Open")
@@ -76,7 +76,7 @@ func TestBootstrapWriteCallerContextDoneDoesNotMarkH2Down(t *testing.T) {
 				_, err := stream.Write([]byte("bootstrap"))
 				require.ErrorIs(t, err, context.DeadlineExceeded, "write error = %v, want DeadlineExceeded preserved", err)
 			}
-			require.False(t, tr.h2Down.Load(), "a caller-finished ctx during the first write must not mark h2 down")
+			require.False(t, tr.ctl.stateSnapshot().h2Down, "a caller-finished ctx during the first write must not mark h2 down")
 			before := primary.opened.Load()
 			next, err := tr.Open(context.Background(), transport.OpenRequest{})
 			require.NoError(t, err, "Open after caller teardown")
@@ -104,7 +104,7 @@ func TestBootstrapWriteInternalDeadlineSurvivesCallerContextExpiry(t *testing.T)
 		_, err := stream.Write([]byte("bootstrap"))
 		require.ErrorIs(t, err, context.DeadlineExceeded, "write error = %v, want DeadlineExceeded preserved", err)
 	}
-	require.True(t, tr.h2Down.Load(), "internal dial timeout must mark h2 down even if the caller ctx ended before handling")
+	require.True(t, tr.ctl.stateSnapshot().h2Down, "internal dial timeout must mark h2 down even if the caller ctx ended before handling")
 	{
 		_, err := tr.Open(context.Background(), transport.OpenRequest{})
 		require.NoError(t, err, "rescue Open")
@@ -137,14 +137,14 @@ func TestConnAliveReportsRescueResult(t *testing.T) {
 		require.False(t, alive || !known, "ConnAlive = (%v,%v), want (false,true)", alive, known)
 	}
 	{
-		got := tr.h3Failures.Load()
-		require.EqualValues(t, 1, got, "h3Failures after ConnAlive(false) = %d, want 1", got)
+		got := tr.ctl.stateSnapshot().h3Failures
+		require.Equal(t, 1, got, "h3Failures after ConnAlive(false) = %d, want 1", got)
 	}
 	// 第二次失败由代理在 InvalidateConn 成功后显式上报 PathDead 补报，合计达到阈值后进入救援冷却。
 	stream, err := tr.Open(context.Background(), transport.OpenRequest{})
 	require.NoError(t, err, "rescue Open")
 	require.True(t, abortDead(stream), "fake inner invalidator should succeed")
-	require.True(t, tr.h3CoolingDown(), "two reported h3 failures must arm the rescue cooldown")
+	require.True(t, tr.ctl.h3CoolingDown(), "two reported h3 failures must arm the rescue cooldown")
 	{
 		got := tr.Stats().H3State
 		require.Equal(t, diag.H3StateCooling, got, "H3State = %q, want cooling", got)
@@ -167,7 +167,7 @@ func TestConnAliveReportsRescueResult(t *testing.T) {
 		err := first.AwaitResponse(context.Background())
 		require.NoError(t, err, "first rescue AwaitResponse")
 	}
-	tr2.h3Failures.Store(1)
+	tr2.ctl.updateState(func(s *state) { s.h3Failures = 1 })
 	second, err := tr2.Open(context.Background(), transport.OpenRequest{})
 	require.NoError(t, err, "rescue Open")
 	{
@@ -175,8 +175,8 @@ func TestConnAliveReportsRescueResult(t *testing.T) {
 		require.False(t, !alive || !known, "ConnAlive = (%v,%v), want (true,true)", alive, known)
 	}
 	{
-		got := tr2.h3Failures.Load()
-		require.EqualValues(t, 0, got, "h3Failures after ConnAlive(true) = %d, want cleared to 0", got)
+		got := tr2.ctl.stateSnapshot().h3Failures
+		require.Equal(t, 0, got, "h3Failures after ConnAlive(true) = %d, want cleared to 0", got)
 	}
 }
 
@@ -193,7 +193,7 @@ func TestConnAliveAndInvalidateFeedUpgradeStreamState(t *testing.T) {
 		require.ErrorIs(t, err, context.DeadlineExceeded, "AwaitResponse = %v, want DeadlineExceeded", err)
 	}
 	{
-		got := h.tr.upgradeFailStreak
+		got := h.tr.ctl.stateSnapshot().upgradeFailStreak
 		require.Equal(t, 1, got, "upgradeFailStreak = %d, want 1", got)
 	}
 
@@ -205,13 +205,13 @@ func TestConnAliveAndInvalidateFeedUpgradeStreamState(t *testing.T) {
 		require.False(t, !alive || !known, "ConnAlive = (%v,%v), want (true,true)", alive, known)
 	}
 	{
-		got := h.tr.upgradeFailStreak
+		got := h.tr.ctl.stateSnapshot().upgradeFailStreak
 		require.Equal(t, 0, got, "slow success must clear upgradeFailStreak, got %d", got)
 	}
 	// 已上报成功的同一条流，后续错误不能再次计为失败（one-shot）。
 	_ = slow.AwaitResponse(context.Background())
 	{
-		got := h.tr.upgradeFailStreak
+		got := h.tr.ctl.stateSnapshot().upgradeFailStreak
 		require.Equal(t, 0, got, "one-shot violated: upgradeFailStreak = %d, want 0", got)
 	}
 
@@ -224,17 +224,17 @@ func TestConnAliveAndInvalidateFeedUpgradeStreamState(t *testing.T) {
 		require.False(t, alive || known, "ConnAlive = (%v,%v), want unknown", alive, known)
 	}
 	{
-		got := h.tr.upgradeFailStreak
+		got := h.tr.ctl.stateSnapshot().upgradeFailStreak
 		require.Equal(t, 0, got, "unknown ConnAlive must not report, got streak %d", got)
 	}
 	require.True(t, abortDead(unknown), "fake inner invalidator should succeed")
 	{
-		got := h.tr.upgradeFailStreak
+		got := h.tr.ctl.stateSnapshot().upgradeFailStreak
 		require.Equal(t, 1, got, "PathDead after InvalidateConn success must report failure once, streak = %d", got)
 	}
 	require.True(t, abortDead(unknown), "second invalidate should still be delegated")
 	{
-		got := h.tr.upgradeFailStreak
+		got := h.tr.ctl.stateSnapshot().upgradeFailStreak
 		require.Equal(t, 1, got, "path events must stay one-shot, streak = %d", got)
 	}
 }
@@ -243,16 +243,16 @@ func TestConnAliveAndInvalidateFeedUpgradeStreamState(t *testing.T) {
 func TestInvalidateConnFailuresRequestUrgentProbe(t *testing.T) {
 	h := newUpgradeHarness(t)
 	h.startUpgraded(t, time.Now())
-	epoch := h.tr.upgradeEpoch.Load()
+	epoch := h.tr.ctl.stateSnapshot().upgradeEpoch
 	for range config.H3UpgradeStreamFailThreshold {
 		h.secondary.stream = &fakeStream{}
 		stream, err := h.tr.Open(context.Background(), transport.OpenRequest{})
 		require.NoError(t, err, "Open")
 		require.True(t, abortDead(stream), "fake inner invalidator should succeed")
 	}
-	h.tr.stateMu.Lock()
-	pending, streak := h.tr.probeUrgentPending, h.tr.upgradeFailStreak
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	pending, streak := h.tr.ctl.st.probeUrgentPending, h.tr.ctl.st.upgradeFailStreak
+	h.tr.ctl.mu.Unlock()
 	require.False(t, !pending || streak != 0, "pending=%v streak=%d, want urgent probe requested after threshold", pending, streak)
 	_ = epoch
 }
@@ -263,7 +263,7 @@ func TestBootstrapAwaitDeadlineDependsOnWaitContext(t *testing.T) {
 	t.Run("upgraded", func(t *testing.T) {
 		h := newUpgradeHarness(t)
 		h.startUpgraded(t, time.Now())
-		epoch := h.tr.upgradeEpoch.Load()
+		epoch := h.tr.ctl.stateSnapshot().upgradeEpoch
 		h.secondary.stream = &fakeStream{awaitErr: context.DeadlineExceeded}
 		stream, err := h.tr.Open(context.Background(), transport.OpenRequest{})
 		require.NoError(t, err, "Open")
@@ -274,7 +274,7 @@ func TestBootstrapAwaitDeadlineDependsOnWaitContext(t *testing.T) {
 			require.ErrorIs(t, err, context.DeadlineExceeded, "AwaitResponse = %v, want DeadlineExceeded", err)
 		}
 		{
-			got := h.tr.upgradeFailStreak
+			got := h.tr.ctl.stateSnapshot().upgradeFailStreak
 			require.Equal(t, 0, got, "upgradeFailStreak after expired wait ctx = %d, want 0", got)
 		}
 		{
@@ -282,7 +282,7 @@ func TestBootstrapAwaitDeadlineDependsOnWaitContext(t *testing.T) {
 			require.ErrorIs(t, err, context.DeadlineExceeded, "AwaitResponse = %v, want DeadlineExceeded", err)
 		}
 		{
-			got := h.tr.upgradeFailStreak
+			got := h.tr.ctl.stateSnapshot().upgradeFailStreak
 			require.Equal(t, 1, got, "upgradeFailStreak after live-ctx DeadlineExceeded = %d, want 1", got)
 		}
 		_ = epoch
@@ -306,17 +306,17 @@ func TestBootstrapAwaitDeadlineDependsOnWaitContext(t *testing.T) {
 			require.ErrorIs(t, err, context.DeadlineExceeded, "AwaitResponse = %v, want DeadlineExceeded", err)
 		}
 		{
-			got := tr.h3Failures.Load()
-			require.EqualValues(t, 0, got, "h3Failures after expired wait ctx = %d, want 0", got)
+			got := tr.ctl.stateSnapshot().h3Failures
+			require.Equal(t, 0, got, "h3Failures after expired wait ctx = %d, want 0", got)
 		}
-		require.False(t, tr.h3CoolingDown(), "expired wait ctx must not arm the rescue cooldown")
+		require.False(t, tr.ctl.h3CoolingDown(), "expired wait ctx must not arm the rescue cooldown")
 		{
 			err := stream.AwaitResponse(context.Background())
 			require.ErrorIs(t, err, context.DeadlineExceeded, "AwaitResponse = %v, want DeadlineExceeded", err)
 		}
 		{
-			got := tr.h3Failures.Load()
-			require.EqualValues(t, 1, got, "h3Failures after live-ctx DeadlineExceeded = %d, want 1", got)
+			got := tr.ctl.stateSnapshot().h3Failures
+			require.Equal(t, 1, got, "h3Failures after live-ctx DeadlineExceeded = %d, want 1", got)
 		}
 	})
 }
@@ -326,7 +326,7 @@ func TestBootstrapAwaitDeadlineDependsOnWaitContext(t *testing.T) {
 func TestStaleH2StreamSignalsIgnoredAfterRecovery(t *testing.T) {
 	primary := &fakeTransport{}
 	secondary := &fakeTransport{}
-	tr := newTestTransport(primary, secondary, []time.Duration{time.Hour})
+	tr := newProbeTestTransport(primary, secondary, []time.Duration{time.Millisecond})
 	t.Cleanup(func() { _ = tr.Close() })
 
 	s1, err := tr.Open(context.Background(), transport.OpenRequest{})
@@ -334,20 +334,19 @@ func TestStaleH2StreamSignalsIgnoredAfterRecovery(t *testing.T) {
 	s2, err := tr.Open(context.Background(), transport.OpenRequest{})
 	require.NoError(t, err, "Open s2")
 	require.True(t, abortDead(s1), "current-generation invalidation must succeed")
-	require.True(t, tr.h2Down.Load(), "current-generation PathDead must mark h2 down")
-	gen := tr.h2DownGen.Load()
-	require.True(t, tr.finishH2Recovery(gen), "finishH2Recovery failed")
-	require.False(t, tr.h2Down.Load(), "h2 should be recovered")
+	require.True(t, tr.ctl.stateSnapshot().h2Down, "current-generation PathDead must mark h2 down")
+	require.Eventually(t, func() bool { return !tr.ctl.stateSnapshot().h2Down }, 3*time.Second, 2*time.Millisecond,
+		"h2 recovery must publish after the real cleanup path")
 
 	// 旧代流 S2 的迟到失效：PathDead 与 ErrConnRetired 都不能重新判死。
 	abortDead(s2)
-	require.False(t, tr.h2Down.Load(), "a pre-recovery watchAttempt must not re-mark recovered h2 down via PathDead")
+	require.False(t, tr.ctl.stateSnapshot().h2Down, "a pre-recovery watchAttempt must not re-mark recovered h2 down via PathDead")
 	primary.stream.readErr = transport.ErrConnRetired
 	{
 		_, err := s2.Read(make([]byte, 4))
 		require.ErrorIs(t, err, transport.ErrConnRetired, "old stream Read = %v, want ErrConnRetired", err)
 	}
-	require.False(t, tr.h2Down.Load(), "a pre-recovery watchAttempt must not re-mark recovered h2 down via ErrConnRetired")
+	require.False(t, tr.ctl.stateSnapshot().h2Down, "a pre-recovery watchAttempt must not re-mark recovered h2 down via ErrConnRetired")
 
 	// 新代流（恢复后 Open）仍能触发判死。
 	s3, err := tr.Open(context.Background(), transport.OpenRequest{})
@@ -356,51 +355,51 @@ func TestStaleH2StreamSignalsIgnoredAfterRecovery(t *testing.T) {
 		_, err := s3.Read(make([]byte, 4))
 		require.ErrorIs(t, err, transport.ErrConnRetired, "new stream Read = %v, want ErrConnRetired", err)
 	}
-	require.True(t, tr.h2Down.Load(), "a current-generation stream signal must still mark h2 down")
+	require.True(t, tr.ctl.stateSnapshot().h2Down, "a current-generation stream signal must still mark h2 down")
 }
 
 // probeInFlight 期间达到阈值的 upgradeFailStreak 在探针结束后必须重放请求，不能丢证据。
 func TestRetainedStreamFailureEvidenceRetriedAfterProbeFinishes(t *testing.T) {
 	h := newUpgradeHarness(t)
 	h.startUpgraded(t, time.Now())
-	epoch := h.tr.upgradeEpoch.Load()
+	epoch := h.tr.ctl.stateSnapshot().upgradeEpoch
 	now := time.Now()
-	h.tr.stateMu.Lock()
-	h.tr.probeInFlight = true
-	h.tr.nextProbeAt = now.Add(time.Hour)
-	h.tr.lastProbeAt = now.Add(-config.H3UpgradeStreamProbeMinInterval - time.Second)
-	h.tr.probeRound++
-	round := h.tr.probeRound
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	h.tr.ctl.st.probeInFlight = true
+	h.tr.ctl.st.nextProbeAt = now.Add(time.Hour)
+	h.tr.ctl.st.lastProbeAt = now.Add(-config.H3UpgradeStreamProbeMinInterval - time.Second)
+	h.tr.ctl.st.probeRound++
+	round := h.tr.ctl.st.probeRound
+	h.tr.ctl.mu.Unlock()
 
 	for range config.H3UpgradeStreamFailThreshold {
-		h.tr.observeUpgradeResult(epoch, false)
+		h.tr.ctl.observeUpgradeResult(epoch, false)
 	}
-	h.tr.stateMu.Lock()
+	h.tr.ctl.mu.Lock()
 	{
-		got := h.tr.upgradeFailStreak
+		got := h.tr.ctl.st.upgradeFailStreak
 		require.Equal(t, config.H3UpgradeStreamFailThreshold, got, "retained streak = %d, want %d", got, config.H3UpgradeStreamFailThreshold)
 	}
-	launch := probeRoundLaunch{phase: upgradePhase(h.tr.upgrade.Load()), epoch: epoch}
-	h.tr.stateMu.Unlock()
-	require.False(t, h.tr.probeUrgentPending, "urgent probe must stay pending=false while it was rejected in flight")
+	launch := probeRoundLaunch{phase: upgradePhase(h.tr.ctl.st.upgrade), epoch: epoch}
+	h.tr.ctl.mu.Unlock()
+	require.False(t, h.tr.ctl.stateSnapshot().probeUrgentPending, "urgent probe must stay pending=false while it was rejected in flight")
 
 	var calls atomic.Int32
-	h.tr.probeFn = func(_ context.Context, tr transport.Transport) probeOutcome {
+	h.tr.runner.probeFn = func(_ context.Context, tr transport.Transport) probeOutcome {
 		calls.Add(1)
 		if tr == h.primary {
 			return outcomeOK(1<<20, 60*time.Millisecond)
 		}
 		return outcomeOK(2<<20, 60*time.Millisecond)
 	}
-	h.tr.runProbeRound(round, false, true, launch)
+	h.tr.ctl.runProbeRound(round, false, true, launch)
 	{
 		got := calls.Load()
 		require.EqualValues(t, 2, got, "probe calls = %d, want 2", got)
 	}
-	h.tr.stateMu.Lock()
-	pending, streak := h.tr.probeUrgentPending, h.tr.upgradeFailStreak
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	pending, streak := h.tr.ctl.st.probeUrgentPending, h.tr.ctl.st.upgradeFailStreak
+	h.tr.ctl.mu.Unlock()
 	require.False(t, !pending || streak != 0, "after probe finished: pending=%v streak=%d, want true/0", pending, streak)
 }
 
@@ -409,40 +408,40 @@ func TestRetainedStreamFailureEvidenceRetriedAfterProbeFinishes(t *testing.T) {
 func TestRetainedStreamFailureEvidenceSchedulesDelayedUrgent(t *testing.T) {
 	h := newUpgradeHarness(t)
 	h.startUpgraded(t, time.Now())
-	epoch := h.tr.upgradeEpoch.Load()
+	epoch := h.tr.ctl.stateSnapshot().upgradeEpoch
 	now := time.Now()
-	h.tr.stateMu.Lock()
-	h.tr.probeInFlight = true
-	h.tr.nextProbeAt = now.Add(time.Hour)
-	h.tr.lastProbeAt = now
-	h.tr.probeRound++
-	round := h.tr.probeRound
-	launch := probeRoundLaunch{phase: upgradePhase(h.tr.upgrade.Load()), epoch: epoch}
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	h.tr.ctl.st.probeInFlight = true
+	h.tr.ctl.st.nextProbeAt = now.Add(time.Hour)
+	h.tr.ctl.st.lastProbeAt = now
+	h.tr.ctl.st.probeRound++
+	round := h.tr.ctl.st.probeRound
+	launch := probeRoundLaunch{phase: upgradePhase(h.tr.ctl.st.upgrade), epoch: epoch}
+	h.tr.ctl.mu.Unlock()
 	for range config.H3UpgradeStreamFailThreshold {
-		h.tr.observeUpgradeResult(epoch, false)
+		h.tr.ctl.observeUpgradeResult(epoch, false)
 	}
 	var calls atomic.Int32
-	h.tr.probeFn = func(_ context.Context, tr transport.Transport) probeOutcome {
+	h.tr.runner.probeFn = func(_ context.Context, tr transport.Transport) probeOutcome {
 		calls.Add(1)
 		if tr == h.primary {
 			return outcomeOK(1<<20, 60*time.Millisecond)
 		}
 		return outcomeOK(2<<20, 60*time.Millisecond)
 	}
-	h.tr.runProbeRound(round, false, true, launch)
-	h.tr.stateMu.Lock()
-	pending := h.tr.probeUrgentPending
-	streak := h.tr.upgradeFailStreak
-	backoff := h.tr.probeUrgentBackoffUntil
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.runProbeRound(round, false, true, launch)
+	h.tr.ctl.mu.Lock()
+	pending := h.tr.ctl.st.probeUrgentPending
+	streak := h.tr.ctl.st.upgradeFailStreak
+	backoff := h.tr.ctl.st.probeUrgentBackoffUntil
+	h.tr.ctl.mu.Unlock()
 	require.False(t, !pending || streak != config.H3UpgradeStreamFailThreshold, "throttled completion: pending=%v streak=%d, want true/%d", pending, streak, config.H3UpgradeStreamFailThreshold)
 	require.False(t, !backoff.After(time.Now()) || backoff.Sub(now) > config.H3UpgradeStreamProbeMinInterval+time.Second, "probeUrgentBackoffUntil = %v (from %v), want the 30s min interval", backoff, now)
 
-	h.tr.stateMu.Lock()
-	h.tr.probeUrgentBackoffUntil = time.Now().Add(-time.Second)
-	h.tr.stateMu.Unlock()
-	h.tr.upgradeTick(time.Now())
+	h.tr.ctl.mu.Lock()
+	h.tr.ctl.st.probeUrgentBackoffUntil = time.Now().Add(-time.Second)
+	h.tr.ctl.mu.Unlock()
+	h.tr.ctl.upgradeTick(time.Now())
 	h.waitProbeCalls(t, &calls, 4)
 }
 
@@ -451,26 +450,26 @@ func TestRetainedStreamFailureEvidenceSchedulesDelayedUrgent(t *testing.T) {
 func TestStreamFailureEvidenceSchedulesUrgentAfterProbeFinished(t *testing.T) {
 	h := newUpgradeHarness(t)
 	h.startUpgraded(t, time.Now())
-	epoch := h.tr.upgradeEpoch.Load()
+	epoch := h.tr.ctl.stateSnapshot().upgradeEpoch
 	now := time.Now()
-	h.tr.stateMu.Lock()
-	h.tr.probeInFlight = false
-	h.tr.nextProbeAt = now.Add(time.Hour)
-	h.tr.lastProbeAt = now
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	h.tr.ctl.st.probeInFlight = false
+	h.tr.ctl.st.nextProbeAt = now.Add(time.Hour)
+	h.tr.ctl.st.lastProbeAt = now
+	h.tr.ctl.mu.Unlock()
 	for range config.H3UpgradeStreamFailThreshold {
-		h.tr.observeUpgradeResult(epoch, false)
+		h.tr.ctl.observeUpgradeResult(epoch, false)
 	}
-	h.tr.stateMu.Lock()
-	pending := h.tr.probeUrgentPending
-	streak := h.tr.upgradeFailStreak
-	backoff := h.tr.probeUrgentBackoffUntil
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	pending := h.tr.ctl.st.probeUrgentPending
+	streak := h.tr.ctl.st.upgradeFailStreak
+	backoff := h.tr.ctl.st.probeUrgentBackoffUntil
+	h.tr.ctl.mu.Unlock()
 	require.False(t, !pending || streak != config.H3UpgradeStreamFailThreshold, "after probe finished: pending=%v streak=%d, want true/%d", pending, streak, config.H3UpgradeStreamFailThreshold)
 	require.False(t, !backoff.After(time.Now()) || backoff.Sub(now) > config.H3UpgradeStreamProbeMinInterval+time.Second, "probeUrgentBackoffUntil = %v (from %v), want the 30s min interval", backoff, now)
 
 	var calls atomic.Int32
-	h.tr.probeFn = func(_ context.Context, tr transport.Transport) probeOutcome {
+	h.tr.runner.probeFn = func(_ context.Context, tr transport.Transport) probeOutcome {
 		calls.Add(1)
 		if tr == h.primary {
 			return outcomeOK(1<<20, 60*time.Millisecond)
@@ -478,16 +477,16 @@ func TestStreamFailureEvidenceSchedulesUrgentAfterProbeFinished(t *testing.T) {
 		return outcomeOK(2<<20, 60*time.Millisecond)
 	}
 	// 最小间隔内不发起。
-	h.tr.upgradeTick(time.Now())
+	h.tr.ctl.upgradeTick(time.Now())
 	{
 		got := calls.Load()
 		require.EqualValues(t, 0, got, "urgent probe launched inside the min interval: calls=%d", got)
 	}
 	// 短退避到期后由判定周期自动发起，不依赖新的真实流失败。
-	h.tr.stateMu.Lock()
-	h.tr.probeUrgentBackoffUntil = time.Now().Add(-time.Second)
-	h.tr.stateMu.Unlock()
-	h.tr.upgradeTick(time.Now())
+	h.tr.ctl.mu.Lock()
+	h.tr.ctl.st.probeUrgentBackoffUntil = time.Now().Add(-time.Second)
+	h.tr.ctl.mu.Unlock()
+	h.tr.ctl.upgradeTick(time.Now())
 	h.waitProbeCalls(t, &calls, 2)
 }
 
@@ -500,7 +499,7 @@ func TestStatsH2DownWithoutSecondaryPool(t *testing.T) {
 		BuildSecondary: func() (transport.Transport, error) { return secondary, nil },
 	}, time.Hour)
 	t.Cleanup(func() { _ = tr.Close() })
-	tr.h2Down.Store(true)
+	tr.ctl.updateState(func(s *state) { s.h2Down = true })
 	{
 		got := tr.Stats().H3State
 		require.Equal(t, diag.H3StateActive, got, "H3State = %q, want active for h2Down without a built h3 pool", got)
@@ -572,11 +571,11 @@ func TestStatsNextProbeAtShowsPendingUrgentBackoff(t *testing.T) {
 	h.startUpgraded(t, time.Now())
 	now := time.Now()
 	urgentAt := now.Add(20 * time.Second)
-	h.tr.stateMu.Lock()
-	h.tr.probeUrgentPending = true
-	h.tr.probeUrgentBackoffUntil = urgentAt
-	h.tr.nextProbeAt = now.Add(2 * time.Hour)
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	h.tr.ctl.st.probeUrgentPending = true
+	h.tr.ctl.st.probeUrgentBackoffUntil = urgentAt
+	h.tr.ctl.st.nextProbeAt = now.Add(2 * time.Hour)
+	h.tr.ctl.mu.Unlock()
 	up := h.tr.Stats().H3Upgrade
 	require.False(t, up == nil || up.NextProbeAt == nil, "NextProbeAt missing: %+v", up)
 	require.True(t, up.NextProbeAt.Equal(urgentAt), "NextProbeAt = %v, want pending urgent backoff %v", up.NextProbeAt, urgentAt)
@@ -589,12 +588,12 @@ func TestUrgentProbeUpdatesProbeStats(t *testing.T) {
 	before := h.tr.Stats().H3Upgrade
 	require.NotNil(t, before, "missing upgrade stats")
 	roundBefore := before.ProbeRound
-	h.tr.stateMu.Lock()
-	h.tr.probeUrgentPending = true
-	h.tr.nextProbeAt = time.Time{}
-	h.tr.stateMu.Unlock()
+	h.tr.ctl.mu.Lock()
+	h.tr.ctl.st.probeUrgentPending = true
+	h.tr.ctl.st.nextProbeAt = time.Time{}
+	h.tr.ctl.mu.Unlock()
 	var calls atomic.Int32
-	h.tr.probeFn = func(_ context.Context, tr transport.Transport) probeOutcome {
+	h.tr.runner.probeFn = func(_ context.Context, tr transport.Transport) probeOutcome {
 		calls.Add(1)
 		if tr == h.primary {
 			return outcomeOK(20<<10, 60*time.Millisecond)
@@ -602,7 +601,7 @@ func TestUrgentProbeUpdatesProbeStats(t *testing.T) {
 		return outcomeOK(400<<10, 80*time.Millisecond)
 	}
 	start := time.Now()
-	h.tr.upgradeTick(start)
+	h.tr.ctl.upgradeTick(start)
 	h.waitProbeCalls(t, &calls, 2)
 	after := h.tr.Stats().H3Upgrade
 	require.False(t, after == nil || after.LastProbeAt == nil, "urgent probe must update LastProbeAt: %+v", after)
@@ -645,7 +644,7 @@ func TestInvalidateConnWithoutInnerSupportDoesNotMarkH2Down(t *testing.T) {
 	stream, err := tr.Open(context.Background(), transport.OpenRequest{})
 	require.NoError(t, err, "Open")
 	require.False(t, abortDead(stream), "proxy invalidate without inner support = true, want false")
-	require.False(t, tr.h2Down.Load(), "InvalidateConn without inner support must not mark h2 down")
+	require.False(t, tr.ctl.stateSnapshot().h2Down, "InvalidateConn without inner support must not mark h2 down")
 }
 
 // PathUnresponsive 同样把升级流计入一次负面结果，且与后续事件 one-shot。
@@ -657,12 +656,12 @@ func TestPathUnresponsiveFeedsUpgradeStreamState(t *testing.T) {
 	require.NoError(t, err, "Open")
 	require.True(t, abortUnresponsive(stream), "fake inner retire should succeed")
 	{
-		got := h.tr.upgradeFailStreak
+		got := h.tr.ctl.stateSnapshot().upgradeFailStreak
 		require.Equal(t, 1, got, "PathUnresponsive after RetireConn success must report failure once, streak = %d", got)
 	}
 	require.True(t, abortDead(stream), "second lifecycle action should still be delegated")
 	{
-		got := h.tr.upgradeFailStreak
+		got := h.tr.ctl.stateSnapshot().upgradeFailStreak
 		require.Equal(t, 1, got, "upgrade path events must stay one-shot, streak = %d", got)
 	}
 }
@@ -687,10 +686,10 @@ func TestConnAliveExpiredContextDoesNotReportFailure(t *testing.T) {
 		require.False(t, alive || known, "ConnAlive(expired) = (%v,%v), want unknown", alive, known)
 	}
 	{
-		got := tr.h3Failures.Load()
-		require.EqualValues(t, 0, got, "expired ConnAlive counted as h3 failure: %d", got)
+		got := tr.ctl.stateSnapshot().h3Failures
+		require.Equal(t, 0, got, "expired ConnAlive counted as h3 failure: %d", got)
 	}
-	require.False(t, tr.h3CoolingDown(), "expired ConnAlive must not arm the h3 rescue cooldown")
+	require.False(t, tr.ctl.h3CoolingDown(), "expired ConnAlive must not arm the h3 rescue cooldown")
 }
 
 // 连接池换代把未发出的请求拒之门外（入口拒绝 ErrPoolRetired / 拨号阶段 ErrDialRetired）
@@ -717,7 +716,7 @@ func TestBootstrapWritePoolRetiredDoesNotMarkH2Down(t *testing.T) {
 				_, err := stream.Write([]byte("bootstrap"))
 				require.ErrorIs(t, err, io.ErrClosedPipe, "write error = %v, want io.ErrClosedPipe preserved for proxy retry", err)
 			}
-			require.False(t, tr.h2Down.Load(), "pool-generation retirement must not mark healthy h2 down")
+			require.False(t, tr.ctl.stateSnapshot().h2Down, "pool-generation retirement must not mark healthy h2 down")
 			before := primary.opened.Load()
 			next, err := tr.Open(context.Background(), transport.OpenRequest{})
 			require.NoError(t, err, "Open after pool-retired teardown")
@@ -753,8 +752,8 @@ func TestAwaitResponsePoolRetiredDoesNotReportFailure(t *testing.T) {
 				require.ErrorIs(t, err, io.ErrClosedPipe, "write error = %v, want io.ErrClosedPipe preserved", err)
 			}
 			{
-				got := tr.h3Failures.Load()
-				require.EqualValues(t, 0, got, "write must not report h3 failure, got %d", got)
+				got := tr.ctl.stateSnapshot().h3Failures
+				require.Equal(t, 0, got, "write must not report h3 failure, got %d", got)
 			}
 			settleCtx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
@@ -763,10 +762,10 @@ func TestAwaitResponsePoolRetiredDoesNotReportFailure(t *testing.T) {
 				require.ErrorIs(t, err, tc.err, "AwaitResponse = %v, want the pool-retired error preserved", err)
 			}
 			{
-				got := tr.h3Failures.Load()
-				require.EqualValues(t, 0, got, "settle AwaitResponse must not count as h3 failure, got %d", got)
+				got := tr.ctl.stateSnapshot().h3Failures
+				require.Equal(t, 0, got, "settle AwaitResponse must not count as h3 failure, got %d", got)
 			}
-			require.False(t, tr.h3CoolingDown(), "pool-retired teardown must not arm the h3 rescue cooldown")
+			require.False(t, tr.ctl.h3CoolingDown(), "pool-retired teardown must not arm the h3 rescue cooldown")
 		})
 	}
 }
