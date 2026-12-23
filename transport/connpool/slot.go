@@ -358,15 +358,16 @@ func (s *transportSlot) closeIdleGen(gen *slotTransport) {
 	gen.pool.CloseIdleConnections()
 }
 
-// finishRotation 在精确代的空闲回收完成后清除轮换标记与预算；代已不是当前代时只丢弃。
+// finishRotation 在精确代的空闲回收完成后清除轮换标记与预算。检查与清零必须在同一个
+// genMu 临界区：换代与同代重拨都在 genMu 下安装新连接并重设期限，中间解锁会让旧事件
+// 抹掉新连接的期限。
 func (s *transportSlot) finishRotation(gen *slotTransport) {
 	if gen == nil {
 		return
 	}
 	s.genMu.Lock()
-	current := s.gen.Load() == gen && !s.sealed && gen.state != genClosed
-	s.genMu.Unlock()
-	if !current {
+	defer s.genMu.Unlock()
+	if s.gen.Load() != gen || s.sealed || gen.state == genClosed || !s.expiring.Load() {
 		return
 	}
 	s.expiring.Store(false)

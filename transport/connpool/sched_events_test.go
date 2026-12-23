@@ -414,3 +414,51 @@ func TestH2RotationKeepsSlotExpiringUntilIdleCloseCompletes(t *testing.T) {
 	require.Equal(t, int32(1), oldPool.idleCloses.Load(), "CloseIdleConnections calls")
 	require.Same(t, oldGen, slot0.generation(), "rotation without successor must keep the same generation")
 }
+
+// 复审回归：finishRotation 的检查与清零必须在同一临界区，并且不能抹掉换代或同代重拨
+// 已经登记的新连接期限。
+func TestFinishRotationKeepsNewConnectionDeadline(t *testing.T) {
+	newRotatingSlot := func() *transportSlot {
+		s := &transportSlot{}
+		s.newGen = func() *slotTransport {
+			return &slotTransport{slot: s, pool: stubPool{}, connLifetime: time.Minute}
+		}
+		s.gen.Store(s.newGen())
+		return s
+	}
+
+	t.Run("same generation redial", func(t *testing.T) {
+		slot := newRotatingSlot()
+		gen := slot.generation()
+		slot.expiring.Store(true)
+		slot.expireAt.Store(time.Now().Add(-time.Minute).UnixNano())
+		slot.connBytes.Store(1024)
+
+		// closeIdle 期间同一代重拨出新连接：RegisterConn 重设期限并清掉 expiring。
+		gen.RegisterConn(&countingConn{})
+		newDeadline := slot.expireAt.Load()
+		require.Greater(t, newDeadline, time.Now().UnixNano(), "RegisterConn must arm a new deadline")
+
+		slot.finishRotation(gen)
+		require.Equal(t, newDeadline, slot.expireAt.Load(), "late finishRotation cleared the new connection deadline")
+		require.False(t, slot.expiring.Load(), "expiring must stay cleared after the redial")
+	})
+
+	t.Run("generation replaced and successor connected", func(t *testing.T) {
+		slot := newRotatingSlot()
+		oldGen := slot.generation()
+		slot.expiring.Store(true)
+		slot.expireAt.Store(time.Now().Add(-time.Minute).UnixNano())
+
+		require.True(t, slot.advanceGenerationReset(oldGen), "install successor generation")
+		nextGen := slot.generation()
+		require.NotSame(t, oldGen, nextGen, "successor generation")
+		nextGen.RegisterConn(&countingConn{})
+		newDeadline := slot.expireAt.Load()
+		require.Greater(t, newDeadline, time.Now().UnixNano(), "successor RegisterConn must arm a new deadline")
+
+		slot.finishRotation(oldGen)
+		require.Equal(t, newDeadline, slot.expireAt.Load(), "stale finishRotation cleared the successor connection deadline")
+		require.Same(t, nextGen, slot.generation(), "stale finishRotation replaced the successor generation")
+	})
+}
