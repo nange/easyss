@@ -257,7 +257,7 @@ func (r *reducer) maybeLaunchProbe() {
 	round := s.probeRound
 	s.lastProbeAt = now
 	s.nextProbeAt = now.Add(interval)
-	launch := probeRoundLaunch{phase: phase, epoch: s.upgradeEpoch, startup: gate.startupForce}
+	launch := probeRoundLaunch{phase: phase, epoch: s.upgradeEpoch, evidence: s.probeEvidence, startup: gate.startupForce}
 	task := probeTask{
 		id:         r.nextTaskID(),
 		round:      round,
@@ -276,6 +276,9 @@ func (r *reducer) probeFinished(ev probeFinished) {
 	}
 	s.probeInFlight = false
 	s.probeTaskID = 0
+	if ev.launch.evidence != s.probeEvidence {
+		return
+	}
 	if ev.result.aborted {
 		s.nextProbeAt = time.Time{}
 		return
@@ -318,6 +321,7 @@ func (r *reducer) onH2Failed(stamp routeStamp, cause error) {
 	s.cooldownUntil = time.Time{}
 	s.pathEpoch++
 	s.pathDown = false
+	r.invalidateProbeEvidence()
 	r.stopPathHeal()
 	r.revertUpgrade(now, "h2 transport failed", 0)
 	r.stat(statH2Down)
@@ -513,6 +517,7 @@ func (r *reducer) noteProbePathOutcome(h2, h3 probeOutcome) {
 	if h2.status == probeFailed && h3.status == probeFailed {
 		s.pathEpoch++
 		s.pathDown = true
+		r.invalidateProbeEvidence()
 		if seq := r.c.pathHealSeq(); len(seq) > 0 {
 			s.pathHealAttempt = min(s.pathHealAttempt+1, len(seq))
 		}
@@ -522,6 +527,17 @@ func (r *reducer) noteProbePathOutcome(h2, h3 probeOutcome) {
 		// 成对探针确认问题只在 h3 侧时，先收掉旧 QUIC 连接，下一轮探针才不会继续命中同一条连接。
 		r.add(closeIdleEffect{scope: idleScope{secondary: true}})
 	}
+}
+
+// invalidateProbeEvidence 推进质量证据代并取消在飞探针；旧结果到达时只归还任务占位。
+func (r *reducer) invalidateProbeEvidence() {
+	s := r.s
+	s.probeEvidence++
+	if s.probeTaskID != 0 {
+		r.add(cancelTaskEffect{id: s.probeTaskID})
+		s.probeTaskID = 0
+	}
+	s.probeInFlight = false
 }
 
 // beginPathCleanup 进入路径自愈的清理阶段：保持 pathDown 旧路由语义，清理完成并校验
@@ -1267,6 +1283,7 @@ func (r *reducer) cleanupFinished(ev cleanupFinished) {
 		r.clearNetworkSoftState()
 		s.healProbePending = true
 		s.nextProbeAt = time.Time{}
+		r.invalidateProbeEvidence()
 		s.pathDown = false
 		s.pathEpoch++
 		s.pathHealAttempt = 0
@@ -1280,6 +1297,7 @@ func (r *reducer) noteH2Recovered() {
 	s := r.s
 	s.quality.h2 = pathState{}
 	r.clearNetworkSoftState()
+	r.invalidateProbeEvidence()
 	s.pathEpoch++
 	s.pathDown = false
 	s.pathHealAttempt = 0

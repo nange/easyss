@@ -215,6 +215,9 @@ type quicPool struct {
 	// http3.Transport 用 useCount 判空闲，而它在 RoundTrip 一返回（响应头到达）就归零，
 	// 流式读响应体的连接会被 CloseIdleConnections 整条关掉，同连接的流一起断。
 	inflight atomic.Int64
+	// unbound 是已通过准入、但当前没有绑定到某条连接的请求数，由 p.mu 保护。
+	// 这类请求仍可能被 http3.Transport 选中任意连接，存在时 closeDrained 不回收连接。
+	unbound int
 	// dialWait 是此刻仍在 rt.RoundTrip 里等待连接/响应的请求数。已退役池只接收还有请求
 	// 在等的拨号（同代重拨），其余迟到拨号仍须拒绝，否则没有在飞请求会再触发排空。
 	dialWait atomic.Int64
@@ -222,11 +225,14 @@ type quicPool struct {
 
 func (p *quicPool) RoundTrip(req *http.Request) (*http.Response, error) {
 	p.mu.Lock()
-	unavailable := p.closed || p.retired
-	p.mu.Unlock()
-	if unavailable {
+	if p.closed || p.retired {
+		p.mu.Unlock()
 		return nil, errH3PoolRetired
 	}
+	p.inflight.Add(1)
+	p.dialWait.Add(1)
+	p.unbound++
+	p.mu.Unlock()
 	// 声明本连接的接收目标，让对端的 Brutal/auto 按本端下行目标调整。仅 h3 路径会走到这里。
 	if p.cfg.MaxRxBPS > 0 && req.Header.Get(congestion.HeaderRX) == "" {
 		req.Header.Set(congestion.HeaderRX, strconv.FormatUint(p.cfg.MaxRxBPS, 10))
@@ -237,7 +243,6 @@ func (p *quicPool) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	tracker := &requestConnTracker{pool: p}
 	req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{GotConn: tracker.gotConn}))
-	p.inflight.Add(1)
 	// 调用方既不读也不关时，请求上下文结束必须兜底归还：否则这一代的空闲回收永久失效。
 	var once sync.Once
 	release := func() {
@@ -249,7 +254,6 @@ func (p *quicPool) RoundTrip(req *http.Request) (*http.Response, error) {
 		})
 	}
 	stopCancel := context.AfterFunc(req.Context(), release)
-	p.dialWait.Add(1)
 	resp, err := rt.RoundTrip(req)
 	p.dialWait.Add(-1)
 	p.maybeDrain()
@@ -276,8 +280,8 @@ func (p *quicPool) RoundTrip(req *http.Request) (*http.Response, error) {
 // errH3PoolRetired 只用于 RoundTrip 入口拒绝：请求体未被读取，引擎可换新一代重试。
 var errH3PoolRetired = fmt.Errorf("%w: %w", transport.ErrPoolRetired, net.ErrClosed)
 
-// requestConnTracker 把一个请求的在飞归属记到它实际通过 GotConn 拿到的连接上；同一次
-// RoundTrip 因 quic-go 内部重试改换连接时，把计数从旧连接转给新连接。
+// requestConnTracker 首次绑定把请求从池级 unbound 转给实际连接；同一次 RoundTrip 因
+// quic-go 内部重试改换连接时，引用从旧连接转给新连接。
 type requestConnTracker struct {
 	pool     *quicPool
 	mu       sync.Mutex
@@ -291,19 +295,11 @@ func (t *requestConnTracker) gotConn(info httptrace.GotConnInfo) {
 		t.mu.Unlock()
 		return
 	}
-	m := t.pool.acquireManagedConn(info.Conn)
-	if m == t.conn {
-		if m != nil {
-			m.inflight.Add(-1)
-		}
-		t.mu.Unlock()
-		return
-	}
 	old := t.conn
+	m := t.pool.bindManagedConn(info.Conn, old)
 	t.conn = m
 	t.mu.Unlock()
-	if old != nil {
-		old.inflight.Add(-1)
+	if m != old {
 		t.pool.closeDrained()
 	}
 }
@@ -318,10 +314,8 @@ func (t *requestConnTracker) release() {
 	m := t.conn
 	t.conn = nil
 	t.mu.Unlock()
-	if m != nil {
-		m.inflight.Add(-1)
-		t.pool.closeDrained()
-	}
+	t.pool.releaseRequestRef(m)
+	t.pool.closeDrained()
 }
 
 func (p *quicPool) applyPeerBPS(bps uint64) {
@@ -514,11 +508,11 @@ func (p *quicPool) connEnded(m *managedQuicConn) {
 
 // closeDrained 按每条连接自己的在飞数回收不再用于新请求的连接：正常代只清掉被顶替且
 // 自身已排空的旧连接，已退役的代则连当前连接也收走；同代其他连接上的长流不再拖住它。
-// 退役池里还有请求在等待连接（同代重拨未 GotConn）时，当前连接仍会被它们使用，不能
-// 按空闲回收——所有释放路径都经过这里，检查必须放在本函数内。
+// 尚未绑定连接的请求可能被 http3.Transport 选中任意连接，unbound 未归零时不回收。
+// 退役池里还有请求在等待连接（同代重拨未 GotConn）时，当前连接也仍会被它们使用。
 func (p *quicPool) closeDrained() {
 	p.mu.Lock()
-	if p.closed {
+	if p.closed || p.unbound > 0 {
 		p.mu.Unlock()
 		return
 	}
@@ -657,20 +651,45 @@ func (p *quicPool) resolveManagedConnLocked(c net.Conn) *managedQuicConn {
 	return fallback
 }
 
-// acquireManagedConn 在 p.mu 下确认连接仍在池中且尚未开始回收，再登记一个在飞请求；
-// closeDrained 也在此锁下先置 closing 再回收，两者不会把请求装进正在关闭的连接。
-func (p *quicPool) acquireManagedConn(c net.Conn) *managedQuicConn {
+// bindManagedConn 在 p.mu 下把请求引用从旧连接或池级 unbound 转到新连接，转移中途不会
+// 出现连接与池两边都不计数的窗口；closeDrained 也在此锁下先置 closing 再回收。
+func (p *quicPool) bindManagedConn(c net.Conn, old *managedQuicConn) *managedQuicConn {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	m := p.resolveManagedConnLocked(c)
-	if m == nil || m.closing.Load() {
-		return nil
+	if m != nil {
+		if m.closing.Load() {
+			m = nil
+		} else if _, ok := p.conns[m]; !ok {
+			m = nil
+		}
 	}
-	if _, ok := p.conns[m]; !ok {
-		return nil
+	if m == old {
+		return m
 	}
-	m.inflight.Add(1)
+	if old != nil {
+		old.inflight.Add(-1)
+	}
+	if m != nil {
+		m.inflight.Add(1)
+	}
+	switch {
+	case old == nil && m != nil:
+		p.unbound--
+	case old != nil && m == nil:
+		p.unbound++
+	}
 	return m
+}
+
+func (p *quicPool) releaseRequestRef(m *managedQuicConn) {
+	p.mu.Lock()
+	if m != nil {
+		m.inflight.Add(-1)
+	} else {
+		p.unbound--
+	}
+	p.mu.Unlock()
 }
 
 // SameGenerationRedial 报告 h3 同代重拨是 GOAWAY/重试下的正常生命周期。

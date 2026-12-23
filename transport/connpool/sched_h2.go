@@ -365,10 +365,12 @@ func (p *slotPool) leastActive(live int, statSink *[]schedStatKind) *transportSl
 	return best
 }
 
-// 决策与 liveCount 更新必须在同一个临界区内完成，否则并发扩容者会过度扩容。
+// 预检读取 slots 必须持读锁；最终决策与 liveCount 更新仍在同一个写锁临界区内完成。
 func (s *h2Scheduler) grow(highPriority bool) (*slotPool, int32) {
 	pool := s.poolOf(highPriority)
+	s.mu.RLock()
 	target, _ := s.growTarget(pool)
+	s.mu.RUnlock()
 	if target == nil {
 		return nil, 0
 	}

@@ -134,12 +134,13 @@ type routeDecision struct {
 	err    error
 }
 
-// probeRoundLaunch 记录探针发起时的相位、升级代号和启动首轮标记；只有发起与完成属于
-// 同一 off 调度代时，H3 单侧失败才允许折算成 off 短退避。
+// probeRoundLaunch 记录探针发起时的相位、升级代号、质量证据代和启动首轮标记；只有发起
+// 与完成属于同一 off 调度代时，H3 单侧失败才允许折算成 off 短退避。
 type probeRoundLaunch struct {
-	phase   upgradePhase
-	epoch   uint64
-	startup bool
+	phase    upgradePhase
+	epoch    uint64
+	evidence uint64
+	startup  bool
 }
 
 type env struct {
@@ -185,6 +186,7 @@ type state struct {
 	probeInFlight           bool
 	probeTaskID             uint64
 	probeRound              uint64
+	probeEvidence           uint64 // 质量证据代：h2/路径故障与恢复推进，独立于升级相位 epoch。
 	nextProbeAt             time.Time
 	lastProbeAt             time.Time
 	probeUrgentPending      bool
