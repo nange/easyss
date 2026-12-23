@@ -10,6 +10,8 @@ import (
 
 	"github.com/nange/easyss/v3/client/router"
 	"github.com/nange/easyss/v3/log"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/xjasonlyu/tun2socks/v2/core/adapter"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -49,12 +51,10 @@ func newPacket(t *testing.T, netProto tcpip.NetworkProtocolNumber, netHdrLen int
 	t.Cleanup(pkt.DecRef)
 	pkt.NetworkProtocolNumber = netProto
 
-	if _, ok := pkt.NetworkHeader().Consume(netHdrLen); !ok {
-		t.Fatalf("consume %d-byte network header of a %d-byte packet", netHdrLen, len(raw))
-	}
-	if _, ok := pkt.TransportHeader().Consume(len(icmpMsg)); !ok {
-		t.Fatalf("consume %d-byte ICMP message", len(icmpMsg))
-	}
+	_, ok := pkt.NetworkHeader().Consume(netHdrLen)
+	require.True(t, ok, "consume %d-byte network header of a %d-byte packet", netHdrLen, len(raw))
+	_, ok = pkt.TransportHeader().Consume(len(icmpMsg))
+	require.True(t, ok, "consume %d-byte ICMP message", len(icmpMsg))
 	return &testPacket{pkt: pkt}
 }
 
@@ -101,10 +101,8 @@ func TestICMPEchoRequest(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			gotType, gotEcho := icmpEchoRequest(newPacket(t, tc.netProto, tc.netHdrLen, tc.icmpMsg))
-			if gotEcho != tc.wantEcho || gotType != tc.wantType {
-				t.Errorf("icmpEchoRequest() = (%d, %v), want (%d, %v)",
-					gotType, gotEcho, tc.wantType, tc.wantEcho)
-			}
+			assert.Equal(t, tc.wantType, gotType, "icmpEchoRequest() = (%d, %v), want (%d, %v)", gotType, gotEcho, tc.wantType, tc.wantEcho)
+			assert.Equal(t, tc.wantEcho, gotEcho, "icmpEchoRequest() = (%d, %v), want (%d, %v)", gotType, gotEcho, tc.wantType, tc.wantEcho)
 		})
 	}
 }
@@ -120,15 +118,15 @@ func TestICMPEchoRequestMalformed(t *testing.T) {
 		t.Cleanup(pkt.DecRef)
 		pkt.NetworkProtocolNumber = ipv4.ProtocolNumber
 
-		if typ, ok := icmpEchoRequest(&testPacket{pkt: pkt}); ok || typ != 0 {
-			t.Errorf("icmpEchoRequest() = (%d, %v), want (0, false)", typ, ok)
-		}
+		typ, ok := icmpEchoRequest(&testPacket{pkt: pkt})
+		assert.False(t, ok, "icmpEchoRequest() = (%d, %v), want (0, false)", typ, ok)
+		assert.Zero(t, typ, "icmpEchoRequest() = (%d, %v), want (0, false)", typ, ok)
 	})
 
 	t.Run("nil buffer", func(t *testing.T) {
-		if typ, ok := icmpEchoRequest(&testPacket{}); ok || typ != 0 {
-			t.Errorf("icmpEchoRequest() = (%d, %v), want (0, false)", typ, ok)
-		}
+		typ, ok := icmpEchoRequest(&testPacket{})
+		assert.False(t, ok, "icmpEchoRequest() = (%d, %v), want (0, false)", typ, ok)
+		assert.Zero(t, typ, "icmpEchoRequest() = (%d, %v), want (0, false)", typ, ok)
 	})
 }
 
@@ -143,9 +141,7 @@ func TestHandlePacketLogsOnlyEchoRequests(t *testing.T) {
 	// 在替换 logger 之前先构建 router：router.New 会记录它加载的规则文件，
 	// 而那段输出不在本测试的断言范围内。
 	rt, err := router.New(router.Config{ProxyRule: router.ProxyRuleAuto})
-	if err != nil {
-		t.Fatalf("router.New: %v", err)
-	}
+	require.NoError(t, err, "router.New")
 
 	rec := &recordingHandler{}
 	prev := log.Logger()
@@ -195,32 +191,23 @@ func TestHandlePacketLogsOnlyEchoRequests(t *testing.T) {
 
 			// 本测试中不会有任何代理交换完成，所以每个用例最终都把报文
 			// 留给默认 forwarder 处理。
-			if got := h.HandlePacket(pkt); got {
-				t.Errorf("HandlePacket() = true, want false")
-			}
+			handled := h.HandlePacket(pkt)
+			assert.False(t, handled, "HandlePacket() = true, want false")
 
-			if infos := rec.infoMessages(); !slices.Equal(infos, tc.wantInfo) {
-				t.Errorf("INFO logs = %v, want %v (all levels: %v)", infos, tc.wantInfo, rec.messages())
-			}
+			infos := rec.infoMessages()
+			assert.Equal(t, tc.wantInfo, infos, "INFO logs = %v, want %v (all levels: %v)", infos, tc.wantInfo, rec.messages())
 
 			if len(tc.wantInfo) == 0 {
-				if !rec.hasMessage("[ICMP_DROP]") {
-					t.Errorf("non-echo packet logged no [ICMP_DROP] record: %v", rec.messages())
-				}
+				assert.True(t, rec.hasMessage("[ICMP_DROP]"), "non-echo packet logged no [ICMP_DROP] record: %v", rec.messages())
 				return
 			}
 
 			r, ok := rec.findRecord(slog.LevelInfo, tc.wantInfo[0])
-			if !ok {
-				t.Fatalf("no INFO record %q", tc.wantInfo[0])
-			}
+			require.True(t, ok, "no INFO record %q", tc.wantInfo[0])
 			got, ok := attrValue(r, "type")
-			if !ok {
-				t.Fatalf("record %q has no type attribute", tc.wantInfo[0])
-			}
-			if want := strconv.Itoa(int(tc.typ)); got.String() != want {
-				t.Errorf("type attribute = %q, want %q", got.String(), want)
-			}
+			require.True(t, ok, "record %q has no type attribute", tc.wantInfo[0])
+			want := strconv.Itoa(int(tc.typ))
+			assert.Equal(t, want, got.String(), "type attribute = %q, want %q", got.String(), want)
 		})
 	}
 }

@@ -19,8 +19,9 @@ const mutexName = `Local\Easyss_Singleton`
 // instanceLock 是一把命名互斥量。名字可注入：测试用独立名字，既不与开发机上正在运行的
 // Easyss 抢同一把锁，也不会把它错当成"另一个实例"。
 type instanceLock struct {
-	name   string
-	handle windows.Handle
+	name           string
+	handle         windows.Handle
+	onAcquireRetry func() // 测试注入：观察到旧实例仍持锁、即将退避重试时调用
 }
 
 // appLock 是进程唯一的生产锁，四个导出函数都落在它上面。
@@ -95,6 +96,9 @@ func (l *instanceLock) acquireAfterRestart(timeout time.Duration) error {
 			return err
 		case time.Now().After(deadline):
 			return fmt.Errorf("the previous instance did not release the lock within %s: %w", timeout, err)
+		}
+		if l.onAcquireRetry != nil {
+			l.onAcquireRetry()
 		}
 		time.Sleep(100 * time.Millisecond)
 	}

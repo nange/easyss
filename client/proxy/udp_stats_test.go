@@ -18,6 +18,8 @@ import (
 	"github.com/nange/easyss/v3/protocol"
 	"github.com/nange/easyss/v3/stats"
 	"github.com/nange/easyss/v3/transport"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // 本文件覆盖 UDP 中继对「原始字节」计数器的记账：托盘速度与 /stats 只由 rawBytesSent/rawBytesRecv
@@ -91,28 +93,23 @@ func newUDPSessionCodec(t *testing.T, masterKey []byte, saltB64 string) *udpSess
 	t.Helper()
 
 	salt, err := base64.RawURLEncoding.DecodeString(saltB64)
-	if err != nil {
-		t.Fatalf("decode salt %q: %v", saltB64, err)
-	}
+	require.NoError(t, err, "decode salt %q", saltB64)
 	sk, err := crypto.NewStreamKeys(masterKey, salt, config.EndpointUDP)
-	if err != nil {
-		t.Fatalf("NewStreamKeys: %v", err)
-	}
+	require.NoError(t, err, "NewStreamKeys")
 	return &udpSessionCodec{sk: sk, method: protocol.MethodAES256GCM}
 }
 
 // parseWrittenDatagrams 解密目前已写出的记录并返回其中的 DATAGRAM 载荷，顺序与服务端一致：
 // 首条是 bootstrap 阶段，其余是 session 阶段；尾部不完整的记录直接忽略，由调用方轮询重试。
-func (c *udpSessionCodec) parseWrittenDatagrams(t *testing.T, raw []byte) [][]byte {
-	t.Helper()
+func (c *udpSessionCodec) parseWrittenDatagrams(raw []byte) ([][]byte, error) {
 	if len(raw) < protocol.MaxCipherLenSize {
-		return nil
+		return nil, nil
 	}
 
 	var datagrams [][]byte
 	first, err := c.sk.ReadFirstRecord(bytes.NewReader(raw))
 	if err != nil {
-		return nil // 首条记录尚未写完
+		return nil, nil // 首条记录尚未写完
 	}
 	for _, f := range first.Leftover {
 		if f.Type == protocol.FrameDATAGRAM {
@@ -123,17 +120,17 @@ func (c *udpSessionCodec) parseWrittenDatagrams(t *testing.T, raw []byte) [][]by
 	// 首条记录的线上长度：3 字节 cipher_len + ciphertext。
 	firstLen := protocol.MaxCipherLenSize + (int(raw[0])<<16 | int(raw[1])<<8 | int(raw[2]))
 	if len(raw) <= firstLen {
-		return datagrams
+		return datagrams, nil
 	}
 
 	rx, err := c.sk.NewReader(bytes.NewReader(raw[firstLen:]), crypto.DirC2S, c.method)
 	if err != nil {
-		t.Fatalf("NewReader(c2s): %v", err)
+		return datagrams, err
 	}
 	for {
 		frame, err := rx.ReadFrame()
 		if err != nil {
-			return datagrams // io.EOF（记录边界）或尾部记录尚不完整
+			return datagrams, nil // io.EOF（记录边界）或尾部记录尚不完整
 		}
 		if frame.Type == protocol.FrameDATAGRAM {
 			datagrams = append(datagrams, append([]byte(nil), frame.Payload...))
@@ -146,11 +143,10 @@ func (c *udpSessionCodec) serverRecord(t *testing.T, payload []byte) []byte {
 
 	var buf bytes.Buffer
 	w, err := c.sk.NewWriter(&buf, crypto.DirS2C, c.method)
-	if err != nil {
-		t.Fatalf("NewWriter(s2c): %v", err)
-	}
-	if err := w.WriteRecord(protocol.EncodeFrames([]protocol.Frame{protocol.NewFrameDATAGRAM(payload)})); err != nil {
-		t.Fatalf("write s2c record: %v", err)
+	require.NoError(t, err, "NewWriter(s2c)")
+	{
+		err := w.WriteRecord(protocol.EncodeFrames([]protocol.Frame{protocol.NewFrameDATAGRAM(payload)}))
+		require.NoError(t, err, "write s2c record")
 	}
 	return buf.Bytes()
 }
@@ -169,9 +165,7 @@ func newUDPStatsServer(t *testing.T, h *StreamHandler, clientPort int) (*Socks5S
 			StreamIdle: 30 * time.Second,
 		},
 	})
-	if err != nil {
-		t.Fatalf("NewSocks5Server: %v", err)
-	}
+	require.NoError(t, err, "NewSocks5Server")
 	client := &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: clientPort}
 	return srv, newDisposableUDPRelay(t, srv, client)
 }
@@ -190,14 +184,17 @@ func TestUDPProxyRelayCountsRawBytes(t *testing.T) {
 	reply := []byte("server-datagram-reply")
 
 	before := stats.Collect()
-	if err := srv.proxyUDPRelay(relay, target, first, relay.datagramSource().String()); err != nil {
-		t.Fatalf("proxyUDPRelay(first): %v", err)
+	{
+		err := srv.proxyUDPRelay(relay, target, first, relay.datagramSource().String())
+		require.NoError(t, err, "proxyUDPRelay(first)")
 	}
-	if _, ok := srv.udp.exchangeFor(relay.proxyKey(relay.datagramSource().String(), target)); !ok {
-		t.Fatal("exchange was not registered")
+	{
+		_, ok := srv.udp.exchangeFor(relay.proxyKey(relay.datagramSource().String(), target))
+		require.True(t, ok, "exchange was not registered")
 	}
-	if err := srv.proxyUDPRelay(relay, target, follow, relay.datagramSource().String()); err != nil {
-		t.Fatalf("proxyUDPRelay(follow): %v", err)
+	{
+		err := srv.proxyUDPRelay(relay, target, follow, relay.datagramSource().String())
+		require.NoError(t, err, "proxyUDPRelay(follow)")
 	}
 
 	codec := newUDPSessionCodec(t, h.masterKey, tr.salts[0])
@@ -208,11 +205,13 @@ func TestUDPProxyRelayCountsRawBytes(t *testing.T) {
 	})
 	after := stats.Collect()
 
-	if got, want := after.RawBytesSent-before.RawBytesSent, int64(len(first)+len(follow)); got != want {
-		t.Errorf("raw upload delta = %d, want %d (QUIC upstream must be counted, including the bootstrap-merged first datagram)", got, want)
+	{
+		got, want := after.RawBytesSent-before.RawBytesSent, int64(len(first)+len(follow))
+		assert.Equal(t, want, got, "raw upload delta = %d, want %d (QUIC upstream must be counted, including the bootstrap-merged first datagram)", got, want)
 	}
-	if got, want := after.RawBytesRecv-before.RawBytesRecv, int64(len(reply)); got != want {
-		t.Errorf("raw download delta = %d, want %d", got, want)
+	{
+		got, want := after.RawBytesRecv-before.RawBytesRecv, int64(len(reply))
+		assert.Equal(t, want, got, "raw download delta = %d, want %d", got, want)
 	}
 }
 
@@ -227,33 +226,30 @@ func TestUDPProxyRelayTunnelsEachPayloadOnce(t *testing.T) {
 	target := "142.250.0.2:443"
 	payloads := [][]byte{[]byte("one"), []byte("two"), []byte("three")}
 	for _, p := range payloads {
-		if err := srv.proxyUDPRelay(relay, target, p, relay.datagramSource().String()); err != nil {
-			t.Fatalf("proxyUDPRelay(%q): %v", p, err)
+		{
+			err := srv.proxyUDPRelay(relay, target, p, relay.datagramSource().String())
+			require.NoError(t, err, "proxyUDPRelay(%q)", p)
 		}
 	}
 	key := relay.proxyKey(relay.datagramSource().String(), target)
 	ue, ok := srv.udp.exchangeFor(key)
-	if !ok {
-		t.Fatal("exchange was not registered")
-	}
-	if err := ue.tx.Flush(); err != nil {
-		t.Fatalf("flush shaper: %v", err)
+	require.True(t, ok, "exchange was not registered")
+	{
+		err := ue.tx.Flush()
+		require.NoError(t, err, "flush shaper")
 	}
 
 	codec := newUDPSessionCodec(t, h.masterKey, tr.salts[0])
 	var got [][]byte
 	// shaper 异步冲刷且首个数据报由引导记录承载，只能轮询到全部数据报出现。
-	waitFor(t, 5*time.Second, func() bool {
-		got = codec.parseWrittenDatagrams(t, stream.writtenBytes())
-		return len(got) >= len(payloads)
-	})
-	if len(got) != len(payloads) {
-		t.Fatalf("tunnel carried %d DATAGRAM frames, want %d", len(got), len(payloads))
-	}
+	require.Eventually(t, func() bool {
+		var err error
+		got, err = codec.parseWrittenDatagrams(stream.writtenBytes())
+		return err == nil && len(got) >= len(payloads)
+	}, 5*time.Second, 10*time.Millisecond, "tunnel did not carry all DATAGRAM frames")
+	require.Len(t, got, len(payloads), "tunnel carried %d DATAGRAM frames, want %d", len(got), len(payloads))
 	for i, want := range payloads {
-		if !bytes.Equal(got[i], want) {
-			t.Errorf("datagram %d = %q, want %q", i, got[i], want)
-		}
+		assert.Equal(t, want, got[i], "datagram %d = %q, want %q", i, got[i], want)
 	}
 }
 
@@ -264,9 +260,7 @@ func TestUDPDirectRelayExcludedFromSpeedCounters(t *testing.T) {
 	defer stopEcho()
 
 	rt, err := router.New(router.Config{ProxyRule: router.ProxyRuleDirect, IPV6Rule: router.IPV6RuleDisable})
-	if err != nil {
-		t.Fatalf("router.New: %v", err)
-	}
+	require.NoError(t, err, "router.New")
 	srv := newTestSocks5ServerWithRouter(t, freeLoopbackAddr(t), rt)
 	startDone := make(chan struct{}, 1)
 	go func() {
@@ -278,19 +272,15 @@ func TestUDPDirectRelayExcludedFromSpeedCounters(t *testing.T) {
 		select {
 		case <-startDone:
 		case <-time.After(5 * time.Second):
-			t.Error("Socks5Server.Start did not return after Close")
+			assert.Fail(t, "Socks5Server.Start did not return after Close")
 		}
 	})
-	if err := waitListenerUp(srv.listenAddr, 5*time.Second); err != nil {
-		t.Fatal(err)
-	}
+	waitListenerUp(t, srv.listenAddr, 5*time.Second)
 
 	ctrl, relayAddr := socks5Associate(t, srv.listenAddr)
 	defer ctrl.Close() //nolint:errcheck
 	client, err := net.DialUDP("udp", nil, relayAddr)
-	if err != nil {
-		t.Fatalf("dial relay udp: %v", err)
-	}
+	require.NoError(t, err, "dial relay udp")
 	defer client.Close() //nolint:errcheck
 
 	payload := []byte("direct-udp-payload-0123456789")
@@ -299,28 +289,31 @@ func TestUDPDirectRelayExcludedFromSpeedCounters(t *testing.T) {
 	before := stats.Collect()
 	const rounds = 5
 	for range rounds {
-		if _, err := client.Write(frame); err != nil {
-			t.Fatalf("write datagram: %v", err)
+		{
+			_, err := client.Write(frame)
+			require.NoError(t, err, "write datagram")
 		}
-		if err := client.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
-			t.Fatalf("set read deadline: %v", err)
+		{
+			err := client.SetReadDeadline(time.Now().Add(5 * time.Second))
+			require.NoError(t, err, "set read deadline")
 		}
 		buf := make([]byte, 2048)
 		n, err := client.Read(buf)
-		if err != nil {
-			t.Fatalf("read relayed echo: %v", err)
-		}
-		if _, got := parseUDPFrame(t, buf[:n]); !bytes.Equal(got, payload) {
-			t.Fatalf("echo payload = %q, want %q", got, payload)
+		require.NoError(t, err, "read relayed echo")
+		{
+			_, got := parseUDPFrame(t, buf[:n])
+			require.Equal(t, payload, got, "echo payload = %q, want %q", got, payload)
 		}
 	}
 
 	after := stats.Collect()
-	if got := after.RawBytesSent - before.RawBytesSent; got != 0 {
-		t.Errorf("raw upload delta = %d, want 0 (direct traffic must stay out of the speed counters)", got)
+	{
+		got := after.RawBytesSent - before.RawBytesSent
+		assert.Equal(t, int64(0), got, "raw upload delta = %d, want 0 (direct traffic must stay out of the speed counters)", got)
 	}
-	if got := after.RawBytesRecv - before.RawBytesRecv; got != 0 {
-		t.Errorf("raw download delta = %d, want 0 (direct traffic must stay out of the speed counters)", got)
+	{
+		got := after.RawBytesRecv - before.RawBytesRecv
+		assert.Equal(t, int64(0), got, "raw download delta = %d, want 0 (direct traffic must stay out of the speed counters)", got)
 	}
 }
 
@@ -341,17 +334,13 @@ func TestUDPProxyDNSRepliesCountRawBytes(t *testing.T) {
 
 	// 应答要经过完整的 DNS 后处理（AAAA 剥离、缓存、学习），拦截器需要真实的 Router 与 Cache。
 	rt, err := router.New(router.Config{})
-	if err != nil {
-		t.Fatalf("router.New: %v", err)
-	}
+	require.NoError(t, err, "router.New")
 	d := &dnsInterceptor{router: rt, cache: easydns.NewCache(""), pool: pool, respTimeout: time.Minute}
 
 	query := new(dns.Msg)
 	query.SetQuestion("www.youtube.com.", dns.TypeA)
 	raw, err := query.Pack()
-	if err != nil {
-		t.Fatalf("pack query: %v", err)
-	}
+	require.NoError(t, err, "pack query")
 	reply := new(dns.Msg)
 	reply.SetReply(query)
 	reply.Answer = append(reply.Answer, &dns.A{
@@ -359,9 +348,7 @@ func TestUDPProxyDNSRepliesCountRawBytes(t *testing.T) {
 		A:   net.ParseIP("142.250.0.3").To4(),
 	})
 	packed, err := reply.Pack()
-	if err != nil {
-		t.Fatalf("pack reply: %v", err)
-	}
+	require.NoError(t, err, "pack reply")
 
 	delivered := make(chan []byte, 1)
 	before := stats.Collect()
@@ -377,8 +364,9 @@ func TestUDPProxyDNSRepliesCountRawBytes(t *testing.T) {
 			}
 		}},
 	}
-	if err := d.proxyUDPQuery(&net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 43213}, req, dnsExchange{plan: dnsPlan{domain: "www.youtube.com", qtype: "A", action: dnsActionProxy}}); err != nil {
-		t.Fatalf("proxyUDPQuery: %v", err)
+	{
+		err := d.proxyUDPQuery(&net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 43213}, req, dnsExchange{plan: dnsPlan{domain: "www.youtube.com", qtype: "A", action: dnsActionProxy}})
+		require.NoError(t, err, "proxyUDPQuery")
 	}
 
 	codec := newUDPSessionCodec(t, h.masterKey, tr.salts[0])
@@ -387,27 +375,22 @@ func TestUDPProxyDNSRepliesCountRawBytes(t *testing.T) {
 	select {
 	case <-delivered:
 	case <-time.After(5 * time.Second):
-		t.Fatal("tunneled DNS reply was never delivered to the client")
+		require.Fail(t, "tunneled DNS reply was never delivered to the client")
 	}
 
 	after := stats.Collect()
-	if got, want := after.RawBytesRecv-before.RawBytesRecv, int64(len(packed)); got != want {
-		t.Errorf("raw download delta = %d, want %d", got, want)
+	{
+		got, want := after.RawBytesRecv-before.RawBytesRecv, int64(len(packed))
+		assert.Equal(t, want, got, "raw download delta = %d, want %d", got, want)
 	}
-	if got, want := after.RawBytesSent-before.RawBytesSent, int64(len(raw)); got != want {
-		t.Errorf("raw upload delta = %d, want %d", got, want)
+	{
+		got, want := after.RawBytesSent-before.RawBytesSent, int64(len(raw))
+		assert.Equal(t, want, got, "raw upload delta = %d, want %d", got, want)
 	}
 }
 
 // waitFor 轮询 cond 直到为真或超时，避免固定 sleep。
 func waitFor(t *testing.T, timeout time.Duration, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if cond() {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatalf("condition was not met within %v", timeout)
+	require.Eventually(t, cond, timeout, 10*time.Millisecond, "condition was not met within timeout=%v", timeout)
 }

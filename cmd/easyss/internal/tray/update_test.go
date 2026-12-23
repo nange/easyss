@@ -18,6 +18,7 @@ import (
 	"github.com/gogpu/systray"
 	"github.com/nange/easyss/v3/cmd/easyss/icon"
 	"github.com/nange/easyss/v3/selfupdate"
+	"github.com/stretchr/testify/require"
 )
 
 // fakeUpdateUI 记录状态机写了哪些界面动作；真实托盘上的徽标与通知无法断言。
@@ -60,28 +61,20 @@ func newTestUpdater(ui UpdateUI) *Updater {
 
 func TestUpdateAvailableLabels(t *testing.T) {
 	label := updateAvailableItemLabel("v3.0.1")
-	if label != "发现新版本 v3.0.1，点击更新" {
-		t.Fatalf("unexpected menu label: %q", label)
-	}
+	require.Equal(t, "发现新版本 v3.0.1，点击更新", label, "unexpected menu label: %q", label)
 
 	tooltip := updateTooltipText("v3.0.1")
-	if !strings.HasPrefix(tooltip, AppName+": ") {
-		t.Fatalf("tooltip should start with the app name: %q", tooltip)
-	}
-	if !strings.Contains(tooltip, "v3.0.1") {
-		t.Fatalf("tooltip should carry the latest tag: %q", tooltip)
-	}
+	require.True(t, strings.HasPrefix(tooltip, AppName+": "), "tooltip should start with the app name: %q", tooltip)
+	require.Contains(t, tooltip, "v3.0.1", "tooltip should carry the latest tag: %q", tooltip)
 
 	long := updateTooltipText(strings.Repeat("x", 500))
-	if n := len([]rune(long)); n > updateTooltipMax {
-		t.Fatalf("tooltip rune length = %d, want <= %d", n, updateTooltipMax)
-	}
+	n := len([]rune(long))
+	require.LessOrEqual(t, n, updateTooltipMax, "tooltip rune length = %d, want <= %d", n, updateTooltipMax)
 }
 
 func TestUpdateUpToDateText(t *testing.T) {
-	if got, want := updateUpToDateText("v3.0.1"), "已是最新版本(v3.0.1)"; got != want {
-		t.Fatalf("unexpected up-to-date text: got %q, want %q", got, want)
-	}
+	got, want := updateUpToDateText("v3.0.1"), "已是最新版本(v3.0.1)"
+	require.Equal(t, want, got, "unexpected up-to-date text: got %q, want %q", got, want)
 }
 
 func TestUpdateCheckLoopRepeats(t *testing.T) {
@@ -117,14 +110,14 @@ func TestUpdateCheckLoopRepeats(t *testing.T) {
 	select {
 	case <-checked:
 	case <-time.After(2 * time.Second):
-		t.Fatal("periodic update check did not repeat")
+		require.Fail(t, "periodic update check did not repeat")
 	}
 
 	close(closing)
 	select {
 	case <-done:
 	case <-time.After(2 * time.Second):
-		t.Fatal("check loop did not stop on shutdown")
+		require.Fail(t, "check loop did not stop on shutdown")
 	}
 }
 
@@ -135,30 +128,21 @@ func TestTimedUpdateCheckIntervalJitter(t *testing.T) {
 	sawDifferent := false
 	for range 50 {
 		got := UpdateCheckInterval()
-		if got < minInterval || got > maxInterval {
-			t.Fatalf("interval %v outside [%v, %v]", got, minInterval, maxInterval)
-		}
+		require.GreaterOrEqual(t, got, minInterval, "interval %v outside [%v, %v]", got, minInterval, maxInterval)
+		require.LessOrEqual(t, got, maxInterval, "interval %v outside [%v, %v]", got, minInterval, maxInterval)
 		if got != updateCheckInterval {
 			sawDifferent = true
 		}
 	}
-	if !sawDifferent {
-		t.Fatal("jitter never changed the interval")
-	}
+	require.True(t, sawDifferent, "jitter never changed the interval")
 }
 
 func TestShouldNotifyOncePerTag(t *testing.T) {
 	u := &Updater{}
 
-	if !u.shouldNotify("v3.0.1") {
-		t.Fatal("first notification for a tag should be shown")
-	}
-	if u.shouldNotify("v3.0.1") {
-		t.Fatal("the same tag must not notify twice (e.g. on the next periodic check)")
-	}
-	if !u.shouldNotify("v3.0.2") {
-		t.Fatal("a newer tag should notify again")
-	}
+	require.True(t, u.shouldNotify("v3.0.1"), "first notification for a tag should be shown")
+	require.False(t, u.shouldNotify("v3.0.1"), "the same tag must not notify twice (e.g. on the next periodic check)")
+	require.True(t, u.shouldNotify("v3.0.2"), "a newer tag should notify again")
 }
 
 func TestCheckUpdateRefusesActiveStates(t *testing.T) {
@@ -174,9 +158,8 @@ func TestCheckUpdateRefusesActiveStates(t *testing.T) {
 
 	u.checkUpdate(context.Background(), false)
 
-	if got := calls.Load(); got != 0 {
-		t.Fatalf("check calls = %d, want 0 while an update is downloading", got)
-	}
+	got := calls.Load()
+	require.Zero(t, got, "check calls = %d, want 0 while an update is downloading", got)
 }
 
 // TestBeginUpdateCheckAcceptsAvailable 固定状态停在 Available 时下一次检查仍能进 Checking，
@@ -186,15 +169,10 @@ func TestBeginUpdateCheckAcceptsAvailable(t *testing.T) {
 	u.state.Store(updateStateAvailable)
 
 	wasAvailable, ok := u.beginUpdateCheck()
-	if !ok {
-		t.Fatal("check must be allowed to start while an update is available")
-	}
-	if !wasAvailable {
-		t.Fatal("beginUpdateCheck must report that the previous state was Available")
-	}
-	if got := u.state.Load(); got != updateStateChecking {
-		t.Fatalf("state = %d, want checking", got)
-	}
+	require.True(t, ok, "check must be allowed to start while an update is available")
+	require.True(t, wasAvailable, "beginUpdateCheck must report that the previous state was Available")
+	got := u.state.Load()
+	require.Equal(t, updateStateChecking, got, "state = %d, want checking", got)
 }
 
 // TestFinishUpdateCheckRestoresAvailable 固定没发现更新时也回到 Available 并保留菜单标签，不能丢掉待处理更新。
@@ -205,12 +183,10 @@ func TestFinishUpdateCheckRestoresAvailable(t *testing.T) {
 
 	u.finishUpdateCheck(true)
 
-	if got := u.state.Load(); got != updateStateAvailable {
-		t.Fatalf("state = %d, want available", got)
-	}
-	if got := u.pendingUpdateTag(); got != "v99.0.0" {
-		t.Fatalf("pending update = %q, want v99.0.0", got)
-	}
+	got := u.state.Load()
+	require.Equal(t, updateStateAvailable, got, "state = %d, want available", got)
+	gotTag := u.pendingUpdateTag()
+	require.Equal(t, "v99.0.0", gotTag, "pending update = %q, want v99.0.0", gotTag)
 }
 
 // TestNotifyUpdateAvailableRefreshesBadgeOncePerTag 固定四个渠道的契约：徽标/tooltip/菜单项
@@ -222,21 +198,14 @@ func TestNotifyUpdateAvailableRefreshesBadgeOncePerTag(t *testing.T) {
 	u.notifyUpdateAvailable("v3.0.1")
 	u.notifyUpdateAvailable("v3.0.1")
 
-	if got := len(ui.notified); got != 1 {
-		t.Fatalf("system notifications = %d, want 1 for a repeated tag", got)
-	}
-	if !strings.Contains(ui.notified[0], "v3.0.1") {
-		t.Fatalf("notification lost the tag: %q", ui.notified[0])
-	}
-	if got := ui.badges + len(ui.tooltips); got != 2 {
-		t.Fatalf("badge/tooltip refreshes = %d, want 2 (one per check)", got)
-	}
+	require.Len(t, ui.notified, 1, "system notifications = %d, want 1 for a repeated tag", len(ui.notified))
+	require.Contains(t, ui.notified[0], "v3.0.1", "notification lost the tag: %q", ui.notified[0])
+	refreshes := ui.badges + len(ui.tooltips)
+	require.Equal(t, 2, refreshes, "badge/tooltip refreshes = %d, want 2 (one per check)", refreshes)
 	if ui.badges > 0 {
-		if !strings.Contains(ui.badgeTooltip, "v3.0.1") {
-			t.Fatalf("badge tooltip lost the tag: %q", ui.badgeTooltip)
-		}
-	} else if !strings.Contains(ui.tooltips[0], "v3.0.1") {
-		t.Fatalf("fallback tooltip lost the tag: %q", ui.tooltips[0])
+		require.Contains(t, ui.badgeTooltip, "v3.0.1", "badge tooltip lost the tag: %q", ui.badgeTooltip)
+	} else {
+		require.Contains(t, ui.tooltips[0], "v3.0.1", "fallback tooltip lost the tag: %q", ui.tooltips[0])
 	}
 }
 
@@ -248,7 +217,7 @@ func TestRunDownloadReportsDownloadFailure(t *testing.T) {
 		return errors.New("download failed")
 	}
 	u.install = func() error {
-		t.Fatal("install must not run after a failed download")
+		require.Fail(t, "install must not run after a failed download")
 		return nil
 	}
 	u.state.Store(updateStateDownloading)
@@ -256,15 +225,11 @@ func TestRunDownloadReportsDownloadFailure(t *testing.T) {
 
 	u.runDownload(context.Background(), &selfupdate.Release{TagName: "v3.0.1"})
 
-	if got := u.state.Load(); got != updateStateAvailable {
-		t.Fatalf("state = %d, want available", got)
-	}
-	if u.item.IsDisabled() {
-		t.Fatal("菜单项必须恢复为可点击")
-	}
-	if len(ui.notified) != 1 || !strings.Contains(ui.notified[0], "更新失败") {
-		t.Fatalf("unexpected notifications: %q", ui.notified)
-	}
+	got := u.state.Load()
+	require.Equal(t, updateStateAvailable, got, "state = %d, want available", got)
+	require.False(t, u.item.IsDisabled(), "菜单项必须恢复为可点击")
+	require.Len(t, ui.notified, 1, "unexpected notifications: %q", ui.notified)
+	require.Contains(t, ui.notified[0], "更新失败", "unexpected notifications: %q", ui.notified)
 }
 
 // TestRunDownloadReportsRestartFailure 固定"下载成功但重启失败"的收尾：通知、菜单项与状态都要回滚。
@@ -278,21 +243,12 @@ func TestRunDownloadReportsRestartFailure(t *testing.T) {
 
 	u.runDownload(context.Background(), &selfupdate.Release{TagName: "v3.0.1"})
 
-	if got := u.state.Load(); got != updateStateAvailable {
-		t.Fatalf("state = %d, want available", got)
-	}
-	if u.item.IsDisabled() {
-		t.Fatal("菜单项必须恢复为可点击")
-	}
-	if len(ui.notified) != 2 {
-		t.Fatalf("notifications = %q, want update + restart failure", ui.notified)
-	}
-	if !strings.Contains(ui.notified[0], "已更新到 v3.0.1") {
-		t.Fatalf("first notification should report the installed tag: %q", ui.notified[0])
-	}
-	if !strings.Contains(ui.notified[1], "重启失败") {
-		t.Fatalf("second notification should report the restart failure: %q", ui.notified[1])
-	}
+	got := u.state.Load()
+	require.Equal(t, updateStateAvailable, got, "state = %d, want available", got)
+	require.False(t, u.item.IsDisabled(), "菜单项必须恢复为可点击")
+	require.Len(t, ui.notified, 2, "notifications = %q, want update + restart failure", ui.notified)
+	require.Contains(t, ui.notified[0], "已更新到 v3.0.1", "first notification should report the installed tag: %q", ui.notified[0])
+	require.Contains(t, ui.notified[1], "重启失败", "second notification should report the restart failure: %q", ui.notified[1])
 }
 
 // TestInteractiveCheckReportsFailure 固定交互式检查的失败会经界面通知，而不是只写日志。
@@ -305,26 +261,19 @@ func TestInteractiveCheckReportsFailure(t *testing.T) {
 
 	u.checkUpdate(context.Background(), true)
 
-	if len(ui.readyNotices) != 1 {
-		t.Fatalf("ready notices = %d, want 1", len(ui.readyNotices))
-	}
-	if !strings.Contains(ui.readyNotices[0], "检查更新失败") {
-		t.Fatalf("unexpected failure notice: %q", ui.readyNotices[0])
-	}
+	require.Len(t, ui.readyNotices, 1, "ready notices = %d, want 1", len(ui.readyNotices))
+	require.Contains(t, ui.readyNotices[0], "检查更新失败", "unexpected failure notice: %q", ui.readyNotices[0])
 }
 
 func TestUpdateBadge(t *testing.T) {
 	base := solidImage(32, 32, color.RGBA{R: 0x12, G: 0x34, B: 0x56, A: 0xFF})
 
 	badged, err := icon.UpdateBadge(base)
-	if err != nil {
-		t.Fatalf("UpdateBadge: %v", err)
-	}
+	require.NoError(t, err, "UpdateBadge")
 
 	img := decodePNG(t, badged)
-	if got, want := img.Bounds(), image.Rect(0, 0, 32, 32); got != want {
-		t.Fatalf("badged bounds = %v, want %v", got, want)
-	}
+	got, want := img.Bounds(), image.Rect(0, 0, 32, 32)
+	require.Equal(t, want, got, "badged bounds = %v, want %v", got, want)
 
 	changed := false
 	for y := 0; y < 16 && !changed; y++ {
@@ -336,32 +285,26 @@ func TestUpdateBadge(t *testing.T) {
 			}
 		}
 	}
-	if !changed {
-		t.Fatal("badge did not change any pixel in the top-right area")
-	}
+	require.True(t, changed, "badge did not change any pixel in the top-right area")
 
-	if r, g, b, a := img.At(0, 31).RGBA(); r != 0x1212 || g != 0x3434 || b != 0x5656 || a != 0xffff {
-		t.Fatalf("badge leaked outside the top-right area: %v", color.RGBA64{R: uint16(r), G: uint16(g), B: uint16(b), A: uint16(a)})
-	}
+	r, g, b, a := img.At(0, 31).RGBA()
+	require.Equal(t, color.RGBA64{R: 0x1212, G: 0x3434, B: 0x5656, A: 0xffff},
+		color.RGBA64{R: uint16(r), G: uint16(g), B: uint16(b), A: uint16(a)}, "badge leaked outside the top-right area")
 }
 
 func TestUpdateBadgeKeepsTransparency(t *testing.T) {
 	// 模板图标（macOS）是单色蒙版：透明度必须穿过角标叠加层，否则菜单栏显示一个黑色方块。
 	transparent := image.NewRGBA(image.Rect(0, 0, 44, 44))
 	var buf bytes.Buffer
-	if err := png.Encode(&buf, transparent); err != nil {
-		t.Fatalf("encode fixture: %v", err)
-	}
+	err := png.Encode(&buf, transparent)
+	require.NoError(t, err, "encode fixture")
 
 	badged, err := icon.UpdateBadge(buf.Bytes())
-	if err != nil {
-		t.Fatalf("UpdateBadge: %v", err)
-	}
+	require.NoError(t, err, "UpdateBadge")
 
 	img := decodePNG(t, badged)
-	if _, _, _, a := img.At(20, 42).RGBA(); a != 0 {
-		t.Fatalf("alpha at (20,42) = %d, want 0", a)
-	}
+	_, _, _, alpha := img.At(20, 42).RGBA()
+	require.Zero(t, alpha, "alpha at (20,42) = %d, want 0", alpha)
 
 	badgeDrawn := false
 	for y := range 44 {
@@ -375,15 +318,12 @@ func TestUpdateBadgeKeepsTransparency(t *testing.T) {
 			break
 		}
 	}
-	if !badgeDrawn {
-		t.Fatal("badge was not drawn on a transparent icon")
-	}
+	require.True(t, badgeDrawn, "badge was not drawn on a transparent icon")
 }
 
 func TestUpdateBadgeDecodeError(t *testing.T) {
-	if _, err := icon.UpdateBadge([]byte("not a png")); err == nil {
-		t.Fatal("UpdateBadge should fail on undecodable icon data")
-	}
+	_, err := icon.UpdateBadge([]byte("not a png"))
+	require.Error(t, err, "UpdateBadge should fail on undecodable icon data")
 }
 
 func solidImage(w, h int, c color.Color) []byte {
@@ -405,8 +345,6 @@ func decodePNG(t *testing.T, data []byte) image.Image {
 	t.Helper()
 
 	img, err := png.Decode(bytes.NewReader(data))
-	if err != nil {
-		t.Fatalf("decode PNG: %v", err)
-	}
+	require.NoError(t, err, "decode PNG")
 	return img
 }

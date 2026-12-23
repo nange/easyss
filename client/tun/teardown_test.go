@@ -130,7 +130,7 @@ func TestTeardownRunsOnce(t *testing.T) {
 	require.NoError(t, m.teardown(ReasonStartFailed, OwnerLocal))
 	require.NoError(t, m.teardown(ReasonStop, OwnerLocal))
 
-	require.Equal(t, 1, len(rec.engineStops), "engine must be stopped exactly once")
+	require.Len(t, rec.engineStops, 1, "engine must be stopped exactly once")
 	require.Equal(t, 1, rec.closeScripts, "the close script must run exactly once")
 	if manageSystemDNS() {
 		require.Equal(t, 1, rec.dnsRestores, "the system dns must be restored exactly once")
@@ -152,7 +152,7 @@ func TestTeardownReportsCleanupFailures(t *testing.T) {
 
 	err := m.teardown(ReasonCreateFailed, OwnerLocal)
 	require.ErrorIs(t, err, errBoom, "the cleanup failure must reach the caller")
-	require.Equal(t, 1, len(rec.engineStops), "the engine still has to be stopped")
+	require.Len(t, rec.engineStops, 1, "the engine still has to be stopped")
 }
 
 // TestStopIsANoOpOnAFreshManager 固定"从未 Start 过的管理器可以安全 Stop"，
@@ -165,7 +165,7 @@ func TestStopIsANoOpOnAFreshManager(t *testing.T) {
 	rec := stubTeardownHooks(m)
 	m.Stop()
 
-	require.Zero(t, len(rec.engineStops), "a manager that never started has no engine to stop")
+	require.Empty(t, rec.engineStops, "a manager that never started has no engine to stop")
 	require.Zero(t, rec.closeScripts, "a manager that never started has no routes to delete")
 	require.Zero(t, rec.dnsRestores, "a manager that never started never touched the system dns")
 }
@@ -184,7 +184,7 @@ func TestStopTearsDownAHalfStartedSession(t *testing.T) {
 
 	m.Stop()
 
-	require.Equal(t, 1, len(rec.engineStops), "引擎必须停")
+	require.Len(t, rec.engineStops, 1, "引擎必须停")
 	require.Equal(t, 1, rec.closeScripts, "半途失败装上的路由必须被删掉")
 	if manageSystemDNS() {
 		require.Equal(t, 1, rec.dnsRestores, "半途失败改过的系统 DNS 必须恢复")

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/nange/easyss/v3/config"
@@ -33,11 +34,13 @@ func TestLoadConfigAppliesDefaults(t *testing.T) {
 	require.Equal(t, config.DefaultTimeout, fc.Timeout)
 	require.Equal(t, config.DefaultLogLevel, fc.Log.Level)
 	require.Equal(t, config.DefaultServerPort, fc.Server.Port)
-	if want := filepath.Join(util.CurrentDir(), "server.crt"); fc.Server.CertPath != want {
-		t.Errorf("CertPath = %q, want %q", fc.Server.CertPath, want)
+	{
+		want := filepath.Join(util.CurrentDir(), "server.crt")
+		assert.Equal(t, want, fc.Server.CertPath, "CertPath = %q, want %q", fc.Server.CertPath, want)
 	}
-	if want := filepath.Join(util.CurrentDir(), "logs", "easyss.log"); fc.Log.FilePath != want {
-		t.Errorf("Log.FilePath = %q, want %q", fc.Log.FilePath, want)
+	{
+		want := filepath.Join(util.CurrentDir(), "logs", "easyss.log")
+		assert.Equal(t, want, fc.Log.FilePath, "Log.FilePath = %q, want %q", fc.Log.FilePath, want)
 	}
 }
 
@@ -58,9 +61,7 @@ func TestLoadConfigClampsTimeout(t *testing.T) {
 	for _, tc := range cases {
 		fc, err := LoadConfig(writeConfig(t, fmt.Sprintf(`{"server":{"host":"example.com"},"timeout":%d}`, tc.in)))
 		require.NoError(t, err)
-		if fc.Timeout != tc.want {
-			t.Errorf("timeout %d -> %d, want %d", tc.in, fc.Timeout, tc.want)
-		}
+		assert.Equal(t, tc.want, fc.Timeout, "timeout %d -> %d, want %d", tc.in, fc.Timeout, tc.want)
 	}
 }
 
@@ -508,9 +509,7 @@ func TestResolveFilePaths(t *testing.T) {
 	relCert := "server.crt"
 	relNextProxy := "next_proxy.txt"
 	abs, err := filepath.Abs("server.key")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 
 	fc := &FileConfig{
 		Server: ServerConfig{
@@ -527,18 +526,19 @@ func TestResolveFilePaths(t *testing.T) {
 
 	fc.ResolveFilePaths()
 
-	if want := filepath.Join(util.CurrentDir(), relCert); fc.Server.CertPath != want {
-		t.Errorf("CertPath = %q, want %q", fc.Server.CertPath, want)
+	{
+		want := filepath.Join(util.CurrentDir(), relCert)
+		assert.Equal(t, want, fc.Server.CertPath, "CertPath = %q, want %q", fc.Server.CertPath, want)
 	}
-	if fc.Server.KeyPath != abs {
-		t.Errorf("KeyPath = %q, want %q (absolute unchanged)", fc.Server.KeyPath, abs)
-	}
-	if want := filepath.Join(util.CurrentDir(), relNextProxy); fc.NextProxy.NextProxyFile != want {
-		t.Errorf("NextProxyFile = %q, want %q", fc.NextProxy.NextProxyFile, want)
+	assert.Equal(t, abs, fc.Server.KeyPath, "KeyPath = %q, want %q (absolute unchanged)", fc.Server.KeyPath, abs)
+	{
+		want := filepath.Join(util.CurrentDir(), relNextProxy)
+		assert.Equal(t, want, fc.NextProxy.NextProxyFile, "NextProxyFile = %q, want %q", fc.NextProxy.NextProxyFile, want)
 	}
 	// 日志路径没有"当前工作目录已存在则保留"的兼容语义，一律绝对化。
-	if want := filepath.Join(util.CurrentDir(), "logs", "easyss.log"); fc.Log.FilePath != want {
-		t.Errorf("Log.FilePath = %q, want %q", fc.Log.FilePath, want)
+	{
+		want := filepath.Join(util.CurrentDir(), "logs", "easyss.log")
+		assert.Equal(t, want, fc.Log.FilePath, "Log.FilePath = %q, want %q", fc.Log.FilePath, want)
 	}
 }
 
@@ -546,9 +546,7 @@ func TestResolveFilePathsEmpty(t *testing.T) {
 	fc := &FileConfig{}
 	fc.ResolveFilePaths()
 
-	if fc.Server.CertPath != "" || fc.Server.KeyPath != "" || fc.NextProxy.NextProxyFile != "" || fc.Log.FilePath != "" {
-		t.Errorf("empty paths should stay empty, got %+v", fc)
-	}
+	assert.False(t, fc.Server.CertPath != "" || fc.Server.KeyPath != "" || fc.NextProxy.NextProxyFile != "" || fc.Log.FilePath != "", "empty paths should stay empty, got %+v", fc)
 }
 
 // TestResolveFilePathsResolvedInPlace 固定 ResolveFilePaths 就地改写字段。
@@ -566,15 +564,15 @@ func TestResolveFilePathsResolvedInPlace(t *testing.T) {
 
 	fc.ResolveFilePaths()
 
-	if want := filepath.Join(util.CurrentDir(), "server.crt"); fc.Server.CertPath != want {
-		t.Errorf("CertPath = %q, want %q", fc.Server.CertPath, want)
+	{
+		want := filepath.Join(util.CurrentDir(), "server.crt")
+		assert.Equal(t, want, fc.Server.CertPath, "CertPath = %q, want %q", fc.Server.CertPath, want)
 	}
-	if want := filepath.Join(util.CurrentDir(), "next_proxy.txt"); fc.NextProxy.NextProxyFile != want {
-		t.Errorf("NextProxyFile = %q, want %q", fc.NextProxy.NextProxyFile, want)
+	{
+		want := filepath.Join(util.CurrentDir(), "next_proxy.txt")
+		assert.Equal(t, want, fc.NextProxy.NextProxyFile, "NextProxyFile = %q, want %q", fc.NextProxy.NextProxyFile, want)
 	}
-	if fc.Timeout != 30 {
-		t.Errorf("Timeout = %d, want 30", fc.Timeout)
-	}
+	assert.Equal(t, 30, fc.Timeout, "Timeout = %d, want 30", fc.Timeout)
 }
 
 // TestServerConfigDisableFailurePenalty 固定开关能被配置读到：CDN 回源等共用公网

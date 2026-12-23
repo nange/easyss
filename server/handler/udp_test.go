@@ -22,6 +22,8 @@ import (
 	"github.com/nange/easyss/v3/server/nextproxy"
 	"github.com/nange/easyss/v3/shaper"
 	"github.com/nange/easyss/v3/util"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	socks5 "github.com/xjasonlyu/tun2socks/v2/transport/socks5"
 )
 
@@ -80,17 +82,20 @@ func (c *deadlineConn) SetWriteDeadline(time.Time) error { return nil }
 // noReadDeadlineConn 只在 Close 后返回，并记录 SetReadDeadline 次数，用于证明正常读取
 // 路径不再依赖周期性 deadline。
 type noReadDeadlineConn struct {
-	closed chan struct{}
-	once   sync.Once
-	mu     sync.Mutex
-	calls  int
+	closed      chan struct{}
+	started     chan struct{}
+	once        sync.Once
+	startedOnce sync.Once
+	mu          sync.Mutex
+	calls       int
 }
 
 func newNoReadDeadlineConn() *noReadDeadlineConn {
-	return &noReadDeadlineConn{closed: make(chan struct{})}
+	return &noReadDeadlineConn{closed: make(chan struct{}), started: make(chan struct{})}
 }
 
 func (c *noReadDeadlineConn) Read([]byte) (int, error) {
+	c.startedOnce.Do(func() { close(c.started) })
 	<-c.closed
 	return 0, net.ErrClosed
 }
@@ -258,14 +263,13 @@ func TestUDPSessionReadFromTargetDropsOversized(t *testing.T) {
 
 	select {
 	case res := <-s.resultCh:
-		if res.err != nil {
-			t.Fatalf("readFromTarget returned error %v, want the normal datagram", res.err)
-		}
-		if got := string(res.payload); got != "normal-response" {
-			t.Fatalf("payload = %q, want %q（超限/截断的数据报必须被丢弃）", got, "normal-response")
+		require.NoError(t, res.err, "readFromTarget returned error %v, want the normal datagram", res.err)
+		{
+			got := string(res.payload)
+			require.Equal(t, "normal-response", got, "payload = %q, want %q（超限/截断的数据报必须被丢弃）", got, "normal-response")
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("timeout waiting for the normal datagram")
+		require.FailNow(t, "timeout waiting for the normal datagram")
 	}
 }
 
@@ -284,22 +288,16 @@ func newUDPSessionFixtureWithWriter(t *testing.T, targetConn net.Conn, target st
 		make([]byte, 16),
 		config.EndpointUDP,
 	)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	dr, err := sk.NewReader(body, crypto.DirC2S, protocol.MethodAES256GCM)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	out := &countingWriter{}
 	var s2cSink io.Writer = out
 	if sink != nil {
 		s2cSink = sink
 	}
 	s2cWriter, err := sk.NewWriter(s2cSink, crypto.DirS2C, protocol.MethodAES256GCM)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 
 	dialTimeout := config.DialTimeout(30 * time.Second)
 	directDialer := outboundDialer(dialTimeout, 0)
@@ -366,34 +364,29 @@ func TestUDPSessionCloseExitsReaderGoroutines(t *testing.T) {
 	select {
 	case <-conn.started:
 	case <-time.After(time.Second):
-		t.Fatal("target reader did not start")
+		require.FailNow(t, "target reader did not start")
 	}
 	select {
 	case <-body.started:
 	case <-time.After(time.Second):
-		t.Fatal("client frame reader did not start")
+		require.FailNow(t, "client frame reader did not start")
 	}
 
 	start := time.Now()
 	s.close()
-	if elapsed := time.Since(start); elapsed > time.Second {
-		t.Fatalf("close waited %v; the reader goroutines must exit within one read deadline", elapsed)
+	{
+		elapsed := time.Since(start)
+		require.LessOrEqual(t, elapsed, time.Second, "close waited %v; the reader goroutines must exit within one read deadline", elapsed)
 	}
-	if !conn.wokeUp() {
-		t.Fatal("close must pull the target read deadline to now so the reader returns immediately")
-	}
+	require.True(t, conn.wokeUp(), "close must pull the target read deadline to now so the reader returns immediately")
 
 	select {
 	case res := <-runDone:
-		if res.needsRST() {
-			t.Fatalf("run returned %v, want a clean end after close", res.Err)
-		}
+		require.False(t, res.needsRST(), "run returned %v, want a clean end after close", res.Err)
 	case <-time.After(time.Second):
-		t.Fatal("run did not return after close")
+		require.FailNow(t, "run did not return after close")
 	}
-	if !body.isClosed() {
-		t.Fatal("close did not unblock the client frame reader (cancelRead was not called)")
-	}
+	require.True(t, body.isClosed(), "close did not unblock the client frame reader (cancelRead was not called)")
 }
 
 // 防回归：客户端 FIN 以正常结束收尾，不触发 RST，也不等到空闲超时。
@@ -403,12 +396,8 @@ func TestUDPSessionFINEndsStream(t *testing.T) {
 	s, _ := newUDPSessionFixture(t, conn, "8.8.8.8:53", 30*time.Second, nil, body)
 
 	result := s.run()
-	if result.needsRST() {
-		t.Fatalf("a client FIN should end the stream cleanly, got %v", result.Err)
-	}
-	if result.TimedOut {
-		t.Fatal("a client FIN must not be reported as an idle timeout")
-	}
+	require.False(t, result.needsRST(), "a client FIN should end the stream cleanly, got %v", result.Err)
+	require.False(t, result.TimedOut, "a client FIN must not be reported as an idle timeout")
 }
 
 func TestUDPSessionIdleTimeoutEndsStream(t *testing.T) {
@@ -418,14 +407,11 @@ func TestUDPSessionIdleTimeoutEndsStream(t *testing.T) {
 
 	start := time.Now()
 	result := s.run()
-	if !result.TimedOut {
-		t.Fatalf("an idle session should end with TimedOut, got %+v", result)
-	}
-	if result.needsRST() {
-		t.Fatalf("an idle timeout is a normal end, got %v", result.Err)
-	}
-	if elapsed := time.Since(start); elapsed > 2*time.Second {
-		t.Fatalf("the idle timeout took %v", elapsed)
+	require.True(t, result.TimedOut, "an idle session should end with TimedOut, got %+v", result)
+	require.False(t, result.needsRST(), "an idle timeout is a normal end, got %v", result.Err)
+	{
+		elapsed := time.Since(start)
+		require.LessOrEqual(t, elapsed, 2*time.Second, "the idle timeout took %v", elapsed)
 	}
 }
 
@@ -440,16 +426,21 @@ func TestUDPSessionTargetReadHasNoIdleDeadline(t *testing.T) {
 		close(done)
 	}()
 
-	time.Sleep(50 * time.Millisecond)
-	if got := conn.deadlineCalls(); got != 0 {
-		t.Fatalf("readFromTarget set %d read deadlines, want 0 before close", got)
+	select {
+	case <-conn.started:
+	case <-time.After(time.Second):
+		require.FailNow(t, "target reader did not start")
+	}
+	{
+		got := conn.deadlineCalls()
+		require.Equal(t, 0, got, "readFromTarget set %d read deadlines, want 0 before close", got)
 	}
 
 	s.close()
 	select {
 	case <-done:
 	case <-time.After(time.Second):
-		t.Fatal("readFromTarget did not return after close")
+		require.FailNow(t, "readFromTarget did not return after close")
 	}
 }
 
@@ -467,28 +458,26 @@ func TestUDPSessionDownlinkActivityRefreshesIdle(t *testing.T) {
 	select {
 	case <-conn.started:
 	case <-time.After(time.Second):
-		t.Fatal("target reader did not start")
+		require.FailNow(t, "target reader did not start")
 	}
 	select {
 	case <-body.started:
 	case <-time.After(time.Second):
-		t.Fatal("client frame reader did not start")
+		require.FailNow(t, "client frame reader did not start")
 	}
 
 	select {
 	case res := <-runDone:
-		t.Fatalf("session ended during continuous downlink: %+v", res)
+		require.FailNowf(t, "session ended during continuous downlink", "%+v", res)
 	case <-time.After(250 * time.Millisecond):
 	}
 
 	s.close()
 	select {
 	case res := <-runDone:
-		if res.TimedOut {
-			t.Fatalf("session reported idle after close: %+v", res)
-		}
+		require.False(t, res.TimedOut, "session reported idle after close: %+v", res)
 	case <-time.After(time.Second):
-		t.Fatal("run did not return after close")
+		require.FailNow(t, "run did not return after close")
 	}
 }
 
@@ -499,12 +488,8 @@ func TestUDPSessionTargetReadErrorIsReported(t *testing.T) {
 	s, _ := newUDPSessionFixture(t, conn, "8.8.8.8:53", time.Second, nil, newBlockingConn())
 
 	result := s.run()
-	if !errors.Is(result.Err, boom) {
-		t.Fatalf("result.Err = %v, want the target read failure", result.Err)
-	}
-	if !result.needsRST() {
-		t.Fatal("a real target failure must ask for an RST")
-	}
+	require.ErrorIs(t, result.Err, boom, "result.Err = %v, want the target read failure", result.Err)
+	require.True(t, result.needsRST(), "a real target failure must ask for an RST")
 }
 
 type errorConn struct{ err error }
@@ -524,9 +509,7 @@ func (c *errorConn) SetWriteDeadline(time.Time) error { return nil }
 // 没见过查询的会话不得学习。
 func TestUDPSessionLearnsDNSAnswers(t *testing.T) {
 	np, err := nextproxy.New("socks5://proxy.example.com:1080", true, false)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	np.AddDomain("cdn.example.com")
 
 	s, _ := newUDPSessionFixture(t, newDeadlineConn(), "8.8.8.8:53", time.Second, np, newBlockingConn())
@@ -534,16 +517,10 @@ func TestUDPSessionLearnsDNSAnswers(t *testing.T) {
 	query := &dns.Msg{}
 	query.SetQuestion("cdn.example.com.", dns.TypeA)
 	qb, err := query.Pack()
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	s.noteDNSQuery(qb)
-	if !s.dns.intercept {
-		t.Fatal("the DNS query must arm answer interception")
-	}
-	if !s.dns.intercept {
-		t.Fatal("a DNS query for a custom domain must enable answer interception")
-	}
+	require.True(t, s.dns.intercept, "the DNS query must arm answer interception")
+	require.True(t, s.dns.intercept, "a DNS query for a custom domain must enable answer interception")
 
 	resp := &dns.Msg{}
 	resp.SetReply(query)
@@ -552,36 +529,24 @@ func TestUDPSessionLearnsDNSAnswers(t *testing.T) {
 		&dns.A{Hdr: dns.RR_Header{Name: "edge.example.net.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.ParseIP("93.184.216.34")},
 	}
 	ps, err := resp.Pack()
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	s.learnFromDNS(ps)
 
-	if !np.ShouldProxy("93.184.216.34") {
-		t.Fatal("the A record from the DNS answer was not learned by the next proxy")
-	}
-	if !np.ShouldProxy("edge.example.net") {
-		t.Fatal("the CNAME target from the DNS answer was not learned by the next proxy")
-	}
+	require.True(t, np.ShouldProxy("93.184.216.34"), "the A record from the DNS answer was not learned by the next proxy")
+	require.True(t, np.ShouldProxy("edge.example.net"), "the CNAME target from the DNS answer was not learned by the next proxy")
 
 	other, err := nextproxy.New("socks5://proxy.example.com:1080", true, false)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	other.AddDomain("cdn.example.com")
 	s2, _ := newUDPSessionFixture(t, newDeadlineConn(), "8.8.8.8:53", time.Second, other, newBlockingConn())
 	s2.learnFromDNS(ps)
-	if other.ShouldProxy("93.184.216.34") {
-		t.Fatal("without an observed DNS query the session must not learn answers")
-	}
+	require.False(t, other.ShouldProxy("93.184.216.34"), "without an observed DNS query the session must not learn answers")
 }
 
 // 防回归：非 DNS 中继流量（QUIC 等）不解析也不学习，门控被去掉时这条会失败。
 func TestUDPSessionLearnFromDNSGate(t *testing.T) {
 	np, err := nextproxy.New("socks5://proxy.example.com:1080", true, false)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	np.AddDomain("cdn.example.com")
 
 	s, _ := newUDPSessionFixture(t, newDeadlineConn(), "8.8.8.8:53", time.Second, np, newBlockingConn())
@@ -594,26 +559,16 @@ func TestUDPSessionLearnFromDNSGate(t *testing.T) {
 		&dns.A{Hdr: dns.RR_Header{Name: "cdn.example.com.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.ParseIP("93.184.216.34")},
 	}
 	msg, err := resp.Pack()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if s.maybeDNS(msg) == nil {
-		t.Fatal("the fixture payload should be parseable as a DNS response")
-	}
+	require.NoError(t, err)
+	require.NotNil(t, s.maybeDNS(msg), "the fixture payload should be parseable as a DNS response")
 
-	if s.dns.intercept {
-		t.Fatal("a fresh session must not intercept DNS answers")
-	}
+	require.False(t, s.dns.intercept, "a fresh session must not intercept DNS answers")
 	s.learnFromDNS(msg)
-	if np.ShouldProxy("93.184.216.34") {
-		t.Fatal("an un-intercepted session must not parse or learn the datagram")
-	}
+	require.False(t, np.ShouldProxy("93.184.216.34"), "an un-intercepted session must not parse or learn the datagram")
 
 	s.dns.intercept = true
 	s.learnFromDNS(msg)
-	if !np.ShouldProxy("93.184.216.34") {
-		t.Fatal("an intercepted session must learn the DNS answer")
-	}
+	require.True(t, np.ShouldProxy("93.184.216.34"), "an intercepted session must learn the DNS answer")
 }
 
 func TestUDPSessionObserveClientFrame(t *testing.T) {
@@ -632,12 +587,8 @@ func TestUDPSessionObserveClientFrame(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			alive, err := s.observeClientFrame(tt.frame)
-			if err != nil {
-				t.Fatalf("observeClientFrame: %v", err)
-			}
-			if alive != tt.alive {
-				t.Fatalf("alive = %v, want %v", alive, tt.alive)
-			}
+			require.NoError(t, err, "observeClientFrame")
+			require.Equal(t, tt.alive, alive, "alive = %v, want %v", alive, tt.alive)
 		})
 	}
 }
@@ -649,20 +600,17 @@ func newFrameReader(t *testing.T, frames []protocol.Frame) io.Reader {
 		make([]byte, 16),
 		config.EndpointUDP,
 	)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	var buf strings.Builder
 	w, err := sk.NewWriter(&buf, crypto.DirC2S, protocol.MethodAES256GCM)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	var plain []byte
 	for _, f := range frames {
 		plain = protocol.AppendFrame(plain, f)
 	}
-	if err := w.WriteRecord(plain); err != nil {
-		t.Fatal(err)
+	{
+		err := w.WriteRecord(plain)
+		require.NoError(t, err)
 	}
 	return strings.NewReader(buf.String())
 }
@@ -822,9 +770,7 @@ func packDNSQueryType(t *testing.T, domain string, qtype uint16) []byte {
 	q := &dns.Msg{}
 	q.SetQuestion(dns.Fqdn(domain), qtype)
 	b, err := q.Pack()
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	return b
 }
 
@@ -838,21 +784,12 @@ func TestDNSSessionRoutesNonAddressQueryByDomain(t *testing.T) {
 
 	alive, err := s.observeClientFrame(protocol.NewFrameDATAGRAM(
 		packDNSQueryType(t, "mtalk.google.com", dns.TypeHTTPS)))
-	if err != nil {
-		t.Fatalf("observeClientFrame: %v", err)
-	}
-	if !alive {
-		t.Fatal("a datagram frame must keep the session alive")
-	}
-	if len(router.dials) != 1 || router.dials[0].route != dnsRouteNextProxy {
-		t.Fatalf("dials = %+v, want one next-proxy dial for an HTTPS query", router.dials)
-	}
-	if s.upstream() != local0 {
-		t.Fatal("the HTTPS query must use the next-proxy connection")
-	}
-	if s.dns.routeSel != dnsRouteNextProxy {
-		t.Fatalf("routeSel = %v, want dnsRouteNextProxy", s.dns.routeSel)
-	}
+	require.NoError(t, err, "observeClientFrame")
+	require.True(t, alive, "a datagram frame must keep the session alive")
+	require.Len(t, router.dials, 1, "dials = %+v, want one next-proxy dial for an HTTPS query", router.dials)
+	require.Equal(t, dnsRouteNextProxy, router.dials[0].route, "dials = %+v, want one next-proxy dial for an HTTPS query", router.dials)
+	require.Same(t, local0, s.upstream(), "the HTTPS query must use the next-proxy connection")
+	require.Equal(t, dnsRouteNextProxy, s.dns.routeSel, "routeSel = %v, want dnsRouteNextProxy", s.dns.routeSel)
 }
 
 // 防回归：53 端口在首条查询到达前不拨号，之后按域名定路由，路由变了才重绑。
@@ -864,66 +801,41 @@ func TestDNSSessionRoutesQueryByDomain(t *testing.T) {
 	s.dns.router = router
 
 	alive, err := s.observeClientFrame(protocol.NewFrameDATAGRAM(packDNSQuery(t, "mtalk.google.com")))
-	if err != nil {
-		t.Fatalf("observeClientFrame: %v", err)
+	require.NoError(t, err, "observeClientFrame")
+	require.True(t, alive, "a datagram frame must keep the session alive")
+	require.Len(t, router.dials, 1, "dials = %d, want 1 (a DNS session must dial on the first query)", len(router.dials))
+	{
+		got := router.dials[0]
+		require.Equal(t, dnsRouteNextProxy, got.route, "first dial = %+v, want the next-proxy route for 8.8.8.8:53", got)
+		require.Equal(t, "8.8.8.8:53", got.target, "first dial = %+v, want the next-proxy route for 8.8.8.8:53", got)
 	}
-	if !alive {
-		t.Fatal("a datagram frame must keep the session alive")
-	}
-	if len(router.dials) != 1 {
-		t.Fatalf("dials = %d, want 1 (a DNS session must dial on the first query)", len(router.dials))
-	}
-	if got := router.dials[0]; got.route != dnsRouteNextProxy || got.target != "8.8.8.8:53" {
-		t.Fatalf("first dial = %+v, want the next-proxy route for 8.8.8.8:53", got)
-	}
-	if s.upstream() != local0 {
-		t.Fatal("the session must send the query over the next-proxy connection")
-	}
+	require.Same(t, local0, s.upstream(), "the session must send the query over the next-proxy connection")
 
 	alive, err = s.observeClientFrame(protocol.NewFrameDATAGRAM(packDNSQuery(t, "example.com")))
-	if err != nil {
-		t.Fatalf("observeClientFrame: %v", err)
+	require.NoError(t, err, "observeClientFrame")
+	require.True(t, alive, "a datagram frame must keep the session alive")
+	require.Len(t, router.dials, 2, "dials = %d, want 2 (a route change must rebind the upstream)", len(router.dials))
+	{
+		got := router.dials[1]
+		require.Equal(t, dnsRouteDirect, got.route, "second dial = %+v, want the direct route", got)
 	}
-	if !alive {
-		t.Fatal("a datagram frame must keep the session alive")
-	}
-	if len(router.dials) != 2 {
-		t.Fatalf("dials = %d, want 2 (a route change must rebind the upstream)", len(router.dials))
-	}
-	if got := router.dials[1]; got.route != dnsRouteDirect {
-		t.Fatalf("second dial = %+v, want the direct route", got)
-	}
-	if s.upstream() != local1 {
-		t.Fatal("the session must rebind to the direct connection")
-	}
-	if s.dns.routeSel != dnsRouteDirect || connRoute(s) != dnsRouteDirect {
-		t.Fatalf("routeSel = %v, connRoute = %v, want both dnsRouteDirect", s.dns.routeSel, connRoute(s))
-	}
+	require.Same(t, local1, s.upstream(), "the session must rebind to the direct connection")
+	require.Equal(t, dnsRouteDirect, s.dns.routeSel, "routeSel = %v, connRoute = %v, want both dnsRouteDirect", s.dns.routeSel, connRoute(s))
+	require.Equal(t, dnsRouteDirect, connRoute(s), "routeSel = %v, connRoute = %v, want both dnsRouteDirect", s.dns.routeSel, connRoute(s))
 
-	if _, err := s.observeClientFrame(protocol.NewFrameDATAGRAM(packDNSQuery(t, "www.example.org"))); err != nil {
-		t.Fatalf("observeClientFrame: %v", err)
+	{
+		_, err := s.observeClientFrame(protocol.NewFrameDATAGRAM(packDNSQuery(t, "www.example.org")))
+		require.NoError(t, err, "observeClientFrame")
 	}
-	if len(router.dials) != 2 {
-		t.Fatalf("dials = %d, want 2 (an unchanged route must not redial)", len(router.dials))
-	}
-	if s.upstream() != local1 {
-		t.Fatal("a query on the current route must reuse the existing connection")
-	}
+	require.Len(t, router.dials, 2, "dials = %d, want 2 (an unchanged route must not redial)", len(router.dials))
+	require.Same(t, local1, s.upstream(), "a query on the current route must reuse the existing connection")
 	// 每次路由变化只拨一次：重绑拨一次，upstreamOrDial 见 conn 非 nil 直接复用。
-	if len(router.attempts) != 2 {
-		t.Fatalf("dial attempts = %v, want exactly 2 (one per route change)", router.attempts)
-	}
-	if local0.writeCount() != 1 || local1.writeCount() != 2 {
-		t.Fatalf("writes per connection = %d/%d, want 1/2",
-			local0.writeCount(), local1.writeCount())
-	}
+	require.Len(t, router.attempts, 2, "dial attempts = %v, want exactly 2 (one per route change)", router.attempts)
+	require.Equal(t, 1, local0.writeCount(), "writes per connection = %d/%d, want 1/2", local0.writeCount(), local1.writeCount())
+	require.Equal(t, 2, local1.writeCount(), "writes per connection = %d/%d, want 1/2", local0.writeCount(), local1.writeCount())
 	// 重绑不拆旧连接，它会一直占着一条 SOCKS5 关联直到会话结束。
-	if !local0.isClosed() {
-		t.Fatal("rebinding must close the previous upstream connection")
-	}
-	if local1.isClosed() {
-		t.Fatal("the connection in use must stay open")
-	}
+	require.True(t, local0.isClosed(), "rebinding must close the previous upstream connection")
+	require.False(t, local1.isClosed(), "the connection in use must stay open")
 }
 
 func TestDNSSessionRouteUnchangedKeepsUpstream(t *testing.T) {
@@ -934,16 +846,13 @@ func TestDNSSessionRouteUnchangedKeepsUpstream(t *testing.T) {
 	s.dns.router = router
 
 	for _, domain := range []string{"mtalk.google.com", "www.google.com"} {
-		if _, err := s.observeClientFrame(protocol.NewFrameDATAGRAM(packDNSQuery(t, domain))); err != nil {
-			t.Fatalf("observeClientFrame(%s): %v", domain, err)
+		{
+			_, err := s.observeClientFrame(protocol.NewFrameDATAGRAM(packDNSQuery(t, domain)))
+			require.NoError(t, err, "observeClientFrame(%s)", domain)
 		}
 	}
-	if len(router.dials) != 1 {
-		t.Fatalf("dials = %d, want 1 (both queries hit the same route)", len(router.dials))
-	}
-	if s.upstream() != local0 {
-		t.Fatal("the session must keep the first connection for an unchanged route")
-	}
+	require.Len(t, router.dials, 1, "dials = %d, want 1 (both queries hit the same route)", len(router.dials))
+	require.Same(t, local0, s.upstream(), "the session must keep the first connection for an unchanged route")
 }
 
 // 防回归：53 端口上的非 DNS 载荷走直连兜底，不判定路由也不开启应答学习。
@@ -954,65 +863,56 @@ func TestDNSSessionIgnoresNonDNSDatagram(t *testing.T) {
 	s.dns.router = router
 
 	alive, err := s.observeClientFrame(protocol.NewFrameDATAGRAM([]byte("not a dns message")))
-	if err != nil {
-		t.Fatalf("observeClientFrame: %v", err)
-	}
-	if !alive {
-		t.Fatal("a datagram frame must keep the session alive")
-	}
-	if len(router.dials) != 1 || router.dials[0].route != dnsRouteDirect {
-		t.Fatalf("dials = %+v, want exactly one direct fallback dial", router.dials)
-	}
-	if s.upstream() != fallback {
-		t.Fatal("a non-DNS payload must go out over the direct fallback connection")
-	}
-	if connRoute(s) != dnsRouteDirect {
-		t.Fatalf("connRoute = %v, want the direct fallback route", connRoute(s))
-	}
-	if s.dns.intercept {
-		t.Fatal("a non-DNS payload must not arm answer interception")
-	}
-	if fallback.writeCount() != 1 {
-		t.Fatalf("fallback writes = %d, want 1 (the datagram must still be relayed)", fallback.writeCount())
-	}
+	require.NoError(t, err, "observeClientFrame")
+	require.True(t, alive, "a datagram frame must keep the session alive")
+	require.Len(t, router.dials, 1, "dials = %+v, want exactly one direct fallback dial", router.dials)
+	require.Equal(t, dnsRouteDirect, router.dials[0].route, "dials = %+v, want exactly one direct fallback dial", router.dials)
+	require.Same(t, fallback, s.upstream(), "a non-DNS payload must go out over the direct fallback connection")
+	require.Equal(t, dnsRouteDirect, connRoute(s), "connRoute = %v, want the direct fallback route", connRoute(s))
+	require.False(t, s.dns.intercept, "a non-DNS payload must not arm answer interception")
+	require.Equal(t, 1, fallback.writeCount(), "fallback writes = %d, want 1 (the datagram must still be relayed)", fallback.writeCount())
 }
 
 func TestUDPRouteDialerRouteForDomain(t *testing.T) {
 	writeProxyFile := func(t *testing.T) string {
 		t.Helper()
 		file := t.TempDir() + "/next_proxy.txt"
-		if err := os.WriteFile(file, []byte("*google*\n"), 0o600); err != nil {
-			t.Fatal(err)
+		{
+			err := os.WriteFile(file, []byte("*google*\n"), 0o600)
+			require.NoError(t, err)
 		}
 		return file
 	}
 	newProxy := func(t *testing.T, enableUDP bool) *nextproxy.NextProxy {
 		t.Helper()
 		np, err := nextproxy.New("socks5://proxy.example.com:1080", enableUDP, false)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := np.LoadProxyFile(writeProxyFile(t)); err != nil {
-			t.Fatal(err)
+		require.NoError(t, err)
+		{
+			err := np.LoadProxyFile(writeProxyFile(t))
+			require.NoError(t, err)
 		}
 		return np
 	}
 
 	withUDP := udpRouteDialer{nextProxy: newProxy(t, true)}
-	if got := withUDP.routeForDomain("mtalk.google.com"); got != dnsRouteNextProxy {
-		t.Fatalf("routeForDomain(mtalk.google.com) = %v, want the next-proxy route", got)
+	{
+		got := withUDP.routeForDomain("mtalk.google.com")
+		require.Equal(t, dnsRouteNextProxy, got, "routeForDomain(mtalk.google.com) = %v, want the next-proxy route", got)
 	}
-	if got := withUDP.routeForDomain("example.com"); got != dnsRouteDirect {
-		t.Fatalf("routeForDomain(example.com) = %v, want the direct route", got)
+	{
+		got := withUDP.routeForDomain("example.com")
+		require.Equal(t, dnsRouteDirect, got, "routeForDomain(example.com) = %v, want the direct route", got)
 	}
-	if got := withUDP.routeForDomain(""); got != dnsRouteDirect {
-		t.Fatalf("routeForDomain(\"\") = %v, want the direct route", got)
+	{
+		got := withUDP.routeForDomain("")
+		require.Equal(t, dnsRouteDirect, got, "routeForDomain(\"\") = %v, want the direct route", got)
 	}
 
 	// enable_udp=false 时下一级代理承载不了 UDP，命中的域名也必须退回直连。
 	noUDP := udpRouteDialer{nextProxy: newProxy(t, false)}
-	if got := noUDP.routeForDomain("mtalk.google.com"); got != dnsRouteDirect {
-		t.Fatalf("routeForDomain with enable_udp=false = %v, want the direct route", got)
+	{
+		got := noUDP.routeForDomain("mtalk.google.com")
+		require.Equal(t, dnsRouteDirect, got, "routeForDomain with enable_udp=false = %v, want the direct route", got)
 	}
 }
 
@@ -1029,8 +929,9 @@ func TestIsDNSPort(t *testing.T) {
 		{"", false},
 	}
 	for _, tt := range tests {
-		if got := isDNSPort(tt.target); got != tt.want {
-			t.Errorf("isDNSPort(%q) = %v, want %v", tt.target, got, tt.want)
+		{
+			got := isDNSPort(tt.target)
+			assert.Equal(t, tt.want, got, "isDNSPort(%q) = %v, want %v", tt.target, got, tt.want)
 		}
 	}
 }
@@ -1038,26 +939,16 @@ func TestIsDNSPort(t *testing.T) {
 func TestUDPHandleDefersDNSDial(t *testing.T) {
 	t.Run("dns target defers the dial", func(t *testing.T) {
 		np, err := nextproxy.New("socks5://proxy.example.com:1080", true, false)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		h := newUDPHandler(config.Timeouts{UDPIdle: 30 * time.Second, Base: 30 * time.Second}, np, defaultOutboundDeps())
-		if h.route == nil {
-			t.Fatal("a configured next proxy must provide a DNS router")
-		}
-		if !isDNSPort("8.8.8.8:53") {
-			t.Fatal("8.8.8.8:53 must be treated as a DNS target")
-		}
+		require.NotNil(t, h.route, "a configured next proxy must provide a DNS router")
+		require.True(t, isDNSPort("8.8.8.8:53"), "8.8.8.8:53 must be treated as a DNS target")
 	})
 
 	t.Run("unconfigured next proxy leaves the router nil", func(t *testing.T) {
 		h := newUDPHandler(config.Timeouts{UDPIdle: 30 * time.Second, Base: 30 * time.Second}, nil, defaultOutboundDeps())
-		if h.route != nil {
-			t.Fatal("without a next proxy every query must go direct (nil router)")
-		}
-		if h.nextProxy != nil {
-			t.Fatal("nextProxy must stay nil when none is configured")
-		}
+		require.Nil(t, h.route, "without a next proxy every query must go direct (nil router)")
+		require.Nil(t, h.nextProxy, "nextProxy must stay nil when none is configured")
 	})
 
 	t.Run("non dns target dials eagerly", func(t *testing.T) {
@@ -1066,29 +957,16 @@ func TestUDPHandleDefersDNSDial(t *testing.T) {
 		h.dial.direct = func(context.Context, string, string) (net.Conn, error) { return conn, nil }
 
 		got, remote, err := h.dial.dialTarget(context.Background(), "udp", "1.1.1.1:443")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got != conn {
-			t.Fatal("a non-DNS target must be dialed before the session starts")
-		}
-		if remote == "" {
-			t.Fatal("the dial must report a printable remote address")
-		}
+		require.NoError(t, err)
+		require.Same(t, conn, got, "a non-DNS target must be dialed before the session starts")
+		require.NotEmpty(t, remote, "the dial must report a printable remote address")
 	})
 }
 
-// waitFor 等另一侧真的观察到事实，不用 sleep 猜异步进度。
+// waitFor 等另一侧真的观察到事实，不用固定延迟猜异步进度。
 func waitFor(t *testing.T, timeout time.Duration, cond func() bool, msg string) {
 	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if cond() {
-			return
-		}
-		time.Sleep(2 * time.Millisecond)
-	}
-	t.Fatal(msg)
+	require.Eventually(t, cond, timeout, 2*time.Millisecond, msg)
 }
 
 // testSocks5UDPUpstream 支持 UDP ASSOCIATE，让 DNS 查询走完真实的 SOCKS5 拨号。
@@ -1102,13 +980,11 @@ type testSocks5UDPUpstream struct {
 func newTestSocks5UDPUpstream(t *testing.T) *testSocks5UDPUpstream {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	relay, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		_ = ln.Close()
-		t.Fatal(err)
+		require.NoError(t, err)
 	}
 	u := &testSocks5UDPUpstream{t: t, tcpAddr: ln.Addr().String()}
 	t.Cleanup(func() {
@@ -1136,12 +1012,12 @@ func newTestSocks5UDPUpstream(t *testing.T) *testSocks5UDPUpstream {
 			}
 			// 数据报是 RSV/FRAG/ATYP/ADDR/PORT 封装，ReadAddr 从 ATYP 开始读。
 			if n < 3 {
-				u.t.Errorf("upstream proxy: datagram too short (%d bytes)", n)
+				assert.Fail(u.t, "upstream proxy: datagram too short", "%d bytes", n)
 				continue
 			}
 			target, err := socks5.ReadAddr(bytes.NewReader(buf[3:n]), addrBuf)
 			if err != nil {
-				u.t.Errorf("upstream proxy: parse datagram destination: %v (%d bytes)", err, n)
+				assert.Fail(u.t, "upstream proxy: parse datagram destination", "%v (%d bytes)", err, n)
 				continue
 			}
 			u.mu.Lock()
@@ -1172,7 +1048,7 @@ func dnsEchoReply(t *testing.T, payload []byte) []byte {
 	}}
 	out, err := reply.Pack()
 	if err != nil {
-		t.Errorf("pack reply: %v", err)
+		assert.NoError(t, err, "pack reply")
 		return payload
 	}
 	return out
@@ -1245,17 +1121,11 @@ func newClientStream(t *testing.T, body io.Reader, sink io.Writer) (*crypto.Decr
 		make([]byte, 16),
 		config.EndpointUDP,
 	)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	dr, err := sk.NewReader(body, crypto.DirC2S, protocol.MethodAES256GCM)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	w, err := sk.NewWriter(sink, crypto.DirS2C, protocol.MethodAES256GCM)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	return dr, shaper.New(w, shaper.Config{BatchWindowMS: 1})
 }
 
@@ -1267,14 +1137,10 @@ func newStreamingFrameReader(t *testing.T, frames <-chan protocol.Frame) io.Read
 		make([]byte, 16),
 		config.EndpointUDP,
 	)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	pr, pw := io.Pipe()
 	w, err := sk.NewWriter(pw, crypto.DirC2S, protocol.MethodAES256GCM)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	go func() {
 		defer pw.Close() //nolint:errcheck
 		var plain []byte
@@ -1337,8 +1203,7 @@ func (b *syncBuffer) Close() error {
 	return nil
 }
 
-func readFramesUntil(t *testing.T, r io.Reader, want int, timeout time.Duration) ([][]byte, error) {
-	t.Helper()
+func readFramesUntil(r io.Reader, want int, timeout time.Duration) ([][]byte, error) {
 	type frameResult struct {
 		frame protocol.Frame
 		err   error
@@ -1349,11 +1214,11 @@ func readFramesUntil(t *testing.T, r io.Reader, want int, timeout time.Duration)
 		config.EndpointUDP,
 	)
 	if err != nil {
-		t.Fatal(err)
+		return nil, fmt.Errorf("stream keys: %w", err)
 	}
 	dr, err := sk.NewReader(r, crypto.DirS2C, protocol.MethodAES256GCM)
 	if err != nil {
-		t.Fatal(err)
+		return nil, fmt.Errorf("stream reader: %w", err)
 	}
 	ch := make(chan frameResult, 1)
 	go func() {
@@ -1411,7 +1276,7 @@ func TestDNSSessionServesAnswerAfterRebind(t *testing.T) {
 	}
 	collected := make(chan readResult, 1)
 	go func() {
-		got, err := readFramesUntil(t, pushed, 1, 3*time.Second)
+		got, err := readFramesUntil(pushed, 1, 3*time.Second)
 		collected <- readResult{frames: got, err: err}
 	}()
 
@@ -1423,61 +1288,50 @@ func TestDNSSessionServesAnswerAfterRebind(t *testing.T) {
 	select {
 	case <-directConn.reading:
 	case <-time.After(2 * time.Second):
-		t.Fatal("the reader never switched to the rebound connection")
+		require.FailNow(t, "the reader never switched to the rebound connection")
 	}
 
 	// 等应答推给客户端后再发 FIN：两者同时就绪时先取 FIN 会把答案一起丢掉。
 	select {
 	case res := <-collected:
-		if res.err != nil {
-			t.Fatalf("read pushed frames: %v (got %d)", res.err, len(res.frames))
-		}
-		if len(res.frames) != 1 || !bytes.Equal(res.frames[0], answer) {
-			t.Fatalf("pushed datagrams = %q, want the answer read from the rebound connection", res.frames)
-		}
+		require.NoError(t, res.err, "read pushed frames (got %d)", len(res.frames))
+		require.Len(t, res.frames, 1, "pushed datagrams = %q, want the answer read from the rebound connection", res.frames)
+		require.Equal(t, answer, res.frames[0], "pushed datagrams = %q, want the answer read from the rebound connection", res.frames)
 	case <-time.After(3 * time.Second):
-		t.Fatal("the answer from the rebound connection never reached the client")
+		require.FailNow(t, "the answer from the rebound connection never reached the client")
 	}
 	frames <- protocol.NewFrameFIN()
 
 	select {
 	case result := <-runDone:
-		if result.Err != nil {
-			t.Fatalf("run: %v", result.Err)
-		}
+		require.NoError(t, result.Err, "run")
 	case <-time.After(3 * time.Second):
-		t.Fatal("the session did not finish after FIN")
+		require.FailNow(t, "the session did not finish after FIN")
 	}
 
-	if len(router.dials) != 2 {
-		t.Fatalf("dials = %d, want 2 (proxy then direct)", len(router.dials))
-	}
-	if router.dials[0].route != dnsRouteNextProxy || router.dials[1].route != dnsRouteDirect {
-		t.Fatalf("dial routes = %v/%v, want next-proxy then direct",
-			router.dials[0].route, router.dials[1].route)
-	}
+	require.Len(t, router.dials, 2, "dials = %d, want 2 (proxy then direct)", len(router.dials))
+	require.Equal(t, dnsRouteNextProxy, router.dials[0].route, "dial routes = %v/%v, want next-proxy then direct", router.dials[0].route, router.dials[1].route)
+	require.Equal(t, dnsRouteDirect, router.dials[1].route, "dial routes = %v/%v, want next-proxy then direct", router.dials[0].route, router.dials[1].route)
 }
 
 // 防回归：DNS 查询经真实的 SOCKS5 UDP 关联转发，上游看到的数据报目标就是解析器。
 func TestUDPHandlerRoutesDNSQueryThroughNextProxy(t *testing.T) {
 	upstream := newTestSocks5UDPUpstream(t)
 	np, err := nextproxy.New(upstream.proxyURL(), true, false)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	np.SetDialTimeout(time.Second)
 	file := t.TempDir() + "/next_proxy.txt"
-	if err := os.WriteFile(file, []byte("*google*\n"), 0o600); err != nil {
-		t.Fatal(err)
+	{
+		err := os.WriteFile(file, []byte("*google*\n"), 0o600)
+		require.NoError(t, err)
 	}
-	if err := np.LoadProxyFile(file); err != nil {
-		t.Fatal(err)
+	{
+		err := np.LoadProxyFile(file)
+		require.NoError(t, err)
 	}
 
 	h := newUDPHandler(config.Timeouts{UDPIdle: 30 * time.Second, Base: 30 * time.Second}, np, defaultOutboundDeps())
-	if h.route == nil {
-		t.Fatal("a configured next proxy must provide a DNS router")
-	}
+	require.NotNil(t, h.route, "a configured next proxy must provide a DNS router")
 
 	var (
 		mu          sync.Mutex
@@ -1491,9 +1345,7 @@ func TestUDPHandlerRoutesDNSQueryThroughNextProxy(t *testing.T) {
 	}
 	// dnsRouter 内部的 dialer 必须是同一个实例，否则上面的替换不生效。
 	rd, ok := h.route.(udpRouteDialer)
-	if !ok {
-		t.Fatalf("route type = %T, want udpRouteDialer", h.route)
-	}
+	require.True(t, ok, "route type = %T, want udpRouteDialer", h.route)
 	rd.dialer = h.dial
 	h.route = rd
 
@@ -1508,25 +1360,22 @@ func TestUDPHandlerRoutesDNSQueryThroughNextProxy(t *testing.T) {
 	drained := make(chan struct{})
 	go func() {
 		defer close(drained)
-		_, _ = readFramesUntil(t, pushed, 1, 2*time.Second)
+		_, _ = readFramesUntil(pushed, 1, 2*time.Second)
 	}()
 
 	result := h.Handle(context.Background(), dr, s2c, "8.8.8.8:53", func() {})
-	if result.Err != nil {
-		t.Fatalf("Handle: %v", result.Err)
-	}
+	require.NoError(t, result.Err, "Handle")
 	<-drained
 
 	mu.Lock()
 	calls := append([]string(nil), directCalls...)
 	mu.Unlock()
-	if len(calls) != 0 {
-		t.Fatalf("direct dials = %v, want none (the query must go through the next proxy)", calls)
-	}
+	require.Empty(t, calls, "direct dials = %v, want none (the query must go through the next proxy)", calls)
 	waitFor(t, 3*time.Second, func() bool { return len(upstream.datagramTargets()) > 0 },
 		"the query never reached the upstream proxy")
-	if targets := upstream.datagramTargets(); targets[0] != "8.8.8.8:53" {
-		t.Fatalf("datagrams seen by the upstream proxy = %v, want one to 8.8.8.8:53", targets)
+	{
+		targets := upstream.datagramTargets()
+		require.Equal(t, "8.8.8.8:53", targets[0], "datagrams seen by the upstream proxy = %v, want one to 8.8.8.8:53", targets)
 	}
 }
 
@@ -1538,32 +1387,23 @@ func TestDNSSessionGarbageThenProxyQuery(t *testing.T) {
 	s, _ := newUDPSessionFixture(t, nil, "8.8.8.8:53", time.Second, nil, newBlockingConn())
 	s.dns.router = router
 
-	if _, err := s.observeClientFrame(protocol.NewFrameDATAGRAM([]byte("not a dns message"))); err != nil {
-		t.Fatalf("observeClientFrame(garbage): %v", err)
+	{
+		_, err := s.observeClientFrame(protocol.NewFrameDATAGRAM([]byte("not a dns message")))
+		require.NoError(t, err, "observeClientFrame(garbage)")
 	}
-	if s.upstream() != fallback || connRoute(s) != dnsRouteDirect {
-		t.Fatalf("the garbage frame must go out over the direct fallback (conn=%v route=%v)",
-			s.upstream() == fallback, connRoute(s))
-	}
+	require.Same(t, fallback, s.upstream(), "the garbage frame must go out over the direct fallback (conn=%v route=%v)", s.upstream() == fallback, connRoute(s))
+	require.Equal(t, dnsRouteDirect, connRoute(s), "the garbage frame must go out over the direct fallback (conn=%v route=%v)", s.upstream() == fallback, connRoute(s))
 
-	if _, err := s.observeClientFrame(protocol.NewFrameDATAGRAM(packDNSQuery(t, "mtalk.google.com"))); err != nil {
-		t.Fatalf("observeClientFrame(query): %v", err)
+	{
+		_, err := s.observeClientFrame(protocol.NewFrameDATAGRAM(packDNSQuery(t, "mtalk.google.com")))
+		require.NoError(t, err, "observeClientFrame(query)")
 	}
-	if len(router.dials) != 2 || router.dials[1].route != dnsRouteNextProxy {
-		t.Fatalf("dials = %+v, want a direct fallback then a next-proxy dial", router.dials)
-	}
-	if s.upstream() != proxyConn {
-		t.Fatal("the proxied query must be sent over the next-proxy connection")
-	}
-	if connRoute(s) != dnsRouteNextProxy {
-		t.Fatalf("connRoute = %v, want dnsRouteNextProxy", connRoute(s))
-	}
-	if !fallback.isClosed() {
-		t.Fatal("rebinding must close the direct fallback connection")
-	}
-	if proxyConn.writeCount() != 1 {
-		t.Fatalf("proxy writes = %d, want 1 (the query must go through the next proxy)", proxyConn.writeCount())
-	}
+	require.Len(t, router.dials, 2, "dials = %+v, want a direct fallback then a next-proxy dial", router.dials)
+	require.Equal(t, dnsRouteNextProxy, router.dials[1].route, "dials = %+v, want a direct fallback then a next-proxy dial", router.dials)
+	require.Same(t, proxyConn, s.upstream(), "the proxied query must be sent over the next-proxy connection")
+	require.Equal(t, dnsRouteNextProxy, connRoute(s), "connRoute = %v, want dnsRouteNextProxy", connRoute(s))
+	require.True(t, fallback.isClosed(), "rebinding must close the direct fallback connection")
+	require.Equal(t, 1, proxyConn.writeCount(), "proxy writes = %d, want 1 (the query must go through the next proxy)", proxyConn.writeCount())
 }
 
 // 防回归：重绑拨号失败要保留旧连接与旧路由，同一帧只拨一次。
@@ -1573,66 +1413,46 @@ func TestDNSSessionRebindDialFailureKeepsUpstream(t *testing.T) {
 	s, _ := newUDPSessionFixture(t, nil, "8.8.8.8:53", time.Second, nil, newBlockingConn())
 	s.dns.router = router
 
-	if _, err := s.observeClientFrame(protocol.NewFrameDATAGRAM([]byte("not a dns message"))); err != nil {
-		t.Fatalf("observeClientFrame(garbage): %v", err)
+	{
+		_, err := s.observeClientFrame(protocol.NewFrameDATAGRAM([]byte("not a dns message")))
+		require.NoError(t, err, "observeClientFrame(garbage)")
 	}
-	if s.upstream() != fallback || connRoute(s) != dnsRouteDirect {
-		t.Fatalf("the garbage frame must establish the direct fallback (conn=%v route=%v)",
-			s.upstream() == fallback, connRoute(s))
-	}
+	require.Same(t, fallback, s.upstream(), "the garbage frame must establish the direct fallback (conn=%v route=%v)", s.upstream() == fallback, connRoute(s))
+	require.Equal(t, dnsRouteDirect, connRoute(s), "the garbage frame must establish the direct fallback (conn=%v route=%v)", s.upstream() == fallback, connRoute(s))
 
 	alive, err := s.observeClientFrame(protocol.NewFrameDATAGRAM(packDNSQuery(t, "mtalk.google.com")))
-	if err != nil {
-		t.Fatalf("observeClientFrame must survive a failed rebind: %v", err)
+	require.NoError(t, err, "observeClientFrame must survive a failed rebind")
+	require.True(t, alive, "a failed rebind must not end the session")
+	{
+		got := router.attempts
+		require.Len(t, got, 2, "dial attempts = %v, want exactly 2 (fallback + one rebind attempt)", got)
 	}
-	if !alive {
-		t.Fatal("a failed rebind must not end the session")
-	}
-	if got := router.attempts; len(got) != 2 {
-		t.Fatalf("dial attempts = %v, want exactly 2 (fallback + one rebind attempt)", got)
-	}
-	if s.upstream() != fallback {
-		t.Fatal("a failed rebind must keep the old upstream connection")
-	}
-	if !fallback.isOpen() {
-		t.Fatal("a failed rebind must not close the old upstream connection")
-	}
-	if connRoute(s) != dnsRouteDirect {
-		t.Fatalf("connRoute = %v, want the old direct route to be preserved", connRoute(s))
-	}
-	if fallback.writeCount() != 2 {
-		t.Fatalf("fallback writes = %d, want 2 (the failed-to-rebind query must still go out)",
-			fallback.writeCount())
-	}
-	if s.dns.routeSel != dnsRouteNextProxy {
-		t.Fatalf("routeSel = %v, want the query's requested route to be recorded", s.dns.routeSel)
-	}
+	require.Same(t, fallback, s.upstream(), "a failed rebind must keep the old upstream connection")
+	require.True(t, fallback.isOpen(), "a failed rebind must not close the old upstream connection")
+	require.Equal(t, dnsRouteDirect, connRoute(s), "connRoute = %v, want the old direct route to be preserved", connRoute(s))
+	require.Equal(t, 2, fallback.writeCount(), "fallback writes = %d, want 2 (the failed-to-rebind query must still go out)", fallback.writeCount())
+	require.Equal(t, dnsRouteNextProxy, s.dns.routeSel, "routeSel = %v, want the query's requested route to be recorded", s.dns.routeSel)
 
 	// 冷却窗口内不重拨，否则下一级代理长时间不可用时每个查询都同步吃满一次 DialTimeout。
 	alive, err = s.observeClientFrame(protocol.NewFrameDATAGRAM(packDNSQuery(t, "mtalk.google.com")))
-	if err != nil {
-		t.Fatalf("observeClientFrame(retry): %v", err)
+	require.NoError(t, err, "observeClientFrame(retry)")
+	require.True(t, alive, "a retried query must keep the session alive")
+	{
+		got := router.attempts
+		require.Len(t, got, 2, "dial attempts = %v, want exactly 2 (the retry must be suppressed by the cooldown)", got)
 	}
-	if !alive {
-		t.Fatal("a retried query must keep the session alive")
-	}
-	if got := router.attempts; len(got) != 2 {
-		t.Fatalf("dial attempts = %v, want exactly 2 (the retry must be suppressed by the cooldown)", got)
-	}
-	if s.upstream() != fallback || connRoute(s) != dnsRouteDirect {
-		t.Fatalf("the retry must keep using the old connection/route (conn=%v route=%v)",
-			s.upstream() == fallback, connRoute(s))
-	}
-	if fallback.writeCount() != 3 {
-		t.Fatalf("fallback writes = %d, want 3", fallback.writeCount())
-	}
+	require.Same(t, fallback, s.upstream(), "the retry must keep using the old connection/route (conn=%v route=%v)", s.upstream() == fallback, connRoute(s))
+	require.Equal(t, dnsRouteDirect, connRoute(s), "the retry must keep using the old connection/route (conn=%v route=%v)", s.upstream() == fallback, connRoute(s))
+	require.Equal(t, 3, fallback.writeCount(), "fallback writes = %d, want 3", fallback.writeCount())
 
 	s.dns.rebindFailedAt = time.Now().Add(-rebindCooldown - time.Second)
-	if _, err := s.observeClientFrame(protocol.NewFrameDATAGRAM(packDNSQuery(t, "mtalk.google.com"))); err != nil {
-		t.Fatalf("observeClientFrame(after cooldown): %v", err)
+	{
+		_, err := s.observeClientFrame(protocol.NewFrameDATAGRAM(packDNSQuery(t, "mtalk.google.com")))
+		require.NoError(t, err, "observeClientFrame(after cooldown)")
 	}
-	if got := router.attempts; len(got) != 3 {
-		t.Fatalf("dial attempts = %v, want 3 after the cooldown expired", got)
+	{
+		got := router.attempts
+		require.Len(t, got, 3, "dial attempts = %v, want 3 after the cooldown expired", got)
 	}
 }
 
@@ -1677,50 +1497,42 @@ func TestDNSSessionQueryDuringRebindUsesNewRoute(t *testing.T) {
 		select {
 		case <-runStopped:
 		case <-time.After(2 * time.Second):
-			t.Error("run did not return during cleanup")
+			assert.Fail(t, "run did not return during cleanup")
 		}
 	})
 
 	select {
 	case <-entered:
 	case <-time.After(2 * time.Second):
-		t.Fatal("the rebind dial was never entered")
+		require.FailNow(t, "the rebind dial was never entered")
 	}
 
-	if s.upstream() != fallback || !fallback.isOpen() {
-		t.Fatal("the old connection must stay installed while the new one is dialing")
-	}
+	require.Same(t, fallback, s.upstream(), "the old connection must stay installed while the new one is dialing")
+	require.True(t, fallback.isOpen(), "the old connection must stay installed while the new one is dialing")
 
 	close(release)
 
 	waitFor(t, 2*time.Second, func() bool { return proxyConn.writeCount() == 2 },
 		"both queued queries must be written to the rebind connection")
-	if got := router.attempts; len(got) != 2 {
-		t.Fatalf("dial attempts = %v, want exactly 2 (fallback + one rebind)", got)
+	{
+		got := router.attempts
+		require.Len(t, got, 2, "dial attempts = %v, want exactly 2 (fallback + one rebind)", got)
 	}
-	if s.upstream() != proxyConn {
-		t.Fatal("the successful rebind must install the new connection")
-	}
-	if !fallback.isClosed() {
-		t.Fatal("the successful rebind must close the old connection")
-	}
-	if connRoute(s) != dnsRouteNextProxy {
-		t.Fatalf("connRoute = %v, want dnsRouteNextProxy", connRoute(s))
-	}
-	if fallback.writeCount() != 1 {
-		t.Fatalf("fallback writes = %d, want 1", fallback.writeCount())
-	}
+	require.Same(t, proxyConn, s.upstream(), "the successful rebind must install the new connection")
+	require.True(t, fallback.isClosed(), "the successful rebind must close the old connection")
+	require.Equal(t, dnsRouteNextProxy, connRoute(s), "connRoute = %v, want dnsRouteNextProxy", connRoute(s))
+	require.Equal(t, 1, fallback.writeCount(), "fallback writes = %d, want 1", fallback.writeCount())
 
 	s.close()
 	select {
 	case <-runDone:
 	case <-time.After(2 * time.Second):
-		t.Fatal("run did not return after close")
+		require.FailNow(t, "run did not return after close")
 	}
 	select {
 	case <-runStopped:
 	case <-time.After(2 * time.Second):
-		t.Fatal("run goroutine did not finish")
+		require.FailNow(t, "run goroutine did not finish")
 	}
 }
 
@@ -1737,11 +1549,13 @@ func TestDNSSessionRebindFailureLogsActualPath(t *testing.T) {
 	log.SetLogger(slog.New(rec))
 	t.Cleanup(func() { log.SetLogger(prev) })
 
-	if _, err := s.observeClientFrame(protocol.NewFrameDATAGRAM([]byte("not a dns message"))); err != nil {
-		t.Fatalf("observeClientFrame(garbage): %v", err)
+	{
+		_, err := s.observeClientFrame(protocol.NewFrameDATAGRAM([]byte("not a dns message")))
+		require.NoError(t, err, "observeClientFrame(garbage)")
 	}
-	if _, err := s.observeClientFrame(protocol.NewFrameDATAGRAM(packDNSQuery(t, "mtalk.google.com"))); err != nil {
-		t.Fatalf("observeClientFrame(query): %v", err)
+	{
+		_, err := s.observeClientFrame(protocol.NewFrameDATAGRAM(packDNSQuery(t, "mtalk.google.com")))
+		require.NoError(t, err, "observeClientFrame(query)")
 	}
 
 	rec.mu.Lock()
@@ -1756,17 +1570,10 @@ func TestDNSSessionRebindFailureLogsActualPath(t *testing.T) {
 			continue
 		}
 		found = true
-		if attrs["via_next_proxy"] != "false" {
-			t.Fatalf("via_next_proxy = %q, want false (the query actually used the old direct connection)",
-				attrs["via_next_proxy"])
-		}
-		if attrs["route_pending"] != "true" {
-			t.Fatalf("route_pending = %q, want true after a failed rebind", attrs["route_pending"])
-		}
+		require.Equal(t, "false", attrs["via_next_proxy"], "via_next_proxy = %q, want false (the query actually used the old direct connection)", attrs["via_next_proxy"])
+		require.Equal(t, "true", attrs["route_pending"], "route_pending = %q, want true after a failed rebind", attrs["route_pending"])
 	}
-	if !found {
-		t.Fatal("no [UDP_DNS] record for the query")
-	}
+	require.True(t, found, "no [UDP_DNS] record for the query")
 
 	// 重绑正是"同一会话出现第二个域名"的场景，Warn 必须带上触发它的 QNAME。
 	var warnFound bool
@@ -1775,13 +1582,12 @@ func TestDNSSessionRebindFailureLogsActualPath(t *testing.T) {
 			continue
 		}
 		warnFound = true
-		if got := attrsOf(r)["domain"]; got != "mtalk.google.com" {
-			t.Fatalf("rebind warn domain = %q, want the query that asked for the new route", got)
+		{
+			got := attrsOf(r)["domain"]
+			require.Equal(t, "mtalk.google.com", got, "rebind warn domain = %q, want the query that asked for the new route", got)
 		}
 	}
-	if !warnFound {
-		t.Fatal("no rebind failure warn")
-	}
+	require.True(t, warnFound, "no rebind failure warn")
 }
 
 func TestDNSSessionDialHonorsSessionContext(t *testing.T) {
@@ -1796,9 +1602,7 @@ func TestDNSSessionDialHonorsSessionContext(t *testing.T) {
 
 	cancel()
 	_, err := s.observeClientFrame(protocol.NewFrameDATAGRAM(packDNSQuery(t, "mtalk.google.com")))
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("observeClientFrame error = %v, want context.Canceled", err)
-	}
+	require.ErrorIs(t, err, context.Canceled, "observeClientFrame error = %v, want context.Canceled", err)
 }
 
 // errReadConn 返回真实的非超时错误，才会走到 targetReadError 原样返回的分支。
@@ -1828,12 +1632,8 @@ func TestDNSSessionTargetReadErrorReturnsFailure(t *testing.T) {
 	s, _ := newUDPSessionFixture(t, broken, "8.8.8.8:53", time.Second, nil, newBlockingConn())
 
 	result := s.run()
-	if !errors.Is(result.Err, boom) {
-		t.Fatalf("run error = %v, want the target read failure", result.Err)
-	}
-	if !result.needsRST() {
-		t.Fatal("a real target failure must ask for an RST")
-	}
+	require.ErrorIs(t, result.Err, boom, "run error = %v, want the target read failure", result.Err)
+	require.True(t, result.needsRST(), "a real target failure must ask for an RST")
 }
 
 // 防回归：错误结果必须带回产生它的连接，run 才能丢弃已退役连接的错误。
@@ -1850,14 +1650,10 @@ func TestUDPTargetReadErrorCarriesSource(t *testing.T) {
 
 	select {
 	case res := <-s.resultCh:
-		if res.conn != broken {
-			t.Fatalf("result source = %v, want the broken target connection", res.conn)
-		}
-		if !errors.Is(res.err, boom) {
-			t.Fatalf("result error = %v, want %v", res.err, boom)
-		}
+		require.Same(t, broken, res.conn, "result source = %v, want the broken target connection", res.conn)
+		require.ErrorIs(t, res.err, boom, "result error = %v, want %v", res.err, boom)
 	case <-time.After(time.Second):
-		t.Fatal("readFromTarget did not report the error")
+		require.FailNow(t, "readFromTarget did not report the error")
 	}
 	<-done
 	s.close()
@@ -1880,17 +1676,17 @@ func TestUDPSessionIgnoresRetiredConnReadError(t *testing.T) {
 	select {
 	case <-current.reading:
 	case <-time.After(time.Second):
-		t.Fatal("target reader did not start")
+		require.FailNow(t, "target reader did not start")
 	}
 	select {
 	case <-body.started:
 	case <-time.After(time.Second):
-		t.Fatal("client frame reader did not start")
+		require.FailNow(t, "client frame reader did not start")
 	}
 
 	select {
 	case res := <-done:
-		t.Fatalf("a retired connection error ended the session: %v", res.Err)
+		require.FailNowf(t, "a retired connection error ended the session", "%v", res.Err)
 	case <-time.After(100 * time.Millisecond):
 	}
 
@@ -1898,7 +1694,7 @@ func TestUDPSessionIgnoresRetiredConnReadError(t *testing.T) {
 	select {
 	case <-done:
 	case <-time.After(2 * time.Second):
-		t.Fatal("run did not return after close")
+		require.FailNow(t, "run did not return after close")
 	}
 }
 
@@ -1932,46 +1728,37 @@ func TestUDPUpstreamConnectedLogFields(t *testing.T) {
 	t.Cleanup(s.close)
 
 	for _, domain := range []string{"mtalk.google.com", "api.github.com"} {
-		if _, err := s.observeClientFrame(protocol.NewFrameDATAGRAM(packDNSQuery(t, domain))); err != nil {
-			t.Fatalf("observeClientFrame(%s): %v", domain, err)
+		{
+			_, err := s.observeClientFrame(protocol.NewFrameDATAGRAM(packDNSQuery(t, domain)))
+			require.NoError(t, err, "observeClientFrame(%s)", domain)
 		}
 	}
 
 	records := infoRecordsWith(rec, "[UDP] upstream connected")
-	if len(records) != 2 {
-		t.Fatalf("[UDP] upstream connected records = %d, want 2", len(records))
-	}
+	require.Len(t, records, 2, "[UDP] upstream connected records = %d, want 2", len(records))
 
 	proxied := attrsOf(records[0])
-	if proxied["domain"] != "mtalk.google.com" || proxied["via_next_proxy"] != "true" {
-		t.Fatalf("proxied attrs = %v", proxied)
-	}
-	if proxied["proxy"] != "127.0.0.1:4080" {
-		t.Fatalf("proxy = %q, want the configured next proxy", proxied["proxy"])
-	}
-	if _, ok := proxied["remote"]; ok {
-		t.Fatalf("the proxied record must not carry a socket remote: %v", proxied)
+	require.Equal(t, "mtalk.google.com", proxied["domain"], "proxied attrs = %v", proxied)
+	require.Equal(t, "true", proxied["via_next_proxy"], "proxied attrs = %v", proxied)
+	require.Equal(t, "127.0.0.1:4080", proxied["proxy"], "proxy = %q, want the configured next proxy", proxied["proxy"])
+	{
+		_, ok := proxied["remote"]
+		require.False(t, ok, "the proxied record must not carry a socket remote: %v", proxied)
 	}
 
 	direct := attrsOf(records[1])
-	if direct["domain"] != "api.github.com" || direct["via_next_proxy"] != "false" {
-		t.Fatalf("direct attrs = %v", direct)
-	}
-	if direct["remote"] != "8.8.8.8:53" {
-		t.Fatalf("remote = %q, want the resolver peer", direct["remote"])
-	}
-	if _, ok := direct["proxy"]; ok {
-		t.Fatalf("the direct record must not carry a proxy: %v", direct)
+	require.Equal(t, "api.github.com", direct["domain"], "direct attrs = %v", direct)
+	require.Equal(t, "false", direct["via_next_proxy"], "direct attrs = %v", direct)
+	require.Equal(t, "8.8.8.8:53", direct["remote"], "remote = %q, want the resolver peer", direct["remote"])
+	{
+		_, ok := direct["proxy"]
+		require.False(t, ok, "the direct record must not carry a proxy: %v", direct)
 	}
 
 	// 成功路径不能再补一条"首查命中代理"的 Info：字段与连接日志重复，只有路由变化值得记录。
 	dnsRecords := infoRecordsWith(rec, "[UDP_DNS]")
-	if len(dnsRecords) != 1 {
-		t.Fatalf("[UDP_DNS] Info records = %d, want 1 (the route change only)", len(dnsRecords))
-	}
-	if attrsOf(dnsRecords[0])["route_changed"] != "true" {
-		t.Fatalf("the only [UDP_DNS] record must be the route change: %v", attrsOf(dnsRecords[0]))
-	}
+	require.Len(t, dnsRecords, 1, "[UDP_DNS] Info records = %d, want 1 (the route change only)", len(dnsRecords))
+	require.Equal(t, "true", attrsOf(dnsRecords[0])["route_changed"], "the only [UDP_DNS] record must be the route change: %v", attrsOf(dnsRecords[0]))
 }
 
 // 首拨失败没有连接日志可看，QNAME 必须随错误进入结果日志，否则只剩一条没有域名的错误。
@@ -1983,13 +1770,7 @@ func TestDNSSessionFirstDialFailureCarriesDomain(t *testing.T) {
 	t.Cleanup(s.close)
 
 	_, err := s.observeClientFrame(protocol.NewFrameDATAGRAM(packDNSQuery(t, "mtalk.google.com")))
-	if err == nil {
-		t.Fatal("a failed first dial must end the session")
-	}
-	if !strings.Contains(err.Error(), "mtalk.google.com") {
-		t.Fatalf("error = %q, want the QNAME for attribution", err)
-	}
-	if !strings.Contains(err.Error(), "no more connections for route") {
-		t.Fatalf("error = %q, the dial error must stay wrapped and readable", err)
-	}
+	require.Error(t, err, "a failed first dial must end the session")
+	require.Contains(t, err.Error(), "mtalk.google.com", "error = %q, want the QNAME for attribution", err)
+	require.Contains(t, err.Error(), "no more connections for route", "error = %q, the dial error must stay wrapped and readable", err)
 }

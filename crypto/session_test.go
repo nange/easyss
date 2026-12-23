@@ -2,7 +2,6 @@ package crypto
 
 import (
 	"context"
-	"errors"
 	"io"
 	"testing"
 	"time"
@@ -27,9 +26,9 @@ func TestReadFirstRecordWithTimeout_ReturnsErrHandshakeTimeout(t *testing.T) {
 	start := time.Now()
 	_, err = sk.ReadFirstRecordWithTimeout(context.Background(), silentReader{}, 100*time.Millisecond)
 	require.Error(t, err)
-	require.True(t, errors.Is(err, ErrHandshakeTimeout),
+	require.ErrorIs(t, err, ErrHandshakeTimeout,
 		"expected error to wrap ErrHandshakeTimeout, got: %v", err)
-	require.True(t, time.Since(start) < 2*time.Second, "handshake read should time out quickly")
+	require.Less(t, time.Since(start), 2*time.Second, "handshake read should time out quickly")
 }
 
 func TestReadFirstRecordWithTimeout_ReturnsReaderError(t *testing.T) {
@@ -44,7 +43,7 @@ func TestReadFirstRecordWithTimeout_ReturnsReaderError(t *testing.T) {
 	// 立即 EOF 属于读取失败，而非超时。
 	_, err = sk.ReadFirstRecordWithTimeout(context.Background(), &eofReader{}, time.Second)
 	require.Error(t, err)
-	require.False(t, errors.Is(err, ErrHandshakeTimeout),
+	require.NotErrorIs(t, err, ErrHandshakeTimeout,
 		"EOF should not be classified as a handshake timeout, got: %v", err)
 }
 

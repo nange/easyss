@@ -12,6 +12,7 @@ import (
 	clientconfig "github.com/nange/easyss/v3/client/config"
 	"github.com/nange/easyss/v3/client/router"
 	"github.com/nange/easyss/v3/config"
+	"github.com/stretchr/testify/require"
 	"github.com/xjasonlyu/tun2socks/v2/dialer"
 )
 
@@ -35,8 +36,9 @@ func TestIsInterfaceStaleError(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			if got := isInterfaceStaleError(c.err); got != c.want {
-				t.Fatalf("isInterfaceStaleError(%v) = %v, want %v", c.err, got, c.want)
+			{
+				got := isInterfaceStaleError(c.err)
+				require.Equal(t, c.want, got, "isInterfaceStaleError(%v) = %v, want %v", c.err, got, c.want)
 			}
 		})
 	}
@@ -53,34 +55,22 @@ func TestRefreshDirectDialer(t *testing.T) {
 
 	t.Run("interface changed", func(t *testing.T) {
 		c.sys.detectIface = func() (*net.Interface, error) { return en1, nil }
-		if !c.refreshDirectDialer() {
-			t.Fatal("expected refresh to replace the dialer")
-		}
+		require.True(t, c.refreshDirectDialer(), "expected refresh to replace the dialer")
 		got, _ := c.bound.Load().(boundIface)
-		if got.name != "en1" || got.index != 7 {
-			t.Fatalf("bound = %+v, want en1/index 7", got)
-		}
-		if c.dialer.Load() == nil {
-			t.Fatal("dialer should not be nil after refresh")
-		}
+		require.False(t, got.name != "en1" || got.index != 7, "bound = %+v, want en1/index 7", got)
+		require.NotNil(t, c.dialer.Load(), "dialer should not be nil after refresh")
 	})
 
 	t.Run("unchanged interface", func(t *testing.T) {
 		c.sys.detectIface = func() (*net.Interface, error) { return en1, nil }
-		if c.refreshDirectDialer() {
-			t.Fatal("expected no refresh for the same interface")
-		}
+		require.False(t, c.refreshDirectDialer(), "expected no refresh for the same interface")
 	})
 
 	t.Run("detection failure keeps old dialer", func(t *testing.T) {
 		c.sys.detectIface = func() (*net.Interface, error) { return nil, errors.New("no route") }
-		if c.refreshDirectDialer() {
-			t.Fatal("expected no refresh on detection failure")
-		}
+		require.False(t, c.refreshDirectDialer(), "expected no refresh on detection failure")
 		got, _ := c.bound.Load().(boundIface)
-		if got.name != "en1" {
-			t.Fatalf("bound = %+v, want previous en1 kept", got)
-		}
+		require.Equal(t, "en1", got.name, "bound = %+v, want previous en1 kept", got)
 	})
 }
 
@@ -90,9 +80,7 @@ func newTestClient(t *testing.T, tunEnabled bool) *Client {
 	t.Helper()
 
 	rt, err := router.New(router.Config{})
-	if err != nil {
-		t.Fatalf("router.New: %v", err)
-	}
+	require.NoError(t, err, "router.New")
 
 	c := &Client{cfg: &clientconfig.ClientConfig{}, router: rt}
 	c.SetTunMode(tunEnabled)
@@ -121,19 +109,11 @@ func TestDialWithConfigRefreshesAndRetriesOnStaleError(t *testing.T) {
 	}
 
 	conn, err := c.dialWithConfig(context.Background(), "tcp", "1.2.3.4:80")
-	if err != nil {
-		t.Fatalf("dialWithConfig: %v", err)
-	}
-	if conn == nil {
-		t.Fatal("expected a connection after the refresh retry")
-	}
-	if calls != 2 {
-		t.Fatalf("bound dial calls = %d, want 2 (fail + retry)", calls)
-	}
+	require.NoError(t, err, "dialWithConfig")
+	require.NotNil(t, conn, "expected a connection after the refresh retry")
+	require.Equal(t, 2, calls, "bound dial calls = %d, want 2 (fail + retry)", calls)
 	got, _ := c.bound.Load().(boundIface)
-	if got.name != "en9" || got.index != 9 {
-		t.Fatalf("bound = %+v, want refreshed to en9/index 9", got)
-	}
+	require.False(t, got.name != "en9" || got.index != 9, "bound = %+v, want refreshed to en9/index 9", got)
 }
 
 func TestDialWithConfigNoRetryOnNonStaleError(t *testing.T) {
@@ -152,19 +132,11 @@ func TestDialWithConfigNoRetryOnNonStaleError(t *testing.T) {
 	}
 
 	conn, err := c.dialWithConfig(context.Background(), "tcp", "1.2.3.4:80")
-	if !errors.Is(err, syscall.ECONNREFUSED) {
-		t.Fatalf("err = %v, want ECONNREFUSED", err)
-	}
-	if conn != nil {
-		t.Fatal("expected nil connection")
-	}
-	if calls != 1 {
-		t.Fatalf("bound dial calls = %d, want 1 (no retry)", calls)
-	}
+	require.ErrorIs(t, err, syscall.ECONNREFUSED, "err = %v, want ECONNREFUSED", err)
+	require.Nil(t, conn, "expected nil connection")
+	require.Equal(t, 1, calls, "bound dial calls = %d, want 1 (no retry)", calls)
 	got, _ := c.bound.Load().(boundIface)
-	if got.name != "en0" {
-		t.Fatalf("bound = %+v, want previous en0 kept", got)
-	}
+	require.Equal(t, "en0", got.name, "bound = %+v, want previous en0 kept", got)
 }
 
 // TestSetTunModeControlsTheBoundDialPath 固定"运行期 TUN 状态来自 SetTunMode、
@@ -183,22 +155,17 @@ func TestSetTunModeControlsTheBoundDialPath(t *testing.T) {
 
 	// TUN 关闭：走普通 net.Dialer（刻意拨一个必然被拒绝的端口），
 	// 绑定接口的拨号路径不得被碰到。
-	if _, err := c.dialWithConfig(context.Background(), "tcp", "127.0.0.1:1"); err == nil {
-		t.Fatal("expected an error from the plain dialer")
+	{
+		_, err := c.dialWithConfig(context.Background(), "tcp", "127.0.0.1:1")
+		require.Error(t, err, "expected an error from the plain dialer")
 	}
-	if boundCalls != 0 {
-		t.Fatalf("bound dial calls = %d, want 0 while TUN is off", boundCalls)
-	}
+	require.Equal(t, 0, boundCalls, "bound dial calls = %d, want 0 while TUN is off", boundCalls)
 
 	// TUN 打开：同一个客户端现在必须走绑定接口的拨号器。
 	c.SetTunMode(true)
 	conn, err := c.dialWithConfig(context.Background(), "tcp", "127.0.0.1:1")
-	if err != nil {
-		t.Fatalf("dialWithConfig after SetTunMode(true): %v", err)
-	}
-	if conn == nil || boundCalls != 1 {
-		t.Fatalf("bound dial calls = %d (conn=%v), want 1 after TUN is on", boundCalls, conn)
-	}
+	require.NoError(t, err, "dialWithConfig after SetTunMode(true)")
+	require.False(t, conn == nil || boundCalls != 1, "bound dial calls = %d (conn=%v), want 1 after TUN is on", boundCalls, conn)
 }
 
 // TestTunModeAndTunForwardingAreIndependent 固定两个状态不能互相代偿：拨号器的绑定与 forward DNS
@@ -209,18 +176,12 @@ func TestTunModeAndTunForwardingAreIndependent(t *testing.T) {
 	c := newTestClient(t, false)
 
 	c.SetTunForwarding(true)
-	if c.TunModeEnabled() {
-		t.Fatal("publishing the forwarding state must not bind the direct dialer")
-	}
-	if !c.TunForwardingEnabled() {
-		t.Fatal("SetTunForwarding(true) was not published")
-	}
+	require.False(t, c.TunModeEnabled(), "publishing the forwarding state must not bind the direct dialer")
+	require.True(t, c.TunForwardingEnabled(), "SetTunForwarding(true) was not published")
 
 	c.SetTunForwarding(false)
 	c.SetTunMode(true)
-	if c.TunForwardingEnabled() {
-		t.Fatal("binding the direct dialer must not open the forward DNS gate")
-	}
+	require.False(t, c.TunForwardingEnabled(), "binding the direct dialer must not open the forward DNS gate")
 }
 
 func TestDialWithConfigNoRefreshWhenBindingUnchanged(t *testing.T) {
@@ -243,12 +204,8 @@ func TestDialWithConfigNoRefreshWhenBindingUnchanged(t *testing.T) {
 	}
 
 	_, err := c.dialWithConfig(context.Background(), "tcp", "1.2.3.4:80")
-	if !errors.Is(err, syscall.ENETDOWN) {
-		t.Fatalf("err = %v, want ENETDOWN from the first dial", err)
-	}
-	if calls != 1 {
-		t.Fatalf("bound dial calls = %d, want 1 (refresh found no change, no retry)", calls)
-	}
+	require.ErrorIs(t, err, syscall.ENETDOWN, "err = %v, want ENETDOWN from the first dial", err)
+	require.Equal(t, 1, calls, "bound dial calls = %d, want 1 (refresh found no change, no retry)", calls)
 }
 
 func TestDialWithConfigPlainPathWhenTunDisabled(t *testing.T) {
@@ -264,12 +221,8 @@ func TestDialWithConfigPlainPathWhenTunDisabled(t *testing.T) {
 
 	// 普通路径使用真实 socket：被拒绝的回环拨号既快又确定。
 	_, err := c.dialWithConfig(context.Background(), "tcp", "127.0.0.1:1")
-	if err == nil {
-		t.Fatal("expected connection refused")
-	}
-	if called {
-		t.Fatal("bound dial must not be used when TUN is disabled")
-	}
+	require.Error(t, err, "expected connection refused")
+	require.False(t, called, "bound dial must not be used when TUN is disabled")
 }
 
 func TestRefreshDirectDialerIgnoresTunDevice(t *testing.T) {
@@ -282,13 +235,9 @@ func TestRefreshDirectDialerIgnoresTunDevice(t *testing.T) {
 		return &net.Interface{Index: 10, Name: config.DefaultTunDeviceName, Flags: net.FlagUp}, nil
 	}
 
-	if c.refreshDirectDialer() {
-		t.Fatal("expected no refresh when the probe resolves to the TUN device")
-	}
+	require.False(t, c.refreshDirectDialer(), "expected no refresh when the probe resolves to the TUN device")
 	got, _ := c.bound.Load().(boundIface)
-	if got.name != "en0" || got.index != 4 {
-		t.Fatalf("bound = %+v, want previous en0/index 4 kept", got)
-	}
+	require.False(t, got.name != "en0" || got.index != 4, "bound = %+v, want previous en0/index 4 kept", got)
 }
 
 func TestRefreshDirectDialerIgnoresCustomTunDeviceName(t *testing.T) {
@@ -301,26 +250,18 @@ func TestRefreshDirectDialerIgnoresCustomTunDeviceName(t *testing.T) {
 		c.sys.detectIface = func() (*net.Interface, error) {
 			return &net.Interface{Index: 21, Name: "my-tun9", Flags: net.FlagUp}, nil
 		}
-		if c.refreshDirectDialer() {
-			t.Fatal("expected no refresh for the custom-named TUN device")
-		}
+		require.False(t, c.refreshDirectDialer(), "expected no refresh for the custom-named TUN device")
 		got, _ := c.bound.Load().(boundIface)
-		if got.name != "en0" {
-			t.Fatalf("bound = %+v, want previous en0 kept", got)
-		}
+		require.Equal(t, "en0", got.name, "bound = %+v, want previous en0 kept", got)
 	})
 
 	t.Run("unrelated interface still refreshes", func(t *testing.T) {
 		c.sys.detectIface = func() (*net.Interface, error) {
 			return &net.Interface{Index: 22, Name: "en7", Flags: net.FlagUp}, nil
 		}
-		if !c.refreshDirectDialer() {
-			t.Fatal("expected refresh for a physical interface change")
-		}
+		require.True(t, c.refreshDirectDialer(), "expected refresh for a physical interface change")
 		got, _ := c.bound.Load().(boundIface)
-		if got.name != "en7" || got.index != 22 {
-			t.Fatalf("bound = %+v, want en7/index 22", got)
-		}
+		require.False(t, got.name != "en7" || got.index != 22, "bound = %+v, want en7/index 22", got)
 	})
 }
 
@@ -342,19 +283,11 @@ func TestDialWithConfigNoRetryWhenRefreshDetectsTun(t *testing.T) {
 	}
 
 	conn, err := c.dialWithConfig(context.Background(), "tcp", "1.2.3.4:80")
-	if !errors.Is(err, syscall.ENETDOWN) {
-		t.Fatalf("err = %v, want ENETDOWN from the first dial", err)
-	}
-	if conn != nil {
-		t.Fatal("expected nil connection")
-	}
-	if calls != 1 {
-		t.Fatalf("bound dial calls = %d, want 1 (no retry through the TUN device)", calls)
-	}
+	require.ErrorIs(t, err, syscall.ENETDOWN, "err = %v, want ENETDOWN from the first dial", err)
+	require.Nil(t, conn, "expected nil connection")
+	require.Equal(t, 1, calls, "bound dial calls = %d, want 1 (no retry through the TUN device)", calls)
 	got, _ := c.bound.Load().(boundIface)
-	if got.name != "en0" {
-		t.Fatalf("bound = %+v, want previous en0 kept", got)
-	}
+	require.Equal(t, "en0", got.name, "bound = %+v, want previous en0 kept", got)
 }
 
 func TestStartupDialIface(t *testing.T) {
@@ -369,9 +302,7 @@ func TestStartupDialIface(t *testing.T) {
 		}
 
 		iface := c.startupDialIface()
-		if iface == nil || iface.Name != "en0" {
-			t.Fatalf("startupDialIface = %v, want en0", iface)
-		}
+		require.False(t, iface == nil || iface.Name != "en0", "startupDialIface = %v, want en0", iface)
 	})
 
 	t.Run("probe returns TUN device, falls back to physical interface", func(t *testing.T) {
@@ -391,9 +322,7 @@ func TestStartupDialIface(t *testing.T) {
 		}
 
 		iface := c.startupDialIface()
-		if iface == nil || iface.Name != "en0" || iface.Index != 7 {
-			t.Fatalf("startupDialIface = %v, want fallback en0/index 7", iface)
-		}
+		require.False(t, iface == nil || iface.Name != "en0" || iface.Index != 7, "startupDialIface = %v, want fallback en0/index 7", iface)
 	})
 
 	t.Run("probe fails and no usable interface, returns nil", func(t *testing.T) {
@@ -403,8 +332,9 @@ func TestStartupDialIface(t *testing.T) {
 			return []net.Interface{{Index: 10, Name: config.DefaultTunDeviceName, Flags: net.FlagUp}}, nil
 		}
 
-		if iface := c.startupDialIface(); iface != nil {
-			t.Fatalf("startupDialIface = %v, want nil (unbound fallback)", iface)
+		{
+			iface := c.startupDialIface()
+			require.Nil(t, iface, "startupDialIface = %v, want nil (unbound fallback)", iface)
 		}
 	})
 }
@@ -417,16 +347,13 @@ func TestInitDirectDialerUnsupportedPlatform(t *testing.T) {
 
 	c.bound.Store(boundIface{name: "en0", index: 4})
 
-	if name := c.initDirectDialer(); name != "" {
-		t.Fatalf("initDirectDialer = %q, want unbound", name)
+	{
+		name := c.initDirectDialer()
+		require.Empty(t, name, "initDirectDialer = %q, want unbound", name)
 	}
-	if c.dialer.Load() == nil {
-		t.Fatal("dialer should not be nil on the unbound path")
-	}
+	require.NotNil(t, c.dialer.Load(), "dialer should not be nil on the unbound path")
 	got, _ := c.bound.Load().(boundIface)
-	if got.name != "en0" || got.index != 4 {
-		t.Fatalf("bound = %+v, want previous en0/index 4 kept", got)
-	}
+	require.False(t, got.name != "en0" || got.index != 4, "bound = %+v, want previous en0/index 4 kept", got)
 }
 
 func TestInitDirectDialerBindsWhenSupported(t *testing.T) {
@@ -438,13 +365,12 @@ func TestInitDirectDialerBindsWhenSupported(t *testing.T) {
 		return &net.Interface{Index: 7, Name: "en0", Flags: net.FlagUp}, nil
 	}
 
-	if name := c.initDirectDialer(); name != "en0" {
-		t.Fatalf("initDirectDialer = %q, want en0", name)
+	{
+		name := c.initDirectDialer()
+		require.Equal(t, "en0", name, "initDirectDialer = %q, want en0", name)
 	}
 	got, _ := c.bound.Load().(boundIface)
-	if got.name != "en0" || got.index != 7 {
-		t.Fatalf("bound = %+v, want en0/index 7", got)
-	}
+	require.False(t, got.name != "en0" || got.index != 7, "bound = %+v, want en0/index 7", got)
 }
 
 func TestInitDirectDialerUnboundOnDetectionFailure(t *testing.T) {
@@ -455,14 +381,14 @@ func TestInitDirectDialerUnboundOnDetectionFailure(t *testing.T) {
 	c.sys.detectIface = func() (*net.Interface, error) { return nil, errors.New("no route") }
 	c.sys.listInterfaces = func() ([]net.Interface, error) { return nil, nil }
 
-	if name := c.initDirectDialer(); name != "" {
-		t.Fatalf("initDirectDialer = %q, want unbound", name)
+	{
+		name := c.initDirectDialer()
+		require.Empty(t, name, "initDirectDialer = %q, want unbound", name)
 	}
-	if c.dialer.Load() == nil {
-		t.Fatal("dialer should not be nil on the unbound path")
-	}
-	if _, ok := c.bound.Load().(boundIface); ok {
-		t.Fatal("expected no binding recorded")
+	require.NotNil(t, c.dialer.Load(), "dialer should not be nil on the unbound path")
+	{
+		_, ok := c.bound.Load().(boundIface)
+		require.False(t, ok, "expected no binding recorded")
 	}
 }
 
@@ -475,11 +401,7 @@ func TestRefreshDirectDialerSkipsOnUnsupportedPlatform(t *testing.T) {
 	c.bound.Store(boundIface{name: "en0", index: 4})
 	c.dialer.Store(dialer.New())
 
-	if c.refreshDirectDialer() {
-		t.Fatal("expected no refresh on an unsupported platform")
-	}
+	require.False(t, c.refreshDirectDialer(), "expected no refresh on an unsupported platform")
 	got, _ := c.bound.Load().(boundIface)
-	if got.name != "en0" || got.index != 4 {
-		t.Fatalf("bound = %+v, want previous en0/index 4 kept", got)
-	}
+	require.False(t, got.name != "en0" || got.index != 4, "bound = %+v, want previous en0/index 4 kept", got)
 }

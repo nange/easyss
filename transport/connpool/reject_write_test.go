@@ -3,7 +3,6 @@ package connpool
 import (
 	"context"
 	"crypto/tls"
-	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,15 +11,22 @@ import (
 
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/transport"
+	"github.com/stretchr/testify/require"
 )
 
-// blockingRejectPool 在测试放开之前不读请求体，因此代理层的首写会阻塞在管道上；
-// 随后返回非 200，复刻"服务端快速拒绝"的真实时序。
+// blockingRejectPool 只读首个字节就停，写方的 64 字节首写会阻塞在管道上；读到首字节
+// 说明写方已进入 Write，随后等测试放行再返回非 200，复刻"服务端快速拒绝"的真实时序。
 type blockingRejectPool struct {
-	release chan struct{}
+	release       chan struct{}
+	writeObserved chan struct{}
 }
 
 func (p *blockingRejectPool) RoundTrip(req *http.Request) (*http.Response, error) {
+	var first [1]byte
+	if _, err := req.Body.Read(first[:]); err != nil {
+		return nil, err
+	}
+	close(p.writeObserved)
 	<-p.release
 	return &http.Response{
 		StatusCode: http.StatusTooManyRequests,
@@ -43,22 +49,21 @@ func (f blockingRejectFactory) NewPool(Gen) Pool { return f.pool }
 // 写方被我们自己的 CloseWithError 唤醒时，错误里必须带着拒绝原因：io.Pipe 只会给写方
 // ErrClosedPipe（只有读方带错误关闭时才回传那个错误），拒绝原因只能靠结果先落定才能读到。
 func TestWriteAfterRejectionCarriesTheReason(t *testing.T) {
-	pool := &blockingRejectPool{release: make(chan struct{})}
+	pool := &blockingRejectPool{
+		release:       make(chan struct{}),
+		writeObserved: make(chan struct{}),
+	}
 	tr, err := NewH2(H2Config{
 		Factory:         blockingRejectFactory{pool: pool},
 		ServerURL:       "https://example.com",
 		MaxSlotCount:    1,
 		StreamThreshold: 1,
 	})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
+	require.NoError(t, err, "New")
 	t.Cleanup(func() { _ = tr.Close() })
 
 	stream, err := tr.Open(context.Background(), transport.OpenRequest{Endpoint: config.EndpointTCP, Salt: "salt"})
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
+	require.NoError(t, err, "Open")
 	defer stream.Close() //nolint:errcheck
 
 	writeErr := make(chan error, 1)
@@ -67,23 +72,21 @@ func TestWriteAfterRejectionCarriesTheReason(t *testing.T) {
 		writeErr <- err
 	}()
 
-	// 等写方阻塞在管道上，再让 RoundTrip 返回非 200。
-	time.Sleep(20 * time.Millisecond)
+	// 读到首字节证明写方已阻塞在管道上，再让 RoundTrip 返回非 200。
+	select {
+	case <-pool.writeObserved:
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "the writer never blocked on the request pipe")
+	}
 	close(pool.release)
 
 	select {
 	case err := <-writeErr:
-		if err == nil {
-			t.Fatal("expected a write error after the server rejected the stream")
-		}
-		if !errors.Is(err, io.ErrClosedPipe) {
-			t.Fatalf("write error = %v, want it to keep wrapping io.ErrClosedPipe", err)
-		}
-		if !transport.IsHandshakeRejected(err) {
-			t.Fatalf("write error = %v, want the rejection reason", err)
-		}
+		require.Error(t, err, "expected a write error after the server rejected the stream")
+		require.ErrorIs(t, err, io.ErrClosedPipe, "write error = %v, want it to keep wrapping io.ErrClosedPipe", err)
+		require.True(t, transport.IsHandshakeRejected(err), "write error = %v, want the rejection reason", err)
 	case <-time.After(5 * time.Second):
-		t.Fatal("the blocked write was never released")
+		require.Fail(t, "the blocked write was never released")
 	}
 }
 
@@ -106,9 +109,7 @@ func TestH2AbortDuringBlockedWriteCarriesTheReason(t *testing.T) {
 		Factory:   realFactory{tlsCfg: &tls.Config{InsecureSkipVerify: true}},
 		Timeouts:  config.Timeouts{Base: time.Second},
 	})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
+	require.NoError(t, err, "New")
 	t.Cleanup(func() { _ = tr.Close() })
 
 	stream, err := tr.Open(context.Background(), transport.OpenRequest{
@@ -116,15 +117,11 @@ func TestH2AbortDuringBlockedWriteCarriesTheReason(t *testing.T) {
 		Salt:         "dGVzdHNhbHR0ZXN0c2FsdA",
 		HighPriority: true,
 	})
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
+	require.NoError(t, err, "Open")
 	defer stream.Close() //nolint:errcheck
 
 	// 远大于 h2 初始流控窗口：写一定阻塞，429 到达时写方还在管道上。
-	if _, err := stream.Write(make([]byte, 8<<20)); err == nil {
-		t.Fatal("expected a write error after the server rejected the stream")
-	} else if !transport.IsHandshakeRejected(err) {
-		t.Fatalf("write error = %v, want the rejection reason", err)
-	}
+	_, err = stream.Write(make([]byte, 8<<20))
+	require.Error(t, err, "expected a write error after the server rejected the stream")
+	require.True(t, transport.IsHandshakeRejected(err), "write error = %v, want the rejection reason", err)
 }

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	utls "github.com/refraction-networking/utls"
+	"github.com/stretchr/testify/require"
 
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/transport"
@@ -42,11 +43,10 @@ func TestBuildTransportBoundsWriteStalls(t *testing.T) {
 	timeouts := config.Timeouts{Base: 42 * time.Second}.Normalize()
 
 	tr := buildTransport(nil, nil, timeouts, nil)
-	if tr.HTTP2 == nil {
-		t.Fatal("HTTP2 config must be set")
-	}
-	if got := tr.HTTP2.WriteByteTimeout; got != timeouts.Base {
-		t.Fatalf("WriteByteTimeout = %v, want %v", got, timeouts.Base)
+	require.NotNil(t, tr.HTTP2, "HTTP2 config must be set")
+	{
+		got := tr.HTTP2.WriteByteTimeout
+		require.Equal(t, timeouts.Base, got, "WriteByteTimeout = %v, want %v", got, timeouts.Base)
 	}
 }
 
@@ -63,9 +63,7 @@ func TestUTLSDialNegotiatesHTTP2(t *testing.T) {
 		},
 		Timeouts: config.Timeouts{Base: time.Second},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	t.Cleanup(func() { _ = tr.Close() })
 
 	stream, err := tr.Open(context.Background(), transport.OpenRequest{
@@ -74,18 +72,14 @@ func TestUTLSDialNegotiatesHTTP2(t *testing.T) {
 		HighPriority: true,
 		Target:       "example.com:443",
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	t.Cleanup(func() { _ = stream.Close() })
 
 	select {
 	case got := <-protoCh:
-		if got != "HTTP/2.0" {
-			t.Fatalf("server saw %s, want HTTP/2.0", got)
-		}
+		require.Equal(t, "HTTP/2.0", got, "server saw %s, want HTTP/2.0", got)
 	case <-time.After(5 * time.Second):
-		t.Fatal("the server never received the bootstrap request")
+		require.FailNow(t, "the server never received the bootstrap request")
 	}
 }
 
@@ -101,21 +95,16 @@ func TestInternalDialTimeoutCarriesDeadlineExceeded(t *testing.T) {
 	tr := buildTransport(nil, nil, timeouts, dialContext)
 
 	_, err := tr.DialTLSContext(context.Background(), "tcp", "example.com:443")
-	if err == nil {
-		t.Fatal("expected a dial timeout error")
-	}
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("dial error = %v, want the internal dialCtx DeadlineExceeded in the chain", err)
-	}
-	if !errors.Is(err, transport.ErrInternalDialTimeout) {
-		t.Fatalf("dial error = %v, want the internal dial timeout source marker", err)
-	}
+	require.Error(t, err, "expected a dial timeout error")
+	require.ErrorIs(t, err, context.DeadlineExceeded, "dial error = %v, want the internal dialCtx DeadlineExceeded in the chain", err)
+	require.ErrorIs(t, err, transport.ErrInternalDialTimeout, "dial error = %v, want the internal dial timeout source marker", err)
 
 	callerCtx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := tr.DialTLSContext(callerCtx, "tcp", "example.com:443"); errors.Is(err, context.DeadlineExceeded) ||
-		errors.Is(err, transport.ErrInternalDialTimeout) {
-		t.Fatalf("caller-finished dial error = %v, must not be attributed to the internal deadline", err)
+	{
+		_, err := tr.DialTLSContext(callerCtx, "tcp", "example.com:443")
+		require.NotErrorIs(t, err, context.DeadlineExceeded, "caller-finished dial error = %v, must not be attributed to the internal deadline", err)
+		require.NotErrorIs(t, err, transport.ErrInternalDialTimeout, "caller-finished dial error = %v, must not be attributed to the internal deadline", err)
 	}
 }
 
@@ -156,9 +145,7 @@ func TestAdapterStreamConnAliveUsesGotConnIdentity(t *testing.T) {
 		Timeouts:   config.Timeouts{Base: time.Second},
 		ProbeToken: "unused",
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	t.Cleanup(func() { _ = tr.Close() })
 
 	stream, err := tr.Open(context.Background(), transport.OpenRequest{
@@ -166,23 +153,20 @@ func TestAdapterStreamConnAliveUsesGotConnIdentity(t *testing.T) {
 		Salt:         "dGVzdHNhbHR0ZXN0c2FsdA",
 		HighPriority: true,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	t.Cleanup(func() { _ = stream.Close() })
-	if _, err := stream.Write([]byte("x")); err != nil {
-		t.Fatalf("write bootstrap: %v", err)
+	{
+		_, err := stream.Write([]byte("x"))
+		require.NoError(t, err, "write bootstrap")
 	}
 	select {
 	case <-started:
 	case <-time.After(3 * time.Second):
-		t.Fatal("server never observed the in-flight request; GotConn should have fired")
+		require.FailNow(t, "server never observed the in-flight request; GotConn should have fired")
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	alive, known := stream.ConnAlive(ctx)
-	if !known || !alive {
-		t.Fatalf("ConnAlive = (%v, %v), want (true, true) through the real adapter identity", alive, known)
-	}
+	require.False(t, !known || !alive, "ConnAlive = (%v, %v), want (true, true) through the real adapter identity", alive, known)
 }

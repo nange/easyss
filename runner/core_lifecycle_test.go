@@ -6,6 +6,8 @@ import (
 	"strconv"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 // coreStopBudget 是单次 Stop 允许消耗的同步时间上限。正常路径只是"取消后台
@@ -16,21 +18,18 @@ const coreStopBudget = time.Second
 // listenerReleaseBudget 是 Stop 返回后等待监听端口释放的预算。
 const listenerReleaseBudget = 10 * time.Second
 
-// waitPortBindable 等待 127.0.0.1:port 可以重新绑定，报告它是否在预算内释放。
-func waitPortBindable(port int) bool {
+// waitPortBindable 等待 127.0.0.1:port 在预算内可以重新绑定。
+func waitPortBindable(t *testing.T, port int, msgAndArgs ...any) {
+	t.Helper()
 	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
-	deadline := time.Now().Add(listenerReleaseBudget)
-	for {
+	require.Eventually(t, func() bool {
 		l, err := net.Listen("tcp", addr)
-		if err == nil {
-			_ = l.Close()
-			return true
-		}
-		if !time.Now().Before(deadline) {
+		if err != nil {
 			return false
 		}
-		time.Sleep(20 * time.Millisecond)
-	}
+		_ = l.Close()
+		return true
+	}, listenerReleaseBudget, 20*time.Millisecond, msgAndArgs...)
 }
 
 // TestCoreStopReleasesAllListeners 守住端口不泄漏：本地代理在 goroutine 里派发，核心可能
@@ -50,9 +49,7 @@ func TestCoreStopReleasesAllListeners(t *testing.T) {
 		core.Stop()
 
 		for name, port := range map[string]int{"socks5": socksPort, "http": httpPort} {
-			if !waitPortBindable(port) {
-				t.Fatalf("iteration #%d: %s port %d is still held after Stop", i, name, port)
-			}
+			waitPortBindable(t, port, "iteration #%d: %s port %d is still held after Stop", i, name, port)
 		}
 	}
 }
@@ -71,8 +68,9 @@ func TestCoreStopIsIdempotent(t *testing.T) {
 
 	start := time.Now()
 	core.Stop()
-	if elapsed := time.Since(start); elapsed > coreStopBudget {
-		t.Fatalf("second Stop took %s, want an immediate no-op", elapsed)
+	{
+		elapsed := time.Since(start)
+		require.LessOrEqual(t, elapsed, coreStopBudget, "second Stop took %s, want an immediate no-op", elapsed)
 	}
 }
 
@@ -91,16 +89,12 @@ func TestRunFailureReleasesBoundListeners(t *testing.T) {
 			cfg.Local.SocksPort = socksPort
 			return Run(cfg)
 		})
-		if !waitPortBindable(socksPort) {
-			t.Fatalf("socks5 port %d leaked after a failed Run", socksPort)
-		}
+		waitPortBindable(t, socksPort, "socks5 port %d leaked after a failed Run", socksPort)
 	})
 
 	t.Run("forward dns port conflict", func(t *testing.T) {
 		pc, err := net.ListenPacket("udp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatalf("listen packet: %v", err)
-		}
+		require.NoError(t, err, "listen packet")
 		defer pc.Close() //nolint:errcheck
 
 		addr := pc.LocalAddr().String()
@@ -117,8 +111,6 @@ func TestRunFailureReleasesBoundListeners(t *testing.T) {
 			cfg.Local.SocksPort = socksPort
 			return runWithOptions(cfg, opts)
 		})
-		if !waitPortBindable(socksPort) {
-			t.Fatalf("socks5 port %d leaked after a failed Run", socksPort)
-		}
+		waitPortBindable(t, socksPort, "socks5 port %d leaked after a failed Run", socksPort)
 	})
 }

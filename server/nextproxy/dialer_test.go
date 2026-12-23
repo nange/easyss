@@ -6,10 +6,12 @@ import (
 	"errors"
 	"io"
 	"net"
-	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 type socks5ConnRequest struct {
@@ -27,9 +29,7 @@ func startSocks5HandshakeStub(t *testing.T, wantAuth bool) (string, <-chan socks
 	t.Helper()
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("stub listen: %v", err)
-	}
+	require.NoError(t, err, "stub listen")
 	t.Cleanup(func() { _ = ln.Close() })
 
 	got := make(chan socks5ConnRequest, 8)
@@ -151,30 +151,18 @@ func TestDialContextThroughStub(t *testing.T) {
 	addr, got := startSocks5HandshakeStub(t, false)
 
 	np, err := New("socks5://"+addr, false, false)
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
+	require.NoError(t, err, "New")
 	np.SetDialTimeout(5 * time.Second)
 
 	conn, err := np.DialContext(context.Background(), "tcp", "example.com:443")
-	if err != nil {
-		t.Fatalf("DialContext: %v", err)
-	}
+	require.NoError(t, err, "DialContext")
 	defer conn.Close() //nolint:errcheck
 
 	req := <-got
-	if req.atyp != 0x03 {
-		t.Errorf("atyp = %#x, want 0x03 (domain)", req.atyp)
-	}
-	if req.host != "example.com" {
-		t.Errorf("host = %q, want example.com", req.host)
-	}
-	if req.port != 443 {
-		t.Errorf("port = %d, want 443", req.port)
-	}
-	if req.hasAuth {
-		t.Error("unexpected username/password negotiation")
-	}
+	assert.Equal(t, byte(0x03), req.atyp, "atyp = %#x, want 0x03 (domain)", req.atyp)
+	assert.Equal(t, "example.com", req.host, "host = %q, want example.com", req.host)
+	assert.Equal(t, 443, req.port, "port = %d, want 443", req.port)
+	assert.False(t, req.hasAuth, "unexpected username/password negotiation")
 }
 
 // TestDialContextSendsCredentials 固定 URL 中的凭据以 RFC 1929 用户名/密码方式协商。
@@ -182,21 +170,15 @@ func TestDialContextSendsCredentials(t *testing.T) {
 	addr, got := startSocks5HandshakeStub(t, true)
 
 	np, err := New("socks5://alice:s3cr3t@"+addr, false, false)
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
+	require.NoError(t, err, "New")
 	np.SetDialTimeout(5 * time.Second)
 
 	conn, err := np.DialContext(context.Background(), "tcp", "example.com:80")
-	if err != nil {
-		t.Fatalf("DialContext: %v", err)
-	}
+	require.NoError(t, err, "DialContext")
 	defer conn.Close() //nolint:errcheck
 
 	req := <-got
-	if !req.hasAuth || req.user != "alice" || req.pass != "s3cr3t" {
-		t.Errorf("auth = %v (%q/%q), want alice/s3cr3t", req.hasAuth, req.user, req.pass)
-	}
+	assert.True(t, req.hasAuth && req.user == "alice" && req.pass == "s3cr3t", "auth = %v (%q/%q), want alice/s3cr3t", req.hasAuth, req.user, req.pass)
 }
 
 // TestDialContextHonorsContextCancellation 固定 ctx 取消能中止拨号，但只断言"被及时中止"而不核对错误类型：
@@ -205,9 +187,7 @@ func TestDialContextSendsCredentials(t *testing.T) {
 func TestDialContextHonorsContextCancellation(t *testing.T) {
 	// 一个只接受连接、不对握手作任何应答的服务端：拨号只能靠 ctx 结束。
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
+	require.NoError(t, err, "listen")
 	t.Cleanup(func() { _ = ln.Close() })
 	// 已接受的连接记在 sync.Map 里：accept goroutine 与测试 goroutine 并发，普通切片会引入数据竞争。
 	var accepted sync.Map
@@ -230,9 +210,7 @@ func TestDialContextHonorsContextCancellation(t *testing.T) {
 	}()
 
 	np, err := New("socks5://"+ln.Addr().String(), false, false)
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
+	require.NoError(t, err, "New")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
@@ -241,13 +219,14 @@ func TestDialContextHonorsContextCancellation(t *testing.T) {
 	conn, err := np.DialContext(ctx, "tcp", "example.com:443")
 	if err == nil {
 		conn.Close() //nolint:errcheck
-		t.Fatal("expected an error from a black-hole proxy, got nil")
+		require.FailNow(t, "expected an error from a black-hole proxy, got nil")
 	}
 	if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
 		t.Logf("dial error (context not wrapped, but dial was still aborted): %v", err)
 	}
-	if elapsed := time.Since(start); elapsed > 5*time.Second {
-		t.Errorf("dial took %v, expected it to be aborted by ctx", elapsed)
+	{
+		elapsed := time.Since(start)
+		assert.LessOrEqual(t, elapsed, 5*time.Second, "dial took %v, expected it to be aborted by ctx", elapsed)
 	}
 }
 
@@ -255,24 +234,18 @@ func TestDialContextHonorsContextCancellation(t *testing.T) {
 func TestDialContextFailsWhenProxyRefuses(t *testing.T) {
 	// 先占一个端口再释放，得到一个几乎肯定无人监听的地址。
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
+	require.NoError(t, err, "listen")
 	addr := ln.Addr().String()
 	_ = ln.Close()
 
 	np, err := New("socks5://"+addr, false, false)
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
+	require.NoError(t, err, "New")
 	np.SetDialTimeout(2 * time.Second)
 
 	conn, err := np.DialContext(context.Background(), "tcp", "example.com:443")
 	if err == nil {
 		conn.Close() //nolint:errcheck
-		t.Fatal("expected an error when the proxy is unreachable")
+		require.FailNow(t, "expected an error when the proxy is unreachable")
 	}
-	if !strings.Contains(err.Error(), "example.com:443") {
-		t.Errorf("error %q should mention the target address", err)
-	}
+	assert.ErrorContains(t, err, "example.com:443", "error %q should mention the target address", err)
 }

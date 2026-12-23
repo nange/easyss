@@ -6,6 +6,7 @@ import (
 
 	clientconfig "github.com/nange/easyss/v3/client/config"
 	"github.com/nange/easyss/v3/client/router"
+	"github.com/stretchr/testify/require"
 )
 
 // TestTunConfigSocksAddrFollowsBindAll 固定 TUN 引擎拿到的本地 SOCKS5 端点：
@@ -38,9 +39,8 @@ func TestTunConfigSocksAddrFollowsBindAll(t *testing.T) {
 				BindAll:   tt.bindAll,
 			}}, "")
 
-			if got := a.sess.tunConfig().Socks5Addr; got != tt.want {
-				t.Fatalf("tunConfig().Socks5Addr = %q, want %q", got, tt.want)
-			}
+			got := a.sess.tunConfig().Socks5Addr
+			require.Equal(t, tt.want, got, "tunConfig().Socks5Addr = %q, want %q", got, tt.want)
 		})
 	}
 }
@@ -69,9 +69,8 @@ func TestTunConfigUDPTimeoutFollowsTimeout(t *testing.T) {
 				Local:   clientconfig.LocalConfig{SocksPort: 4080},
 			}, "")
 
-			if got := a.sess.tunConfig().UDPTimeout; got != tt.want {
-				t.Fatalf("tunConfig().UDPTimeout = %v, want %v", got, tt.want)
-			}
+			got := a.sess.tunConfig().UDPTimeout
+			require.Equal(t, tt.want, got, "tunConfig().UDPTimeout = %v, want %v", got, tt.want)
 		})
 	}
 }
@@ -130,18 +129,14 @@ func TestTunServerIPV6MatchesTheIPV6Policy(t *testing.T) {
 			t.Parallel()
 
 			rt, err := router.New(router.Config{IPV6Rule: tt.rule})
-			if err != nil {
-				t.Fatalf("router.New: %v", err)
-			}
+			require.NoError(t, err, "router.New")
 			rt.SetIPV6Info(tt.networking, tt.server)
 
-			if got := tunServerIPV6(rt); got != tt.want {
-				t.Fatalf("tunServerIPV6() = %q, want %q", got, tt.want)
-			}
+			got := tunServerIPV6(rt)
+			require.Equal(t, tt.want, got, "tunServerIPV6() = %q, want %q", got, tt.want)
 		})
 	}
 
-	if got := tunServerIPV6(nil); got != "" {
-		t.Fatalf("tunServerIPV6(nil) = %q, want empty", got)
-	}
+	got := tunServerIPV6(nil)
+	require.Empty(t, got, "tunServerIPV6(nil) = %q, want empty", got)
 }

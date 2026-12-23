@@ -7,6 +7,8 @@ import (
 	"runtime"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 // closeSyncBudget 是单次 Close 允许消耗的同步时间上限。现在的实现只是"关几个
@@ -34,16 +36,12 @@ func TestSocks5CloseRacingStart(t *testing.T) {
 		go func() { closeDone <- srv.Close() }()
 		select {
 		case err := <-closeDone:
-			if err != nil {
-				t.Fatalf("iteration #%d: Close: %v", i, err)
-			}
+			require.NoError(t, err, "iteration #%d: Close", i)
 		case <-time.After(closeSyncBudget):
-			t.Fatalf("iteration #%d: Close did not return within %s", i, closeSyncBudget)
+			require.Failf(t, "Close did not return within budget", "iteration #%d: budget %s", i, closeSyncBudget)
 		}
 
-		if err := waitListenerGone(addr, closeFastReleaseBudget); err != nil {
-			t.Fatalf("iteration #%d: %v", i, err)
-		}
+		waitListenerGone(t, addr, closeFastReleaseBudget, fmt.Sprintf("iteration #%d", i))
 	}
 }
 
@@ -56,11 +54,13 @@ func TestSocks5CloseBeforeStartReleasesListener(t *testing.T) {
 
 	// Close 先于 Start：没有任何监听器需要释放，必须安全且快速。
 	start := time.Now()
-	if err := srv.Close(); err != nil {
-		t.Fatalf("Close before Start: %v", err)
+	{
+		err := srv.Close()
+		require.NoError(t, err, "Close before Start")
 	}
-	if elapsed := time.Since(start); elapsed > closeSyncBudget {
-		t.Fatalf("Close took %s, want <= %s", elapsed, closeSyncBudget)
+	{
+		elapsed := time.Since(start)
+		require.LessOrEqual(t, elapsed, closeSyncBudget, "Close took %s, want <= %s", elapsed, closeSyncBudget)
 	}
 
 	// 服务器现在才真正起来：它必须自己退出并把监听器释放掉。
@@ -68,44 +68,40 @@ func TestSocks5CloseBeforeStartReleasesListener(t *testing.T) {
 	go func() { startDone <- srv.Start() }()
 	select {
 	case err := <-startDone:
-		if err != nil {
-			t.Fatalf("Start after Close: %v", err)
-		}
+		require.NoError(t, err, "Start after Close")
 	case <-time.After(closeSyncBudget):
-		t.Fatal("Start after Close kept serving (listener leaked, port held forever)")
+		require.Fail(t, "Start after Close kept serving (listener leaked, port held forever)")
 	}
 
-	if err := waitListenerGone(addr, closeFastReleaseBudget); err != nil {
-		t.Fatal(err)
-	}
+	waitListenerGone(t, addr, closeFastReleaseBudget, "")
 }
 
 // waitListenerGone 等待 addr 彻底不再接受 TCP 连接，报告监听器是否在预算内释放。
-func waitListenerGone(addr string, budget time.Duration) error {
-	deadline := time.Now().Add(budget)
-	for {
-		c, err := net.DialTimeout("tcp", addr, 100*time.Millisecond)
-		if err != nil {
-			return nil
-		}
-		c.Close() //nolint:errcheck
-		if !time.Now().Before(deadline) {
-			return fmt.Errorf("socks5 listener on %s is still up after %s", addr, budget)
-		}
-		time.Sleep(50 * time.Millisecond)
+func waitListenerGone(t *testing.T, addr string, budget time.Duration, detail string) {
+	t.Helper()
+	msg := fmt.Sprintf("socks5 listener on %s is still up after %s", addr, budget)
+	if detail != "" {
+		msg += ": " + detail
 	}
+	require.Eventually(t, func() bool {
+		c, err := net.DialTimeout("tcp", addr, 50*time.Millisecond)
+		if err != nil {
+			return true
+		}
+		_ = c.Close()
+		return false
+	}, budget, 50*time.Millisecond, msg)
 }
 
 // reserveLoopbackAddr 返回一个刚被释放的回环地址，供"先探测再绑定"的测试使用。
 func reserveLoopbackAddr(t *testing.T) string {
 	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
+	require.NoError(t, err, "listen")
 	addr := l.Addr().String()
-	if err := l.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
-		t.Fatalf("close reserved listener: %v", err)
+	{
+		err := l.Close()
+		require.False(t, err != nil && !errors.Is(err, net.ErrClosed), "close reserved listener: %v", err)
 	}
 	return addr
 }

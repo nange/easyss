@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
 	wsysproxy "github.com/wzshiming/sysproxy"
 )
 
@@ -72,10 +73,16 @@ func enabledDesktopSettings(addr string) wsysproxy.Settings {
 func requireDesktopSettings(t *testing.T, got, want wsysproxy.Settings) {
 	t.Helper()
 
-	if got.HTTP != want.HTTP || got.HTTPS != want.HTTPS || got.SOCKS != want.SOCKS ||
-		got.FTP != want.FTP || got.PAC != want.PAC || got.AutoDetect != want.AutoDetect ||
-		!slices.Equal(got.NoProxy, want.NoProxy) {
-		t.Fatalf("desktop settings = %+v, want %+v", got, want)
+	msg := "desktop settings = %+v, want %+v"
+	require.Equal(t, want.HTTP, got.HTTP, msg, got, want)
+	require.Equal(t, want.HTTPS, got.HTTPS, msg, got, want)
+	require.Equal(t, want.SOCKS, got.SOCKS, msg, got, want)
+	require.Equal(t, want.FTP, got.FTP, msg, got, want)
+	require.Equal(t, want.PAC, got.PAC, msg, got, want)
+	require.Equal(t, want.AutoDetect, got.AutoDetect, msg, got, want)
+	require.Len(t, got.NoProxy, len(want.NoProxy), msg, got, want)
+	for i, bypass := range want.NoProxy {
+		require.Equal(t, bypass, got.NoProxy[i], msg, got, want)
 	}
 }
 
@@ -91,18 +98,15 @@ func TestEnableWritesFullDesktopSettingsAndDisableClears(t *testing.T) {
 	}}
 	state := newFakeDesktopState(t, fake)
 
-	if err := state.Enable(addr); err != nil {
-		t.Fatalf("Enable: %v", err)
-	}
+	err := state.Enable(addr)
+	require.NoError(t, err, "Enable")
 	requireDesktopSettings(t, fake.current(), enabledDesktopSettings(addr))
 
-	if err := state.Disable(); err != nil {
-		t.Fatalf("Disable: %v", err)
-	}
+	err = state.Disable()
+	require.NoError(t, err, "Disable")
 	requireDesktopSettings(t, fake.current(), wsysproxy.Settings{})
-	if got := fake.callCount(); got != 2 {
-		t.Fatalf("desktop Set calls = %d, want 2", got)
-	}
+	got := fake.callCount()
+	require.Equal(t, 2, got, "desktop Set calls = %d, want 2", got)
 }
 
 func TestEnableDesktopFailureWithoutSessionEnvIsResidual(t *testing.T) {
@@ -113,15 +117,10 @@ func TestEnableDesktopFailureWithoutSessionEnvIsResidual(t *testing.T) {
 	state := newFakeDesktopState(t, fake)
 
 	err := state.Enable("127.0.0.1:5080")
-	if !errors.Is(err, ErrResidual) {
-		t.Fatalf("Enable = %v, want ErrResidual", err)
-	}
-	if !errors.Is(err, writeErr) {
-		t.Fatalf("Enable = %v, want the desktop Set error wrapped", err)
-	}
-	if got := fake.callCount(); got != 1 {
-		t.Fatalf("desktop Set calls = %d, want 1", got)
-	}
+	require.ErrorIs(t, err, ErrResidual, "Enable = %v, want ErrResidual", err)
+	require.ErrorIs(t, err, writeErr, "Enable = %v, want the desktop Set error wrapped", err)
+	got := fake.callCount()
+	require.Equal(t, 1, got, "desktop Set calls = %d, want 1", got)
 }
 
 // 从未启用系统代理的实例只做收尾调用，不得清空用户已有的代理设置。
@@ -136,12 +135,9 @@ func TestDisableWithoutTakeoverDoesNotWriteDesktop(t *testing.T) {
 	fake := &fakeDesktop{settings: original}
 	state := newFakeDesktopState(t, fake)
 
-	if err := state.Disable(); err != nil {
-		t.Fatalf("Disable: %v", err)
-	}
-	if got := fake.callCount(); got != 0 {
-		t.Fatalf("desktop Set calls = %d, want none without a preceding Enable", got)
-	}
+	err := state.Disable()
+	require.NoError(t, err, "Disable")
+	require.Zero(t, fake.callCount(), "desktop Set calls = %d, want none without a preceding Enable", fake.callCount())
 	requireDesktopSettings(t, fake.current(), original)
 }
 
@@ -152,22 +148,18 @@ func TestDisableReportsDesktopFailureAfterTakeover(t *testing.T) {
 	closeErr := errors.New("registry locked")
 	fake := &fakeDesktop{}
 	state := newFakeDesktopState(t, fake)
-	if err := state.Enable(addr); err != nil {
-		t.Fatalf("Enable: %v", err)
-	}
+	err := state.Enable(addr)
+	require.NoError(t, err, "Enable")
 	fake.setErr = closeErr
 
-	if err := state.Disable(); !errors.Is(err, closeErr) {
-		t.Fatalf("Disable = %v, want desktop Set error", err)
-	}
-	if got := fake.callCount(); got != 2 {
-		t.Fatalf("desktop Set calls = %d, want enable and clear attempts", got)
-	}
+	err = state.Disable()
+	require.ErrorIs(t, err, closeErr, "Disable = %v, want desktop Set error", err)
+	got := fake.callCount()
+	require.Equal(t, 2, got, "desktop Set calls = %d, want enable and clear attempts", got)
 
 	fake.setErr = nil
-	if err := state.Disable(); err != nil {
-		t.Fatalf("retry Disable: %v", err)
-	}
+	err = state.Disable()
+	require.NoError(t, err, "retry Disable")
 	requireDesktopSettings(t, fake.current(), wsysproxy.Settings{})
 }
 
@@ -193,26 +185,20 @@ func TestDisableReportsFailureAndRetriesAfterResidualEnable(t *testing.T) {
 	state := newFakeDesktopState(t, fake)
 
 	err := state.Enable("127.0.0.1:5080")
-	if !errors.Is(err, ErrResidual) || !errors.Is(err, writeErr) {
-		t.Fatalf("Enable = %v, want ErrResidual wrapping the desktop Set error", err)
-	}
-	if got := fake.callCount(); got != 1 {
-		t.Fatalf("desktop Set calls = %d, want 1", got)
-	}
+	require.ErrorIs(t, err, ErrResidual, "Enable = %v, want ErrResidual wrapping the desktop Set error", err)
+	require.ErrorIs(t, err, writeErr, "Enable = %v, want ErrResidual wrapping the desktop Set error", err)
+	got := fake.callCount()
+	require.Equal(t, 1, got, "desktop Set calls = %d, want 1", got)
 
-	if err := state.Disable(); !errors.Is(err, closeErr) {
-		t.Fatalf("Disable = %v, want the failed cleanup reported", err)
-	}
-	if got := fake.callCount(); got != 2 {
-		t.Fatalf("desktop Set calls after failed cleanup = %d, want 2", got)
-	}
+	err = state.Disable()
+	require.ErrorIs(t, err, closeErr, "Disable = %v, want the failed cleanup reported", err)
+	got = fake.callCount()
+	require.Equal(t, 2, got, "desktop Set calls after failed cleanup = %d, want 2", got)
 
-	if err := state.Disable(); err != nil {
-		t.Fatalf("retry Disable: %v", err)
-	}
-	if got := fake.callCount(); got != 3 {
-		t.Fatalf("desktop Set calls after retry = %d, want 3", got)
-	}
+	err = state.Disable()
+	require.NoError(t, err, "retry Disable")
+	got = fake.callCount()
+	require.Equal(t, 3, got, "desktop Set calls after retry = %d, want 3", got)
 	requireDesktopSettings(t, fake.current(), wsysproxy.Settings{})
 }
 
@@ -242,7 +228,7 @@ func TestEnableDisableSerializesDesktopWrites(t *testing.T) {
 	go func() { disableDone <- state.Disable() }()
 	select {
 	case err := <-disableDone:
-		t.Fatalf("Disable completed while Enable still held the operation: %v", err)
+		require.Failf(t, "Disable completed while Enable still held the operation", "%v", err)
 	case <-time.After(50 * time.Millisecond):
 	}
 	close(release)
@@ -250,11 +236,9 @@ func TestEnableDisableSerializesDesktopWrites(t *testing.T) {
 	for name, done := range map[string]chan error{"Enable": enableDone, "Disable": disableDone} {
 		select {
 		case err := <-done:
-			if err != nil {
-				t.Fatalf("%s: %v", name, err)
-			}
+			require.NoError(t, err, "%s", name)
 		case <-time.After(2 * time.Second):
-			t.Fatalf("%s did not finish", name)
+			require.Fail(t, name+" did not finish")
 		}
 	}
 	requireDesktopSettings(t, fake.current(), wsysproxy.Settings{})

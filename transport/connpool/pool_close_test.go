@@ -4,6 +4,8 @@ import (
 	"net/http"
 	"sync/atomic"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 // closeTrackPool 记录 Close 调用：只有 Close 能回收 h3 池的 UDP socket 与 quic.Transport
@@ -43,9 +45,7 @@ func (f *closeTrackFactory) NewPool(Gen) Pool {
 func TestCloseIdleClosesPoolsOfShrunkSlots(t *testing.T) {
 	f := &closeTrackFactory{}
 	tr, err := NewH2(H2Config{Factory: f, ServerURL: "https://example.com", MaxSlotCount: 2, StreamThreshold: 1})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
+	require.NoError(t, err, "New")
 	pt := tr.(*poolTransport)
 
 	tr.CloseIdle()
@@ -54,14 +54,13 @@ func TestCloseIdleClosesPoolsOfShrunkSlots(t *testing.T) {
 	sched.mu.RLock()
 	live := int(sched.priority.liveCount.Load() + sched.bulk.liveCount.Load())
 	sched.mu.RUnlock()
-	if live != 0 {
-		t.Fatalf("live slots = %d after shrinking every idle slot, want 0", live)
-	}
+	require.Equal(t, 0, live, "live slots = %d after shrinking every idle slot, want 0", live)
 	// 换代会为每个槽位建一个新池，只有被换下的那批需要关闭；旧池的关闭是异步的。
 	want := f.created.Load() - 2
 	waitFor(t, "shrunk pools closed", func() bool { return f.closed.Load() >= want })
-	if got := f.closed.Load(); got != want {
-		t.Fatalf("closed pools after shrink = %d, want %d", got, want)
+	{
+		got := f.closed.Load()
+		require.Equal(t, want, got, "closed pools after shrink = %d, want %d", got, want)
 	}
 }
 
@@ -69,15 +68,15 @@ func TestCloseIdleClosesPoolsOfShrunkSlots(t *testing.T) {
 func TestTransportCloseClosesEveryPool(t *testing.T) {
 	f := &closeTrackFactory{}
 	tr, err := NewH2(H2Config{Factory: f, ServerURL: "https://example.com", MaxSlotCount: 2, StreamThreshold: 1})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
+	require.NoError(t, err, "New")
 	tr.CloseIdle() // 把所有槽位移出活跃区间，Close 仍必须覆盖它们
 
-	if err := tr.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
+	{
+		err := tr.Close()
+		require.NoError(t, err, "Close")
 	}
-	if got, want := f.closed.Load(), f.created.Load(); got != want {
-		t.Fatalf("closed pools = %d, created = %d", got, want)
+	{
+		got, want := f.closed.Load(), f.created.Load()
+		require.Equal(t, want, got, "closed pools = %d, created = %d", got, want)
 	}
 }

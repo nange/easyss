@@ -2,12 +2,13 @@ package handler
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net"
 	"net/netip"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 // dialAttemptRecord 记录一次假拨号的地址与预算（ctx 截止时间与调用时刻之差，无截止时间时为 0）。
@@ -108,19 +109,13 @@ func TestOrderByFamily(t *testing.T) {
 			copy(before, tt.addrs)
 
 			got := orderByFamily(tt.addrs, tt.prefer)
-			if len(got) != len(tt.want) {
-				t.Fatalf("orderByFamily = %v, want %v", got, tt.want)
-			}
+			require.Len(t, got, len(tt.want), "orderByFamily = %v, want %v", got, tt.want)
 			for i := range got {
-				if got[i] != tt.want[i] {
-					t.Fatalf("orderByFamily = %v, want %v", got, tt.want)
-				}
+				require.Equal(t, tt.want[i], got[i], "orderByFamily = %v, want %v", got, tt.want)
 			}
 			// 入参是 ctx 里共享的切片，绝不能被就地修改。
 			for i := range before {
-				if before[i] != tt.addrs[i] {
-					t.Fatalf("orderByFamily modified its input: %v, want %v", tt.addrs, before)
-				}
+				require.Equal(t, tt.addrs[i], before[i], "orderByFamily modified its input: %v, want %v", tt.addrs, before)
 			}
 		})
 	}
@@ -134,12 +129,10 @@ func TestDialCandidatesInterleavesFamilies(t *testing.T) {
 	prefer := netip.MustParseAddr(testPublicV4)
 
 	got, err := d.candidates(withPreferredFamily(t.Context(), prefer), "example.com:443")
-	if err != nil {
-		t.Fatalf("candidates: %v", err)
-	}
-	if len(got) != 2 || got[0] != prefer || got[1] != netip.MustParseAddr(testPublicV6) {
-		t.Fatalf("candidates = %v, want [%v %v]", got, prefer, testPublicV6)
-	}
+	require.NoError(t, err, "candidates")
+	require.Len(t, got, 2, "candidates = %v, want [%v %v]", got, prefer, testPublicV6)
+	require.Equal(t, prefer, got[0], "candidates = %v, want [%v %v]", got, prefer, testPublicV6)
+	require.Equal(t, netip.MustParseAddr(testPublicV6), got[1], "candidates = %v, want [%v %v]", got, prefer, testPublicV6)
 }
 
 // TestDialAddrsSharedBudget 验证整批候选共享一份拨号预算：各吃满一份 d.Timeout 的话，
@@ -155,20 +148,16 @@ func TestDialAddrsSharedBudget(t *testing.T) {
 	_, err := d.dialAddrs(t.Context(), nd, "tcp", "example.com:443", testAddrs(t, "1.1.1.1", "1.1.1.2", "1.1.1.3"))
 	elapsed := time.Since(start)
 
-	if err == nil {
-		t.Fatal("dialAddrs should fail when every candidate hangs")
+	require.Error(t, err, "dialAddrs should fail when every candidate hangs")
+	require.Len(t, *records, 3, "attempts = %d, want 3 (every candidate must be tried before the budget runs out)", len(*records))
+	require.LessOrEqual(t, elapsed, 2*budget, "dialAddrs took %v, want at most one shared budget (%v) instead of one per candidate", elapsed, budget)
+	{
+		first := (*records)[0].budget
+		require.LessOrEqual(t, first, budget/3+60*time.Millisecond, "first candidate got %v, want roughly one third of the budget (%v)", first, budget/3)
 	}
-	if len(*records) != 3 {
-		t.Fatalf("attempts = %d, want 3 (every candidate must be tried before the budget runs out)", len(*records))
-	}
-	if elapsed > 2*budget {
-		t.Fatalf("dialAddrs took %v, want at most one shared budget (%v) instead of one per candidate", elapsed, budget)
-	}
-	if first := (*records)[0].budget; first > budget/3+60*time.Millisecond {
-		t.Fatalf("first candidate got %v, want roughly one third of the budget (%v)", first, budget/3)
-	}
-	if last := (*records)[2].budget; last > budget+60*time.Millisecond {
-		t.Fatalf("last candidate got %v, want the remaining budget (%v)", last, budget)
+	{
+		last := (*records)[2].budget
+		require.LessOrEqual(t, last, budget+60*time.Millisecond, "last candidate got %v, want the remaining budget (%v)", last, budget)
 	}
 }
 
@@ -194,9 +183,9 @@ func TestAttemptDeadline(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := attemptDeadline(now, now.Add(tc.budget), tc.candidatesLeft, defaultDialAttemptMinBudget)
-			if want := now.Add(tc.want); !got.Equal(want) {
-				t.Fatalf("attemptDeadline(budget=%v, candidatesLeft=%d) = %v, want %v",
-					tc.budget, tc.candidatesLeft, got.Sub(now), tc.want)
+			{
+				want := now.Add(tc.want)
+				require.True(t, got.Equal(want), "attemptDeadline(budget=%v, candidatesLeft=%d) = %v, want %v", tc.budget, tc.candidatesLeft, got.Sub(now), tc.want)
 			}
 		})
 	}
@@ -219,22 +208,20 @@ func TestDialAddrsBudgetFloor(t *testing.T) {
 	addrs := testAddrs(t, "1.1.1.1", "1.1.1.2", "1.1.1.3", "1.1.1.4", "1.1.1.5",
 		"1.1.1.6", "1.1.1.7", "1.1.1.8", "1.1.1.9", "1.1.1.10")
 
-	if _, err := d.dialAddrs(t.Context(), nd, "tcp", "example.com:443", addrs); err == nil {
-		t.Fatal("dialAddrs should fail when every candidate hangs")
+	{
+		_, err := d.dialAddrs(t.Context(), nd, "tcp", "example.com:443", addrs)
+		require.Error(t, err, "dialAddrs should fail when every candidate hangs")
 	}
 
 	// 共享预算必须限制尝试次数：没有下限时每次只拿 100ms/10 = 10ms，足以试完 10 个候选。
-	if n := len(*records); n >= len(addrs) {
-		t.Fatalf("attempts = %d, want fewer than the %d candidates: the shared budget must bound the loop",
-			n, len(addrs))
+	{
+		n := len(*records)
+		require.Less(t, n, len(addrs), "attempts = %d, want fewer than the %d candidates: the shared budget must bound the loop", n, len(addrs))
 	}
 
 	// 没有候选拿到超过下限的预算：既排除整份预算给第一个候选，也排除按候选数平摊。
 	for i, rec := range *records {
-		if rec.budget > minBudget+slack {
-			t.Fatalf("attempt %d (%s) got %v, want at most one min-budget slice (%v): the split must not hand out a flat budget/candidates share",
-				i+1, rec.addr, rec.budget, minBudget)
-		}
+		require.LessOrEqual(t, rec.budget, minBudget+slack, "attempt %d (%s) got %v, want at most one min-budget slice (%v): the split must not hand out a flat budget/candidates share", i+1, rec.addr, rec.budget, minBudget)
 	}
 }
 
@@ -246,15 +233,9 @@ func TestDialAddrsBudgetExhaustedKeepsDialError(t *testing.T) {
 
 	nd := outboundDialer(60*time.Millisecond, 0)
 	_, err := d.dialAddrs(t.Context(), nd, "tcp", "example.com:443", testAddrs(t, "1.1.1.1", "1.1.1.2"))
-	if err == nil {
-		t.Fatal("dialAddrs should fail when the budget runs out")
-	}
-	if errors.Is(err, errClientGone) {
-		t.Fatalf("dialAddrs = %v, want the last dial error rather than errClientGone", err)
-	}
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("dialAddrs = %v, want the dialer's deadline error", err)
-	}
+	require.Error(t, err, "dialAddrs should fail when the budget runs out")
+	require.NotErrorIs(t, err, errClientGone, "dialAddrs = %v, want the last dial error rather than errClientGone", err)
+	require.ErrorIs(t, err, context.DeadlineExceeded, "dialAddrs = %v, want the dialer's deadline error", err)
 }
 
 // TestDialAddrsCallerGoneWinsOverBudget 验证调用方离开优先于预算：请求 ctx 失效即返回 errClientGone。
@@ -268,12 +249,8 @@ func TestDialAddrsCallerGoneWinsOverBudget(t *testing.T) {
 
 	nd := outboundDialer(5*time.Second, 0)
 	_, err := d.dialAddrs(ctx, nd, "tcp", "example.com:443", testAddrs(t, "1.1.1.1", "1.1.1.2", "1.1.1.3"))
-	if !errors.Is(err, errClientGone) {
-		t.Fatalf("dialAddrs = %v, want errClientGone once the caller's context is gone", err)
-	}
-	if len(*records) != 1 {
-		t.Fatalf("attempts = %d, want 1 (a gone caller must stop the loop)", len(*records))
-	}
+	require.ErrorIs(t, err, errClientGone, "dialAddrs = %v, want errClientGone once the caller's context is gone", err)
+	require.Len(t, *records, 1, "attempts = %d, want 1 (a gone caller must stop the loop)", len(*records))
 }
 
 // TestDialAddrsWithoutTimeout 验证 d.Timeout <= 0 时不加整体预算，截止时间全由调用方 ctx 决定。
@@ -283,16 +260,10 @@ func TestDialAddrsWithoutTimeout(t *testing.T) {
 	records, d := stubDialAttempt(t, refuseNow)
 
 	_, err := d.dialAddrs(t.Context(), &net.Dialer{}, "tcp", "example.com:443", testAddrs(t, "1.1.1.1", "1.1.1.2"))
-	if err == nil {
-		t.Fatal("dialAddrs should return the last failure")
-	}
-	if len(*records) != 2 {
-		t.Fatalf("attempts = %d, want every candidate tried", len(*records))
-	}
+	require.Error(t, err, "dialAddrs should return the last failure")
+	require.Len(t, *records, 2, "attempts = %d, want every candidate tried", len(*records))
 	for i, rec := range *records {
-		if rec.budget != 0 {
-			t.Fatalf("attempt %d saw a %v deadline, want none without a configured timeout", i, rec.budget)
-		}
+		require.Zero(t, rec.budget, "attempt %d saw a %v deadline, want none without a configured timeout", i, rec.budget)
 	}
 }
 
@@ -301,12 +272,8 @@ func TestDialAddrsEmptyCandidates(t *testing.T) {
 	t.Parallel()
 
 	conn, err := newTestDialer().dialAddrs(t.Context(), outboundDialer(time.Second, 0), "tcp", "example.com:443", nil)
-	if err == nil {
-		t.Fatal("dialAddrs should reject an empty candidate list")
-	}
-	if conn != nil {
-		t.Fatalf("conn = %v, want nil", conn)
-	}
+	require.Error(t, err, "dialAddrs should reject an empty candidate list")
+	require.Nil(t, conn, "conn = %v, want nil", conn)
 }
 
 // TestDialAddrsFallbackKeepsBudget 验证候选失败后回退到下一个，成功路径不受子预算切分影响。
@@ -323,13 +290,7 @@ func TestDialAddrsFallbackKeepsBudget(t *testing.T) {
 	shrinkDialAttemptMinBudget(d, 20*time.Millisecond)
 
 	got, err := d.dialAddrs(t.Context(), outboundDialer(time.Second, 0), "tcp", "example.com:443", testAddrs(t, "1.1.1.1", "1.1.1.2"))
-	if err != nil {
-		t.Fatalf("dialAddrs: %v", err)
-	}
-	if got != conn {
-		t.Fatalf("conn = %v, want the second candidate's connection", got)
-	}
-	if len(*records) != 2 {
-		t.Fatalf("attempts = %d, want 2", len(*records))
-	}
+	require.NoError(t, err, "dialAddrs")
+	require.Same(t, conn, got, "conn = %v, want the second candidate's connection", got)
+	require.Len(t, *records, 2, "attempts = %d, want 2", len(*records))
 }

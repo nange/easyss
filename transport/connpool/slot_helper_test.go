@@ -8,19 +8,15 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 // waitFor 等一个异步状态在测试预算内成立。旧代的关闭由所有者异步执行，测试不能假设
 // 换代调用返回时 Pool.Close 已经跑完。
 func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	for !cond() {
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for %s", what)
-		}
-		time.Sleep(time.Millisecond)
-	}
+	require.Eventuallyf(t, cond, 2*time.Second, time.Millisecond, "timed out waiting for %s", what)
 }
 
 // stubPool 是引擎测试用的空池：不发网络请求，只满足 Pool 契约。alive 控制 ConnAlive，

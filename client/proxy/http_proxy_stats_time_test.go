@@ -11,6 +11,7 @@ import (
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/shaper"
 	"github.com/nange/easyss/v3/stats"
+	"github.com/stretchr/testify/require"
 )
 
 // /stats 的 start_time 必须固定输出 +08:00，不能随进程 time.Local 变成 Z。
@@ -30,19 +31,17 @@ func TestStatsEndpointReturnsChinaStandardTime(t *testing.T) {
 
 	s.ServeHTTP(w, r)
 
-	if w.Code != http.StatusOK {
-		t.Fatalf("loopback /stats = %d, want %d", w.Code, http.StatusOK)
-	}
+	require.Equal(t, http.StatusOK, w.Code, "loopback /stats = %d, want %d", w.Code, http.StatusOK)
 	var body struct {
 		StartTime string `json:"start_time"`
 	}
-	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
-		t.Fatalf("decode /stats: %v", err)
+	{
+		err := json.Unmarshal(w.Body.Bytes(), &body)
+		require.NoError(t, err, "decode /stats")
 	}
-	if !strings.HasSuffix(body.StartTime, "+08:00") {
-		t.Fatalf("start_time = %q, want +08:00 offset", body.StartTime)
-	}
-	if _, err := time.Parse(time.RFC3339Nano, body.StartTime); err != nil {
-		t.Fatalf("parse start_time %q: %v", body.StartTime, err)
+	require.True(t, strings.HasSuffix(body.StartTime, "+08:00"), "start_time = %q, want +08:00 offset", body.StartTime)
+	{
+		_, err := time.Parse(time.RFC3339Nano, body.StartTime)
+		require.NoError(t, err, "parse start_time %q", body.StartTime)
 	}
 }

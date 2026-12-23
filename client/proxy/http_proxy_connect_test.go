@@ -12,14 +12,13 @@ import (
 
 	"github.com/nange/easyss/v3/client/router"
 	"github.com/nange/easyss/v3/config"
+	"github.com/stretchr/testify/require"
 )
 
 // 直连拨号失败时必须在隧道建立前回一个 502：只关闭 hijack 到的连接会让客户端看到空应答。
 func TestConnectDirectDialFailureRepliesBadGateway(t *testing.T) {
 	rt, err := router.New(router.Config{})
-	if err != nil {
-		t.Fatalf("router.New: %v", err)
-	}
+	require.NoError(t, err, "router.New")
 	rt.AddDirectDomain("direct.test")
 
 	s, err := NewHTTPProxyServer(HTTPProxyOptions{
@@ -31,36 +30,28 @@ func TestConnectDirectDialFailureRepliesBadGateway(t *testing.T) {
 		},
 		Timeouts: config.Timeouts{},
 	})
-	if err != nil {
-		t.Fatalf("NewHTTPProxyServer: %v", err)
-	}
+	require.NoError(t, err, "NewHTTPProxyServer")
 
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
+	require.NoError(t, err, "listen")
 	go func() { _ = s.Serve(ln) }()
 	t.Cleanup(func() { _ = s.Close() })
 
 	conn, err := net.Dial("tcp4", ln.Addr().String())
-	if err != nil {
-		t.Fatalf("dial proxy: %v", err)
-	}
+	require.NoError(t, err, "dial proxy")
 	t.Cleanup(func() { _ = conn.Close() })
-	if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
-		t.Fatalf("set deadline: %v", err)
+	{
+		err := conn.SetDeadline(time.Now().Add(5 * time.Second))
+		require.NoError(t, err, "set deadline")
 	}
 
-	if _, err := fmt.Fprintf(conn, "CONNECT direct.test:443 HTTP/1.1\r\nHost: direct.test:443\r\n\r\n"); err != nil {
-		t.Fatalf("write CONNECT: %v", err)
+	{
+		_, err := fmt.Fprintf(conn, "CONNECT direct.test:443 HTTP/1.1\r\nHost: direct.test:443\r\n\r\n")
+		require.NoError(t, err, "write CONNECT")
 	}
 
 	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
-	if err != nil {
-		t.Fatalf("read CONNECT response: %v", err)
-	}
+	require.NoError(t, err, "read CONNECT response")
 	defer resp.Body.Close() //nolint:errcheck
-	if resp.StatusCode != http.StatusBadGateway {
-		t.Fatalf("CONNECT status = %d, want %d", resp.StatusCode, http.StatusBadGateway)
-	}
+	require.Equal(t, http.StatusBadGateway, resp.StatusCode, "CONNECT status = %d, want %d", resp.StatusCode, http.StatusBadGateway)
 }

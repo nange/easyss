@@ -5,6 +5,8 @@ import (
 	"errors"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 // systemServersFunc 让测试用一段函数替代系统 DNS 发现，不必构造带缓存的 systemDNS。
@@ -25,20 +27,14 @@ func TestSystemDNSServers(t *testing.T) {
 
 	got := s.Servers()
 	want := []string{"192.168.1.1:53", "[2400:3200::1]:53"}
-	if len(got) != len(want) {
-		t.Fatalf("expected %v, got %v", want, got)
-	}
+	require.Len(t, got, len(want), "expected %v, got %v", want, got)
 	for i := range want {
-		if got[i] != want[i] {
-			t.Fatalf("expected %v, got %v", want, got)
-		}
+		require.Equal(t, want[i], got[i], "expected %v, got %v", want, got)
 	}
 
 	// 结果已缓存：第二次调用不应重新发现
 	s.Servers()
-	if calls != 1 {
-		t.Fatalf("expected 1 discovery call, got %d", calls)
-	}
+	require.Equal(t, 1, calls, "expected 1 discovery call, got %d", calls)
 }
 
 func TestSystemDNSServersCachesEmptyResult(t *testing.T) {
@@ -50,13 +46,12 @@ func TestSystemDNSServersCachesEmptyResult(t *testing.T) {
 		return nil, nil
 	})
 
-	if got := s.Servers(); len(got) != 0 {
-		t.Fatalf("expected empty, got %v", got)
+	{
+		got := s.Servers()
+		require.Empty(t, got, "expected empty, got %v", got)
 	}
 	s.Servers()
-	if calls != 1 {
-		t.Fatalf("an empty discovery result must be cached, got %d calls", calls)
-	}
+	require.Equal(t, 1, calls, "an empty discovery result must be cached, got %d calls", calls)
 }
 
 func TestSystemDNSServersError(t *testing.T) {
@@ -66,8 +61,9 @@ func TestSystemDNSServersError(t *testing.T) {
 		return nil, errors.New("discovery failed")
 	})
 
-	if got := s.Servers(); got != nil {
-		t.Fatalf("expected nil, got %v", got)
+	{
+		got := s.Servers()
+		require.Nil(t, got, "expected nil, got %v", got)
 	}
 }
 
@@ -84,35 +80,35 @@ func TestSystemDNSInvalidateThrottled(t *testing.T) {
 		return discovered, nil
 	})
 
-	if got := s.Servers(); len(got) != 1 || got[0] != "192.168.1.1:53" {
-		t.Fatalf("expected the discovered list, got %v", got)
+	{
+		got := s.Servers()
+		require.False(t, len(got) != 1 || got[0] != "192.168.1.1:53", "expected the discovered list, got %v", got)
 	}
 
 	discovered = []string{"10.0.0.2"}
 	s.Invalidate()
-	if got := s.Servers(); len(got) != 1 || got[0] != "10.0.0.2:53" {
-		t.Fatalf("the first invalidation must take effect right after discovery, got %v", got)
+	{
+		got := s.Servers()
+		require.False(t, len(got) != 1 || got[0] != "10.0.0.2:53", "the first invalidation must take effect right after discovery, got %v", got)
 	}
-	if calls != 2 {
-		t.Fatalf("expected a rediscovery after the first invalidation, got %d calls", calls)
-	}
+	require.Equal(t, 2, calls, "expected a rediscovery after the first invalidation, got %d calls", calls)
 
 	// 窗口内重复作废：不得再花一次发现。
 	s.Invalidate()
-	if got := s.Servers(); len(got) != 1 || got[0] != "10.0.0.2:53" || calls != 2 {
-		t.Fatalf("invalidate must be throttled inside the window (calls=%d, got %v)", calls, got)
+	{
+		got := s.Servers()
+		require.False(t, len(got) != 1 || got[0] != "10.0.0.2:53" || calls != 2, "invalidate must be throttled inside the window (calls=%d, got %v)", calls, got)
 	}
 
 	// 窗口外作废重新生效。
 	s.invalidatedAt = time.Now().Add(-systemDNSRediscoverInterval)
 	discovered = []string{"192.168.1.1"}
 	s.Invalidate()
-	if got := s.Servers(); len(got) != 1 || got[0] != "192.168.1.1:53" {
-		t.Fatalf("expected the rediscovered list after the window, got %v", got)
+	{
+		got := s.Servers()
+		require.False(t, len(got) != 1 || got[0] != "192.168.1.1:53", "expected the rediscovered list after the window, got %v", got)
 	}
-	if calls != 3 {
-		t.Fatalf("expected 3 discoveries, got %d", calls)
-	}
+	require.Equal(t, 3, calls, "expected 3 discoveries, got %d", calls)
 }
 
 // TestSystemDNSInvalidateRevivesEmptyCache 守住"发现失败也缓存"不能变成恢复障碍：
@@ -129,17 +125,17 @@ func TestSystemDNSInvalidateRevivesEmptyCache(t *testing.T) {
 		return []string{"10.0.0.2"}, nil
 	})
 
-	if got := s.Servers(); len(got) != 0 {
-		t.Fatalf("expected an empty list, got %v", got)
+	{
+		got := s.Servers()
+		require.Empty(t, got, "expected an empty list, got %v", got)
 	}
 	// 空列表刚填上就失败：首次作废立刻生效，不用等节流窗口。
 	s.Invalidate()
-	if got := s.Servers(); len(got) != 1 || got[0] != "10.0.0.2:53" {
-		t.Fatalf("expected the rediscovered list, got %v", got)
+	{
+		got := s.Servers()
+		require.False(t, len(got) != 1 || got[0] != "10.0.0.2:53", "expected the rediscovered list, got %v", got)
 	}
-	if calls != 2 {
-		t.Fatalf("expected a rediscovery after invalidation, got %d calls", calls)
-	}
+	require.Equal(t, 2, calls, "expected a rediscovery after invalidation, got %d calls", calls)
 }
 
 // TestWithSystemDNSFallbackReserve 验证预算切分：只在 ctx 带截止时间且剩余预算
@@ -153,9 +149,7 @@ func TestWithSystemDNSFallbackReserve(t *testing.T) {
 	noDeadline := context.Background()
 	got, cancel := WithSystemDNSFallbackReserve(noDeadline)
 	cancel()
-	if got != noDeadline {
-		t.Fatal("context without deadline must be returned unchanged")
-	}
+	require.Equal(t, noDeadline, got, "context without deadline must be returned unchanged")
 
 	// 剩余预算大于预留量：内置分支提前一个预留量截止。
 	deadline := time.Now().Add(time.Second)
@@ -164,11 +158,10 @@ func TestWithSystemDNSFallbackReserve(t *testing.T) {
 	got, cancel = WithSystemDNSFallbackReserve(parent)
 	defer cancel()
 	builtinDeadline, ok := got.Deadline()
-	if !ok {
-		t.Fatal("expected the builtin branch to have a deadline")
-	}
-	if left := time.Until(builtinDeadline); left > 950*time.Millisecond || left < 800*time.Millisecond {
-		t.Fatalf("builtin deadline left %v, want about %v", left, time.Second-ResolveItemTimeout)
+	require.True(t, ok, "expected the builtin branch to have a deadline")
+	{
+		left := time.Until(builtinDeadline)
+		require.False(t, left > 950*time.Millisecond || left < 800*time.Millisecond, "builtin deadline left %v, want about %v", left, time.Second-ResolveItemTimeout)
 	}
 
 	// 剩余预算不足预留量：不切分，交给原 ctx 约束。
@@ -176,7 +169,5 @@ func TestWithSystemDNSFallbackReserve(t *testing.T) {
 	defer shortCancel()
 	got, cancel = WithSystemDNSFallbackReserve(short)
 	defer cancel()
-	if got != short {
-		t.Fatal("context with a budget below the reserve must be returned unchanged")
-	}
+	require.Same(t, short, got, "context with a budget below the reserve must be returned unchanged")
 }

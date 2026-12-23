@@ -8,6 +8,7 @@ import (
 	"time"
 
 	qhttp3 "github.com/apernet/quic-go/http3"
+	"github.com/stretchr/testify/require"
 )
 
 // Close 必须取消并等待仍在解析/握手阶段的拨号；并发 Close 不得在第一次关闭完成前返回。
@@ -32,34 +33,31 @@ func TestCloseCancelsAndWaitsInFlightDial(t *testing.T) {
 	select {
 	case <-entered:
 	case <-time.After(2 * time.Second):
-		t.Fatal("dial never started")
+		require.FailNow(t, "dial never started")
 	}
 
 	closeDone := make(chan error, 1)
 	go func() { closeDone <- p.Close() }()
 	select {
 	case err := <-closeDone:
-		if err != nil {
-			t.Fatalf("Close: %v", err)
-		}
+		require.NoError(t, err, "Close")
 	case <-time.After(2 * time.Second):
-		t.Fatal("Close did not cancel the in-flight dial")
+		require.FailNow(t, "Close did not cancel the in-flight dial")
 	}
 	select {
 	case <-exited:
 	default:
-		t.Fatal("Close returned before the in-flight dial exited")
+		require.FailNow(t, "Close returned before the in-flight dial exited")
 	}
 	select {
 	case err := <-dialDone:
-		if err == nil {
-			t.Fatal("dial unexpectedly succeeded")
-		}
+		require.Error(t, err, "dial unexpectedly succeeded")
 	case <-time.After(2 * time.Second):
-		t.Fatal("dial goroutine did not exit")
+		require.FailNow(t, "dial goroutine did not exit")
 	}
-	if err := p.Close(); err != nil {
-		t.Fatalf("second Close: %v", err)
+	{
+		err := p.Close()
+		require.NoError(t, err, "second Close")
 	}
 }
 
@@ -69,8 +67,9 @@ func TestServerAddrsHonorsCanceledDialContext(t *testing.T) {
 	p := &quicPool{cfg: Config{ServerURL: "https://localhost:443"}}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if addrs, err := p.serverAddrs(ctx); err == nil {
-		t.Fatalf("serverAddrs returned %v for a canceled dial context, want an error", addrs)
+	{
+		addrs, err := p.serverAddrs(ctx)
+		require.Error(t, err, "serverAddrs returned %v for a canceled dial context, want an error", addrs)
 	}
 }
 
@@ -96,48 +95,36 @@ func TestConcurrentCloseWaitsForFirstClose(t *testing.T) {
 	select {
 	case <-entered:
 	case <-time.After(2 * time.Second):
-		t.Fatal("dial never started")
+		require.FailNow(t, "dial never started")
 	}
 
 	first := make(chan error, 1)
 	go func() { first <- p.Close() }()
-	wait := time.Now().Add(2 * time.Second)
-	for {
+	require.Eventually(t, func() bool {
 		p.mu.Lock()
-		closed := p.closed
-		p.mu.Unlock()
-		if closed {
-			break
-		}
-		if time.Now().After(wait) {
-			t.Fatal("first Close never marked the pool closed")
-		}
-		time.Sleep(time.Millisecond)
-	}
+		defer p.mu.Unlock()
+		return p.closed
+	}, 2*time.Second, time.Millisecond, "first Close never marked the pool closed")
 	second := make(chan error, 1)
 	go func() { second <- p.Close() }()
 	select {
 	case err := <-second:
-		t.Fatalf("second Close returned %v while the first Close was still waiting for the dial", err)
+		require.FailNowf(t, "second Close returned while the first Close was still waiting for the dial", "second Close returned %v", err)
 	case <-time.After(50 * time.Millisecond):
 	}
 	close(release)
 	for name, ch := range map[string]chan error{"first": first, "second": second} {
 		select {
 		case err := <-ch:
-			if err != nil {
-				t.Fatalf("%s Close: %v", name, err)
-			}
+			require.NoError(t, err, "%s Close", name)
 		case <-time.After(2 * time.Second):
-			t.Fatalf("%s Close did not return", name)
+			require.FailNowf(t, "Close did not return", "%s Close did not return within 2s", name)
 		}
 	}
 	select {
 	case err := <-dialDone:
-		if err == nil {
-			t.Fatal("dial unexpectedly succeeded")
-		}
+		require.Error(t, err, "dial unexpectedly succeeded")
 	case <-time.After(2 * time.Second):
-		t.Fatal("dial goroutine did not exit")
+		require.FailNow(t, "dial goroutine did not exit")
 	}
 }

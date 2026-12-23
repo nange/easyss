@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"errors"
 	"io"
 	"net"
 	"runtime"
@@ -15,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/xjasonlyu/tun2socks/v2/transport/socks5"
 )
 
@@ -62,13 +63,11 @@ func (p *fakeSocks5UDPProxy) waitControlClosed(timeout time.Duration) bool {
 func newFakeSocks5UDPProxy(t *testing.T, requireAuth bool, user, password string) *fakeSocks5UDPProxy {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen tcp: %v", err)
-	}
+	require.NoError(t, err, "listen tcp")
 	relay, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		ln.Close() //nolint:errcheck
-		t.Fatalf("listen udp: %v", err)
+		require.NoError(t, err, "listen udp")
 	}
 
 	p := &fakeSocks5UDPProxy{
@@ -129,7 +128,7 @@ func (p *fakeSocks5UDPProxy) handle(conn net.Conn) {
 		return
 	}
 	if head[0] != socks5.Version {
-		p.t.Errorf("fake proxy: unexpected version %d", head[0])
+		assert.Equal(p.t, byte(socks5.Version), head[0], "fake proxy: unexpected version %d", head[0])
 		return
 	}
 	methods := make([]byte, int(head[1]))
@@ -172,7 +171,7 @@ func (p *fakeSocks5UDPProxy) handle(conn net.Conn) {
 	case socks5.AtypIPv6:
 		addrLen = net.IPv6len
 	default:
-		p.t.Errorf("fake proxy: unsupported request ATYP %#x", req[3])
+		assert.Failf(p.t, "fake proxy: unsupported request ATYP", "%#x", req[3])
 		return
 	}
 	if _, err := io.ReadFull(conn, make([]byte, addrLen+2)); err != nil {
@@ -253,12 +252,12 @@ func (p *fakeSocks5UDPProxy) serveRelay() {
 		}
 		raw := buf[:n]
 		if _, _, ok := parseVerbatimDatagram(raw); !ok {
-			p.t.Errorf("fake proxy: malformed datagram from client: % x", raw)
+			assert.Failf(p.t, "fake proxy: malformed datagram from client", "% x", raw)
 			continue
 		}
 		addr, payload, parseErr := socks5.DecodeUDPPacket(raw)
 		if parseErr != nil {
-			p.t.Errorf("fake proxy: bad datagram from client: %v", parseErr)
+			assert.Failf(p.t, "fake proxy: bad datagram from client", "%v", parseErr)
 			continue
 		}
 		p.mu.Lock()
@@ -336,9 +335,7 @@ func (p *fakeSocks5UDPProxy) forward(clientAddr *net.UDPAddr, dst socks5.Addr, p
 func startUDPEcho(t *testing.T) string {
 	t.Helper()
 	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatalf("listen udp echo: %v", err)
-	}
+	require.NoError(t, err, "listen udp echo")
 	t.Cleanup(func() { conn.Close() }) //nolint:errcheck
 
 	go func() {
@@ -357,9 +354,7 @@ func startUDPEcho(t *testing.T) string {
 func newTestNextProxy(t *testing.T, proxyAddr string, enableUDP bool) *NextProxy {
 	t.Helper()
 	np, err := New("socks5://"+proxyAddr, enableUDP, false)
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
+	require.NoError(t, err, "New")
 	np.SetDialTimeout(5 * time.Second)
 	return np
 }
@@ -372,30 +367,27 @@ func TestDialUDPAssociateRoundTrip(t *testing.T) {
 	np := newTestNextProxy(t, proxy.addr(), true)
 
 	conn, err := np.DialContext(context.Background(), "udp", echo)
-	if err != nil {
-		t.Fatalf("DialContext(udp) = %v, want success", err)
-	}
+	require.NoError(t, err, "DialContext(udp) = %v, want success", err)
 	defer conn.Close() //nolint:errcheck
 
-	if _, err := conn.Write([]byte("ping")); err != nil {
-		t.Fatalf("Write = %v", err)
+	{
+		_, err := conn.Write([]byte("ping"))
+		require.NoError(t, err, "Write = %v", err)
 	}
-	if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
-		t.Fatalf("SetReadDeadline = %v", err)
+	{
+		err := conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		require.NoError(t, err, "SetReadDeadline = %v", err)
 	}
 	buf := make([]byte, 2048)
 	n, err := conn.Read(buf)
-	if err != nil {
-		t.Fatalf("Read = %v", err)
-	}
-	if got, want := string(buf[:n]), "echo:ping"; got != want {
-		t.Errorf("Read = %q, want %q", got, want)
+	require.NoError(t, err, "Read = %v", err)
+	{
+		got, want := string(buf[:n]), "echo:ping"
+		assert.Equal(t, want, got, "Read = %q, want %q", got, want)
 	}
 
 	targets := proxy.datagramTargets()
-	if len(targets) != 1 || targets[0] != echo {
-		t.Errorf("upstream saw datagram targets %v, want [%s]", targets, echo)
-	}
+	assert.False(t, len(targets) != 1 || targets[0] != echo, "upstream saw datagram targets %v, want [%s]", targets, echo)
 }
 
 func TestDialUDPAssociateRequiresEnableUDP(t *testing.T) {
@@ -403,8 +395,9 @@ func TestDialUDPAssociateRequiresEnableUDP(t *testing.T) {
 	proxy := newFakeSocks5UDPProxy(t, false, "", "")
 	np := newTestNextProxy(t, proxy.addr(), false)
 
-	if _, err := np.DialContext(context.Background(), "udp", echo); err == nil {
-		t.Fatal("DialContext(udp) with enable_udp=false = nil, want error")
+	{
+		_, err := np.DialContext(context.Background(), "udp", echo)
+		require.Error(t, err, "DialContext(udp) with enable_udp=false = nil, want error")
 	}
 }
 
@@ -414,33 +407,27 @@ func TestDialUDPAssociateAuth(t *testing.T) {
 	proxy := newFakeSocks5UDPProxy(t, true, "u1", "p1")
 
 	np, err := New("socks5://u1:p1@"+proxy.addr(), true, false)
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
+	require.NoError(t, err, "New")
 	np.SetDialTimeout(5 * time.Second)
 
 	conn, err := np.DialContext(context.Background(), "udp", echo)
-	if err != nil {
-		t.Fatalf("DialContext(udp) = %v, want success", err)
-	}
+	require.NoError(t, err, "DialContext(udp) = %v, want success", err)
 	defer conn.Close() //nolint:errcheck
 
 	user, pass, sent := proxy.authReceived()
-	if !sent || user != "u1" || pass != "p1" {
-		t.Errorf("upstream got auth (%q,%q,sent=%v), want (u1,p1,true)", user, pass, sent)
-	}
+	assert.False(t, !sent || user != "u1" || pass != "p1", "upstream got auth (%q,%q,sent=%v), want (u1,p1,true)", user, pass, sent)
 
-	if _, err := conn.Write([]byte("hi")); err != nil {
-		t.Fatalf("Write = %v", err)
+	{
+		_, err := conn.Write([]byte("hi"))
+		require.NoError(t, err, "Write = %v", err)
 	}
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	buf := make([]byte, 64)
 	n, err := conn.Read(buf)
-	if err != nil {
-		t.Fatalf("Read = %v", err)
-	}
-	if got := string(buf[:n]); got != "echo:hi" {
-		t.Errorf("Read = %q, want %q", got, "echo:hi")
+	require.NoError(t, err, "Read = %v", err)
+	{
+		got := string(buf[:n])
+		assert.Equal(t, "echo:hi", got, "Read = %q, want %q", got, "echo:hi")
 	}
 }
 
@@ -452,22 +439,20 @@ func TestDialUDPAssociateWildcardRelay(t *testing.T) {
 	np := newTestNextProxy(t, proxy.addr(), true)
 
 	conn, err := np.DialContext(context.Background(), "udp", echo)
-	if err != nil {
-		t.Fatalf("DialContext(udp) = %v, want success", err)
-	}
+	require.NoError(t, err, "DialContext(udp) = %v, want success", err)
 	defer conn.Close() //nolint:errcheck
 
-	if _, err := conn.Write([]byte("wild")); err != nil {
-		t.Fatalf("Write = %v", err)
+	{
+		_, err := conn.Write([]byte("wild"))
+		require.NoError(t, err, "Write = %v", err)
 	}
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	buf := make([]byte, 64)
 	n, err := conn.Read(buf)
-	if err != nil {
-		t.Fatalf("Read = %v", err)
-	}
-	if got := string(buf[:n]); got != "echo:wild" {
-		t.Errorf("Read = %q, want %q", got, "echo:wild")
+	require.NoError(t, err, "Read = %v", err)
+	{
+		got := string(buf[:n])
+		assert.Equal(t, "echo:wild", got, "Read = %q, want %q", got, "echo:wild")
 	}
 }
 
@@ -479,22 +464,20 @@ func TestDialUDPAssociateDomainRelay(t *testing.T) {
 	np := newTestNextProxy(t, proxy.addr(), true)
 
 	conn, err := np.DialContext(context.Background(), "udp", echo)
-	if err != nil {
-		t.Fatalf("DialContext(udp) with a domain relay = %v, want success", err)
-	}
+	require.NoError(t, err, "DialContext(udp) with a domain relay = %v, want success", err)
 	defer conn.Close() //nolint:errcheck
 
-	if _, err := conn.Write([]byte("dom")); err != nil {
-		t.Fatalf("Write = %v", err)
+	{
+		_, err := conn.Write([]byte("dom"))
+		require.NoError(t, err, "Write = %v", err)
 	}
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	buf := make([]byte, 64)
 	n, err := conn.Read(buf)
-	if err != nil {
-		t.Fatalf("Read = %v", err)
-	}
-	if got := string(buf[:n]); got != "echo:dom" {
-		t.Errorf("Read = %q, want %q", got, "echo:dom")
+	require.NoError(t, err, "Read = %v", err)
+	{
+		got := string(buf[:n])
+		assert.Equal(t, "echo:dom", got, "Read = %q, want %q", got, "echo:dom")
 	}
 }
 
@@ -513,13 +496,12 @@ func TestDialUDPAssociateMalformedTarget(t *testing.T) {
 			proxy := newFakeSocks5UDPProxy(t, false, "", "")
 			np := newTestNextProxy(t, proxy.addr(), true)
 
-			if _, err := np.DialContext(context.Background(), "udp", tc.target); err == nil {
-				t.Fatalf("DialContext(udp) with %s = nil error, want failure", tc.name)
+			{
+				_, err := np.DialContext(context.Background(), "udp", tc.target)
+				require.Error(t, err, "DialContext(udp) with %s = nil error, want failure", tc.name)
 			}
 
-			if proxy.waitControlClosed(200 * time.Millisecond) {
-				t.Error("假代理上出现过控制连接；非法目标必须在拨号之前就被拦下")
-			}
+			assert.False(t, proxy.waitControlClosed(200*time.Millisecond), "假代理上出现过控制连接；非法目标必须在拨号之前就被拦下")
 		})
 	}
 }
@@ -530,13 +512,12 @@ func TestDialUDPAssociateRejectedClosesControl(t *testing.T) {
 	proxy.replyCode = 0x07 // command not supported
 	np := newTestNextProxy(t, proxy.addr(), true)
 
-	if _, err := np.DialContext(context.Background(), "udp", "8.8.8.8:53"); err == nil {
-		t.Fatal("DialContext(udp) = nil error, want rejection")
+	{
+		_, err := np.DialContext(context.Background(), "udp", "8.8.8.8:53")
+		require.Error(t, err, "DialContext(udp) = nil error, want rejection")
 	}
 
-	if !proxy.waitControlClosed(2 * time.Second) {
-		t.Error("被拒绝后控制连接没有被关闭（客户端泄漏了一条连接）")
-	}
+	assert.True(t, proxy.waitControlClosed(2*time.Second), "被拒绝后控制连接没有被关闭（客户端泄漏了一条连接）")
 }
 
 // 库的 SerializeAddr 把域名长度截成 uint8 而不报错，这条校验必须在库之上补回来，
@@ -544,40 +525,37 @@ func TestDialUDPAssociateRejectedClosesControl(t *testing.T) {
 func TestEncodeDatagramTarget(t *testing.T) {
 	limit := strings.Repeat("a", 255)
 	addr, err := encodeDatagramTarget(limit + ":53")
-	if err != nil {
-		t.Fatalf("encodeDatagramTarget(255-byte domain) = %v, want success", err)
-	}
-	if len(addr) != socks5.MaxAddrLen {
-		t.Errorf("encoded length = %d, want %d", len(addr), socks5.MaxAddrLen)
-	}
+	require.NoError(t, err, "encodeDatagramTarget(255-byte domain) = %v, want success", err)
+	assert.Len(t, addr, socks5.MaxAddrLen, "encoded length = %d, want %d", len(addr), socks5.MaxAddrLen)
 
-	if _, err := encodeDatagramTarget(strings.Repeat("a", 256) + ":53"); err == nil {
-		t.Error("encodeDatagramTarget(256-byte domain) = nil error, want failure")
+	{
+		_, err := encodeDatagramTarget(strings.Repeat("a", 256) + ":53")
+		require.Error(t, err, "encodeDatagramTarget(256-byte domain) = nil error, want failure")
 	}
-	if _, err := encodeDatagramTarget("not-a-host-port"); err == nil {
-		t.Error("encodeDatagramTarget(malformed) = nil error, want failure")
+	{
+		_, err := encodeDatagramTarget("not-a-host-port")
+		require.Error(t, err, "encodeDatagramTarget(malformed) = nil error, want failure")
 	}
 }
 
 func TestResolveRelayAddrRejectsInvalid(t *testing.T) {
-	if _, err := resolveRelayAddr(nil, nil); err == nil {
-		t.Error("resolveRelayAddr with a nil address = nil error, want failure")
+	{
+		_, err := resolveRelayAddr(nil, nil)
+		require.Error(t, err, "resolveRelayAddr with a nil address = nil error, want failure")
 	}
-	if _, err := resolveRelayAddr(socks5.Addr{0x01}, nil); err == nil {
-		t.Error("resolveRelayAddr with a short address = nil error, want failure")
+	{
+		_, err := resolveRelayAddr(socks5.Addr{0x01}, nil)
+		require.Error(t, err, "resolveRelayAddr with a short address = nil error, want failure")
 	}
 }
 
 func TestSplitSocksAddr(t *testing.T) {
 	host, port, err := splitSocksAddr(socks5.ParseAddrString("relay.example.com:1080"))
-	if err != nil {
-		t.Fatalf("splitSocksAddr = %v", err)
-	}
-	if host != "relay.example.com" || port != 1080 {
-		t.Errorf("splitSocksAddr = (%q,%d), want (relay.example.com,1080)", host, port)
-	}
-	if _, _, err := splitSocksAddr(socks5.Addr{socks5.AtypDomainName, 200, 'x'}); err == nil {
-		t.Error("splitSocksAddr with a truncated name = nil error, want failure")
+	require.NoError(t, err, "splitSocksAddr = %v", err)
+	assert.False(t, host != "relay.example.com" || port != 1080, "splitSocksAddr = (%q,%d), want (relay.example.com,1080)", host, port)
+	{
+		_, _, err := splitSocksAddr(socks5.Addr{socks5.AtypDomainName, 200, 'x'})
+		require.Error(t, err, "splitSocksAddr with a truncated name = nil error, want failure")
 	}
 }
 
@@ -587,15 +565,11 @@ func TestUDPAssociateConnWriteWireBytes(t *testing.T) {
 	// Write 走已连接 socket，因此必须有一条连到对端的 socket；对端在另一个监听 socket 上收字节，
 	// 内核不会把数据报回送给同一个 socket。
 	peerListener, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatalf("listen peer: %v", err)
-	}
+	require.NoError(t, err, "listen peer")
 	defer peerListener.Close() //nolint:errcheck
 
 	relay, err := net.DialUDP("udp4", nil, peerListener.LocalAddr().(*net.UDPAddr))
-	if err != nil {
-		t.Fatalf("dial relay: %v", err)
-	}
+	require.NoError(t, err, "dial relay")
 	defer relay.Close() //nolint:errcheck
 
 	server, client := net.Pipe()
@@ -606,31 +580,30 @@ func TestUDPAssociateConnWriteWireBytes(t *testing.T) {
 	defer conn.Close() //nolint:errcheck
 
 	payload := []byte("dns-query-bytes")
-	if _, err := conn.Write(payload); err != nil {
-		t.Fatalf("Write = %v", err)
+	{
+		_, err := conn.Write(payload)
+		require.NoError(t, err, "Write = %v", err)
 	}
 
-	if err := peerListener.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
-		t.Fatalf("SetReadDeadline = %v", err)
+	{
+		err := peerListener.SetReadDeadline(time.Now().Add(5 * time.Second))
+		require.NoError(t, err, "SetReadDeadline = %v", err)
 	}
 	buf := make([]byte, maxUDPDatagram)
 	n, _, err := peerListener.ReadFromUDP(buf)
-	if err != nil {
-		t.Fatalf("peer read: %v", err)
-	}
+	require.NoError(t, err, "peer read")
 
 	want := []byte{0x00, 0x00, 0x00, 0x01, 8, 8, 8, 8, 0x00, 0x35}
 	want = append(want, payload...)
-	if got := buf[:n]; !bytes.Equal(got, want) {
-		t.Errorf("wire bytes = % x\n           want % x", got, want)
+	{
+		got := buf[:n]
+		assert.Equal(t, want, got, "wire bytes = % x\n           want % x", got, want)
 	}
 }
 
 func TestUDPAssociateConnReadVerbatimDatagram(t *testing.T) {
 	relay, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatalf("listen relay: %v", err)
-	}
+	require.NoError(t, err, "listen relay")
 	defer relay.Close() //nolint:errcheck
 
 	server, client := net.Pipe()
@@ -643,27 +616,25 @@ func TestUDPAssociateConnReadVerbatimDatagram(t *testing.T) {
 	payload := []byte("dns-answer")
 	datagram := []byte{0x00, 0x00, 0x00, 0x01, 8, 8, 8, 8, 0x00, 0x35}
 	datagram = append(datagram, payload...)
-	if _, err := relay.WriteToUDP(datagram, relay.LocalAddr().(*net.UDPAddr)); err != nil {
-		t.Fatalf("write datagram: %v", err)
+	{
+		_, err := relay.WriteToUDP(datagram, relay.LocalAddr().(*net.UDPAddr))
+		require.NoError(t, err, "write datagram")
 	}
 
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	buf := make([]byte, 64)
 	n, err := conn.Read(buf)
-	if err != nil {
-		t.Fatalf("Read = %v", err)
-	}
-	if got := buf[:n]; !bytes.Equal(got, payload) {
-		t.Errorf("Read payload = %q, want %q (read %d bytes)", got, payload, n)
+	require.NoError(t, err, "Read = %v", err)
+	{
+		got := buf[:n]
+		assert.Equal(t, payload, got, "Read payload = %q, want %q (read %d bytes)", got, payload, n)
 	}
 }
 
 // 调用方缓冲装不下时必须报错：短读且 err == nil 会让上层把截断内容当成完整数据报。
 func TestUDPAssociateConnReadShortBuffer(t *testing.T) {
 	relay, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatalf("listen relay: %v", err)
-	}
+	require.NoError(t, err, "listen relay")
 	defer relay.Close() //nolint:errcheck
 
 	server, client := net.Pipe()
@@ -676,18 +647,15 @@ func TestUDPAssociateConnReadShortBuffer(t *testing.T) {
 	payload := []byte("dns-answer-that-does-not-fit")
 	datagram := []byte{0x00, 0x00, 0x00, 0x01, 8, 8, 8, 8, 0x00, 0x35}
 	datagram = append(datagram, payload...)
-	if _, err := relay.WriteToUDP(datagram, relay.LocalAddr().(*net.UDPAddr)); err != nil {
-		t.Fatalf("write datagram: %v", err)
+	{
+		_, err := relay.WriteToUDP(datagram, relay.LocalAddr().(*net.UDPAddr))
+		require.NoError(t, err, "write datagram")
 	}
 
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	n, err := conn.Read(make([]byte, 4))
-	if !errors.Is(err, io.ErrShortBuffer) {
-		t.Fatalf("Read error = %v, want io.ErrShortBuffer", err)
-	}
-	if n != 0 {
-		t.Errorf("Read n = %d, want 0 on a short buffer", n)
-	}
+	require.ErrorIs(t, err, io.ErrShortBuffer, "Read error = %v, want io.ErrShortBuffer", err)
+	assert.Equal(t, 0, n, "Read n = %d, want 0 on a short buffer", n)
 }
 
 // 超过档位的数据报必须丢弃并继续读下一条，而不是把前 maxUDPDatagram 字节当成完整数据报返回。
@@ -698,9 +666,7 @@ func TestUDPAssociateConnReadDropsTruncatedDatagram(t *testing.T) {
 		t.Skip("macOS net.inet.udp.maxdgram defaults to 9216")
 	}
 	relay, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatalf("listen relay: %v", err)
-	}
+	require.NoError(t, err, "listen relay")
 	defer relay.Close() //nolint:errcheck
 
 	server, client := net.Pipe()
@@ -714,8 +680,9 @@ func TestUDPAssociateConnReadDropsTruncatedDatagram(t *testing.T) {
 	send := func(payload []byte) {
 		t.Helper()
 		datagram := append(append([]byte(nil), header...), payload...)
-		if _, err := relay.WriteToUDP(datagram, relay.LocalAddr().(*net.UDPAddr)); err != nil {
-			t.Fatalf("write datagram: %v", err)
+		{
+			_, err := relay.WriteToUDP(datagram, relay.LocalAddr().(*net.UDPAddr))
+			require.NoError(t, err, "write datagram")
 		}
 	}
 	send(bytes.Repeat([]byte{0xAA}, udpBufSize+1))   // 未截断，但载荷越过预算
@@ -726,11 +693,10 @@ func TestUDPAssociateConnReadDropsTruncatedDatagram(t *testing.T) {
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	buf := make([]byte, 64)
 	n, err := conn.Read(buf)
-	if err != nil {
-		t.Fatalf("Read = %v", err)
-	}
-	if got := buf[:n]; !bytes.Equal(got, want) {
-		t.Fatalf("Read payload = %q, want %q（超限数据报必须被丢弃）", got, want)
+	require.NoError(t, err, "Read = %v", err)
+	{
+		got := buf[:n]
+		require.Equal(t, want, got, "Read payload = %q, want %q（超限数据报必须被丢弃）", got, want)
 	}
 }
 
@@ -741,23 +707,18 @@ func TestDialUDPAssociateRejected(t *testing.T) {
 	np := newTestNextProxy(t, proxy.addr(), true)
 
 	_, err := np.DialContext(context.Background(), "udp", echo)
-	if err == nil {
-		t.Fatal("DialContext(udp) = nil error, want rejection")
-	}
-	if !strings.Contains(err.Error(), "command not supported") {
-		t.Errorf("error = %v, want it to name the reply code", err)
-	}
+	require.Error(t, err, "DialContext(udp) = nil error, want rejection")
+	assert.Contains(t, err.Error(), "command not supported", "error = %v, want it to name the reply code", err)
 }
 
 func TestDialContextUDPUnreachableProxy(t *testing.T) {
 	np, err := New("socks5://127.0.0.1:1", true, false)
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
+	require.NoError(t, err, "New")
 	np.SetDialTimeout(500 * time.Millisecond)
 
-	if _, err := np.DialContext(context.Background(), "udp", "127.0.0.1:9"); err == nil {
-		t.Fatal("DialContext(udp) against a closed port = nil error, want failure")
+	{
+		_, err := np.DialContext(context.Background(), "udp", "127.0.0.1:9")
+		require.Error(t, err, "DialContext(udp) against a closed port = nil error, want failure")
 	}
 }
 
@@ -767,9 +728,7 @@ func TestUDPAssociateConnCloseUnblocksRead(t *testing.T) {
 	np := newTestNextProxy(t, proxy.addr(), true)
 
 	conn, err := np.DialContext(context.Background(), "udp", "127.0.0.1:9")
-	if err != nil {
-		t.Fatalf("DialContext(udp) = %v", err)
-	}
+	require.NoError(t, err, "DialContext(udp) = %v", err)
 	readErr := make(chan error, 1)
 	go func() {
 		buf := make([]byte, 16)
@@ -779,29 +738,26 @@ func TestUDPAssociateConnCloseUnblocksRead(t *testing.T) {
 
 	select {
 	case err := <-readErr:
-		t.Fatalf("Read returned before Close: %v", err)
+		require.FailNowf(t, "Read returned before Close", "%v", err)
 	case <-time.After(50 * time.Millisecond):
 	}
 
-	if err := conn.Close(); err != nil {
-		t.Fatalf("Close = %v", err)
+	{
+		err := conn.Close()
+		require.NoError(t, err, "Close = %v", err)
 	}
 	select {
 	case err := <-readErr:
-		if err == nil {
-			t.Error("Read after Close = nil error, want failure")
-		}
+		require.Error(t, err, "Read after Close = nil error, want failure")
 	case <-time.After(3 * time.Second):
-		t.Fatal("Read stayed blocked after Close")
+		require.FailNow(t, "Read stayed blocked after Close")
 	}
 }
 
 // 无法解析（这里是分片）的数据报是丢包，不是会话故障：中继循环必须继续读下一条。
 func TestUDPAssociateConnDropsMalformedDatagram(t *testing.T) {
 	relay, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatalf("listen relay: %v", err)
-	}
+	require.NoError(t, err, "listen relay")
 	server, client := net.Pipe()
 	defer server.Close() //nolint:errcheck
 	defer client.Close() //nolint:errcheck
@@ -810,56 +766,55 @@ func TestUDPAssociateConnDropsMalformedDatagram(t *testing.T) {
 	defer conn.Close() //nolint:errcheck
 
 	sender, err := net.DialUDP("udp", nil, relay.LocalAddr().(*net.UDPAddr))
-	if err != nil {
-		t.Fatalf("dial relay: %v", err)
-	}
+	require.NoError(t, err, "dial relay")
 	defer sender.Close() //nolint:errcheck
 
 	fragmented := []byte{0, 0, 0x01, socks5.AtypIPv4, 127, 0, 0, 1, 0, 53, 'x'}
-	if _, err := sender.Write(fragmented); err != nil {
-		t.Fatalf("write fragmented datagram: %v", err)
+	{
+		_, err := sender.Write(fragmented)
+		require.NoError(t, err, "write fragmented datagram")
 	}
 	valid, err := socks5.EncodeUDPPacket(socks5.ParseAddrString("127.0.0.1:53"), []byte("ok"))
-	if err != nil {
-		t.Fatalf("encode valid datagram: %v", err)
-	}
-	if _, err := sender.Write(valid); err != nil {
-		t.Fatalf("write valid datagram: %v", err)
+	require.NoError(t, err, "encode valid datagram")
+	{
+		_, err := sender.Write(valid)
+		require.NoError(t, err, "write valid datagram")
 	}
 
 	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
 	buf := make([]byte, 64)
 	n, err := conn.Read(buf)
-	if err != nil {
-		t.Fatalf("Read after a malformed datagram = %v", err)
-	}
-	if got := string(buf[:n]); got != "ok" {
-		t.Fatalf("Read = %q, want the datagram following the malformed one", got)
+	require.NoError(t, err, "Read after a malformed datagram = %v", err)
+	{
+		got := string(buf[:n])
+		require.Equal(t, "ok", got, "Read = %q, want the datagram following the malformed one", got)
 	}
 }
 
 // 判错地址族会把 v4 地址绑给 v6 socket，让拨号失败。
 func TestUDPAddrFamilyAndNetwork(t *testing.T) {
-	if got := udpAddrFamily(net.IPv4(127, 0, 0, 1)); got != 4 {
-		t.Errorf("udpAddrFamily(v4) = %d, want 4", got)
+	{
+		got := udpAddrFamily(net.IPv4(127, 0, 0, 1))
+		assert.Equal(t, 4, got, "udpAddrFamily(v4) = %d, want 4", got)
 	}
-	if got := udpAddrFamily(net.ParseIP("2001:db8::1")); got != 6 {
-		t.Errorf("udpAddrFamily(v6) = %d, want 6", got)
+	{
+		got := udpAddrFamily(net.ParseIP("2001:db8::1"))
+		assert.Equal(t, 6, got, "udpAddrFamily(v6) = %d, want 6", got)
 	}
-	if got := udpNetworkFor(net.ParseIP("2001:db8::1")); got != "udp6" {
-		t.Errorf("udpNetworkFor(v6) = %q, want udp6", got)
+	{
+		got := udpNetworkFor(net.ParseIP("2001:db8::1"))
+		assert.Equal(t, "udp6", got, "udpNetworkFor(v6) = %q, want udp6", got)
 	}
-	if got := udpNetworkFor(net.IPv4(1, 1, 1, 1)); got != "udp4" {
-		t.Errorf("udpNetworkFor(v4) = %q, want udp4", got)
+	{
+		got := udpNetworkFor(net.IPv4(1, 1, 1, 1))
+		assert.Equal(t, "udp4", got, "udpNetworkFor(v4) = %q, want udp4", got)
 	}
 }
 
 // 同族才绑定，异构必须放弃绑定。
 func TestLocalAddrFor(t *testing.T) {
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
+	require.NoError(t, err, "listen")
 	defer ln.Close() //nolint:errcheck
 	accepted := make(chan net.Conn, 1)
 	go func() {
@@ -869,35 +824,29 @@ func TestLocalAddrFor(t *testing.T) {
 		}
 	}()
 	client, err := net.Dial("tcp4", ln.Addr().String())
-	if err != nil {
-		t.Fatalf("dial: %v", err)
-	}
+	require.NoError(t, err, "dial")
 	defer client.Close() //nolint:errcheck
 	server := <-accepted
 	defer server.Close() //nolint:errcheck
 
 	got := localAddrFor(client, net.IPv4(1, 1, 1, 1))
-	if got == nil || !got.IP.Equal(net.IPv4(127, 0, 0, 1)) {
-		t.Errorf("localAddrFor(v4 relay) = %v, want the control connection's 127.0.0.1", got)
-	}
-	if got := localAddrFor(client, net.ParseIP("2001:db8::1")); got != nil {
-		t.Errorf("localAddrFor(v6 relay) = %v, want nil (family mismatch)", got)
+	assert.False(t, got == nil || !got.IP.Equal(net.IPv4(127, 0, 0, 1)), "localAddrFor(v4 relay) = %v, want the control connection's 127.0.0.1", got)
+	{
+		got := localAddrFor(client, net.ParseIP("2001:db8::1"))
+		assert.Nil(t, got, "localAddrFor(v6 relay) = %v, want nil (family mismatch)", got)
 	}
 }
 
 func TestCredentials(t *testing.T) {
 	proxy := newFakeSocks5UDPProxy(t, false, "", "")
 	np := newTestNextProxy(t, proxy.addr(), true)
-	if _, _, ok := np.credentials(); ok {
-		t.Error("credentials() = ok for a URL without user info")
+	{
+		_, _, ok := np.credentials()
+		assert.False(t, ok, "credentials() = ok for a URL without user info")
 	}
 
 	np2, err := New("socks5://user:pass@"+proxy.addr(), true, false)
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
+	require.NoError(t, err, "New")
 	user, pass, ok := np2.credentials()
-	if !ok || user != "user" || pass != "pass" {
-		t.Errorf("credentials() = (%q,%q,%v), want (user,pass,true)", user, pass, ok)
-	}
+	assert.False(t, !ok || user != "user" || pass != "pass", "credentials() = (%q,%q,%v), want (user,pass,true)", user, pass, ok)
 }

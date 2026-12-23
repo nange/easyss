@@ -9,6 +9,8 @@ import (
 
 	"github.com/nange/easyss/v3/rule"
 	"github.com/nange/easyss/v3/util"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestParseProxyRule(t *testing.T) {
@@ -30,9 +32,7 @@ func TestParseProxyRule(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.input, func(t *testing.T) {
 			got := ParseProxyRule(tt.input)
-			if got != tt.want {
-				t.Errorf("ParseProxyRule(%q) = %d, want %d", tt.input, got, tt.want)
-			}
+			assert.Equal(t, tt.want, got, "ParseProxyRule(%q) = %d, want %d", tt.input, got, tt.want)
 		})
 	}
 }
@@ -53,9 +53,7 @@ func TestParseIPV6Rule(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.input, func(t *testing.T) {
 			got := ParseIPV6Rule(tt.input)
-			if got != tt.want {
-				t.Errorf("ParseIPV6Rule(%q) = %d, want %d", tt.input, got, tt.want)
-			}
+			assert.Equal(t, tt.want, got, "ParseIPV6Rule(%q) = %d, want %d", tt.input, got, tt.want)
 		})
 	}
 }
@@ -68,24 +66,17 @@ regexp:^.*\.test\.com$
 `)
 
 	gs := NewGeoSite(data)
-	if gs == nil {
-		t.Fatal("NewGeoSite returned nil")
-	}
+	require.NotNil(t, gs, "NewGeoSite returned nil")
 
 	// 三类条目各自的匹配语义（具体表示由 rule.DomainSet 持有，不再断言内部
 	// map：那是共享包的实现细节）。
-	if !gs.Match("example.com", false) {
-		t.Error("expected example.com to match")
-	}
-	if !gs.Match("www.example.com", false) {
-		t.Error("expected full:www.example.com to match")
-	}
-	if !gs.Match("a.test.com", true) {
-		t.Error("expected the regexp entry to match")
-	}
+	assert.True(t, gs.Match("example.com", false), "expected example.com to match")
+	assert.True(t, gs.Match("www.example.com", false), "expected full:www.example.com to match")
+	assert.True(t, gs.Match("a.test.com", true), "expected the regexp entry to match")
 	// 验证空行被跳过、且条目总数符合预期（1 domain + 1 full + 1 regexp）
-	if got := gs.Len(); got != 3 {
-		t.Errorf("Len() = %d, want 3", got)
+	{
+		got := gs.Len()
+		assert.Equal(t, 3, got, "Len() = %d, want 3", got)
 	}
 }
 
@@ -93,12 +84,8 @@ func TestNewGeoSite_InvalidRegexp(t *testing.T) {
 	// 无效正则表达式被跳过（并计入 skipped），其余条目照常生效。
 	data := []byte("example.com\nregexp:[invalid\n")
 	gs := NewGeoSite(data)
-	if !gs.Match("example.com", false) {
-		t.Error("valid entries should survive an unparsable regexp")
-	}
-	if gs.Match("invalid", true) {
-		t.Error("unparsable regexp must not match")
-	}
+	assert.True(t, gs.Match("example.com", false), "valid entries should survive an unparsable regexp")
+	assert.False(t, gs.Match("invalid", true), "unparsable regexp must not match")
 }
 
 func TestGeoSite_Match(t *testing.T) {
@@ -126,9 +113,7 @@ full:exact.match.com
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			got := gs.Match(tt.domain, tt.matchSub)
-			if got != tt.want {
-				t.Errorf("Match(%q, %v) = %v, want %v", tt.domain, tt.matchSub, got, tt.want)
-			}
+			assert.Equal(t, tt.want, got, "Match(%q, %v) = %v, want %v", tt.domain, tt.matchSub, got, tt.want)
 		})
 	}
 }
@@ -155,9 +140,7 @@ regexp:^sub\d+\.test\.com$
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			got := gs.Match(tt.domain, true)
-			if got != tt.want {
-				t.Errorf("Match(%q, true) = %v, want %v", tt.domain, got, tt.want)
-			}
+			assert.Equal(t, tt.want, got, "Match(%q, true) = %v, want %v", tt.domain, got, tt.want)
 		})
 	}
 }
@@ -167,9 +150,7 @@ regexp:^sub\d+\.test\.com$
 func TestGeoSite_MatchIsCaseInsensitive(t *testing.T) {
 	gs := NewGeoSite([]byte("Example.COM\nfull:Exact.Match.Com\n"))
 	for _, domain := range []string{"example.com", "EXAMPLE.COM", "exact.match.com", "EXACT.MATCH.COM"} {
-		if !gs.Match(domain, false) {
-			t.Errorf("Match(%q, false) = false, want true", domain)
-		}
+		assert.True(t, gs.Match(domain, false), "Match(%q, false) = false, want true", domain)
 	}
 }
 
@@ -183,15 +164,9 @@ func TestNewRouter(t *testing.T) {
 	}
 
 	r, err := New(cfg)
-	if err != nil {
-		t.Fatalf("New() error: %v", err)
-	}
-	if r == nil {
-		t.Fatal("New() returned nil")
-	}
-	if r.ProxyRule() != ProxyRuleAuto {
-		t.Errorf("ProxyRule = %d, want %d", r.ProxyRule(), ProxyRuleAuto)
-	}
+	require.NoError(t, err, "New() error")
+	require.NotNil(t, r, "New() returned nil")
+	assert.Equal(t, ProxyRuleAuto, r.ProxyRule(), "ProxyRule = %d, want %d", r.ProxyRule(), ProxyRuleAuto)
 }
 
 // TestCustomFileError 验证自定义直连/代理规则文件缺失不会导致路由器构造失败
@@ -202,23 +177,15 @@ func TestCustomFileError(t *testing.T) {
 		IPV6Rule:   IPV6RuleAuto,
 		DirectFile: "missing-direct.txt",
 	})
-	if err != nil {
-		t.Fatalf("New() with a missing direct file should stay non-fatal, got error: %v", err)
-	}
-	if r.CustomFileError() == nil {
-		t.Fatal("expected a custom-file warning for a missing direct file")
-	}
+	require.NoError(t, err, "New() with a missing direct file should stay non-fatal, got error")
+	require.Error(t, r.CustomFileError(), "expected a custom-file warning for a missing direct file")
 
 	r2, err := New(Config{
 		ProxyRule: ProxyRuleAuto,
 		IPV6Rule:  IPV6RuleAuto,
 	})
-	if err != nil {
-		t.Fatalf("New() error: %v", err)
-	}
-	if r2.CustomFileError() != nil {
-		t.Fatalf("unexpected custom-file warning: %v", r2.CustomFileError())
-	}
+	require.NoError(t, err, "New() error")
+	require.NoError(t, r2.CustomFileError(), "unexpected custom-file warning")
 }
 
 func TestRouter_ShouldIPV6Disable(t *testing.T) {
@@ -243,9 +210,7 @@ func TestRouter_ShouldIPV6Disable(t *testing.T) {
 			r.SetIPV6Info(tt.ipv6Networking, tt.serverIPV6)
 
 			got := r.ShouldIPV6Disable()
-			if got != tt.want {
-				t.Errorf("ShouldIPV6Disable() = %v, want %v", got, tt.want)
-			}
+			assert.Equal(t, tt.want, got, "ShouldIPV6Disable() = %v, want %v", got, tt.want)
 		})
 	}
 }
@@ -255,31 +220,24 @@ func TestRouter_SetProxyRule(t *testing.T) {
 	r.proxyRule.Store(int32(ProxyRuleAuto))
 
 	r.SetProxyRule(ProxyRuleDirect)
-	if r.ProxyRule() != ProxyRuleDirect {
-		t.Errorf("ProxyRule = %d, want %d", r.ProxyRule(), ProxyRuleDirect)
-	}
+	assert.Equal(t, ProxyRuleDirect, r.ProxyRule(), "ProxyRule = %d, want %d", r.ProxyRule(), ProxyRuleDirect)
 }
 
 func TestRouter_SetIPV6Info(t *testing.T) {
 	r := &Router{}
 	r.SetIPV6Info(true, "2001:db8::1")
 
-	if info := r.ipv6.Load(); info == nil || !info.networking {
-		t.Error("ipv6Networking should be true")
+	{
+		info := r.ipv6.Load()
+		assert.False(t, info == nil || !info.networking, "ipv6Networking should be true")
 	}
-	if r.ServerIPV6() != "2001:db8::1" {
-		t.Errorf("ServerIPV6() = %q", r.ServerIPV6())
-	}
+	assert.Equal(t, "2001:db8::1", r.ServerIPV6(), "ServerIPV6() = %q", r.ServerIPV6())
 
 	// Auto 规则：只有网络和服务器地址都可用时 IPv6 才启用。
 	r.ipv6Rule.Store(int32(IPV6RuleAuto))
-	if r.ShouldIPV6Disable() {
-		t.Error("IPV6RuleAuto with networking and server ipv6 should not disable ipv6")
-	}
+	assert.False(t, r.ShouldIPV6Disable(), "IPV6RuleAuto with networking and server ipv6 should not disable ipv6")
 	r.SetIPV6Info(true, "")
-	if !r.ShouldIPV6Disable() {
-		t.Error("IPV6RuleAuto without a server ipv6 should disable ipv6")
-	}
+	assert.True(t, r.ShouldIPV6Disable(), "IPV6RuleAuto without a server ipv6 should disable ipv6")
 }
 
 // TestRouter_SetIPV6InfoPublishesOneSnapshot 固定"两个字段同一个快照"：读者永远看到
@@ -308,7 +266,7 @@ func TestRouter_SetIPV6InfoPublishesOneSnapshot(t *testing.T) {
 			}
 			// 两种合法组合都满足 networking == (server != "")。
 			if info.networking != (info.server != "") {
-				t.Errorf("torn ipv6 snapshot: networking=%v server=%q", info.networking, info.server)
+				assert.Failf(t, "torn ipv6 snapshot", "networking=%v server=%q", info.networking, info.server)
 				return
 			}
 		}
@@ -336,9 +294,7 @@ func TestRouter_isLANHost(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.host, func(t *testing.T) {
 			got := r.isLANHost(tt.host)
-			if got != tt.want {
-				t.Errorf("isLANHost(%q) = %v, want %v", tt.host, got, tt.want)
-			}
+			assert.Equal(t, tt.want, got, "isLANHost(%q) = %v, want %v", tt.host, got, tt.want)
 		})
 	}
 }
@@ -349,14 +305,11 @@ func TestRouter_AddDirectIP(t *testing.T) {
 	r.AddDirectIP("1.2.3.4")
 	r.AddDirectIP("::1")
 
-	if !r.customDirect.MatchHost("1.2.3.4") {
-		t.Error("expected 1.2.3.4 in the direct set")
-	}
-	if !r.customDirect.MatchHost("::1") {
-		t.Error("expected ::1 in the direct set")
-	}
-	if got := r.customDirect.Len(); got != 2 {
-		t.Errorf("expected 2 entries, got %d", got)
+	assert.True(t, r.customDirect.MatchHost("1.2.3.4"), "expected 1.2.3.4 in the direct set")
+	assert.True(t, r.customDirect.MatchHost("::1"), "expected ::1 in the direct set")
+	{
+		got := r.customDirect.Len()
+		assert.Equal(t, 2, got, "expected 2 entries, got %d", got)
 	}
 }
 
@@ -366,14 +319,11 @@ func TestRouter_AddProxyIP(t *testing.T) {
 	r.AddProxyIP("10.0.0.1")
 	r.AddProxyIP("fd00::1")
 
-	if !r.customProxy.MatchHost("10.0.0.1") {
-		t.Error("expected 10.0.0.1 in the proxy set")
-	}
-	if !r.customProxy.MatchHost("fd00::1") {
-		t.Error("expected fd00::1 in the proxy set")
-	}
-	if got := r.customProxy.Len(); got != 2 {
-		t.Errorf("expected 2 entries, got %d", got)
+	assert.True(t, r.customProxy.MatchHost("10.0.0.1"), "expected 10.0.0.1 in the proxy set")
+	assert.True(t, r.customProxy.MatchHost("fd00::1"), "expected fd00::1 in the proxy set")
+	{
+		got := r.customProxy.Len()
+		assert.Equal(t, 2, got, "expected 2 entries, got %d", got)
 	}
 }
 
@@ -384,12 +334,11 @@ func TestRouter_AddDirectDomain(t *testing.T) {
 	r.AddDirectDomain("cdn2.example.com")
 
 	for _, domain := range []string{"cdn.example.com", "cdn2.example.com"} {
-		if !r.customDirect.HasDomain(domain) {
-			t.Errorf("expected %s in the direct set", domain)
-		}
+		assert.True(t, r.customDirect.HasDomain(domain), "expected %s in the direct set", domain)
 	}
-	if got := r.customDirect.Len(); got != 2 {
-		t.Errorf("expected 2 entries, got %d", got)
+	{
+		got := r.customDirect.Len()
+		assert.Equal(t, 2, got, "expected 2 entries, got %d", got)
 	}
 }
 
@@ -400,12 +349,11 @@ func TestRouter_AddProxyDomain(t *testing.T) {
 	r.AddProxyDomain("youtube.com")
 
 	for _, domain := range []string{"google.com", "youtube.com"} {
-		if !r.customProxy.HasDomain(domain) {
-			t.Errorf("expected %s in the proxy set", domain)
-		}
+		assert.True(t, r.customProxy.HasDomain(domain), "expected %s in the proxy set", domain)
 	}
-	if got := r.customProxy.Len(); got != 2 {
-		t.Errorf("expected 2 entries, got %d", got)
+	{
+		got := r.customProxy.Len()
+		assert.Equal(t, 2, got, "expected 2 entries, got %d", got)
 	}
 }
 
@@ -413,9 +361,8 @@ func newRouterWithSets(t *testing.T, direct, proxy []string) *Router {
 	t.Helper()
 	directSet, directErrs := rule.ParseLines(direct)
 	proxySet, proxyErrs := rule.ParseLines(proxy)
-	if len(directErrs)+len(proxyErrs) != 0 {
-		t.Fatalf("unexpected rule parse errors: %v %v", directErrs, proxyErrs)
-	}
+	require.Empty(t, directErrs, "unexpected rule parse errors: %v %v", directErrs, proxyErrs)
+	require.Empty(t, proxyErrs, "unexpected rule parse errors: %v %v", directErrs, proxyErrs)
 	r := &Router{customDirect: directSet, customProxy: proxySet}
 	r.proxyRule.Store(int32(ProxyRuleAuto))
 	return r
@@ -441,9 +388,7 @@ func TestRouter_IsCustomDirectDomain(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			got := r.IsCustomDirectDomain(tt.domain)
-			if got != tt.want {
-				t.Errorf("IsCustomDirectDomain(%q) = %v, want %v", tt.domain, got, tt.want)
-			}
+			assert.Equal(t, tt.want, got, "IsCustomDirectDomain(%q) = %v, want %v", tt.domain, got, tt.want)
 		})
 	}
 }
@@ -467,9 +412,7 @@ func TestRouter_IsCustomProxyDomain(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			got := r.IsCustomProxyDomain(tt.domain)
-			if got != tt.want {
-				t.Errorf("IsCustomProxyDomain(%q) = %v, want %v", tt.domain, got, tt.want)
-			}
+			assert.Equal(t, tt.want, got, "IsCustomProxyDomain(%q) = %v, want %v", tt.domain, got, tt.want)
 		})
 	}
 }
@@ -479,11 +422,13 @@ func TestRouter_AddIPAfterMatch(t *testing.T) {
 	r := newRouterWithSets(t, nil, nil)
 
 	// 初始状态：IP 不在列表中
-	if ok, _ := r.hostMatchCustom(r.customDirect, "1.2.3.4"); ok {
-		t.Error("1.2.3.4 should not match before AddDirectIP")
+	{
+		ok, _ := r.hostMatchCustom(r.customDirect, "1.2.3.4")
+		assert.False(t, ok, "1.2.3.4 should not match before AddDirectIP")
 	}
-	if ok, _ := r.hostMatchCustom(r.customProxy, "5.6.7.8"); ok {
-		t.Error("5.6.7.8 should not match before AddProxyIP")
+	{
+		ok, _ := r.hostMatchCustom(r.customProxy, "5.6.7.8")
+		assert.False(t, ok, "5.6.7.8 should not match before AddProxyIP")
 	}
 
 	// 动态添加
@@ -491,20 +436,20 @@ func TestRouter_AddIPAfterMatch(t *testing.T) {
 	r.AddProxyIP("5.6.7.8")
 
 	// 添加后应匹配
-	if ok, _ := r.hostMatchCustom(r.customDirect, "1.2.3.4"); !ok {
-		t.Error("1.2.3.4 should match after AddDirectIP")
+	{
+		ok, _ := r.hostMatchCustom(r.customDirect, "1.2.3.4")
+		assert.True(t, ok, "1.2.3.4 should match after AddDirectIP")
 	}
-	if ok, _ := r.hostMatchCustom(r.customProxy, "5.6.7.8"); !ok {
-		t.Error("5.6.7.8 should match after AddProxyIP")
+	{
+		ok, _ := r.hostMatchCustom(r.customProxy, "5.6.7.8")
+		assert.True(t, ok, "5.6.7.8 should match after AddProxyIP")
 	}
 }
 
 func TestRouter_hostAtCN(t *testing.T) {
 	// 构造带有内部 GeoIP 数据库的 Router（域名和 IP 判断）
 	r, err := New(Config{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 
 	tests := []struct {
 		host string
@@ -520,9 +465,7 @@ func TestRouter_hostAtCN(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.host, func(t *testing.T) {
 			got := r.hostAtCN(tt.host)
-			if got != tt.want {
-				t.Errorf("hostAtCN(%q) = %v, want %v", tt.host, got, tt.want)
-			}
+			assert.Equal(t, tt.want, got, "hostAtCN(%q) = %v, want %v", tt.host, got, tt.want)
 		})
 	}
 }
@@ -559,13 +502,9 @@ func TestGlobToRegexp(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.pattern+"/"+tt.domain, func(t *testing.T) {
 			re, err := util.GlobToRegexp(tt.pattern)
-			if err != nil {
-				t.Fatalf("util.GlobToRegexp(%q) error: %v", tt.pattern, err)
-			}
+			require.NoError(t, err, "util.GlobToRegexp(%q) error", tt.pattern)
 			got := re.MatchString(tt.domain)
-			if got != tt.want {
-				t.Errorf("util.GlobToRegexp(%q).MatchString(%q) = %v, want %v", tt.pattern, tt.domain, got, tt.want)
-			}
+			assert.Equal(t, tt.want, got, "util.GlobToRegexp(%q).MatchString(%q) = %v, want %v", tt.pattern, tt.domain, got, tt.want)
 		})
 	}
 }
@@ -594,9 +533,7 @@ func TestRouter_RegexpAndGlobCustomDomain(t *testing.T) {
 	for _, tt := range directTests {
 		t.Run("direct/"+tt.host, func(t *testing.T) {
 			got, _ := r.hostMatchCustom(r.customDirect, tt.host)
-			if got != tt.want {
-				t.Errorf("direct match(%q) = %v, want %v", tt.host, got, tt.want)
-			}
+			assert.Equal(t, tt.want, got, "direct match(%q) = %v, want %v", tt.host, got, tt.want)
 		})
 	}
 
@@ -616,9 +553,7 @@ func TestRouter_RegexpAndGlobCustomDomain(t *testing.T) {
 	for _, tt := range proxyTests {
 		t.Run("proxy/"+tt.host, func(t *testing.T) {
 			got, _ := r.hostMatchCustom(r.customProxy, tt.host)
-			if got != tt.want {
-				t.Errorf("proxy match(%q) = %v, want %v", tt.host, got, tt.want)
-			}
+			assert.Equal(t, tt.want, got, "proxy match(%q) = %v, want %v", tt.host, got, tt.want)
 		})
 	}
 
@@ -635,9 +570,7 @@ func TestRouter_RegexpAndGlobCustomDomain(t *testing.T) {
 	for _, tt := range isDirectTests {
 		t.Run("IsDirect/"+tt.domain, func(t *testing.T) {
 			got := r.IsCustomDirectDomain(tt.domain)
-			if got != tt.want {
-				t.Errorf("IsCustomDirectDomain(%q) = %v, want %v", tt.domain, got, tt.want)
-			}
+			assert.Equal(t, tt.want, got, "IsCustomDirectDomain(%q) = %v, want %v", tt.domain, got, tt.want)
 		})
 	}
 
@@ -654,9 +587,7 @@ func TestRouter_RegexpAndGlobCustomDomain(t *testing.T) {
 	for _, tt := range isProxyTests {
 		t.Run("IsProxy/"+tt.domain, func(t *testing.T) {
 			got := r.IsCustomProxyDomain(tt.domain)
-			if got != tt.want {
-				t.Errorf("IsCustomProxyDomain(%q) = %v, want %v", tt.domain, got, tt.want)
-			}
+			assert.Equal(t, tt.want, got, "IsCustomProxyDomain(%q) = %v, want %v", tt.domain, got, tt.want)
 		})
 	}
 
@@ -671,9 +602,7 @@ func TestRouter_RegexpAndGlobCustomDomain(t *testing.T) {
 	for _, tt := range matchTests {
 		t.Run("Match/"+tt.host, func(t *testing.T) {
 			got := r.MatchHostRule(tt.host)
-			if got != tt.want {
-				t.Errorf("MatchHostRule(%q) = %d, want %d", tt.host, got, tt.want)
-			}
+			assert.Equal(t, tt.want, got, "MatchHostRule(%q) = %d, want %d", tt.host, got, tt.want)
 		})
 	}
 }
@@ -682,21 +611,16 @@ func TestRouter_RegexpAndGlobCustomDomain(t *testing.T) {
 // 规则不再被静默丢弃，而是作为规则文件错误暴露给启动告警（跳过注释不影响这条）。
 func TestRouter_InvalidRulesAreReported(t *testing.T) {
 	directFile := filepath.Join(t.TempDir(), "direct.txt")
-	if err := os.WriteFile(directFile, []byte("# 注释行\ngood.example\nregexp:[broken\n"), 0o600); err != nil {
-		t.Fatalf("write direct file: %v", err)
+	{
+		err := os.WriteFile(directFile, []byte("# 注释行\ngood.example\nregexp:[broken\n"), 0o600)
+		require.NoError(t, err, "write direct file")
 	}
 
 	r, err := New(Config{ProxyRule: ProxyRuleAuto, IPV6Rule: IPV6RuleAuto, DirectFile: directFile})
-	if err != nil {
-		t.Fatalf("New() with a bad rule line should stay non-fatal: %v", err)
-	}
-	if r.CustomFileError() == nil {
-		t.Fatal("expected the unparsable regexp to be reported")
-	}
+	require.NoError(t, err, "New() with a bad rule line should stay non-fatal")
+	require.Error(t, r.CustomFileError(), "expected the unparsable regexp to be reported")
 	// 好的规则仍然生效。
-	if !r.IsCustomDirectDomain("good.example") {
-		t.Error("valid rules should still be loaded next to the broken one")
-	}
+	assert.True(t, r.IsCustomDirectDomain("good.example"), "valid rules should still be loaded next to the broken one")
 }
 
 // TestRouter_CustomFileSkipsCommentLines 固定客户端规则文件的注释契约：'#' 开头的整行被
@@ -705,37 +629,31 @@ func TestRouter_CustomFileSkipsCommentLines(t *testing.T) {
 	dir := t.TempDir()
 	directFile := filepath.Join(dir, "direct.txt")
 	proxyFile := filepath.Join(dir, "proxy.txt")
-	if err := os.WriteFile(directFile, []byte("# 直连\n\n   # commented-off.example\ndirect.example\n"), 0o600); err != nil {
-		t.Fatalf("write direct file: %v", err)
+	{
+		err := os.WriteFile(directFile, []byte("# 直连\n\n   # commented-off.example\ndirect.example\n"), 0o600)
+		require.NoError(t, err, "write direct file")
 	}
-	if err := os.WriteFile(proxyFile, []byte("# 强制代理\n   # forced-off.example\nproxy.example\n"), 0o600); err != nil {
-		t.Fatalf("write proxy file: %v", err)
+	{
+		err := os.WriteFile(proxyFile, []byte("# 强制代理\n   # forced-off.example\nproxy.example\n"), 0o600)
+		require.NoError(t, err, "write proxy file")
 	}
 
 	r, err := New(Config{ProxyRule: ProxyRuleAuto, IPV6Rule: IPV6RuleAuto, DirectFile: directFile, ProxyFile: proxyFile})
-	if err != nil {
-		t.Fatalf("New(): %v", err)
-	}
-	if r.CustomFileError() != nil {
-		t.Fatalf("comment lines must not be reported as rule errors: %v", r.CustomFileError())
-	}
+	require.NoError(t, err, "New()")
+	require.NoError(t, r.CustomFileError(), "comment lines must not be reported as rule errors")
 
-	if !r.IsCustomDirectDomain("direct.example") {
-		t.Error("the rule next to the comments should be loaded")
-	}
-	if !r.IsCustomProxyDomain("proxy.example") {
-		t.Error("the proxy rule next to the comments should be loaded")
-	}
+	assert.True(t, r.IsCustomDirectDomain("direct.example"), "the rule next to the comments should be loaded")
+	assert.True(t, r.IsCustomProxyDomain("proxy.example"), "the proxy rule next to the comments should be loaded")
 	for _, domain := range []string{"commented-off.example", "forced-off.example"} {
-		if r.IsCustomDirectDomain(domain) || r.IsCustomProxyDomain(domain) {
-			t.Errorf("commented-out domain %q must not become a rule", domain)
-		}
+		assert.False(t, r.IsCustomDirectDomain(domain) || r.IsCustomProxyDomain(domain), "commented-out domain %q must not become a rule", domain)
 	}
-	if got := r.MatchHostRule("direct.example"); got != HostRuleDirect {
-		t.Errorf("MatchHostRule(direct.example) = %d, want HostRuleDirect", got)
+	{
+		got := r.MatchHostRule("direct.example")
+		assert.Equal(t, HostRuleDirect, got, "MatchHostRule(direct.example) = %d, want HostRuleDirect", got)
 	}
-	if got := r.MatchHostRule("proxy.example"); got != HostRuleProxy {
-		t.Errorf("MatchHostRule(proxy.example) = %d, want HostRuleProxy", got)
+	{
+		got := r.MatchHostRule("proxy.example")
+		assert.Equal(t, HostRuleProxy, got, "MatchHostRule(proxy.example) = %d, want HostRuleProxy", got)
 	}
 }
 
@@ -745,8 +663,9 @@ func TestRouter_MatchHostRuleIsCaseInsensitive(t *testing.T) {
 	r := newRouterWithSets(t, []string{"Example.COM"}, nil)
 
 	for _, host := range []string{"example.com", "EXAMPLE.COM", "WWW.Example.Com", "example.com:443", "example.com."} {
-		if got := r.MatchHostRule(host); got != HostRuleDirect {
-			t.Errorf("MatchHostRule(%q) = %d, want HostRuleDirect", host, got)
+		{
+			got := r.MatchHostRule(host)
+			assert.Equal(t, HostRuleDirect, got, "MatchHostRule(%q) = %d, want HostRuleDirect", host, got)
 		}
 	}
 }

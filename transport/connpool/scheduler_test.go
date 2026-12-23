@@ -5,6 +5,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 func newTestPool(base int32, specs ...[2]int32) *slotPool {
@@ -69,35 +71,30 @@ func TestSchedulerSingleSlot(t *testing.T) {
 	slots[0] = slotWithPool()
 	sch := newH2Scheduler(1, slots, 4, 1)
 
-	if sch.bulk.maxSlots != 0 || len(sch.bulk.slots) != 0 {
-		t.Fatalf("bulk pool must be empty for maxSlots=1, got maxSlots=%d slots=%d",
-			sch.bulk.maxSlots, len(sch.bulk.slots))
-	}
+	require.False(t, sch.bulk.maxSlots != 0 || len(sch.bulk.slots) != 0, "bulk pool must be empty for maxSlots=1, got maxSlots=%d slots=%d", sch.bulk.maxSlots, len(sch.bulk.slots))
 
 	for _, highPriority := range []bool{true, false} {
 		sch.grow(highPriority)
 		slot := sch.pick(highPriority)
-		if slot == nil {
-			t.Fatalf("pick(highPriority=%v) returned nil", highPriority)
-		}
+		require.NotNil(t, slot, "pick(highPriority=%v) returned nil", highPriority)
 		slot.active.Add(1)
 		slot.active.Add(-1)
 	}
 
 	sch.grow(false)
-	if got := int(sch.priority.liveCount.Load()); got != 1 {
-		t.Fatalf("priority liveCount = %d, want 1", got)
+	{
+		got := int(sch.priority.liveCount.Load())
+		require.Equal(t, 1, got, "priority liveCount = %d, want 1", got)
 	}
-	if got := int(sch.bulk.liveCount.Load()); got != 0 {
-		t.Fatalf("bulk liveCount = %d, want 0", got)
+	{
+		got := int(sch.bulk.liveCount.Load())
+		require.Zero(t, got, "bulk liveCount = %d, want 0", got)
 	}
 
 	slots[0].active.Store(4)
 	for _, highPriority := range []bool{true, false} {
 		slot := sch.pick(highPriority)
-		if slot == nil || slot != slots[0] {
-			t.Fatalf("pick(highPriority=%v) = %v, want the single priority slot", highPriority, slot)
-		}
+		require.False(t, slot == nil || slot != slots[0], "pick(highPriority=%v) = %v, want the single priority slot", highPriority, slot)
 	}
 }
 
@@ -129,8 +126,9 @@ func TestSlotTierOf(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			sl := &transportSlot{}
 			tt.setup(sl)
-			if got := slotTierOf(sl); got != tt.expected {
-				t.Fatalf("slotTierOf = %v, want %v", got, tt.expected)
+			{
+				got := slotTierOf(sl)
+				require.Equal(t, tt.expected, got, "slotTierOf = %v, want %v", got, tt.expected)
 			}
 		})
 	}
@@ -151,8 +149,9 @@ func TestPressureLevel(t *testing.T) {
 		}
 		for _, c := range cases {
 			p := newTestPool(8, [2]int32{c.actives[0], 0}, [2]int32{c.actives[1], 0})
-			if got := p.pressureLevel(int(p.liveCount.Load())); got != c.want {
-				t.Fatalf("pressureLevel(%v, base 8) = %d, want %d", c.actives, got, c.want)
+			{
+				got := p.pressureLevel(int(p.liveCount.Load()))
+				require.Equal(t, c.want, got, "pressureLevel(%v, base 8) = %d, want %d", c.actives, got, c.want)
 			}
 		}
 	})
@@ -161,26 +160,30 @@ func TestPressureLevel(t *testing.T) {
 		p := newTestPool(8, [2]int32{0, 0}, [2]int32{1, 0})
 		p.slots[0].expiring.Store(true)
 		p.slots[1].expiring.Store(true)
-		if got := p.pressureLevel(int(p.liveCount.Load())); got != 1 {
-			t.Fatalf("pressureLevel = %d, want 1", got)
+		{
+			got := p.pressureLevel(int(p.liveCount.Load()))
+			require.Equal(t, int32(1), got, "pressureLevel = %d, want 1", got)
 		}
 
 		p2 := newTestPool(8, [2]int32{16, 0}, [2]int32{16, 0})
 		p2.slots[0].degraded.Store(true)
 		p2.slots[1].degraded.Store(true)
-		if got := p2.pressureLevel(int(p2.liveCount.Load())); got != 2 {
-			t.Fatalf("pressureLevel = %d, want 2", got)
+		{
+			got := p2.pressureLevel(int(p2.liveCount.Load()))
+			require.Equal(t, int32(2), got, "pressureLevel = %d, want 2", got)
 		}
 	})
 
 	t.Run("priority base 4", func(t *testing.T) {
 		p := newTestPool(4, [2]int32{4, 0}, [2]int32{4, 0})
-		if got := p.pressureLevel(int(p.liveCount.Load())); got != 1 {
-			t.Fatalf("pressureLevel(4, base 4) = %d, want 1", got)
+		{
+			got := p.pressureLevel(int(p.liveCount.Load()))
+			require.Equal(t, int32(1), got, "pressureLevel(4, base 4) = %d, want 1", got)
 		}
 		p2 := newTestPool(4, [2]int32{8, 0}, [2]int32{8, 0})
-		if got := p2.pressureLevel(int(p2.liveCount.Load())); got != 2 {
-			t.Fatalf("pressureLevel(8, base 4) = %d, want 2", got)
+		{
+			got := p2.pressureLevel(int(p2.liveCount.Load()))
+			require.Equal(t, int32(2), got, "pressureLevel(8, base 4) = %d, want 2", got)
 		}
 	})
 }
@@ -204,8 +207,9 @@ func TestTierCap(t *testing.T) {
 		{tierExpiring, 1, 4, 4},
 	}
 	for _, tt := range tests {
-		if got := tierCap(tt.tier, tt.level, tt.base); got != tt.want {
-			t.Fatalf("tierCap(tier=%v level=%d base=%d) = %d, want %d", tt.tier, tt.level, tt.base, got, tt.want)
+		{
+			got := tierCap(tt.tier, tt.level, tt.base)
+			require.Equal(t, tt.want, got, "tierCap(tier=%v level=%d base=%d) = %d, want %d", tt.tier, tt.level, tt.base, got, tt.want)
 		}
 	}
 }
@@ -249,8 +253,9 @@ func TestWeightedActive(t *testing.T) {
 			sl := &transportSlot{}
 			tt.setup(sl)
 			sl.active.Store(tt.active)
-			if got := weightedActive(sl); got != tt.want {
-				t.Fatalf("weightedActive = %d, want %d", got, tt.want)
+			{
+				got := weightedActive(sl)
+				require.Equal(t, tt.want, got, "weightedActive = %d, want %d", got, tt.want)
 			}
 		})
 	}
@@ -260,9 +265,7 @@ func TestTieredSelectLevel0(t *testing.T) {
 	t.Run("prefers least-active healthy slot", func(t *testing.T) {
 		p := newTestPool(8, [2]int32{3, 0}, [2]int32{8, 0})
 		slot, saturated := p.tieredSelect()
-		if saturated || slot != p.slots[0] {
-			t.Fatalf("got slot active=%d saturated=%v, want slot 0 (active=3)", slot.active.Load(), saturated)
-		}
+		require.False(t, saturated || slot != p.slots[0], "got slot active=%d saturated=%v, want slot 0 (active=3)", slot.active.Load(), saturated)
 	})
 
 	t.Run("does not engage lower tiers while active has capacity", func(t *testing.T) {
@@ -270,9 +273,7 @@ func TestTieredSelectLevel0(t *testing.T) {
 		p := newTestPool(8, [2]int32{0, 0}, [2]int32{3, 0})
 		p.slots[0].expiring.Store(true)
 		slot, saturated := p.tieredSelect()
-		if saturated || slot != p.slots[1] {
-			t.Fatalf("got slot %d saturated=%v, want healthy slot 1", slot.idx, saturated)
-		}
+		require.False(t, saturated || slot != p.slots[1], "got slot %d saturated=%v, want healthy slot 1", slot.idx, saturated)
 	})
 }
 
@@ -282,9 +283,7 @@ func TestTieredSelectLevel1(t *testing.T) {
 		p.slots[1].expiring.Store(true)
 		p.slots[2].heavy.Store(1)
 		slot, saturated := p.tieredSelect()
-		if saturated || slot != p.slots[2] {
-			t.Fatalf("got slot %d saturated=%v, want heavy slot 2 (active=1, weighted 4 < 8)", slot.idx, saturated)
-		}
+		require.False(t, saturated || slot != p.slots[2], "got slot %d saturated=%v, want heavy slot 2 (active=1, weighted 4 < 8)", slot.idx, saturated)
 	})
 
 	t.Run("expiring full spills onto heavy below base/4", func(t *testing.T) {
@@ -292,9 +291,7 @@ func TestTieredSelectLevel1(t *testing.T) {
 		p.slots[1].expiring.Store(true)
 		p.slots[2].heavy.Store(1)
 		slot, saturated := p.tieredSelect()
-		if saturated || slot != p.slots[2] {
-			t.Fatalf("got slot %d saturated=%v, want heavy slot 2 (active=1, weighted 4 < 8)", slot.idx, saturated)
-		}
+		require.False(t, saturated || slot != p.slots[2], "got slot %d saturated=%v, want heavy slot 2 (active=1, weighted 4 < 8)", slot.idx, saturated)
 	})
 
 	t.Run("heavy slots are full with two streams at bulk level 1", func(t *testing.T) {
@@ -303,9 +300,7 @@ func TestTieredSelectLevel1(t *testing.T) {
 		p.slots[1].expiring.Store(true)
 		p.slots[2].heavy.Store(1)
 		slot, saturated := p.tieredSelect()
-		if !saturated || slot != p.slots[0] {
-			t.Fatalf("got slot %d saturated=%v, want fallback slot 0 with saturated=true", slot.idx, saturated)
-		}
+		require.False(t, !saturated || slot != p.slots[0], "got slot %d saturated=%v, want fallback slot 0 with saturated=true", slot.idx, saturated)
 	})
 
 	t.Run("degraded slot with one stream is already full at bulk level 1", func(t *testing.T) {
@@ -314,9 +309,7 @@ func TestTieredSelectLevel1(t *testing.T) {
 		p.slots[2].heavy.Store(1)
 		p.slots[3].degraded.Store(true)
 		slot, saturated := p.tieredSelect()
-		if !saturated || slot != p.slots[0] {
-			t.Fatalf("got slot %d saturated=%v, want fallback slot 0 with saturated=true", slot.idx, saturated)
-		}
+		require.False(t, !saturated || slot != p.slots[0], "got slot %d saturated=%v, want fallback slot 0 with saturated=true", slot.idx, saturated)
 	})
 
 	t.Run("all tiers full falls back to the least-loaded slot", func(t *testing.T) {
@@ -325,9 +318,7 @@ func TestTieredSelectLevel1(t *testing.T) {
 		p.slots[2].heavy.Store(1)
 		p.slots[3].degraded.Store(true)
 		slot, saturated := p.tieredSelect()
-		if !saturated || slot != p.slots[0] {
-			t.Fatalf("got slot %d saturated=%v, want fallback slot 0 with saturated=true", slot.idx, saturated)
-		}
+		require.False(t, !saturated || slot != p.slots[0], "got slot %d saturated=%v, want fallback slot 0 with saturated=true", slot.idx, saturated)
 	})
 }
 
@@ -336,9 +327,7 @@ func TestTieredSelectLevel2CapsDouble(t *testing.T) {
 		p := newTestPool(8, [2]int32{16, 0}, [2]int32{1, 0})
 		p.slots[1].expiring.Store(true)
 		slot, saturated := p.tieredSelect()
-		if saturated || slot != p.slots[1] {
-			t.Fatalf("got slot %d saturated=%v, want expiring slot 1 (active=1, weighted 8 < 16)", slot.idx, saturated)
-		}
+		require.False(t, saturated || slot != p.slots[1], "got slot %d saturated=%v, want expiring slot 1 (active=1, weighted 8 < 16)", slot.idx, saturated)
 	})
 
 	t.Run("heavy capacity doubles to base/4", func(t *testing.T) {
@@ -346,9 +335,7 @@ func TestTieredSelectLevel2CapsDouble(t *testing.T) {
 		p.slots[1].expiring.Store(true)
 		p.slots[2].heavy.Store(1)
 		slot, saturated := p.tieredSelect()
-		if saturated || slot != p.slots[2] {
-			t.Fatalf("got slot %d saturated=%v, want heavy slot 2 (active=3 < 4)", slot.idx, saturated)
-		}
+		require.False(t, saturated || slot != p.slots[2], "got slot %d saturated=%v, want heavy slot 2 (active=3 < 4)", slot.idx, saturated)
 	})
 }
 
@@ -357,9 +344,7 @@ func TestTieredSelectPrefersLessNegative(t *testing.T) {
 		p := newTestPool(8, [2]int32{8, 0}, [2]int32{1, 1}, [2]int32{1, 1})
 		p.slots[2].expiring.Store(true)
 		slot, saturated := p.tieredSelect()
-		if saturated || slot != p.slots[1] {
-			t.Fatalf("got slot %d saturated=%v, want heavy-only slot 1", slot.idx, saturated)
-		}
+		require.False(t, saturated || slot != p.slots[1], "got slot %d saturated=%v, want heavy-only slot 1", slot.idx, saturated)
 	})
 
 	t.Run("among degraded slots prefers degraded-only over degraded+heavy", func(t *testing.T) {
@@ -367,9 +352,7 @@ func TestTieredSelectPrefersLessNegative(t *testing.T) {
 		p.slots[1].degraded.Store(true)
 		p.slots[2].degraded.Store(true)
 		slot, saturated := p.tieredSelect()
-		if saturated || slot != p.slots[1] {
-			t.Fatalf("got slot %d saturated=%v, want degraded-only slot 1", slot.idx, saturated)
-		}
+		require.False(t, saturated || slot != p.slots[1], "got slot %d saturated=%v, want degraded-only slot 1", slot.idx, saturated)
 	})
 }
 
@@ -382,9 +365,7 @@ func TestTieredSelectExcludesRetiring(t *testing.T) {
 		p.slots[3].expiring.Store(true)
 		p.slots[4].degraded.Store(true)
 		slot, saturated := p.tieredSelect()
-		if saturated || slot != p.slots[4] {
-			t.Fatalf("got slot %d saturated=%v, want degraded-only slot 4 (active=1, weighted 16 < 32)", slot.idx, saturated)
-		}
+		require.False(t, saturated || slot != p.slots[4], "got slot %d saturated=%v, want degraded-only slot 4 (active=1, weighted 16 < 32)", slot.idx, saturated)
 	})
 
 	t.Run("uncapped fallback excludes idle retiring", func(t *testing.T) {
@@ -395,9 +376,7 @@ func TestTieredSelectExcludesRetiring(t *testing.T) {
 		p.slots[4].degraded.Store(true)
 		p.slots[4].expiring.Store(true)
 		slot, saturated := p.tieredSelect()
-		if !saturated || slot != p.slots[0] {
-			t.Fatalf("got slot %d saturated=%v, want fallback slot 0 with saturated=true", slot.idx, saturated)
-		}
+		require.False(t, !saturated || slot != p.slots[0], "got slot %d saturated=%v, want fallback slot 0 with saturated=true", slot.idx, saturated)
 	})
 
 	t.Run("all live slots retiring returns the least-loaded retiring slot", func(t *testing.T) {
@@ -408,9 +387,7 @@ func TestTieredSelectExcludesRetiring(t *testing.T) {
 		p.slots[1].degraded.Store(true)
 		p.slots[1].expiring.Store(true)
 		slot, saturated := p.tieredSelect()
-		if !saturated || slot != p.slots[1] {
-			t.Fatalf("got slot %d saturated=%v, want least-loaded retiring slot 1", slot.idx, saturated)
-		}
+		require.False(t, !saturated || slot != p.slots[1], "got slot %d saturated=%v, want least-loaded retiring slot 1", slot.idx, saturated)
 	})
 
 	t.Run("all live slots retiring prefers the busy slot on a tie", func(t *testing.T) {
@@ -421,9 +398,7 @@ func TestTieredSelectExcludesRetiring(t *testing.T) {
 		p.slots[1].expiring.Store(true)
 		// 平局归于忙碌槽位：空闲槽位留给健康循环退役，而不是在这里被重新激活。
 		slot, saturated := p.tieredSelect()
-		if !saturated || slot != p.slots[0] {
-			t.Fatalf("got slot %d saturated=%v, want busy retiring slot 0", slot.idx, saturated)
-		}
+		require.False(t, !saturated || slot != p.slots[0], "got slot %d saturated=%v, want busy retiring slot 0", slot.idx, saturated)
 	})
 }
 
@@ -433,9 +408,7 @@ func TestTieredSelectDraining(t *testing.T) {
 		p.slots[1].expiring.Store(true)
 		// 空闲的 expiring 槽位处于 draining：层级搜索与 fallback 都跳过它，池因此报告饱和。
 		slot, saturated := p.tieredSelect()
-		if !saturated || slot != p.slots[0] {
-			t.Fatalf("got slot %d saturated=%v, want healthy slot 0 with saturated=true", slot.idx, saturated)
-		}
+		require.False(t, !saturated || slot != p.slots[0], "got slot %d saturated=%v, want healthy slot 0 with saturated=true", slot.idx, saturated)
 	})
 
 	t.Run("busy degraded slot preferred over idle degraded slot", func(t *testing.T) {
@@ -443,9 +416,7 @@ func TestTieredSelectDraining(t *testing.T) {
 		p.slots[1].degraded.Store(true)
 		p.slots[2].degraded.Store(true)
 		slot, saturated := p.tieredSelect()
-		if saturated || slot != p.slots[1] {
-			t.Fatalf("got slot %d saturated=%v, want busy degraded slot 1", slot.idx, saturated)
-		}
+		require.False(t, saturated || slot != p.slots[1], "got slot %d saturated=%v, want busy degraded slot 1", slot.idx, saturated)
 	})
 
 	t.Run("uncapped fallback excludes idle negative slots", func(t *testing.T) {
@@ -455,9 +426,7 @@ func TestTieredSelectDraining(t *testing.T) {
 		p.slots[3].degraded.Store(true)
 		p.slots[4].expiring.Store(true)
 		slot, saturated := p.tieredSelect()
-		if !saturated || slot != p.slots[0] {
-			t.Fatalf("got slot %d saturated=%v, want fallback slot 0 with saturated=true", slot.idx, saturated)
-		}
+		require.False(t, !saturated || slot != p.slots[0], "got slot %d saturated=%v, want fallback slot 0 with saturated=true", slot.idx, saturated)
 	})
 
 	t.Run("all live slots draining returns the least-loaded draining slot", func(t *testing.T) {
@@ -466,9 +435,7 @@ func TestTieredSelectDraining(t *testing.T) {
 		p.slots[0].expiring.Store(true)
 		p.slots[1].degraded.Store(true)
 		slot, saturated := p.tieredSelect()
-		if !saturated || slot != p.slots[0] {
-			t.Fatalf("got slot %d saturated=%v, want least-loaded draining slot 0", slot.idx, saturated)
-		}
+		require.False(t, !saturated || slot != p.slots[0], "got slot %d saturated=%v, want least-loaded draining slot 0", slot.idx, saturated)
 	})
 }
 
@@ -477,8 +444,9 @@ func TestGrowReplacesDrainingSlot(t *testing.T) {
 	sch.bulk.slots[0].active.Store(8)
 	sch.bulk.slots[1].expiring.Store(true)
 	sch.grow(false)
-	if got := sch.bulk.liveCount.Load(); got != 3 {
-		t.Fatalf("bulk liveCount = %d, want 3 (fresh connection replaces the draining slot)", got)
+	{
+		got := sch.bulk.liveCount.Load()
+		require.Equal(t, int32(3), got, "bulk liveCount = %d, want 3 (fresh connection replaces the draining slot)", got)
 	}
 }
 
@@ -488,8 +456,9 @@ func TestPickDoesNotBorrowDrainingSlot(t *testing.T) {
 		[][2]int32{{8, 0}, {0, 0}},
 	)
 	sch.bulk.slots[1].expiring.Store(true)
-	if got := sch.pick(true); got != sch.priority.slots[0] {
-		t.Fatalf("pick(true) = slot %d, want own pool fallback slot 0", got.idx)
+	{
+		got := sch.pick(true)
+		require.Same(t, sch.priority.slots[0], got, "pick(true) = slot %d, want own pool fallback slot 0", got.idx)
 	}
 }
 
@@ -499,9 +468,7 @@ func TestTieredSelectNoHealthyEngagesLowerTiers(t *testing.T) {
 		p.slots[0].expiring.Store(true)
 		p.slots[1].expiring.Store(true)
 		slot, saturated := p.tieredSelect()
-		if !saturated || slot != p.slots[1] {
-			t.Fatalf("got slot %d saturated=%v, want busy expiring slot 1 with saturated=true", slot.idx, saturated)
-		}
+		require.False(t, !saturated || slot != p.slots[1], "got slot %d saturated=%v, want busy expiring slot 1 with saturated=true", slot.idx, saturated)
 	})
 
 	t.Run("all negative tiers full falls back uncapped", func(t *testing.T) {
@@ -509,20 +476,20 @@ func TestTieredSelectNoHealthyEngagesLowerTiers(t *testing.T) {
 		p.slots[0].expiring.Store(true)
 		p.slots[1].expiring.Store(true)
 		slot, saturated := p.tieredSelect()
-		if !saturated || slot != p.slots[0] {
-			t.Fatalf("got slot %d saturated=%v, want least-active slot 0 with saturated=true", slot.idx, saturated)
-		}
+		require.False(t, !saturated || slot != p.slots[0], "got slot %d saturated=%v, want least-active slot 0 with saturated=true", slot.idx, saturated)
 	})
 }
 
 func TestPriorityVsBulkBase(t *testing.T) {
 	p4 := newTestPool(4, [2]int32{5, 0}, [2]int32{5, 0})
-	if slot, saturated := p4.tieredSelect(); !saturated || slot == nil {
-		t.Fatalf("priority base: expected saturated fallback, got slot=%v saturated=%v", slot, saturated)
+	{
+		slot, saturated := p4.tieredSelect()
+		require.False(t, !saturated || slot == nil, "priority base: expected saturated fallback, got slot=%v saturated=%v", slot, saturated)
 	}
 	p8 := newTestPool(8, [2]int32{5, 0}, [2]int32{5, 0})
-	if slot, saturated := p8.tieredSelect(); saturated || slot != p8.slots[0] {
-		t.Fatalf("bulk base: expected healthy slot 0, got slot %d saturated=%v", slot.idx, saturated)
+	{
+		slot, saturated := p8.tieredSelect()
+		require.False(t, saturated || slot != p8.slots[0], "bulk base: expected healthy slot 0, got slot %d saturated=%v", slot.idx, saturated)
 	}
 }
 
@@ -533,8 +500,9 @@ func TestPickBorrowsOtherPoolWhenSaturated(t *testing.T) {
 			[][2]int32{{1, 0}, {2, 0}},
 		)
 		sch.bulk.slots[0].expiring.Store(true)
-		if got := sch.pick(true); got != sch.bulk.slots[1] {
-			t.Fatalf("pick(true) = slot %d, want borrowed bulk slot (active=2)", got.idx)
+		{
+			got := sch.pick(true)
+			require.Same(t, sch.bulk.slots[1], got, "pick(true) = slot %d, want borrowed bulk slot (active=2)", got.idx)
 		}
 	})
 
@@ -544,8 +512,9 @@ func TestPickBorrowsOtherPoolWhenSaturated(t *testing.T) {
 			[][2]int32{{16, 0}, {1, 0}},
 		)
 		sch.bulk.slots[1].expiring.Store(true)
-		if got := sch.pick(true); got != sch.bulk.slots[1] {
-			t.Fatalf("pick(true) = slot %d, want borrowed expiring bulk slot 1", got.idx)
+		{
+			got := sch.pick(true)
+			require.Same(t, sch.bulk.slots[1], got, "pick(true) = slot %d, want borrowed expiring bulk slot 1", got.idx)
 		}
 	})
 
@@ -554,8 +523,9 @@ func TestPickBorrowsOtherPoolWhenSaturated(t *testing.T) {
 			[][2]int32{{1, 0}},
 			[][2]int32{{8, 0}},
 		)
-		if got := sch.pick(false); got != sch.priority.slots[0] {
-			t.Fatalf("pick(false) = slot %d, want borrowed priority slot 0", got.idx)
+		{
+			got := sch.pick(false)
+			require.Same(t, sch.priority.slots[0], got, "pick(false) = slot %d, want borrowed priority slot 0", got.idx)
 		}
 	})
 
@@ -564,8 +534,9 @@ func TestPickBorrowsOtherPoolWhenSaturated(t *testing.T) {
 			[][2]int32{{4, 0}},
 			[][2]int32{{8, 0}, {8, 0}},
 		)
-		if got := sch.pick(true); got != sch.priority.slots[0] {
-			t.Fatalf("pick(true) = slot %d, want own pool fallback slot 0", got.idx)
+		{
+			got := sch.pick(true)
+			require.Same(t, sch.priority.slots[0], got, "pick(true) = slot %d, want own pool fallback slot 0", got.idx)
 		}
 	})
 
@@ -575,8 +546,9 @@ func TestPickBorrowsOtherPoolWhenSaturated(t *testing.T) {
 			[][2]int32{{2, 1}, {8, 1}},
 		)
 		sch.bulk.slots[1].expiring.Store(true)
-		if got := sch.pick(true); got != sch.bulk.slots[0] {
-			t.Fatalf("pick(true) = slot %d, want less-loaded bulk slot 0 (active=2)", got.idx)
+		{
+			got := sch.pick(true)
+			require.Same(t, sch.bulk.slots[0], got, "pick(true) = slot %d, want less-loaded bulk slot 0 (active=2)", got.idx)
 		}
 	})
 
@@ -586,8 +558,9 @@ func TestPickBorrowsOtherPoolWhenSaturated(t *testing.T) {
 			[][2]int32{{4, 1}, {8, 1}},
 		)
 		sch.priority.slots[0].heavy.Store(1)
-		if got := sch.pick(true); got != sch.priority.slots[0] {
-			t.Fatalf("pick(true) = slot %d, want own pool fallback slot 0", got.idx)
+		{
+			got := sch.pick(true)
+			require.Same(t, sch.priority.slots[0], got, "pick(true) = slot %d, want own pool fallback slot 0", got.idx)
 		}
 	})
 }
@@ -600,8 +573,9 @@ func TestPickExcludesRetiringInBorrow(t *testing.T) {
 		)
 		sch.bulk.slots[0].degraded.Store(true)
 		sch.bulk.slots[0].expiring.Store(true)
-		if got := sch.pick(true); got != sch.bulk.slots[1] {
-			t.Fatalf("pick(true) = slot %d, want borrowed healthy bulk slot 1", got.idx)
+		{
+			got := sch.pick(true)
+			require.Same(t, sch.bulk.slots[1], got, "pick(true) = slot %d, want borrowed healthy bulk slot 1", got.idx)
 		}
 	})
 
@@ -614,8 +588,9 @@ func TestPickExcludesRetiringInBorrow(t *testing.T) {
 		sch.bulk.slots[0].expiring.Store(true)
 		sch.bulk.slots[1].degraded.Store(true)
 		sch.bulk.slots[1].expiring.Store(true)
-		if got := sch.pick(true); got != sch.priority.slots[0] {
-			t.Fatalf("pick(true) = slot %d, want own pool fallback slot 0", got.idx)
+		{
+			got := sch.pick(true)
+			require.Same(t, sch.priority.slots[0], got, "pick(true) = slot %d, want own pool fallback slot 0", got.idx)
 		}
 	})
 }
@@ -636,17 +611,20 @@ func TestGrowBulkPoolIndependentOfPriority(t *testing.T) {
 
 	sch.bulk.slots[0].active.Store(7)
 	sch.grow(false)
-	if got := sch.bulk.liveCount.Load(); got != 1 {
-		t.Fatalf("bulk liveCount = %d, want 1 while bulk slot has capacity", got)
+	{
+		got := sch.bulk.liveCount.Load()
+		require.Equal(t, int32(1), got, "bulk liveCount = %d, want 1 while bulk slot has capacity", got)
 	}
 
 	sch.bulk.slots[0].active.Store(8)
 	sch.grow(false)
-	if got := sch.bulk.liveCount.Load(); got != 2 {
-		t.Fatalf("bulk liveCount = %d, want 2", got)
+	{
+		got := sch.bulk.liveCount.Load()
+		require.Equal(t, int32(2), got, "bulk liveCount = %d, want 2", got)
 	}
-	if got := sch.priority.liveCount.Load(); got != 0 {
-		t.Fatalf("priority liveCount = %d, want 0 (pools grow independently)", got)
+	{
+		got := sch.priority.liveCount.Load()
+		require.Zero(t, got, "priority liveCount = %d, want 0 (pools grow independently)", got)
 	}
 }
 
@@ -657,14 +635,16 @@ func TestGrowPriorityPool(t *testing.T) {
 	sch.priority.slots[1].active.Store(4)
 	sch.priority.slots[2].active.Store(3)
 	sch.grow(true)
-	if got := sch.priority.liveCount.Load(); got != 3 {
-		t.Fatalf("priority liveCount = %d, want 3 while priority slot has capacity", got)
+	{
+		got := sch.priority.liveCount.Load()
+		require.Equal(t, int32(3), got, "priority liveCount = %d, want 3 while priority slot has capacity", got)
 	}
 
 	sch.priority.slots[2].active.Store(4)
 	sch.grow(true)
-	if got := sch.priority.liveCount.Load(); got != 4 {
-		t.Fatalf("priority liveCount = %d, want 4", got)
+	{
+		got := sch.priority.liveCount.Load()
+		require.Equal(t, int32(4), got, "priority liveCount = %d, want 4", got)
 	}
 }
 
@@ -675,14 +655,16 @@ func TestNoGrowthWhileNegativeTiersHaveCapacity(t *testing.T) {
 	sch.bulk.slots[1].expiring.Store(true)
 	sch.bulk.slots[1].active.Store(1)
 	sch.grow(false)
-	if got := sch.bulk.liveCount.Load(); got != 2 {
-		t.Fatalf("bulk liveCount = %d, want 2 while expiring slot has capacity", got)
+	{
+		got := sch.bulk.liveCount.Load()
+		require.Equal(t, int32(2), got, "bulk liveCount = %d, want 2 while expiring slot has capacity", got)
 	}
 
 	sch.bulk.slots[1].active.Store(2)
 	sch.grow(false)
-	if got := sch.bulk.liveCount.Load(); got != 3 {
-		t.Fatalf("bulk liveCount = %d, want 3 when every tier is saturated", got)
+	{
+		got := sch.bulk.liveCount.Load()
+		require.Equal(t, int32(3), got, "bulk liveCount = %d, want 3 when every tier is saturated", got)
 	}
 }
 
@@ -693,8 +675,9 @@ func TestGrowWhenOnlyRetiringCapacityRemains(t *testing.T) {
 	sch.bulk.slots[1].degraded.Store(true)
 	sch.bulk.slots[1].expiring.Store(true)
 	sch.grow(false)
-	if got := sch.bulk.liveCount.Load(); got != 3 {
-		t.Fatalf("bulk liveCount = %d, want 3 when the only remaining capacity is a retiring slot", got)
+	{
+		got := sch.bulk.liveCount.Load()
+		require.Equal(t, int32(3), got, "bulk liveCount = %d, want 3 when the only remaining capacity is a retiring slot", got)
 	}
 }
 
@@ -705,11 +688,13 @@ func TestGrowGrowsSiblingPoolWhenOwnPoolFull(t *testing.T) {
 			sch.priority.slots[i].active.Store(4)
 		}
 		sch.grow(true)
-		if got := sch.bulk.liveCount.Load(); got != 2 {
-			t.Fatalf("bulk liveCount = %d, want 2 (sibling grown for borrowing)", got)
+		{
+			got := sch.bulk.liveCount.Load()
+			require.Equal(t, int32(2), got, "bulk liveCount = %d, want 2 (sibling grown for borrowing)", got)
 		}
-		if got := sch.priority.liveCount.Load(); got != 5 {
-			t.Fatalf("priority liveCount = %d, want 5 (unchanged)", got)
+		{
+			got := sch.priority.liveCount.Load()
+			require.Equal(t, int32(5), got, "priority liveCount = %d, want 5 (unchanged)", got)
 		}
 	})
 
@@ -721,8 +706,9 @@ func TestGrowGrowsSiblingPoolWhenOwnPoolFull(t *testing.T) {
 		sch.bulk.slots[0].active.Store(8)
 		sch.bulk.slots[1].active.Store(8)
 		sch.grow(true)
-		if got := sch.bulk.liveCount.Load(); got != 3 {
-			t.Fatalf("bulk liveCount = %d, want 3 (sibling grown while both pools saturated)", got)
+		{
+			got := sch.bulk.liveCount.Load()
+			require.Equal(t, int32(3), got, "bulk liveCount = %d, want 3 (sibling grown while both pools saturated)", got)
 		}
 	})
 
@@ -735,8 +721,9 @@ func TestGrowGrowsSiblingPoolWhenOwnPoolFull(t *testing.T) {
 		sch.priority.slots[3].heavy.Store(1)
 		sch.priority.slots[4].active.Store(4)
 		sch.grow(true)
-		if got := sch.bulk.liveCount.Load(); got != 2 {
-			t.Fatalf("bulk liveCount = %d, want 2 (own pool still has tier capacity)", got)
+		{
+			got := sch.bulk.liveCount.Load()
+			require.Equal(t, int32(2), got, "bulk liveCount = %d, want 2 (own pool still has tier capacity)", got)
 		}
 	})
 
@@ -750,8 +737,9 @@ func TestGrowGrowsSiblingPoolWhenOwnPoolFull(t *testing.T) {
 		sch.bulk.slots[1].active.Store(8)
 		sch.bulk.slots[1].heavy.Store(1)
 		sch.grow(true)
-		if got := sch.bulk.liveCount.Load(); got != 2 {
-			t.Fatalf("bulk liveCount = %d, want 2 (sibling still has tier capacity)", got)
+		{
+			got := sch.bulk.liveCount.Load()
+			require.Equal(t, int32(2), got, "bulk liveCount = %d, want 2 (sibling still has tier capacity)", got)
 		}
 	})
 
@@ -769,8 +757,9 @@ func TestGrowGrowsSiblingPoolWhenOwnPoolFull(t *testing.T) {
 			sch.bulk.slots[i].active.Store(1)
 		}
 		sch.grow(true)
-		if got := sch.bulk.liveCount.Load(); got != 9 {
-			t.Fatalf("bulk liveCount = %d, want 9 (sibling must not be inflated)", got)
+		{
+			got := sch.bulk.liveCount.Load()
+			require.Equal(t, int32(9), got, "bulk liveCount = %d, want 9 (sibling must not be inflated)", got)
 		}
 	})
 
@@ -780,11 +769,13 @@ func TestGrowGrowsSiblingPoolWhenOwnPoolFull(t *testing.T) {
 			sch.bulk.slots[i].active.Store(8)
 		}
 		sch.grow(false)
-		if got := sch.priority.liveCount.Load(); got != 2 {
-			t.Fatalf("priority liveCount = %d, want 2 (sibling grown for borrowing)", got)
+		{
+			got := sch.priority.liveCount.Load()
+			require.Equal(t, int32(2), got, "priority liveCount = %d, want 2 (sibling grown for borrowing)", got)
 		}
-		if got := sch.bulk.liveCount.Load(); got != 5 {
-			t.Fatalf("bulk liveCount = %d, want 5 (unchanged)", got)
+		{
+			got := sch.bulk.liveCount.Load()
+			require.Equal(t, int32(5), got, "bulk liveCount = %d, want 5 (unchanged)", got)
 		}
 	})
 
@@ -795,8 +786,9 @@ func TestGrowGrowsSiblingPoolWhenOwnPoolFull(t *testing.T) {
 			sch.bulk.slots[i].active.Store(8)
 		}
 		sch.grow(true)
-		if got := sch.priority.liveCount.Load() + sch.bulk.liveCount.Load(); got != 10 {
-			t.Fatalf("total liveCount = %d, want 10 (both pools at their caps)", got)
+		{
+			got := sch.priority.liveCount.Load() + sch.bulk.liveCount.Load()
+			require.Equal(t, int32(10), got, "total liveCount = %d, want 10 (both pools at their caps)", got)
 		}
 	})
 }
@@ -821,11 +813,13 @@ func TestGrowConcurrent(t *testing.T) {
 			}()
 		}
 		wg.Wait()
-		if got := sch.bulk.liveCount.Load(); got != 2 {
-			t.Fatalf("bulk liveCount = %d, want 2 (single first activation under concurrency)", got)
+		{
+			got := sch.bulk.liveCount.Load()
+			require.Equal(t, int32(2), got, "bulk liveCount = %d, want 2 (single first activation under concurrency)", got)
 		}
-		if got := grown.Load(); got != 1 {
-			t.Fatalf("grow reported growth %d times, want 1 (only the activating request)", got)
+		{
+			got := grown.Load()
+			require.Equal(t, int64(1), got, "grow reported growth %d times, want 1 (only the activating request)", got)
 		}
 	})
 
@@ -849,11 +843,13 @@ func TestGrowConcurrent(t *testing.T) {
 			}()
 		}
 		wg.Wait()
-		if got := sch.bulk.liveCount.Load(); got != 3 {
-			t.Fatalf("bulk liveCount = %d, want 3 (at most one slot added under concurrency)", got)
+		{
+			got := sch.bulk.liveCount.Load()
+			require.Equal(t, int32(3), got, "bulk liveCount = %d, want 3 (at most one slot added under concurrency)", got)
 		}
-		if got := grown.Load(); got != 1 {
-			t.Fatalf("grow reported growth %d times, want 1 (only the activating request)", got)
+		{
+			got := grown.Load()
+			require.Equal(t, int64(1), got, "grow reported growth %d times, want 1 (only the activating request)", got)
 		}
 	})
 }
@@ -862,8 +858,9 @@ func TestGrowReturnValue(t *testing.T) {
 	t.Run("nil while the pool has tier capacity", func(t *testing.T) {
 		sch := newGrowTestScheduler(10, 5, 1, 1)
 		sch.priority.slots[0].active.Store(3)
-		if pool, live := sch.grow(true); pool != nil {
-			t.Fatalf("grow returned pool=%p live=%d with capacity left", pool, live)
+		{
+			pool, live := sch.grow(true)
+			require.Nil(t, pool, "grow returned pool=%p live=%d with capacity left", pool, live)
 		}
 	})
 
@@ -871,26 +868,19 @@ func TestGrowReturnValue(t *testing.T) {
 		sch := newGrowTestScheduler(10, 5, 1, 1)
 		sch.priority.slots[0].active.Store(4)
 		pool, live := sch.grow(true)
-		if pool != sch.priority {
-			t.Fatalf("grow returned %v, want the priority pool", pool)
-		}
-		if live != 2 {
-			t.Fatalf("live = %d, want 2", live)
-		}
-		if got := sch.priority.liveCount.Load(); got != 2 {
-			t.Fatalf("priority liveCount = %d, want 2", got)
+		require.Same(t, sch.priority, pool, "grow returned %v, want the priority pool", pool)
+		require.Equal(t, int32(2), live, "live = %d, want 2", live)
+		{
+			got := sch.priority.liveCount.Load()
+			require.Equal(t, int32(2), got, "priority liveCount = %d, want 2", got)
 		}
 	})
 
 	t.Run("first activation reports 2 slots", func(t *testing.T) {
 		sch := newGrowTestScheduler(10, 5, 0, 0)
 		pool, live := sch.grow(false)
-		if pool != sch.bulk {
-			t.Fatalf("grow returned %v, want the bulk pool", pool)
-		}
-		if live != 2 {
-			t.Fatalf("live = %d, want 2 on first activation", live)
-		}
+		require.Same(t, sch.bulk, pool, "grow returned %v, want the bulk pool", pool)
+		require.Equal(t, int32(2), live, "live = %d, want 2 on first activation", live)
 	})
 
 	t.Run("cross-pool growth reports the sibling pool", func(t *testing.T) {
@@ -899,12 +889,8 @@ func TestGrowReturnValue(t *testing.T) {
 			sch.priority.slots[i].active.Store(4)
 		}
 		pool, live := sch.grow(true)
-		if pool != sch.bulk {
-			t.Fatalf("grow returned %v, want the bulk (sibling) pool", pool)
-		}
-		if live != 2 {
-			t.Fatalf("live = %d, want 2 (first bulk activation)", live)
-		}
+		require.Same(t, sch.bulk, pool, "grow returned %v, want the bulk (sibling) pool", pool)
+		require.Equal(t, int32(2), live, "live = %d, want 2 (first bulk activation)", live)
 	})
 
 	t.Run("nil when both pools are at their caps", func(t *testing.T) {
@@ -913,8 +899,9 @@ func TestGrowReturnValue(t *testing.T) {
 			sch.priority.slots[i].active.Store(4)
 			sch.bulk.slots[i].active.Store(8)
 		}
-		if pool, live := sch.grow(true); pool != nil {
-			t.Fatalf("grow returned pool=%p live=%d with both pools at their caps", pool, live)
+		{
+			pool, live := sch.grow(true)
+			require.Nil(t, pool, "grow returned pool=%p live=%d with both pools at their caps", pool, live)
 		}
 	})
 }
@@ -923,16 +910,19 @@ func TestGrowFirstActivationPerPool(t *testing.T) {
 	sch := newGrowTestScheduler(10, 5, 0, 0)
 
 	sch.grow(true)
-	if got := sch.priority.liveCount.Load(); got != 2 {
-		t.Fatalf("priority liveCount = %d, want 2 on first activation", got)
+	{
+		got := sch.priority.liveCount.Load()
+		require.Equal(t, int32(2), got, "priority liveCount = %d, want 2 on first activation", got)
 	}
-	if got := sch.bulk.liveCount.Load(); got != 0 {
-		t.Fatalf("bulk liveCount = %d, want 0 (lazy, not yet used)", got)
+	{
+		got := sch.bulk.liveCount.Load()
+		require.Zero(t, got, "bulk liveCount = %d, want 0 (lazy, not yet used)", got)
 	}
 
 	sch.grow(false)
-	if got := sch.bulk.liveCount.Load(); got != 2 {
-		t.Fatalf("bulk liveCount = %d, want 2 on first activation", got)
+	{
+		got := sch.bulk.liveCount.Load()
+		require.Equal(t, int32(2), got, "bulk liveCount = %d, want 2 on first activation", got)
 	}
 }
 
@@ -948,32 +938,22 @@ func TestGrowResetsRevivedSlotState(t *testing.T) {
 	sch.bulk.slots[1].expireAt.Store(time.Now().Add(-time.Minute).UnixNano())
 
 	sch.grow(false)
-	if got := sch.bulk.liveCount.Load(); got != 2 {
-		t.Fatalf("bulk liveCount = %d, want 2 on first activation", got)
+	{
+		got := sch.bulk.liveCount.Load()
+		require.Equal(t, int32(2), got, "bulk liveCount = %d, want 2 on first activation", got)
 	}
 	lc := &h2Health{connLifetime: time.Minute}
 	for i, s := range []*transportSlot{sch.bulk.slots[0], sch.bulk.slots[1]} {
-		if s.degraded.Load() {
-			t.Fatalf("slot %d: degraded must be cleared on revival", i)
-		}
-		if s.expiring.Load() {
-			t.Fatalf("slot %d: expiring must be cleared on revival", i)
-		}
-		if s.expireAt.Load() != 0 {
-			t.Fatalf("slot %d: expireAt = %d, want 0 until dialed", i, s.expireAt.Load())
-		}
-		if s.connBytes.Load() != 0 {
-			t.Fatalf("slot %d: connBytes = %d, want 0", i, s.connBytes.Load())
-		}
-		if lc.rotationDue(s, time.Now()) {
-			t.Fatalf("slot %d: revived slot without a connection must not be due for rotation", i)
-		}
-		if slotTierOf(s) != tierActive {
-			t.Fatalf("slot %d: tier = %v, want tierActive", i, slotTierOf(s))
-		}
+		require.False(t, s.degraded.Load(), "slot %d: degraded must be cleared on revival", i)
+		require.False(t, s.expiring.Load(), "slot %d: expiring must be cleared on revival", i)
+		require.Zero(t, s.expireAt.Load(), "slot %d: expireAt = %d, want 0 until dialed", i, s.expireAt.Load())
+		require.Zero(t, s.connBytes.Load(), "slot %d: connBytes = %d, want 0", i, s.connBytes.Load())
+		require.False(t, lc.rotationDue(s, time.Now()), "slot %d: revived slot without a connection must not be due for rotation", i)
+		require.Equal(t, tierActive, slotTierOf(s), "slot %d: tier = %v, want tierActive", i, slotTierOf(s))
 	}
-	if got := sch.pick(false); got != sch.bulk.slots[0] {
-		t.Fatalf("pick(false) = slot %d, want revived bulk slot 0", got.idx)
+	{
+		got := sch.pick(false)
+		require.Same(t, sch.bulk.slots[0], got, "pick(false) = slot %d, want revived bulk slot 0", got.idx)
 	}
 }
 
@@ -986,20 +966,19 @@ func TestRemoveShrinksLiveCountAndLocatesPool(t *testing.T) {
 	sch.priority.liveCount.Store(1)
 	sch.bulk.liveCount.Store(1)
 
-	if !sch.remove(s1) {
-		t.Fatal("idle bulk slot must be removable")
+	require.True(t, sch.remove(s1), "idle bulk slot must be removable")
+	{
+		got := sch.bulk.liveCount.Load()
+		require.Zero(t, got, "bulk liveCount = %d, want 0", got)
 	}
-	if got := sch.bulk.liveCount.Load(); got != 0 {
-		t.Fatalf("bulk liveCount = %d, want 0", got)
-	}
-	if got := sch.priority.liveCount.Load(); got != 1 {
-		t.Fatalf("priority liveCount = %d, want 1 (untouched)", got)
+	{
+		got := sch.priority.liveCount.Load()
+		require.Equal(t, int32(1), got, "priority liveCount = %d, want 1 (untouched)", got)
 	}
 
-	if sch.remove(s0) {
-		t.Fatal("busy slot must not be removable")
-	}
-	if got := sch.priority.liveCount.Load(); got != 1 {
-		t.Fatalf("priority liveCount = %d, want 1", got)
+	require.False(t, sch.remove(s0), "busy slot must not be removable")
+	{
+		got := sch.priority.liveCount.Load()
+		require.Equal(t, int32(1), got, "priority liveCount = %d, want 1", got)
 	}
 }

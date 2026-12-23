@@ -7,6 +7,7 @@ import (
 
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/stats"
+	"github.com/stretchr/testify/require"
 )
 
 func TestEvaluateSlotHealth(t *testing.T) {
@@ -37,14 +38,10 @@ func TestEvaluateSlotHealth(t *testing.T) {
 		lowThroughput(s)
 		for i := range config.DegradedPersistCycles - 1 {
 			lowThroughput(s)
-			if s.degraded.Load() {
-				t.Fatalf("degraded too early at cycle %d", i+1)
-			}
+			require.False(t, s.degraded.Load(), "degraded too early at cycle %d", i+1)
 		}
 		lowThroughput(s)
-		if !s.degraded.Load() {
-			t.Fatal("expected degraded after persist cycles")
-		}
+		require.True(t, s.degraded.Load(), "expected degraded after persist cycles")
 	})
 
 	t.Run("healthy interval resets the slow counter", func(t *testing.T) {
@@ -55,9 +52,7 @@ func TestEvaluateSlotHealth(t *testing.T) {
 		highThroughput(s)
 		lowThroughput(s)
 		lowThroughput(s)
-		if s.degraded.Load() {
-			t.Fatal("expected not degraded after a healthy interval")
-		}
+		require.False(t, s.degraded.Load(), "expected not degraded after a healthy interval")
 	})
 
 	t.Run("clears degraded after consecutive healthy intervals", func(t *testing.T) {
@@ -66,17 +61,11 @@ func TestEvaluateSlotHealth(t *testing.T) {
 		for range config.DegradedPersistCycles {
 			lowThroughput(s)
 		}
-		if !s.degraded.Load() {
-			t.Fatal("expected degraded")
-		}
+		require.True(t, s.degraded.Load(), "expected degraded")
 		highThroughput(s)
-		if !s.degraded.Load() {
-			t.Fatal("cleared too early after a single healthy interval")
-		}
+		require.True(t, s.degraded.Load(), "cleared too early after a single healthy interval")
 		highThroughput(s)
-		if s.degraded.Load() {
-			t.Fatal("expected cleared after recover cycles")
-		}
+		require.False(t, s.degraded.Load(), "expected cleared after recover cycles")
 	})
 
 	t.Run("slots without heavy streams never degrade", func(t *testing.T) {
@@ -84,9 +73,7 @@ func TestEvaluateSlotHealth(t *testing.T) {
 		for range config.DegradedPersistCycles + 2 {
 			lowThroughput(s)
 		}
-		if s.degraded.Load() {
-			t.Fatal("non-heavy slot must not degrade")
-		}
+		require.False(t, s.degraded.Load(), "non-heavy slot must not degrade")
 	})
 
 	t.Run("congested link never degrades", func(t *testing.T) {
@@ -97,9 +84,7 @@ func TestEvaluateSlotHealth(t *testing.T) {
 			s.bytesRecv.Add(10 * 1024)
 			lc.evaluateSlotHealth(0, s, interval, false)
 		}
-		if s.degraded.Load() {
-			t.Fatal("degraded while link congested")
-		}
+		require.False(t, s.degraded.Load(), "degraded while link congested")
 	})
 
 	t.Run("heavy 0->1 transition resets throughput baseline", func(t *testing.T) {
@@ -107,15 +92,11 @@ func TestEvaluateSlotHealth(t *testing.T) {
 		s.bytesRecv.Add(50 * 1024) // 更早的小流留下的陈旧字节
 		// 首个样本只重置基线。
 		lc.evaluateSlotHealth(0, s, interval, true)
-		if s.lowCycles != 0 {
-			t.Fatalf("lowCycles = %d after baseline reset, want 0", s.lowCycles)
-		}
+		require.Equal(t, 0, s.lowCycles, "lowCycles = %d after baseline reset, want 0", s.lowCycles)
 		// 随后的慢周期从重置点开始计数。
 		s.bytesRecv.Add(10 * 1024)
 		lc.evaluateSlotHealth(0, s, interval, true)
-		if s.lowCycles != 1 {
-			t.Fatalf("lowCycles = %d, want 1", s.lowCycles)
-		}
+		require.Equal(t, 1, s.lowCycles, "lowCycles = %d, want 1", s.lowCycles)
 	})
 }
 
@@ -168,18 +149,12 @@ func TestSuspicionInsteadOfDirectMark(t *testing.T) {
 	for range config.DegradedPersistCycles {
 		low()
 	}
-	if s.degraded.Load() {
-		t.Fatal("probe mode must not mark degraded directly")
-	}
-	if !s.suspected {
-		t.Fatal("expected suspicion after persistent low throughput")
-	}
+	require.False(t, s.degraded.Load(), "probe mode must not mark degraded directly")
+	require.True(t, s.suspected, "expected suspicion after persistent low throughput")
 
 	// 一个健康周期无需任何探测即可清除嫌疑。
 	high()
-	if s.suspected {
-		t.Fatal("expected suspicion cleared by healthy throughput")
-	}
+	require.False(t, s.suspected, "expected suspicion cleared by healthy throughput")
 }
 
 func TestNoProbeFuncFallsBackToPassive(t *testing.T) {
@@ -194,12 +169,8 @@ func TestNoProbeFuncFallsBackToPassive(t *testing.T) {
 		s.bytesRecv.Add(10 * 1024)
 		lc.evaluateSlotHealth(0, s, interval, true)
 	}
-	if !s.degraded.Load() {
-		t.Fatal("expected legacy degraded marking without a probe function")
-	}
-	if s.suspected {
-		t.Fatal("legacy mode must not set suspicion")
-	}
+	require.True(t, s.degraded.Load(), "expected legacy degraded marking without a probe function")
+	require.False(t, s.suspected, "legacy mode must not set suspicion")
 }
 
 func TestProbeConfirmDegraded(t *testing.T) {
@@ -210,21 +181,13 @@ func TestProbeConfirmDegraded(t *testing.T) {
 	s.suspected = true
 
 	lc.evaluateProbes(true)
-	if s.degraded.Load() {
-		t.Fatal("degraded after a single slow probe")
-	}
-	if s.probeLowCycles != 1 {
-		t.Fatalf("probeLowCycles = %d, want 1", s.probeLowCycles)
-	}
+	require.False(t, s.degraded.Load(), "degraded after a single slow probe")
+	require.Equal(t, 1, s.probeLowCycles, "probeLowCycles = %d, want 1", s.probeLowCycles)
 
 	s.lastProbeAt = time.Time{} // 绕过冷却
 	lc.evaluateProbes(true)
-	if !s.degraded.Load() {
-		t.Fatal("expected degraded after ProbeConfirmCycles slow probes")
-	}
-	if s.suspected {
-		t.Fatal("expected suspicion cleared once degraded")
-	}
+	require.True(t, s.degraded.Load(), "expected degraded after ProbeConfirmCycles slow probes")
+	require.False(t, s.suspected, "expected suspicion cleared once degraded")
 }
 
 func TestProbeFastClearsSuspicion(t *testing.T) {
@@ -239,15 +202,9 @@ func TestProbeFastClearsSuspicion(t *testing.T) {
 
 	lc.evaluateProbes(true)
 
-	if calls != 1 {
-		t.Fatalf("probe calls = %d, want 1", calls)
-	}
-	if s.suspected {
-		t.Fatal("fast probe must clear suspicion")
-	}
-	if s.degraded.Load() {
-		t.Fatal("fast probe must not mark degraded")
-	}
+	require.Equal(t, 1, calls, "probe calls = %d, want 1", calls)
+	require.False(t, s.suspected, "fast probe must clear suspicion")
+	require.False(t, s.degraded.Load(), "fast probe must not mark degraded")
 }
 
 func TestProbeSlotCountsGetProbe(t *testing.T) {
@@ -263,10 +220,7 @@ func TestProbeSlotCountsGetProbe(t *testing.T) {
 	lc.evaluateProbes(true)
 
 	snap := stats.Collect()
-	if snap.SlotProbes != 1 || snap.SlotProbeGet != 1 || snap.SlotProbeHead != 0 {
-		t.Fatalf("slot probes total/get/head = %d/%d/%d, want 1/1/0",
-			snap.SlotProbes, snap.SlotProbeGet, snap.SlotProbeHead)
-	}
+	require.False(t, snap.SlotProbes != 1 || snap.SlotProbeGet != 1 || snap.SlotProbeHead != 0, "slot probes total/get/head = %d/%d/%d, want 1/1/0", snap.SlotProbes, snap.SlotProbeGet, snap.SlotProbeHead)
 }
 
 // 探测进行中换代：结论属于旧连接，必须丢弃，不能把旧连接的快判决记到新连接头上。
@@ -283,11 +237,8 @@ func TestProbeResultDroppedWhenConnectionChangesDuringProbe(t *testing.T) {
 
 	lc.evaluateProbes(true)
 
-	if s.suspected || s.probeBackoff != 0 || s.probeConn != nil ||
-		!s.probeHoldUntil.IsZero() || !s.lastProbeAt.IsZero() {
-		t.Fatalf("verdict applied across a connection swap: suspected=%v backoff=%d hold=%v lastProbe=%v",
-			s.suspected, s.probeBackoff, s.probeHoldUntil, s.lastProbeAt)
-	}
+	require.False(t, s.suspected || s.probeBackoff != 0 || s.probeConn != nil ||
+		!s.probeHoldUntil.IsZero() || !s.lastProbeAt.IsZero(), "verdict applied across a connection swap: suspected=%v backoff=%d hold=%v lastProbe=%v", s.suspected, s.probeBackoff, s.probeHoldUntil, s.lastProbeAt)
 }
 
 // 已知例外（服务端流上限时 net/http 在同一代再拨一条）同样只是换了连接身份：快判决不能记到
@@ -305,11 +256,8 @@ func TestProbeResultDroppedWhenSecondConnDialedIntoGeneration(t *testing.T) {
 
 	lc.evaluateProbes(true)
 
-	if s.suspected || s.probeBackoff != 0 || s.probeConn != nil ||
-		!s.probeHoldUntil.IsZero() || !s.lastProbeAt.IsZero() {
-		t.Fatalf("verdict applied across a same-generation dial: suspected=%v backoff=%d hold=%v lastProbe=%v",
-			s.suspected, s.probeBackoff, s.probeHoldUntil, s.lastProbeAt)
-	}
+	require.False(t, s.suspected || s.probeBackoff != 0 || s.probeConn != nil ||
+		!s.probeHoldUntil.IsZero() || !s.lastProbeAt.IsZero(), "verdict applied across a same-generation dial: suspected=%v backoff=%d hold=%v lastProbe=%v", s.suspected, s.probeBackoff, s.probeHoldUntil, s.lastProbeAt)
 }
 
 // 探测判定连接无责后，被动低速在静默期内不得再次起疑：慢源站会稳定复现，否则同一槽位会按
@@ -331,29 +279,21 @@ func TestProbeHoldOffResuspicion(t *testing.T) {
 	for range config.DegradedPersistCycles {
 		low()
 	}
-	if !s.suspected {
-		t.Fatal("expected suspicion before the probe")
-	}
+	require.True(t, s.suspected, "expected suspicion before the probe")
 
 	lc.evaluateProbes(true)
-	if s.suspected {
-		t.Fatal("fast probe must clear suspicion")
-	}
+	require.False(t, s.suspected, "fast probe must clear suspicion")
 
 	for range config.DegradedPersistCycles + 1 {
 		low()
 	}
-	if s.suspected {
-		t.Fatal("slow throughput inside the hold must not re-arm suspicion")
-	}
+	require.False(t, s.suspected, "slow throughput inside the hold must not re-arm suspicion")
 
 	s.probeHoldUntil = time.Now().Add(-time.Second)
 	for range config.DegradedPersistCycles {
 		low()
 	}
-	if !s.suspected {
-		t.Fatal("expected suspicion once the hold expired")
-	}
+	require.True(t, s.suspected, "expected suspicion once the hold expired")
 }
 
 // 探测状态属于某一条连接：连接在两次健康周期之间被换掉并立刻重拨时，健康循环看不到
@@ -379,10 +319,7 @@ func TestProbeStateDroppedOnConnectionReplacement(t *testing.T) {
 
 	lc.evaluateSlotHealth(0, s, interval, true)
 	lc.evaluateProbes(true)
-	if s.suspected || s.probeBackoff != 0 || !s.probeHoldUntil.IsZero() || calls != 0 {
-		t.Fatalf("stale probe state survived the replacement: suspected=%v backoff=%d hold=%v calls=%d",
-			s.suspected, s.probeBackoff, s.probeHoldUntil, calls)
-	}
+	require.False(t, s.suspected || s.probeBackoff != 0 || !s.probeHoldUntil.IsZero() || calls != 0, "stale probe state survived the replacement: suspected=%v backoff=%d hold=%v calls=%d", s.suspected, s.probeBackoff, s.probeHoldUntil, calls)
 
 	// 新连接重新积累低速周期后必须从基础冷却开始，而不是继承旧连接的退避。
 	low := func() {
@@ -392,13 +329,9 @@ func TestProbeStateDroppedOnConnectionReplacement(t *testing.T) {
 	for range config.DegradedPersistCycles {
 		low()
 	}
-	if !s.suspected {
-		t.Fatal("expected suspicion to re-arm on the replacement connection")
-	}
+	require.True(t, s.suspected, "expected suspicion to re-arm on the replacement connection")
 	lc.evaluateProbes(true)
-	if calls != 1 {
-		t.Fatalf("probe calls = %d, want 1: the replacement must not inherit the old cooldown", calls)
-	}
+	require.Equal(t, 1, calls, "probe calls = %d, want 1: the replacement must not inherit the old cooldown", calls)
 }
 
 func TestProbeUnsupportedFallsBackToPassive(t *testing.T) {
@@ -409,14 +342,10 @@ func TestProbeUnsupportedFallsBackToPassive(t *testing.T) {
 	s.suspected = true
 
 	lc.evaluateProbes(true)
-	if lc.probeUnsupported {
-		t.Fatal("unsupported too early after a single verdict")
-	}
+	require.False(t, lc.probeUnsupported, "unsupported too early after a single verdict")
 	s.lastProbeAt = time.Time{}
 	lc.evaluateProbes(true)
-	if !lc.probeUnsupported {
-		t.Fatal("expected probeUnsupported after two verdicts")
-	}
+	require.True(t, lc.probeUnsupported, "expected probeUnsupported after two verdicts")
 
 	// 被动采样器现在直接标记 degraded（传统行为）。
 	interval := config.HealthCheckInterval
@@ -427,9 +356,7 @@ func TestProbeUnsupportedFallsBackToPassive(t *testing.T) {
 		s.bytesRecv.Add(10 * 1024)
 		lc.evaluateSlotHealth(0, s, interval, true)
 	}
-	if !s.degraded.Load() {
-		t.Fatal("expected legacy degraded marking after fallback")
-	}
+	require.True(t, s.degraded.Load(), "expected legacy degraded marking after fallback")
 }
 
 func TestProbeInconclusiveKeepsState(t *testing.T) {
@@ -441,15 +368,9 @@ func TestProbeInconclusiveKeepsState(t *testing.T) {
 
 	lc.evaluateProbes(true)
 
-	if !s.suspected {
-		t.Fatal("inconclusive probe must keep suspicion")
-	}
-	if s.probeLowCycles != 0 {
-		t.Fatalf("probeLowCycles = %d, want 0", s.probeLowCycles)
-	}
-	if lc.probeUnsupported {
-		t.Fatal("inconclusive must not count as unsupported")
-	}
+	require.True(t, s.suspected, "inconclusive probe must keep suspicion")
+	require.Equal(t, 0, s.probeLowCycles, "probeLowCycles = %d, want 0", s.probeLowCycles)
+	require.False(t, lc.probeUnsupported, "inconclusive must not count as unsupported")
 }
 
 func TestProbeCooldown(t *testing.T) {
@@ -464,9 +385,7 @@ func TestProbeCooldown(t *testing.T) {
 
 	lc.evaluateProbes(true)
 
-	if calls != 0 {
-		t.Fatal("probe must be skipped within the cooldown")
-	}
+	require.Equal(t, 0, calls, "probe must be skipped within the cooldown")
 }
 
 // 得不出结论的探测按连续次数退避：只有 ProbeCooldown 的话同一槽位会无限重试。
@@ -478,12 +397,8 @@ func TestProbeInconclusiveBacksOff(t *testing.T) {
 	s.suspected = true
 
 	lc.evaluateProbes(true)
-	if s.probeBackoff != 1 {
-		t.Fatalf("probeBackoff = %d after one inconclusive probe, want 1", s.probeBackoff)
-	}
-	if !s.suspected {
-		t.Fatal("an inconclusive probe must keep suspicion")
-	}
+	require.Equal(t, 1, s.probeBackoff, "probeBackoff = %d after one inconclusive probe, want 1", s.probeBackoff)
+	require.True(t, s.suspected, "an inconclusive probe must keep suspicion")
 
 	// 退避期内即使已过 ProbeCooldown 也不得重试。
 	calls := 0
@@ -493,16 +408,12 @@ func TestProbeInconclusiveBacksOff(t *testing.T) {
 	}
 	s.lastProbeAt = time.Now().Add(-config.ProbeCooldown)
 	lc.evaluateProbes(true)
-	if calls != 0 {
-		t.Fatalf("probe calls = %d inside the backoff, want 0", calls)
-	}
+	require.Equal(t, 0, calls, "probe calls = %d inside the backoff, want 0", calls)
 
 	// 退避到期后重试，退避继续翻倍。
 	s.lastProbeAt = time.Now().Add(-2 * config.ProbeCooldown)
 	lc.evaluateProbes(true)
-	if calls != 1 || s.probeBackoff != 2 {
-		t.Fatalf("calls = %d, probeBackoff = %d, want 1/2", calls, s.probeBackoff)
-	}
+	require.False(t, calls != 1 || s.probeBackoff != 2, "calls = %d, probeBackoff = %d, want 1/2", calls, s.probeBackoff)
 
 	// 结论性判决把退避清零。
 	lc.probeFunc = func(context.Context, *transportSlot) (float64, probeVerdict) {
@@ -511,9 +422,7 @@ func TestProbeInconclusiveBacksOff(t *testing.T) {
 	s.lastProbeAt = time.Time{}
 	s.suspected = true
 	lc.evaluateProbes(true)
-	if s.probeBackoff != 0 {
-		t.Fatalf("probeBackoff = %d after a conclusive verdict, want 0", s.probeBackoff)
-	}
+	require.Equal(t, 0, s.probeBackoff, "probeBackoff = %d after a conclusive verdict, want 0", s.probeBackoff)
 }
 
 // 空闲与恢复都不属于"连续 inconclusive"的判定序列：退避必须清零，否则零散的探测会把
@@ -532,10 +441,7 @@ func TestProbeProgressResetOnRecoveryAndIdle(t *testing.T) {
 	lc.evaluateSlotHealth(0, s, interval, true) // 基线
 	s.bytesRecv.Add(int64(config.DegradedThroughputThreshold) * int64(interval/time.Second))
 	lc.evaluateSlotHealth(0, s, interval, true)
-	if s.suspected || s.probeBackoff != 0 || s.probeLowCycles != 0 {
-		t.Fatalf("after recovery: suspected=%v backoff=%d lowCycles=%d, want false/0/0",
-			s.suspected, s.probeBackoff, s.probeLowCycles)
-	}
+	require.False(t, s.suspected || s.probeBackoff != 0 || s.probeLowCycles != 0, "after recovery: suspected=%v backoff=%d lowCycles=%d, want false/0/0", s.suspected, s.probeBackoff, s.probeLowCycles)
 
 	// 空闲：重流结束。
 	s.suspected = true
@@ -543,21 +449,21 @@ func TestProbeProgressResetOnRecoveryAndIdle(t *testing.T) {
 	s.probeLowCycles = 1
 	s.heavy.Store(0)
 	lc.evaluateSlotHealth(0, s, interval, true)
-	if s.suspected || s.probeBackoff != 0 || s.probeLowCycles != 0 {
-		t.Fatalf("after idle: suspected=%v backoff=%d lowCycles=%d, want false/0/0",
-			s.suspected, s.probeBackoff, s.probeLowCycles)
-	}
+	require.False(t, s.suspected || s.probeBackoff != 0 || s.probeLowCycles != 0, "after idle: suspected=%v backoff=%d lowCycles=%d, want false/0/0", s.suspected, s.probeBackoff, s.probeLowCycles)
 }
 
 func TestProbeCooldownBackoffCap(t *testing.T) {
-	if got := probeCooldown(0); got != config.ProbeCooldown {
-		t.Fatalf("probeCooldown(0) = %v, want %v", got, config.ProbeCooldown)
+	{
+		got := probeCooldown(0)
+		require.Equal(t, config.ProbeCooldown, got, "probeCooldown(0) = %v, want %v", got, config.ProbeCooldown)
 	}
-	if got := probeCooldown(1); got != 2*config.ProbeCooldown {
-		t.Fatalf("probeCooldown(1) = %v, want %v", got, 2*config.ProbeCooldown)
+	{
+		got := probeCooldown(1)
+		require.Equal(t, 2*config.ProbeCooldown, got, "probeCooldown(1) = %v, want %v", got, 2*config.ProbeCooldown)
 	}
-	if got := probeCooldown(64); got != config.ProbeMaxBackoff {
-		t.Fatalf("probeCooldown(64) = %v, want the cap %v", got, config.ProbeMaxBackoff)
+	{
+		got := probeCooldown(64)
+		require.Equal(t, config.ProbeMaxBackoff, got, "probeCooldown(64) = %v, want the cap %v", got, config.ProbeMaxBackoff)
 	}
 }
 
@@ -573,12 +479,8 @@ func TestProbeMaxPerInterval(t *testing.T) {
 
 	lc.evaluateProbes(true)
 
-	if calls != config.ProbeMaxPerInterval {
-		t.Fatalf("probe calls = %d, want %d", calls, config.ProbeMaxPerInterval)
-	}
-	if sch.priority.slots[2].probeLowCycles != 0 {
-		t.Fatal("the third suspect must wait for the next tick")
-	}
+	require.Equal(t, config.ProbeMaxPerInterval, calls, "probe calls = %d, want %d", calls, config.ProbeMaxPerInterval)
+	require.Equal(t, 0, sch.priority.slots[2].probeLowCycles, "the third suspect must wait for the next tick")
 }
 
 // 被怀疑的连接已不在这一代时不得探测：判据是连接作用域的，嫌疑随连接一起作废。
@@ -595,12 +497,8 @@ func TestProbeSkippedWithoutConnection(t *testing.T) {
 
 	lc.evaluateProbes(true)
 
-	if calls != 0 {
-		t.Fatalf("probe calls = %d without a connection, want 0", calls)
-	}
-	if s.suspected || s.probeLowCycles != 0 {
-		t.Fatal("stale suspicion must be dropped together with its connection")
-	}
+	require.Equal(t, 0, calls, "probe calls = %d without a connection, want 0", calls)
+	require.False(t, s.suspected || s.probeLowCycles != 0, "stale suspicion must be dropped together with its connection")
 }
 
 // 观测不到连接身份的适配器（h3）只能按池粒度降级：池还活着时探测必须执行，否则这条槽位
@@ -619,12 +517,8 @@ func TestProbeRunsForPoolLevelSlot(t *testing.T) {
 
 	lc.evaluateProbes(true)
 
-	if calls != 1 {
-		t.Fatalf("probe calls = %d, want 1", calls)
-	}
-	if !s.degraded.Load() {
-		t.Fatal("a slow pool-level slot must be marked degraded")
-	}
+	require.Equal(t, 1, calls, "probe calls = %d, want 1", calls)
+	require.True(t, s.degraded.Load(), "a slow pool-level slot must be marked degraded")
 }
 
 // 池里也没有活连接时仍然不得探测：那时结论会属于一条不存在的连接。
@@ -640,9 +534,7 @@ func TestProbeStillSkippedWithoutPoolOrConn(t *testing.T) {
 
 	lc.evaluateProbes(true)
 
-	if calls != 0 {
-		t.Fatalf("probe calls = %d without a connection or a live pool, want 0", calls)
-	}
+	require.Equal(t, 0, calls, "probe calls = %d without a connection or a live pool, want 0", calls)
 }
 
 func TestProbesPausedOnCongestedLink(t *testing.T) {
@@ -655,9 +547,7 @@ func TestProbesPausedOnCongestedLink(t *testing.T) {
 
 	lc.evaluateProbes(false)
 
-	if calls != 0 {
-		t.Fatal("no probes while the link is congested")
-	}
+	require.Equal(t, 0, calls, "no probes while the link is congested")
 }
 
 func TestProbesDisabledWithoutProbeFunc(t *testing.T) {
@@ -666,9 +556,7 @@ func TestProbesDisabledWithoutProbeFunc(t *testing.T) {
 
 	lc.evaluateProbes(true)
 
-	if sch.priority.slots[0].probeLowCycles != 0 {
-		t.Fatal("no probing without a probe function")
-	}
+	require.Equal(t, 0, sch.priority.slots[0].probeLowCycles, "no probing without a probe function")
 }
 
 func TestRotationDue(t *testing.T) {
@@ -677,9 +565,7 @@ func TestRotationDue(t *testing.T) {
 		lc := &h2Health{connLifetime: time.Minute}
 		s := &transportSlot{}
 		s.expireAt.Store(now.Add(-2 * time.Minute).UnixNano())
-		if !lc.rotationDue(s, now) {
-			t.Fatal("expected rotation due by age")
-		}
+		require.True(t, lc.rotationDue(s, now), "expected rotation due by age")
 	})
 
 	t.Run("bytes exceeded", func(t *testing.T) {
@@ -687,9 +573,7 @@ func TestRotationDue(t *testing.T) {
 		s := &transportSlot{}
 		s.expireAt.Store(now.Add(time.Hour).UnixNano())
 		s.connBytes.Store(2048)
-		if !lc.rotationDue(s, now) {
-			t.Fatal("expected rotation due by bytes")
-		}
+		require.True(t, lc.rotationDue(s, now), "expected rotation due by bytes")
 	})
 
 	t.Run("fresh connection not due", func(t *testing.T) {
@@ -697,17 +581,13 @@ func TestRotationDue(t *testing.T) {
 		s := &transportSlot{}
 		s.expireAt.Store(now.Add(time.Minute).UnixNano())
 		s.connBytes.Store(512)
-		if lc.rotationDue(s, now) {
-			t.Fatal("fresh connection must not rotate")
-		}
+		require.False(t, lc.rotationDue(s, now), "fresh connection must not rotate")
 	})
 
 	t.Run("never dialed slot not due by age", func(t *testing.T) {
 		lc := &h2Health{connLifetime: time.Minute}
 		s := &transportSlot{}
-		if lc.rotationDue(s, now) {
-			t.Fatal("undialed slot must not rotate")
-		}
+		require.False(t, lc.rotationDue(s, now), "undialed slot must not rotate")
 	})
 }
 
@@ -717,9 +597,7 @@ func TestRotationLifetimeJitter(t *testing.T) {
 	min, max := base-span, base+span
 	for range 1000 {
 		got := rotationLifetime(base)
-		if got < min || got > max {
-			t.Fatalf("rotationLifetime(%v) = %v, want within [%v, %v]", base, got, min, max)
-		}
+		require.False(t, got < min || got > max, "rotationLifetime(%v) = %v, want within [%v, %v]", base, got, min, max)
 	}
 }
 
@@ -732,28 +610,18 @@ func TestEvaluateRotation(t *testing.T) {
 		s.active.Store(1)
 		// 第一轮：仍然忙碌，只标记 expiring。
 		lc.evaluateRotation(0, s)
-		if !s.expiring.Load() {
-			t.Fatal("expected expiring mark")
-		}
+		require.True(t, s.expiring.Load(), "expected expiring mark")
 		// 第二轮：现在空闲，轮换完成并清除标记。
 		// 截止时间与字节数也被清零，因此已完成的轮换不会
 		// 在复用连接的状态上再次触发。
 		s.active.Store(0)
 		lc.evaluateRotation(0, s)
-		if s.expiring.Load() {
-			t.Fatal("expected expiring cleared after rotation")
-		}
-		if s.expireAt.Load() != 0 {
-			t.Fatalf("expireAt = %d, want 0 after rotation completed", s.expireAt.Load())
-		}
-		if s.connBytes.Load() != 0 {
-			t.Fatalf("connBytes = %d, want 0 after rotation completed", s.connBytes.Load())
-		}
+		require.False(t, s.expiring.Load(), "expected expiring cleared after rotation")
+		require.Zero(t, s.expireAt.Load(), "expireAt = %d, want 0 after rotation completed", s.expireAt.Load())
+		require.Zero(t, s.connBytes.Load(), "connBytes = %d, want 0 after rotation completed", s.connBytes.Load())
 		// 第三轮：槽位已无连接，因此每次 tick 都不得再次标记 expiring。
 		lc.evaluateRotation(0, s)
-		if s.expiring.Load() {
-			t.Fatal("expected no expiring mark after rotation completed")
-		}
+		require.False(t, s.expiring.Load(), "expected no expiring mark after rotation completed")
 	})
 
 	t.Run("fresh connection not expiring", func(t *testing.T) {
@@ -761,9 +629,7 @@ func TestEvaluateRotation(t *testing.T) {
 		s := slotWithPool()
 		s.expireAt.Store(time.Now().Add(time.Hour).UnixNano())
 		lc.evaluateRotation(0, s)
-		if s.expiring.Load() {
-			t.Fatal("fresh connection must not expire")
-		}
+		require.False(t, s.expiring.Load(), "fresh connection must not expire")
 	})
 }
 
@@ -779,26 +645,14 @@ func TestResetRotationClearsMarks(t *testing.T) {
 
 	s.resetRotation()
 
-	if s.degraded.Load() {
-		t.Fatal("expected degraded cleared")
-	}
-	if s.expiring.Load() {
-		t.Fatal("expected expiring cleared")
-	}
-	if s.reverify.Load() {
-		t.Fatal("expected the suspend suspicion cleared with the connection")
-	}
-	if s.connBytes.Load() != 0 {
-		t.Fatalf("connBytes = %d, want 0", s.connBytes.Load())
-	}
-	if s.expireAt.Load() != 0 {
-		t.Fatalf("expireAt = %d, want 0 (no connection yet)", s.expireAt.Load())
-	}
+	require.False(t, s.degraded.Load(), "expected degraded cleared")
+	require.False(t, s.expiring.Load(), "expected expiring cleared")
+	require.False(t, s.reverify.Load(), "expected the suspend suspicion cleared with the connection")
+	require.Zero(t, s.connBytes.Load(), "connBytes = %d, want 0", s.connBytes.Load())
+	require.Zero(t, s.expireAt.Load(), "expireAt = %d, want 0 (no connection yet)", s.expireAt.Load())
 	// 没有连接的槽位绝不能被判为过期。
 	lc := &h2Health{connLifetime: time.Minute}
-	if lc.rotationDue(s, time.Now()) {
-		t.Fatal("slot without a connection must not be due for rotation")
-	}
+	require.False(t, lc.rotationDue(s, time.Now()), "slot without a connection must not be due for rotation")
 }
 
 func TestResetConnClearsMarks(t *testing.T) {
@@ -813,19 +667,12 @@ func TestResetConnClearsMarks(t *testing.T) {
 
 	s.resetConn(time.Hour)
 
-	if s.degraded.Load() {
-		t.Fatal("expected degraded cleared on a fresh connection")
-	}
-	if s.expiring.Load() {
-		t.Fatal("expected expiring cleared on a fresh connection")
-	}
-	if s.reverify.Load() {
-		t.Fatal("expected the suspend suspicion cleared on a fresh connection")
-	}
-	if s.connBytes.Load() != 0 {
-		t.Fatalf("connBytes = %d, want 0", s.connBytes.Load())
-	}
-	if expireAt := s.expireAt.Load(); expireAt <= time.Now().UnixNano() {
-		t.Fatalf("expireAt = %d, want a future deadline", expireAt)
+	require.False(t, s.degraded.Load(), "expected degraded cleared on a fresh connection")
+	require.False(t, s.expiring.Load(), "expected expiring cleared on a fresh connection")
+	require.False(t, s.reverify.Load(), "expected the suspend suspicion cleared on a fresh connection")
+	require.Zero(t, s.connBytes.Load(), "connBytes = %d, want 0", s.connBytes.Load())
+	{
+		expireAt := s.expireAt.Load()
+		require.Greater(t, expireAt, time.Now().UnixNano(), "expireAt = %d, want a future deadline", expireAt)
 	}
 }

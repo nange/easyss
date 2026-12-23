@@ -11,6 +11,8 @@ import (
 
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/crypto"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // 超长输入仍是合法 base64：长度预检查一旦挪到解码之后，超长头会先被解码（1MB 头约 750KB 缓冲）。
@@ -24,23 +26,25 @@ func TestDecodeXESRejectsBeforeDecoding(t *testing.T) {
 		strings.Repeat("A", 64<<10),
 		huge,
 	} {
-		if _, err := decodeXES(s); err == nil {
-			t.Errorf("decodeXES(%d chars) succeeded, want rejection by length", len(s))
+		{
+			_, err := decodeXES(s)
+			require.Error(t, err, "decodeXES(%d chars) succeeded, want rejection by length", len(s))
 		}
 	}
 
 	// 只断言返回 error 抓不到顺序倒退：先解码再按解码长度校验同样报错，分配才是可观测差异。
-	if n := testing.AllocsPerRun(10, func() { _, _ = decodeXES(huge) }); n != 0 {
-		t.Errorf("length-rejected header decoded anyway: %v allocs/op", n)
+	{
+		n := testing.AllocsPerRun(10, func() { _, _ = decodeXES(huge) })
+		assert.Zero(t, n, "length-rejected header decoded anyway: %v allocs/op", n)
 	}
 
 	want := bytes.Repeat([]byte{0x5a}, 16)
 	b, err := decodeXES(base64.RawURLEncoding.EncodeToString(want))
-	if err != nil || !bytes.Equal(b, want) {
-		t.Fatalf("valid 22-char header: bytes=%d err=%v", len(b), err)
-	}
-	if _, err := decodeXES(strings.Repeat("!", xesSaltB64Len)); err == nil {
-		t.Error("22 invalid base64url characters decoded without error")
+	require.NoError(t, err, "valid 22-char header: bytes=%d err=%v", len(b), err)
+	require.Equal(t, want, b, "valid 22-char header: bytes=%d err=%v", len(b), err)
+	{
+		_, err := decodeXES(strings.Repeat("!", xesSaltB64Len))
+		require.Error(t, err, "22 invalid base64url characters decoded without error")
 	}
 }
 
@@ -71,27 +75,21 @@ func TestOversizedXESHeaderFallsBack(t *testing.T) {
 // 拒成伪装页，这里失败比线上全量回落更早暴露。
 func TestXESLengthMatchesCryptoSalt(t *testing.T) {
 	salt, err := crypto.GenerateSalt()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := base64.RawURLEncoding.EncodedLen(len(salt)); got != xesSaltB64Len {
-		t.Fatalf("crypto salt encodes to %d chars, x-es precheck expects %d", got, xesSaltB64Len)
+	require.NoError(t, err)
+	{
+		got := base64.RawURLEncoding.EncodedLen(len(salt))
+		require.Equal(t, xesSaltB64Len, got, "crypto salt encodes to %d chars, x-es precheck expects %d", got, xesSaltB64Len)
 	}
 	token, err := crypto.ProbeToken(masterKeyForTest())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(token) != xesSaltB64Len {
-		t.Fatalf("probe token is %d chars, x-es precheck expects %d", len(token), xesSaltB64Len)
-	}
+	require.NoError(t, err)
+	require.Len(t, token, xesSaltB64Len, "probe token is %d chars, x-es precheck expects %d", len(token), xesSaltB64Len)
 }
 
 func requireFallbackHTML(t *testing.T, rec *httptest.ResponseRecorder) {
 	t.Helper()
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200 fallback", rec.Code)
-	}
-	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
-		t.Fatalf("Content-Type = %q, want text/html fallback", ct)
+	require.Equal(t, http.StatusOK, rec.Code, "status = %d, want 200 fallback", rec.Code)
+	{
+		ct := rec.Header().Get("Content-Type")
+		require.True(t, strings.HasPrefix(ct, "text/html"), "Content-Type = %q, want text/html fallback", ct)
 	}
 }

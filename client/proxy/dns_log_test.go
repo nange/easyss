@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -14,6 +13,7 @@ import (
 	easydns "github.com/nange/easyss/v3/client/dns"
 	"github.com/nange/easyss/v3/client/router"
 	"github.com/nange/easyss/v3/log"
+	"github.com/stretchr/testify/require"
 )
 
 func TestDNSLogOnceMarksFirstOnly(t *testing.T) {
@@ -21,15 +21,9 @@ func TestDNSLogOnceMarksFirstOnly(t *testing.T) {
 
 	var s dnsLogOnce
 	key := dnsLogKey("example.com", "A")
-	if !s.mark(key) {
-		t.Fatal("first mark should report first")
-	}
-	if s.mark(key) {
-		t.Fatal("repeat mark should not report first")
-	}
-	if !s.mark(dnsLogKey("example.com", "AAAA")) {
-		t.Fatal("A and AAAA must be tracked independently")
-	}
+	require.True(t, s.mark(key), "first mark should report first")
+	require.False(t, s.mark(key), "repeat mark should not report first")
+	require.True(t, s.mark(dnsLogKey("example.com", "AAAA")), "A and AAAA must be tracked independently")
 }
 
 func TestDNSLogOnceEvictsOldest(t *testing.T) {
@@ -37,21 +31,13 @@ func TestDNSLogOnceEvictsOldest(t *testing.T) {
 
 	var s dnsLogOnce
 	for i := range dnsLogOnceCap {
-		if !s.mark(fmt.Sprintf("d%d.example.com", i)) {
-			t.Fatalf("mark %d should be first", i)
-		}
+		require.True(t, s.mark(fmt.Sprintf("d%d.example.com", i)), "mark %d should be first", i)
 	}
 
 	// 集合满后只有插入新键才淘汰最旧的键。
-	if !s.mark("new.example.com") {
-		t.Fatal("a new key must still be first")
-	}
-	if !s.mark("d0.example.com") {
-		t.Fatal("the evicted key should be first again")
-	}
-	if s.mark(fmt.Sprintf("d%d.example.com", dnsLogOnceCap-1)) {
-		t.Fatal("a recent key should still be remembered")
-	}
+	require.True(t, s.mark("new.example.com"), "a new key must still be first")
+	require.True(t, s.mark("d0.example.com"), "the evicted key should be first again")
+	require.False(t, s.mark(fmt.Sprintf("d%d.example.com", dnsLogOnceCap-1)), "a recent key should still be remembered")
 }
 
 func TestPlanMarksFirstQueryOnce(t *testing.T) {
@@ -61,25 +47,20 @@ func TestPlanMarksFirstQueryOnce(t *testing.T) {
 	query := new(dns.Msg)
 	query.SetQuestion("example.com.", dns.TypeA)
 
-	if !d.plan(query).first {
-		t.Fatal("first plan should mark the query as first")
-	}
-	if d.plan(query).first {
-		t.Fatal("second plan must not mark the query as first")
-	}
+	require.True(t, d.plan(query).first, "first plan should mark the query as first")
+	require.False(t, d.plan(query).first, "second plan must not mark the query as first")
 
 	aaaa := new(dns.Msg)
 	aaaa.SetQuestion("example.com.", dns.TypeAAAA)
-	if !d.plan(aaaa).first {
-		t.Fatal("AAAA is a separate resolution and should be first")
-	}
+	require.True(t, d.plan(aaaa).first, "AAAA is a separate resolution and should be first")
 }
 
 func TestDNSLogKeyIgnoresCase(t *testing.T) {
 	t.Parallel()
 
-	if a, b := dnsLogKey("WWW.Example.COM", "A"), dnsLogKey("www.example.com", "A"); a != b {
-		t.Fatalf("dnsLogKey must normalize case: %q != %q", a, b)
+	{
+		a, b := dnsLogKey("WWW.Example.COM", "A"), dnsLogKey("www.example.com", "A")
+		require.Equal(t, b, a, "dnsLogKey must normalize case: %q != %q", a, b)
 	}
 }
 
@@ -93,12 +74,8 @@ func TestPlanSeparatesUnknownQTypes(t *testing.T) {
 		return msg
 	}
 
-	if !d.plan(question(65000)).first {
-		t.Fatal("the first query should be first")
-	}
-	if !d.plan(question(65001)).first {
-		t.Fatal("unknown qtypes must not share a dedupe key")
-	}
+	require.True(t, d.plan(question(65000)).first, "the first query should be first")
+	require.True(t, d.plan(question(65001)).first, "unknown qtypes must not share a dedupe key")
 }
 
 // 以下用例替换全局 logger，属进程级共享状态，不能并行。
@@ -115,20 +92,24 @@ func TestFirstSyncQueryLoggedAtInfo(t *testing.T) {
 		dst:  "dst",
 	}
 
-	if _, err := d.executeSync(ex, query, ""); err != nil {
-		t.Fatalf("executeSync: %v", err)
+	{
+		_, err := d.executeSync(ex, query, "")
+		require.NoError(t, err, "executeSync")
 	}
 	ex.plan.first = false
-	if _, err := d.executeSync(ex, query, ""); err != nil {
-		t.Fatalf("executeSync repeat: %v", err)
+	{
+		_, err := d.executeSync(ex, query, "")
+		require.NoError(t, err, "executeSync repeat")
 	}
 
 	for _, msg := range []string{"[DNS_DIRECT]", "[DNS_DIRECT] result"} {
-		if got := rec.count(slog.LevelInfo, msg); got != 1 {
-			t.Fatalf("%q should be logged at info once, got %d", msg, got)
+		{
+			got := rec.count(slog.LevelInfo, msg)
+			require.Equal(t, 1, got, "%q should be logged at info once, got %d", msg, got)
 		}
-		if got := rec.count(slog.LevelDebug, msg); got != 1 {
-			t.Fatalf("%q should be logged at debug once for the repeat query, got %d", msg, got)
+		{
+			got := rec.count(slog.LevelDebug, msg)
+			require.Equal(t, 1, got, "%q should be logged at debug once for the repeat query, got %d", msg, got)
 		}
 	}
 }
@@ -152,11 +133,13 @@ func TestFirstProxiedAnswerLoggedAtInfo(t *testing.T) {
 		d.finishProxied(resp, "proxied.example.com", "src", "dst")
 	}
 
-	if got := rec.count(slog.LevelInfo, "[DNS_PROXY] result"); got != 1 {
-		t.Fatalf("first proxied answer should be logged at info once, got %d", got)
+	{
+		got := rec.count(slog.LevelInfo, "[DNS_PROXY] result")
+		require.Equal(t, 1, got, "first proxied answer should be logged at info once, got %d", got)
 	}
-	if got := rec.count(slog.LevelDebug, "[DNS_PROXY] result"); got != 1 {
-		t.Fatalf("repeat proxied answer should be logged at debug once, got %d", got)
+	{
+		got := rec.count(slog.LevelDebug, "[DNS_PROXY] result")
+		require.Equal(t, 1, got, "repeat proxied answer should be logged at debug once, got %d", got)
 	}
 }
 
@@ -176,34 +159,42 @@ func TestFirstCacheHitLogsAnswersAndConsumesAnswer(t *testing.T) {
 	})
 	// 命中哪一份缓存取决于内置直连列表，两份都填，只固定"命中"这件事。
 	for _, isDirect := range []bool{true, false} {
-		if err := d.cache.Set(resp, isDirect); err != nil {
-			t.Fatalf("cache.Set(direct=%v): %v", isDirect, err)
+		{
+			err := d.cache.Set(resp, isDirect)
+			require.NoError(t, err, "cache.Set(direct=%v)", isDirect)
 		}
 	}
 
-	if plan := d.plan(query); plan.action != dnsActionCacheHit {
-		t.Fatalf("action = %v, want cache-hit", plan.action)
+	{
+		plan := d.plan(query)
+		require.Equal(t, dnsActionCacheHit, plan.action, "action = %v, want cache-hit", plan.action)
 	}
-	if got := rec.count(slog.LevelInfo, "[DNS_CACHE] hit"); got != 1 {
-		t.Fatalf("first cache hit should be logged at info once, got %d", got)
+	{
+		got := rec.count(slog.LevelInfo, "[DNS_CACHE] hit")
+		require.Equal(t, 1, got, "first cache hit should be logged at info once, got %d", got)
 	}
-	if got := rec.attr(slog.LevelInfo, "[DNS_CACHE] hit", "answers"); !strings.Contains(got, "1.2.3.4") {
-		t.Fatalf("first cache hit should carry the cached answers, got %q", got)
+	{
+		got := rec.attr(slog.LevelInfo, "[DNS_CACHE] hit", "answers")
+		require.Contains(t, got, "1.2.3.4", "first cache hit should carry the cached answers, got %q", got)
 	}
 
-	if plan := d.plan(query); plan.first {
-		t.Fatal("second plan must not report first")
+	{
+		plan := d.plan(query)
+		require.False(t, plan.first, "second plan must not report first")
 	}
-	if got := rec.count(slog.LevelDebug, "[DNS_CACHE] hit"); got != 1 {
-		t.Fatalf("repeat cache hit should be logged at debug once, got %d", got)
+	{
+		got := rec.count(slog.LevelDebug, "[DNS_CACHE] hit")
+		require.Equal(t, 1, got, "repeat cache hit should be logged at debug once, got %d", got)
 	}
 
 	d.finishProxied(resp, "cached.example.com", "src", "dst")
-	if got := rec.count(slog.LevelInfo, "[DNS_PROXY] result"); got != 0 {
-		t.Fatalf("cache hit already consumed the first answer, got %d info result lines", got)
+	{
+		got := rec.count(slog.LevelInfo, "[DNS_PROXY] result")
+		require.Equal(t, 0, got, "cache hit already consumed the first answer, got %d info result lines", got)
 	}
-	if got := rec.count(slog.LevelDebug, "[DNS_PROXY] result"); got != 1 {
-		t.Fatalf("repeat answer should be logged at debug once, got %d", got)
+	{
+		got := rec.count(slog.LevelDebug, "[DNS_PROXY] result")
+		require.Equal(t, 1, got, "repeat answer should be logged at debug once, got %d", got)
 	}
 }
 
@@ -276,9 +267,7 @@ func newTestDNSInterceptor(t *testing.T, ipv6Rule router.IPV6Rule, dnsAddr strin
 	t.Helper()
 
 	rt, err := router.New(router.Config{ProxyRule: router.ProxyRuleAuto, IPV6Rule: ipv6Rule})
-	if err != nil {
-		t.Fatalf("router.New: %v", err)
-	}
+	require.NoError(t, err, "router.New")
 	d := &dnsInterceptor{
 		router:      rt,
 		cache:       easydns.NewCache(""),
@@ -303,9 +292,7 @@ func startTestDNSResponder(t *testing.T) string {
 	t.Helper()
 
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen udp: %v", err)
-	}
+	require.NoError(t, err, "listen udp")
 	t.Cleanup(func() { _ = pc.Close() })
 
 	go func() {

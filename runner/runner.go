@@ -105,6 +105,8 @@ type Core struct {
 	// 既是"核心已停止"信号也是后台域名重试的停止信号。
 	done     chan struct{}
 	doneOnce sync.Once
+	// retryDone 在后台域名重试 goroutine 退出时关闭；仅实际派发重试时创建。
+	retryDone chan struct{}
 
 	stopOnce sync.Once
 
@@ -288,15 +290,19 @@ func (c *Core) startDomainResolution(cfg *clientconfig.ClientConfig, opts option
 		}
 		c.StartupWarn = errors.Join(c.StartupWarn,
 			fmt.Errorf("%w: %s: %w", ErrServerDomainUnresolved, host, err))
-		go c.retryServerDomain(cfg, serverDomainRetry{
-			prePopulate: opts.prePopulate,
-			reset:       opts.reset,
-			dnsServers:  clientconfig.DirectDNSServers,
-			requireIPv4: cfg.Routing.IPV6Rule != "enable",
-			timeout:     opts.startupResolveTimeout,
-			base:        opts.retryBase,
-			max:         opts.retryMax,
-		})
+		c.retryDone = make(chan struct{})
+		go func() {
+			defer close(c.retryDone)
+			c.retryServerDomain(cfg, serverDomainRetry{
+				prePopulate: opts.prePopulate,
+				reset:       opts.reset,
+				dnsServers:  clientconfig.DirectDNSServers,
+				requireIPv4: cfg.Routing.IPV6Rule != "enable",
+				timeout:     opts.startupResolveTimeout,
+				base:        opts.retryBase,
+				max:         opts.retryMax,
+			})
+		}()
 		return
 	}
 	c.markServerDomainReady()

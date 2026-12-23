@@ -8,7 +8,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
-	"errors"
+	"fmt"
 	"math/big"
 	"net"
 	"net/http"
@@ -18,6 +18,7 @@ import (
 	"time"
 
 	serverconfig "github.com/nange/easyss/v3/server/config"
+	"github.com/stretchr/testify/require"
 )
 
 // newManualCertServer 构造一个手工证书模式的 Server：证书在测试内生成，Start
@@ -35,18 +36,14 @@ func newManualCertServer(t *testing.T, port int) *Server {
 			KeyPath:  keyPath,
 		},
 	})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
+	require.NoError(t, err, "New")
 	return srv
 }
 
 func writeSelfSignedCert(t *testing.T) (certPath, keyPath string) {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatalf("generate key: %v", err)
-	}
+	require.NoError(t, err, "generate key")
 	tmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(1),
 		Subject:      pkix.Name{CommonName: "127.0.0.1"},
@@ -57,22 +54,20 @@ func writeSelfSignedCert(t *testing.T) (certPath, keyPath string) {
 		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
-	if err != nil {
-		t.Fatalf("create certificate: %v", err)
-	}
+	require.NoError(t, err, "create certificate")
 	keyDER, err := x509.MarshalECPrivateKey(key)
-	if err != nil {
-		t.Fatalf("marshal key: %v", err)
-	}
+	require.NoError(t, err, "marshal key")
 
 	dir := t.TempDir()
 	certPath = filepath.Join(dir, "cert.pem")
 	keyPath = filepath.Join(dir, "key.pem")
-	if err := os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
-		t.Fatalf("write cert: %v", err)
+	{
+		err := os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600)
+		require.NoError(t, err, "write cert")
 	}
-	if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
-		t.Fatalf("write key: %v", err)
+	{
+		err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0o600)
+		require.NoError(t, err, "write key")
 	}
 	return certPath, keyPath
 }
@@ -80,9 +75,7 @@ func writeSelfSignedCert(t *testing.T) (certPath, keyPath string) {
 func freeTCPPort(t *testing.T) int {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("reserve port: %v", err)
-	}
+	require.NoError(t, err, "reserve port")
 	defer ln.Close() //nolint:errcheck
 	return ln.Addr().(*net.TCPAddr).Port
 }
@@ -92,19 +85,18 @@ func freeTCPPort(t *testing.T) int {
 func TestStartAfterShutdownDoesNotListen(t *testing.T) {
 	// 这里用一个不可用端口：Start 若越过停止标志继续监听，用例会以绑定失败或超时失败。
 	srv := newManualCertServer(t, 1)
-	if err := srv.Shutdown(context.Background()); err != nil {
-		t.Fatalf("Shutdown: %v", err)
+	{
+		err := srv.Shutdown(context.Background())
+		require.NoError(t, err, "Shutdown")
 	}
 
 	startDone := make(chan error, 1)
 	go func() { startDone <- srv.Start() }()
 	select {
 	case err := <-startDone:
-		if !errors.Is(err, http.ErrServerClosed) {
-			t.Fatalf("Start after Shutdown = %v, want %v", err, http.ErrServerClosed)
-		}
+		require.ErrorIs(t, err, http.ErrServerClosed, "Start after Shutdown = %v, want %v", err, http.ErrServerClosed)
 	case <-time.After(5 * time.Second):
-		t.Fatal("Start after Shutdown kept listening")
+		require.FailNow(t, "Start after Shutdown kept listening")
 	}
 }
 
@@ -122,20 +114,16 @@ func TestStartShutdownConcurrentPublication(t *testing.T) {
 
 		select {
 		case err := <-shutdownDone:
-			if err != nil {
-				t.Fatalf("round #%d: Shutdown: %v", i, err)
-			}
+			require.NoError(t, err, "round #%d: Shutdown", i)
 		case <-time.After(5 * time.Second):
-			t.Fatalf("round #%d: Shutdown did not return", i)
+			require.FailNow(t, fmt.Sprintf("round #%d: Shutdown did not return", i))
 		}
 
 		select {
 		case err := <-startDone:
-			if !errors.Is(err, http.ErrServerClosed) {
-				t.Fatalf("round #%d: Start = %v, want %v", i, err, http.ErrServerClosed)
-			}
+			require.ErrorIs(t, err, http.ErrServerClosed, "round #%d: Start = %v, want %v", i, err, http.ErrServerClosed)
 		case <-time.After(5 * time.Second):
-			t.Fatalf("round #%d: Start kept running after Shutdown", i)
+			require.FailNow(t, fmt.Sprintf("round #%d: Start kept running after Shutdown", i))
 		}
 	}
 }

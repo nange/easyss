@@ -6,7 +6,6 @@ import (
 	"io"
 	"net"
 	"net/netip"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -16,6 +15,7 @@ import (
 	"github.com/nange/easyss/v3/crypto"
 	"github.com/nange/easyss/v3/protocol"
 	"github.com/nange/easyss/v3/shaper"
+	"github.com/stretchr/testify/require"
 )
 
 // testPublicV4/testPublicV6 是拨号测试使用的公网地址：拨号后的 SSRF 防护会
@@ -63,36 +63,32 @@ func TestDialCandidates(t *testing.T) {
 	t.Run("字面公网地址", func(t *testing.T) {
 		t.Parallel()
 		got, err := newTestDialer().candidates(t.Context(), testPublicV4+":443")
-		if err != nil {
-			t.Fatalf("candidates: %v", err)
-		}
-		if len(got) != 1 || got[0] != v4 {
-			t.Fatalf("candidates = %v, want [%v]", got, v4)
-		}
+		require.NoError(t, err, "candidates")
+		require.Len(t, got, 1, "candidates = %v, want [%v]", got, v4)
+		require.Equal(t, v4, got[0], "candidates = %v, want [%v]", got, v4)
 	})
 
 	t.Run("字面 LAN 地址被拒绝", func(t *testing.T) {
 		t.Parallel()
 		_, err := newTestDialer().candidates(t.Context(), "127.0.0.1:80")
-		if err == nil || !strings.Contains(err.Error(), "ssrf: rejected lan destination") {
-			t.Fatalf("candidates = %v, want an ssrf rejection", err)
-		}
+		require.Error(t, err, "candidates = %v, want an ssrf rejection", err)
+		require.ErrorContains(t, err, "ssrf: rejected lan destination", "candidates = %v, want an ssrf rejection", err)
 	})
 
 	t.Run("域名解析到 LAN 被拒绝", func(t *testing.T) {
 		t.Parallel()
 		_, d := stubResolveHost(t, []string{testPublicV4, "10.0.0.1"}, nil)
 		_, err := d.candidates(t.Context(), "example.com:443")
-		if err == nil || !strings.Contains(err.Error(), "ssrf: rejected lan destination 10.0.0.1") {
-			t.Fatalf("candidates = %v, want a rejection naming the LAN address", err)
-		}
+		require.Error(t, err, "candidates = %v, want a rejection naming the LAN address", err)
+		require.ErrorContains(t, err, "ssrf: rejected lan destination 10.0.0.1", "candidates = %v, want a rejection naming the LAN address", err)
 	})
 
 	t.Run("解析失败直接返回错误", func(t *testing.T) {
 		t.Parallel()
 		_, d := stubResolveHost(t, nil, errors.New("dns boom"))
-		if _, err := d.candidates(t.Context(), "example.com:443"); err == nil {
-			t.Fatal("candidates should report the resolution failure")
+		{
+			_, err := d.candidates(t.Context(), "example.com:443")
+			require.Error(t, err, "candidates should report the resolution failure")
 		}
 	})
 
@@ -101,24 +97,20 @@ func TestDialCandidates(t *testing.T) {
 		_, d := stubResolveHost(t, []string{testPublicV6, testPublicV4}, nil)
 		ctx := withPreferredFamily(t.Context(), v4)
 		got, err := d.candidates(ctx, "example.com:443")
-		if err != nil {
-			t.Fatalf("candidates: %v", err)
-		}
-		if len(got) != 2 || got[0] != v4 || got[1] != v6 {
-			t.Fatalf("candidates = %v, want the v4 address first", got)
-		}
+		require.NoError(t, err, "candidates")
+		require.Len(t, got, 2, "candidates = %v, want the v4 address first", got)
+		require.Equal(t, v4, got[0], "candidates = %v, want the v4 address first", got)
+		require.Equal(t, v6, got[1], "candidates = %v, want the v4 address first", got)
 	})
 
 	t.Run("无偏好保持解析器顺序", func(t *testing.T) {
 		t.Parallel()
 		_, d := stubResolveHost(t, []string{testPublicV6, testPublicV4}, nil)
 		got, err := d.candidates(t.Context(), "example.com:443")
-		if err != nil {
-			t.Fatalf("candidates: %v", err)
-		}
-		if len(got) != 2 || got[0] != v6 || got[1] != v4 {
-			t.Fatalf("candidates = %v, want the resolver order preserved", got)
-		}
+		require.NoError(t, err, "candidates")
+		require.Len(t, got, 2, "candidates = %v, want the resolver order preserved", got)
+		require.Equal(t, v6, got[0], "candidates = %v, want the resolver order preserved", got)
+		require.Equal(t, v4, got[1], "candidates = %v, want the resolver order preserved", got)
 	})
 
 	// rebinding 回归：即使此刻的解析会返回 LAN，拨号也只使用握手阶段已经
@@ -129,14 +121,12 @@ func TestDialCandidates(t *testing.T) {
 		ctx := withResolvedAddrs(t.Context(), []netip.Addr{v4})
 
 		got, err := d.candidates(ctx, "example.com:443")
-		if err != nil {
-			t.Fatalf("candidates: %v", err)
-		}
-		if len(got) != 1 || got[0] != v4 {
-			t.Fatalf("candidates = %v, want the pinned %v", got, v4)
-		}
-		if n := calls.Load(); n != 0 {
-			t.Fatalf("the pinned resolution should not be repeated, got %d lookups", n)
+		require.NoError(t, err, "candidates")
+		require.Len(t, got, 1, "candidates = %v, want the pinned %v", got, v4)
+		require.Equal(t, v4, got[0], "candidates = %v, want the pinned %v", got, v4)
+		{
+			n := calls.Load()
+			require.Zero(t, n, "the pinned resolution should not be repeated, got %d lookups", n)
 		}
 	})
 }
@@ -163,8 +153,9 @@ func TestDialAddr(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			if got := dialAddr(tt.addr, tt.target); got != tt.want {
-				t.Fatalf("dialAddr(%v, %q) = %q, want %q", tt.addr, tt.target, got, tt.want)
+			{
+				got := dialAddr(tt.addr, tt.target)
+				require.Equal(t, tt.want, got, "dialAddr(%v, %q) = %q, want %q", tt.addr, tt.target, got, tt.want)
 			}
 		})
 	}
@@ -175,9 +166,7 @@ func TestDialAddr(t *testing.T) {
 // 客户端已离开时标记 errClientGone。
 func TestDialAddrs(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	defer ln.Close() //nolint:errcheck
 	go func() {
 		for {
@@ -198,26 +187,24 @@ func TestDialAddrs(t *testing.T) {
 		addrs := []netip.Addr{netip.IPv6Loopback(), netip.MustParseAddr("127.0.0.1")}
 
 		conn, err := d.dialAddrs(t.Context(), nd, "tcp", target, addrs)
-		if err != nil {
-			t.Fatalf("dialAddrs: %v", err)
-		}
+		require.NoError(t, err, "dialAddrs")
 		defer conn.Close() //nolint:errcheck
-		if got := conn.RemoteAddr().String(); got != target {
-			t.Fatalf("dialed %v, want the listener %v", got, target)
+		{
+			got := conn.RemoteAddr().String()
+			require.Equal(t, target, got, "dialed %v, want the listener %v", got, target)
 		}
 	})
 
 	t.Run("全部候选失败返回最后一个错误", func(t *testing.T) {
 		addrs := []netip.Addr{netip.MustParseAddr("127.0.0.1")}
 		closed, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		target := closed.Addr().String()
 		_ = closed.Close()
 
-		if _, err := d.dialAddrs(t.Context(), nd, "tcp", target, addrs); err == nil {
-			t.Fatal("dialAddrs should return the failure of the last candidate")
+		{
+			_, err := d.dialAddrs(t.Context(), nd, "tcp", target, addrs)
+			require.Error(t, err, "dialAddrs should return the failure of the last candidate")
 		}
 	})
 
@@ -226,8 +213,9 @@ func TestDialAddrs(t *testing.T) {
 		cancel()
 
 		addrs := []netip.Addr{netip.MustParseAddr(testPublicV4)}
-		if _, err := d.dialAddrs(ctx, nd, "tcp", testPublicV4+":443", addrs); !errors.Is(err, errClientGone) {
-			t.Fatalf("dialAddrs = %v, want errClientGone once the caller's context is gone", err)
+		{
+			_, err := d.dialAddrs(ctx, nd, "tcp", testPublicV4+":443", addrs)
+			require.ErrorIs(t, err, errClientGone, "dialAddrs = %v, want errClientGone once the caller's context is gone", err)
 		}
 	})
 }
@@ -286,34 +274,20 @@ func TestTCPHandler_CancelReadOnIdleTimeout(t *testing.T) {
 		make([]byte, 16),
 		config.EndpointTCP,
 	)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	pr, pw := io.Pipe()
 	dr, err := sk.NewReader(pr, crypto.DirS2C, protocol.MethodAES256GCM)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	s2cWriter, err := sk.NewWriter(io.Discard, crypto.DirS2C, protocol.MethodAES256GCM)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	s2c := shaper.New(s2cWriter, shaper.Config{})
 
 	var cancelled atomic.Bool
 	start := time.Now()
 	res := h.Handle(context.Background(), dr, s2c, "8.8.8.8:53", func() { cancelled.Store(true) })
-	if res.Err == nil {
-		t.Fatal("Handle should return an error on idle timeout")
-	}
-	if !res.TimedOut {
-		t.Fatal("Handle should flag the idle-timeout result")
-	}
-	if !cancelled.Load() {
-		t.Fatal("cancelRead should be invoked when the relay terminates")
-	}
-	if time.Since(start) > 5*time.Second {
-		t.Fatal("Handle took too long to return")
-	}
+	require.Error(t, res.Err, "Handle should return an error on idle timeout")
+	require.True(t, res.TimedOut, "Handle should flag the idle-timeout result")
+	require.True(t, cancelled.Load(), "cancelRead should be invoked when the relay terminates")
+	require.LessOrEqual(t, time.Since(start), 5*time.Second, "Handle took too long to return")
 	_ = pw.Close()
 }

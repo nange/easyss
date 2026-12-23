@@ -12,6 +12,8 @@ import (
 
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/crypto"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // h2Request 构建一个 HTTP/2 请求；httptest.NewRequest 默认生成 HTTP/1.1 请求，
@@ -27,21 +29,16 @@ func h2Request(method, target string) *http.Request {
 func newTestProbeHandler(t *testing.T) (*ProbeHandler, string, []byte) {
 	t.Helper()
 	masterKey, err := crypto.DeriveMasterKey("test-password")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	token, err := crypto.ProbeToken(masterKey)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	payload := make([]byte, 4096)
-	if _, err := io.ReadFull(rand.Reader, payload); err != nil {
-		t.Fatal(err)
+	{
+		_, err := io.ReadFull(rand.Reader, payload)
+		require.NoError(t, err)
 	}
 	h, err := NewProbeHandler(masterKey, payload, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	return h, token, payload
 }
 
@@ -54,30 +51,27 @@ func TestProbeHandlerValidToken(t *testing.T) {
 
 	h.ServeHTTP(rr, req)
 
-	if rr.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200", rr.Code)
+	require.Equal(t, http.StatusOK, rr.Code, "status = %d, want 200", rr.Code)
+	{
+		ct := rr.Header().Get("Content-Type")
+		require.Equal(t, "application/octet-stream", ct, "Content-Type = %q, want application/octet-stream", ct)
 	}
-	if ct := rr.Header().Get("Content-Type"); ct != "application/octet-stream" {
-		t.Fatalf("Content-Type = %q, want application/octet-stream", ct)
+	{
+		cc := rr.Header().Get("Cache-Control")
+		require.Equal(t, "no-store", cc, "Cache-Control = %q, want no-store", cc)
 	}
-	if cc := rr.Header().Get("Cache-Control"); cc != "no-store" {
-		t.Fatalf("Cache-Control = %q, want no-store", cc)
+	{
+		cl := rr.Header().Get("Content-Length")
+		require.Equal(t, "4096", cl, "Content-Length = %q, want 4096", cl)
 	}
-	if cl := rr.Header().Get("Content-Length"); cl != "4096" {
-		t.Fatalf("Content-Length = %q, want 4096", cl)
-	}
-	if !bytes.Equal(rr.Body.Bytes(), payload) {
-		t.Fatal("body differs from the pre-generated payload")
-	}
+	require.Equal(t, payload, rr.Body.Bytes(), "body differs from the pre-generated payload")
 
 	// 第二个请求必须返回同一缓冲区内容。
 	req2 := h2Request(http.MethodGet, "/v3/probe")
 	req2.Header.Set("x-es", token)
 	rr2 := httptest.NewRecorder()
 	h.ServeHTTP(rr2, req2)
-	if !bytes.Equal(rr2.Body.Bytes(), payload) {
-		t.Fatal("second response differs from the pre-generated payload")
-	}
+	require.Equal(t, payload, rr2.Body.Bytes(), "second response differs from the pre-generated payload")
 }
 
 func TestProbeHandlerMultiplier(t *testing.T) {
@@ -101,15 +95,12 @@ func TestProbeHandlerMultiplier(t *testing.T) {
 
 			h.ServeHTTP(rr, req)
 
-			if rr.Code != http.StatusOK {
-				t.Fatalf("status = %d, want 200", rr.Code)
-			}
+			require.Equal(t, http.StatusOK, rr.Code, "status = %d, want 200", rr.Code)
 			want := bytes.Repeat(payload, tc.want)
-			if !bytes.Equal(rr.Body.Bytes(), want) {
-				t.Fatalf("body length = %d, want %d (%dx payload)", rr.Body.Len(), len(want), tc.want)
-			}
-			if cl := rr.Header().Get("Content-Length"); cl != strconv.Itoa(len(want)) {
-				t.Fatalf("Content-Length = %q, want %d", cl, len(want))
+			require.Equal(t, want, rr.Body.Bytes(), "body length = %d, want %d (%dx payload)", rr.Body.Len(), len(want), tc.want)
+			{
+				cl := rr.Header().Get("Content-Length")
+				require.Equal(t, strconv.Itoa(len(want)), cl, "Content-Length = %q, want %d", cl, len(want))
 			}
 		})
 	}
@@ -134,15 +125,12 @@ func TestProbeHandlerRejectsInvalidToken(t *testing.T) {
 			}
 			rr := httptest.NewRecorder()
 			h.ServeHTTP(rr, req)
-			if rr.Code != http.StatusOK {
-				t.Fatalf("status = %d, want 200 fallback", rr.Code)
+			require.Equal(t, http.StatusOK, rr.Code, "status = %d, want 200 fallback", rr.Code)
+			{
+				ct := rr.Header().Get("Content-Type")
+				require.True(t, strings.HasPrefix(ct, "text/html"), "Content-Type = %q, want fallback HTML", ct)
 			}
-			if ct := rr.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
-				t.Fatalf("Content-Type = %q, want fallback HTML", ct)
-			}
-			if rr.Body.Len() == 4096 {
-				t.Fatal("fallback response must not contain the probe payload")
-			}
+			require.NotEqual(t, 4096, rr.Body.Len(), "fallback response must not contain the probe payload")
 		})
 	}
 }
@@ -156,8 +144,9 @@ func TestProbeHandlerRejectsHTTP1(t *testing.T) {
 
 	h.ServeHTTP(rr, req)
 
-	if ct := rr.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
-		t.Fatalf("Content-Type = %q, want fallback HTML for HTTP/1.1", ct)
+	{
+		ct := rr.Header().Get("Content-Type")
+		require.True(t, strings.HasPrefix(ct, "text/html"), "Content-Type = %q, want fallback HTML for HTTP/1.1", ct)
 	}
 }
 
@@ -167,9 +156,7 @@ func TestProbeHandlerRateLimit(t *testing.T) {
 	// 耗尽按 IP 计数的令牌桶（容量 100），随后下一个请求被 429 拒绝。
 	ip := "203.0.113.7"
 	for i := range 100 {
-		if !h.limiter.Allow(ip) {
-			t.Fatalf("bucket drained earlier than expected at request %d", i+1)
-		}
+		require.True(t, h.limiter.Allow(ip), "bucket drained earlier than expected at request %d", i+1)
 	}
 
 	req := h2Request(http.MethodGet, "/v3/probe")
@@ -178,14 +165,11 @@ func TestProbeHandlerRateLimit(t *testing.T) {
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
 
-	if rr.Code != http.StatusTooManyRequests {
-		t.Fatalf("status = %d, want 429", rr.Code)
-	}
+	require.Equal(t, http.StatusTooManyRequests, rr.Code, "status = %d, want 429", rr.Code)
 	// 空 body、缺 Server 头是与任何 nginx 都不符的组合，单请求即可识别。
-	if got := rr.Header().Get("Server"); got != "nginx" {
-		t.Errorf("Server = %q, want nginx", got)
+	{
+		got := rr.Header().Get("Server")
+		assert.Equal(t, "nginx", got, "Server = %q, want nginx", got)
 	}
-	if !strings.Contains(rr.Body.String(), "429 Too Many Requests") {
-		t.Errorf("body = %q, want the nginx error page", rr.Body.String())
-	}
+	assert.Contains(t, rr.Body.String(), "429 Too Many Requests", "body = %q, want the nginx error page", rr.Body.String())
 }

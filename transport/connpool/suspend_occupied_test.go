@@ -9,6 +9,7 @@ import (
 
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/transport"
+	"github.com/stretchr/testify/require"
 )
 
 // probeDialPool 在第一次 RoundTrip 时登记连接身份（模拟 net/http 的 DialTLSContext），
@@ -60,55 +61,44 @@ func probeOnNonLiveSlot(t *testing.T) (transport.Transport, *h2Scheduler, *trans
 		MaxSlotCount:    1,
 		StreamThreshold: 1,
 	})
-	if err != nil {
-		t.Fatalf("NewH2: %v", err)
-	}
+	require.NoError(t, err, "NewH2")
 	t.Cleanup(func() { _ = tr.Close() })
 	sched := h2Sched(t, tr.(*poolTransport))
 
 	// 业务流让槽位进入 live 区间，空闲后 CloseIdle 把它缩回 0。
 	biz, err := tr.Open(context.Background(), transport.OpenRequest{Endpoint: config.EndpointTCP, Salt: "a", HighPriority: true})
-	if err != nil {
-		t.Fatalf("Open business: %v", err)
-	}
+	require.NoError(t, err, "Open business")
 	go func() { _, _ = biz.Write([]byte("x")) }()
-	if err := biz.AwaitResponse(context.Background()); err != nil {
-		t.Fatalf("AwaitResponse business: %v", err)
+	{
+		err := biz.AwaitResponse(context.Background())
+		require.NoError(t, err, "AwaitResponse business")
 	}
 	_ = biz.Close()
 	slot := sched.priority.slots[0]
-	for slot.inUse() {
-		time.Sleep(time.Millisecond)
-	}
+	require.Eventually(t, func() bool { return !slot.inUse() }, 2*time.Second, time.Millisecond,
+		"business stream did not release the slot")
 	tr.CloseIdle()
-	if got := sched.priority.liveCount.Load(); got != 0 {
-		t.Fatalf("liveCount after CloseIdle = %d, want 0", got)
+	{
+		got := sched.priority.liveCount.Load()
+		require.Zero(t, got, "liveCount after CloseIdle = %d, want 0", got)
 	}
 
 	// 探针在非 live 槽位上拨出连接；释放探针位后槽位空闲但 liveCount 仍为 0。
 	probe, err := tr.Open(context.Background(), transport.OpenRequest{Endpoint: config.EndpointProbe, Salt: "token", HighPriority: true, Probe: true, Target: "probe"})
-	if err != nil {
-		t.Fatalf("Open probe: %v", err)
-	}
+	require.NoError(t, err, "Open probe")
 	go func() { _, _ = probe.Write([]byte("x")) }()
-	if err := probe.AwaitResponse(context.Background()); err != nil {
-		t.Fatalf("AwaitResponse probe: %v", err)
+	{
+		err := probe.AwaitResponse(context.Background())
+		require.NoError(t, err, "AwaitResponse probe")
 	}
 	_ = probe.Close()
-	for slot.inUse() {
-		time.Sleep(time.Millisecond)
-	}
+	require.Eventually(t, func() bool { return !slot.inUse() }, 2*time.Second, time.Millisecond,
+		"probe stream did not release the slot")
 	gen := slot.generation()
-	if gen == nil || gen.conn.Load() == nil {
-		t.Fatal("probe did not register a connection identity on the non-live slot")
-	}
-	if sched.priority.liveCount.Load() != 0 {
-		t.Fatalf("probe grew the slot back into the live range")
-	}
+	require.False(t, gen == nil || gen.conn.Load() == nil, "probe did not register a connection identity on the non-live slot")
+	require.Zero(t, sched.priority.liveCount.Load(), "probe grew the slot back into the live range")
 	pool, ok := gen.pool.(*probeDialPool)
-	if !ok {
-		t.Fatalf("slot pool = %T, want *probeDialPool", gen.pool)
-	}
+	require.True(t, ok, "slot pool = %T, want *probeDialPool", gen.pool)
 	return tr, sched, slot, pool
 }
 
@@ -119,12 +109,8 @@ func TestSuspendReverifyCoversProbeConnectionOnNonLiveSlot(t *testing.T) {
 	lc.idleTimeout = 0 // 只验证武装复核，不触发空闲退役
 
 	armed, retired := lc.onSuspend(time.Now())
-	if armed != 1 || retired != 0 {
-		t.Fatalf("onSuspend = (armed %d, retired %d), want (1, 0)", armed, retired)
-	}
-	if !slot.reverify.Load() {
-		t.Fatal("suspend did not mark the probe-dialed connection on a non-live slot for reverify")
-	}
+	require.False(t, armed != 1 || retired != 0, "onSuspend = (armed %d, retired %d), want (1, 0)", armed, retired)
+	require.True(t, slot.reverify.Load(), "suspend did not mark the probe-dialed connection on a non-live slot for reverify")
 }
 
 // 挂起后的空闲退役同样必须收走非 live 槽位上越过 h2 空闲阈值的探针连接。
@@ -136,14 +122,11 @@ func TestSuspendIdleRetireCoversProbeConnectionOnNonLiveSlot(t *testing.T) {
 	slot.idleSince.Store(time.Now().Add(-2 * time.Minute).UnixNano())
 
 	armed, retired := lc.onSuspend(time.Now())
-	if retired != 1 {
-		t.Fatalf("onSuspend retired %d slots, want 1", retired)
-	}
+	require.Equal(t, 1, retired, "onSuspend retired %d slots, want 1", retired)
 	_ = armed
-	if slot.generation() == genBefore {
-		t.Fatal("suspend idle sweep left the stale probe connection on the non-live slot")
-	}
-	if got := oldPool.idle.Load(); got == 0 {
-		t.Fatal("retiring the probe-dialed connection must close the idle connection on the old pool")
+	require.NotSame(t, genBefore, slot.generation(), "suspend idle sweep left the stale probe connection on the non-live slot")
+	{
+		got := oldPool.idle.Load()
+		require.NotZero(t, got, "retiring the probe-dialed connection must close the idle connection on the old pool")
 	}
 }

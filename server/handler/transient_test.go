@@ -16,6 +16,8 @@ import (
 
 	"github.com/nange/easyss/v3/log"
 	"github.com/nange/easyss/v3/stats"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // recordingHandler 记录每条日志的级别与消息，用于断言日志降噪的回归。
@@ -80,9 +82,7 @@ func TestIsTransientStreamError(t *testing.T) {
 
 	for _, tt := range transient {
 		t.Run("transient/"+tt.name, func(t *testing.T) {
-			if !isTransientStreamError(tt.err) {
-				t.Fatalf("isTransientStreamError(%v) = false, want true", tt.err)
-			}
+			require.True(t, isTransientStreamError(tt.err), "isTransientStreamError(%v) = false, want true", tt.err)
 		})
 	}
 
@@ -109,9 +109,7 @@ func TestIsTransientStreamError(t *testing.T) {
 
 	for _, tt := range permanent {
 		t.Run("permanent/"+tt.name, func(t *testing.T) {
-			if isTransientStreamError(tt.err) {
-				t.Fatalf("isTransientStreamError(%v) = true, want false", tt.err)
-			}
+			require.False(t, isTransientStreamError(tt.err), "isTransientStreamError(%v) = true, want false", tt.err)
 		})
 	}
 }
@@ -120,12 +118,8 @@ func TestIsTransientStreamError(t *testing.T) {
 // 让 errors.Is(err, context.Canceled) 成立，client-gone 必须由 dialOutbound 用 errClientGone 标记。
 func TestIsTransientStreamErrorCancelledDial(t *testing.T) {
 	dialErr := &net.OpError{Op: "dial", Net: "tcp4", Err: cancelledDialError{}}
-	if isTransientStreamError(dialErr) {
-		t.Fatalf("the raw canceled-dial error must not be classified on its own: %v", dialErr)
-	}
-	if !isTransientStreamError(errClientGone) {
-		t.Fatal("errClientGone must be classified as transient")
-	}
+	require.False(t, isTransientStreamError(dialErr), "the raw canceled-dial error must not be classified on its own: %v", dialErr)
+	require.True(t, isTransientStreamError(errClientGone), "errClientGone must be classified as transient")
 }
 
 // resultRecords 返回"一条流的最终结果"日志。统一出口的约定是：一条流恰好产生
@@ -164,21 +158,20 @@ func TestLogHandlerResult(t *testing.T) {
 	stats.ResetCounters()
 	logHandlerResult(streamResult{Err: cancelErr}, "avatars.githubusercontent.com:443", "/v3/tcp", "1.2.3.4:5678")
 
-	if got := len(rec.at(slog.LevelInfo)); got != 0 {
-		t.Fatalf("a cancelled stream produced %d Info records, want 0: %v", got, rec.at(slog.LevelInfo))
+	{
+		got := len(rec.at(slog.LevelInfo))
+		require.Equal(t, 0, got, "a cancelled stream produced %d Info records, want 0: %v", got, rec.at(slog.LevelInfo))
 	}
 	debugs := rec.at(slog.LevelDebug)
-	if len(debugs) != 1 {
-		t.Fatalf("got %d Debug records, want 1", len(debugs))
+	require.Len(t, debugs, 1, "got %d Debug records, want 1", len(debugs))
+	require.Contains(t, debugs[0].Message, "handler finished", "message = %q, want it to mention the finished handler", debugs[0].Message)
+	{
+		results := rec.resultRecords()
+		require.Len(t, results, 1, "a stream produced %d result records, want exactly 1: %v", len(results), results)
 	}
-	if !strings.Contains(debugs[0].Message, "handler finished") {
-		t.Fatalf("message = %q, want it to mention the finished handler", debugs[0].Message)
-	}
-	if results := rec.resultRecords(); len(results) != 1 {
-		t.Fatalf("a stream produced %d result records, want exactly 1: %v", len(results), results)
-	}
-	if snap := stats.Collect(); snap.ServerStreamCancels != 1 {
-		t.Fatalf("ServerStreamCancels = %d, want 1", snap.ServerStreamCancels)
+	{
+		snap := stats.Collect()
+		require.EqualValues(t, 1, snap.ServerStreamCancels, "ServerStreamCancels = %d, want 1", snap.ServerStreamCancels)
 	}
 
 	// 真正的故障保持 Info，并且带上可以定位目标的属性。
@@ -187,39 +180,40 @@ func TestLogHandlerResult(t *testing.T) {
 	logHandlerResult(streamResult{Remote: "93.184.216.34:443", Bytes: 4096, Err: dialErr}, "example.com:443", "/v3/tcp", "1.2.3.4:5678")
 
 	infos := rec.at(slog.LevelInfo)
-	if len(infos) != 1 {
-		t.Fatalf("got %d Info records for a real failure, want 1", len(infos))
-	}
-	if !strings.Contains(infos[0].Message, "handler finished with error") {
-		t.Fatalf("message = %q, want the error variant", infos[0].Message)
-	}
+	require.Len(t, infos, 1, "got %d Info records for a real failure, want 1", len(infos))
+	require.Contains(t, infos[0].Message, "handler finished with error", "message = %q, want the error variant", infos[0].Message)
 	attrs := attrsOf(infos[0])
 	for _, key := range []string{"target", "endpoint", "client", "err", "upstream", "bytes"} {
-		if attrs[key] == "" {
-			t.Errorf("Info record is missing the %q attribute: %v", key, attrs)
-		}
+		assert.NotEmpty(t, attrs[key], "Info record is missing the %q attribute: %v", key, attrs)
 	}
-	if results := rec.resultRecords(); len(results) != 1 {
-		t.Fatalf("a failing stream produced %d result records, want exactly 1: %v", len(results), results)
+	{
+		results := rec.resultRecords()
+		require.Len(t, results, 1, "a failing stream produced %d result records, want exactly 1: %v", len(results), results)
 	}
-	if snap := stats.Collect(); snap.ServerStreamCancels != 1 {
-		t.Fatalf("a real failure must not count as a stream cancel: %d", snap.ServerStreamCancels)
+	{
+		snap := stats.Collect()
+		require.EqualValues(t, 1, snap.ServerStreamCancels, "a real failure must not count as a stream cancel: %d", snap.ServerStreamCancels)
 	}
 
 	// 时间戳/正常结束的流不产生 stream_cancels，也不会出现 Info。
 	rec.records = nil
 	stats.ResetCounters()
 	logHandlerResult(streamResult{Remote: "1.1.1.1:53", Bytes: 128, TimedOut: true}, "1.1.1.1:53", "/v3/udp", "1.2.3.4:5678")
-	if got := len(rec.resultRecords()); got != 1 {
-		t.Fatalf("a timed-out stream produced %d result records, want exactly 1", got)
+	{
+		got := len(rec.resultRecords())
+		require.Equal(t, 1, got, "a timed-out stream produced %d result records, want exactly 1", got)
 	}
-	if got := len(rec.at(slog.LevelInfo)); got != 0 {
-		t.Fatalf("a timed-out stream produced %d Info records, want 0", got)
+	{
+		got := len(rec.at(slog.LevelInfo))
+		require.Equal(t, 0, got, "a timed-out stream produced %d Info records, want 0", got)
 	}
-	if snap := stats.Collect(); snap.ServerStreamCancels != 0 {
-		t.Fatalf("a timed-out stream must not count as a stream cancel: %d", snap.ServerStreamCancels)
+	{
+		snap := stats.Collect()
+		require.Zero(t, snap.ServerStreamCancels, "a timed-out stream must not count as a stream cancel: %d", snap.ServerStreamCancels)
 	}
-	if attrs := attrsOf(rec.resultRecords()[0]); attrs["timed_out"] != "true" || attrs["bytes"] != "128" {
-		t.Fatalf("the result record is missing the stream outcome: %v", attrs)
+	{
+		attrs := attrsOf(rec.resultRecords()[0])
+		require.Equal(t, "true", attrs["timed_out"], "the result record is missing the stream outcome: %v", attrs)
+		require.Equal(t, "128", attrs["bytes"], "the result record is missing the stream outcome: %v", attrs)
 	}
 }

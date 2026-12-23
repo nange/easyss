@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"strings"
 	"testing"
 	"time"
 
@@ -14,6 +13,8 @@ import (
 	"github.com/nange/easyss/v3/log"
 	"github.com/nange/easyss/v3/shaper"
 	"github.com/nange/easyss/v3/util"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // testDefaultConfig 构造一份已归一化的默认配置。生产加载路径不经过它：
@@ -29,27 +30,13 @@ func testDefaultConfig() *ClientConfig {
 
 func TestApplyDefaultsLocalPorts(t *testing.T) {
 	cfg := testDefaultConfig()
-	if cfg.ConfigVersion != 3 {
-		t.Errorf("ConfigVersion = %d, want 3", cfg.ConfigVersion)
-	}
-	if cfg.Local.SocksPort != 4080 {
-		t.Errorf("SocksPort = %d, want 4080", cfg.Local.SocksPort)
-	}
-	if cfg.Local.HTTPPort != 5080 {
-		t.Errorf("HTTPPort = %d, want 5080", cfg.Local.HTTPPort)
-	}
-	if cfg.Timeout != config.DefaultTimeout {
-		t.Errorf("Timeout = %d, want %d", cfg.Timeout, config.DefaultTimeout)
-	}
-	if cfg.Transport.Protocol != config.DefaultProtocol {
-		t.Errorf("Protocol = %q, want %q", cfg.Transport.Protocol, config.DefaultProtocol)
-	}
-	if cfg.Routing.ProxyRule != "auto" {
-		t.Errorf("ProxyRule = %q, want auto", cfg.Routing.ProxyRule)
-	}
-	if cfg.Routing.IPV6Rule != "auto" {
-		t.Errorf("IPV6Rule = %q, want auto", cfg.Routing.IPV6Rule)
-	}
+	assert.Equal(t, 3, cfg.ConfigVersion, "ConfigVersion = %d, want 3", cfg.ConfigVersion)
+	assert.Equal(t, 4080, cfg.Local.SocksPort, "SocksPort = %d, want 4080", cfg.Local.SocksPort)
+	assert.Equal(t, 5080, cfg.Local.HTTPPort, "HTTPPort = %d, want 5080", cfg.Local.HTTPPort)
+	assert.Equal(t, config.DefaultTimeout, cfg.Timeout, "Timeout = %d, want %d", cfg.Timeout, config.DefaultTimeout)
+	assert.Equal(t, config.DefaultProtocol, cfg.Transport.Protocol, "Protocol = %q, want %q", cfg.Transport.Protocol, config.DefaultProtocol)
+	assert.Equal(t, "auto", cfg.Routing.ProxyRule, "ProxyRule = %q, want auto", cfg.Routing.ProxyRule)
+	assert.Equal(t, "auto", cfg.Routing.IPV6Rule, "IPV6Rule = %q, want auto", cfg.Routing.IPV6Rule)
 }
 
 func TestClone(t *testing.T) {
@@ -59,36 +46,22 @@ func TestClone(t *testing.T) {
 	}
 
 	clone := cfg.Clone()
-	if clone == nil {
-		t.Fatal("Clone returned nil")
-	}
-	if clone == cfg {
-		t.Error("Clone returned same pointer")
-	}
-	if clone.ConfigVersion != cfg.ConfigVersion {
-		t.Error("ConfigVersion mismatch")
-	}
-	if clone.Servers[0].Host != cfg.Servers[0].Host {
-		t.Error("Server host mismatch")
-	}
+	require.NotNil(t, clone, "Clone returned nil")
+	assert.NotSame(t, cfg, clone, "Clone returned same pointer")
+	assert.Equal(t, cfg.ConfigVersion, clone.ConfigVersion, "ConfigVersion mismatch")
+	assert.Equal(t, cfg.Servers[0].Host, clone.Servers[0].Host, "Server host mismatch")
 
 	// 验证深拷贝：修改 clone 不影响原对象
 	clone.Servers[0].Port = 8443
-	if cfg.Servers[0].Port == 8443 {
-		t.Error("Clone did not deep copy servers")
-	}
+	assert.NotEqual(t, 8443, cfg.Servers[0].Port, "Clone did not deep copy servers")
 
 	// json:"-" 字段不在线格式里，但属于快照的一部分：JSON 往返会把它清零。
 	cfg.Shaper.IdleTimeout = 500
 	cfg.Local.TunConfig = json.RawMessage(`{"device":"utun9"}`)
 	clone = cfg.Clone()
-	if clone.Shaper.IdleTimeout != 500 {
-		t.Errorf("Clone lost json:\"-\" field: IdleTimeout = %d, want 500", clone.Shaper.IdleTimeout)
-	}
+	assert.Equal(t, 500, clone.Shaper.IdleTimeout, "Clone lost json:\"-\" field: IdleTimeout = %d, want 500", clone.Shaper.IdleTimeout)
 	clone.Local.TunConfig[0] = 'x'
-	if cfg.Local.TunConfig[0] == 'x' {
-		t.Error("Clone shares the Local.TunConfig backing array")
-	}
+	assert.NotEqual(t, byte('x'), cfg.Local.TunConfig[0], "Clone shares the Local.TunConfig backing array")
 }
 
 // TestCloneSharesNoMutableState 先把所有可达的 nil 引用字段填成非 nil，再按类型遍历：
@@ -158,9 +131,7 @@ func fillReferences(t *testing.T, v reflect.Value, seen map[uintptr]bool) {
 // 共享，不在此列。
 func assertNoSharedRefs(t *testing.T, path string, src, clone reflect.Value) {
 	t.Helper()
-	if src.Type() != clone.Type() {
-		t.Fatalf("%s: type mismatch: %s vs %s", path, src.Type(), clone.Type())
-	}
+	require.Equal(t, src.Type(), clone.Type(), "%s: type mismatch: %s vs %s", path, src.Type(), clone.Type())
 	switch src.Kind() {
 	case reflect.Struct:
 		for i := range src.NumField() {
@@ -172,11 +143,11 @@ func assertNoSharedRefs(t *testing.T, path string, src, clone reflect.Value) {
 		}
 	case reflect.Slice:
 		if src.IsNil() != clone.IsNil() {
-			t.Errorf("%s: Clone changed nil-ness", path)
+			assert.Fail(t, fmt.Sprintf("%s: Clone changed nil-ness", path))
 			return
 		}
 		if src.Len() > 0 && src.Pointer() == clone.Pointer() {
-			t.Errorf("%s: Clone shares the backing array", path)
+			assert.Fail(t, fmt.Sprintf("%s: Clone shares the backing array", path))
 			return
 		}
 		for i := range src.Len() {
@@ -184,7 +155,7 @@ func assertNoSharedRefs(t *testing.T, path string, src, clone reflect.Value) {
 		}
 	case reflect.Pointer, reflect.Map:
 		if src.IsNil() != clone.IsNil() {
-			t.Errorf("%s: Clone changed nil-ness", path)
+			assert.Fail(t, fmt.Sprintf("%s: Clone changed nil-ness", path))
 			return
 		}
 		if src.IsNil() {
@@ -195,7 +166,7 @@ func assertNoSharedRefs(t *testing.T, path string, src, clone reflect.Value) {
 			if src.Kind() == reflect.Map {
 				what = "map"
 			}
-			t.Errorf("%s: Clone shares the %s", path, what)
+			assert.Fail(t, fmt.Sprintf("%s: Clone shares the %s", path, what))
 			return
 		}
 		if src.Kind() == reflect.Pointer {
@@ -203,7 +174,7 @@ func assertNoSharedRefs(t *testing.T, path string, src, clone reflect.Value) {
 		}
 	case reflect.Interface:
 		if src.IsNil() != clone.IsNil() {
-			t.Errorf("%s: Clone changed nil-ness", path)
+			assert.Fail(t, fmt.Sprintf("%s: Clone changed nil-ness", path))
 			return
 		}
 		if !src.IsNil() {
@@ -255,16 +226,10 @@ func TestDefaultServer(t *testing.T) {
 			cfg := &ClientConfig{Servers: tt.servers}
 			srv := cfg.DefaultServer()
 			if tt.want == "" {
-				if srv != nil {
-					t.Errorf("got %v, want nil", srv)
-				}
+				assert.Nil(t, srv, "got %v, want nil", srv)
 			} else {
-				if srv == nil {
-					t.Fatal("got nil, want non-nil")
-				}
-				if srv.Host != tt.want {
-					t.Errorf("Host = %q, want %q", srv.Host, tt.want)
-				}
+				require.NotNil(t, srv, "got nil, want non-nil")
+				assert.Equal(t, tt.want, srv.Host, "Host = %q, want %q", srv.Host, tt.want)
 			}
 		})
 	}
@@ -277,8 +242,9 @@ func TestServerURL(t *testing.T) {
 				{Host: "example.com", Port: 443, Default: true},
 			},
 		}
-		if url := cfg.ServerURL(); url != "https://example.com:443" {
-			t.Errorf("ServerURL = %q, want https://example.com:443", url)
+		{
+			url := cfg.ServerURL()
+			assert.Equal(t, "https://example.com:443", url, "ServerURL = %q, want https://example.com:443", url)
 		}
 	})
 
@@ -288,15 +254,17 @@ func TestServerURL(t *testing.T) {
 				{Host: "2001:db8::1", Port: 443, Default: true},
 			},
 		}
-		if url := cfg.ServerURL(); url != "https://[2001:db8::1]:443" {
-			t.Errorf("ServerURL = %q, want bracketed IPv6", url)
+		{
+			url := cfg.ServerURL()
+			assert.Equal(t, "https://[2001:db8::1]:443", url, "ServerURL = %q, want bracketed IPv6", url)
 		}
 	})
 
 	t.Run("无服务器", func(t *testing.T) {
 		cfg := &ClientConfig{}
-		if url := cfg.ServerURL(); url != "" {
-			t.Errorf("ServerURL = %q, want empty", url)
+		{
+			url := cfg.ServerURL()
+			assert.Empty(t, url, "ServerURL = %q, want empty", url)
 		}
 	})
 }
@@ -304,36 +272,41 @@ func TestServerURL(t *testing.T) {
 func TestTimeoutDuration(t *testing.T) {
 	t.Run("正值", func(t *testing.T) {
 		cfg := &ClientConfig{Timeout: 60}
-		if d := cfg.TimeoutDuration(); d.Seconds() != 60 {
-			t.Errorf("TimeoutDuration = %v, want 60s", d)
+		{
+			d := cfg.TimeoutDuration()
+			assert.Equal(t, 60*time.Second, d, "TimeoutDuration = %v, want 60s", d)
 		}
 	})
 
 	t.Run("零值使用默认", func(t *testing.T) {
 		cfg := &ClientConfig{Timeout: 0}
-		if d := cfg.TimeoutDuration(); d.Seconds() != float64(config.DefaultTimeout) {
-			t.Errorf("TimeoutDuration = %v, want %ds", d, config.DefaultTimeout)
+		{
+			d := cfg.TimeoutDuration()
+			assert.Equal(t, time.Duration(config.DefaultTimeout)*time.Second, d, "TimeoutDuration = %v, want %ds", d, config.DefaultTimeout)
 		}
 	})
 
 	t.Run("负值使用默认", func(t *testing.T) {
 		cfg := &ClientConfig{Timeout: -1}
-		if d := cfg.TimeoutDuration(); d.Seconds() != float64(config.DefaultTimeout) {
-			t.Errorf("TimeoutDuration = %v, want %ds", d, config.DefaultTimeout)
+		{
+			d := cfg.TimeoutDuration()
+			assert.Equal(t, time.Duration(config.DefaultTimeout)*time.Second, d, "TimeoutDuration = %v, want %ds", d, config.DefaultTimeout)
 		}
 	})
 
 	t.Run("低于下限钳制", func(t *testing.T) {
 		cfg := &ClientConfig{Timeout: 1}
-		if d := cfg.TimeoutDuration(); d.Seconds() != float64(config.MinTimeout) {
-			t.Errorf("TimeoutDuration = %v, want %ds", d, config.MinTimeout)
+		{
+			d := cfg.TimeoutDuration()
+			assert.Equal(t, time.Duration(config.MinTimeout)*time.Second, d, "TimeoutDuration = %v, want %ds", d, config.MinTimeout)
 		}
 	})
 
 	t.Run("高于上限钳制", func(t *testing.T) {
 		cfg := &ClientConfig{Timeout: 3600}
-		if d := cfg.TimeoutDuration(); d.Seconds() != float64(config.MaxTimeout) {
-			t.Errorf("TimeoutDuration = %v, want %ds", d, config.MaxTimeout)
+		{
+			d := cfg.TimeoutDuration()
+			assert.Equal(t, time.Duration(config.MaxTimeout)*time.Second, d, "TimeoutDuration = %v, want %ds", d, config.MaxTimeout)
 		}
 	})
 }
@@ -343,15 +316,17 @@ func TestTimeoutDuration(t *testing.T) {
 func TestConnLifetimeDuration(t *testing.T) {
 	t.Run("默认基础超时", func(t *testing.T) {
 		cfg := &ClientConfig{Timeout: 30}
-		if d := cfg.ConnLifetimeDuration(); d != 6*time.Minute {
-			t.Errorf("ConnLifetimeDuration = %v, want 6m", d)
+		{
+			d := cfg.ConnLifetimeDuration()
+			assert.Equal(t, 6*time.Minute, d, "ConnLifetimeDuration = %v, want 6m", d)
 		}
 	})
 
 	t.Run("随 timeout 缩放", func(t *testing.T) {
 		cfg := &ClientConfig{Timeout: 60}
-		if d := cfg.ConnLifetimeDuration(); d != 12*time.Minute {
-			t.Errorf("ConnLifetimeDuration = %v, want 12m", d)
+		{
+			d := cfg.ConnLifetimeDuration()
+			assert.Equal(t, 12*time.Minute, d, "ConnLifetimeDuration = %v, want 12m", d)
 		}
 	})
 
@@ -359,8 +334,9 @@ func TestConnLifetimeDuration(t *testing.T) {
 		want := config.ConnLifetime(time.Duration(config.DefaultTimeout) * time.Second)
 		for _, timeout := range []int{0, -1} {
 			cfg := &ClientConfig{Timeout: timeout}
-			if d := cfg.ConnLifetimeDuration(); d != want {
-				t.Errorf("ConnLifetimeDuration(timeout=%d) = %v, want %v", timeout, d, want)
+			{
+				d := cfg.ConnLifetimeDuration()
+				assert.Equal(t, want, d, "ConnLifetimeDuration(timeout=%d) = %v, want %v", timeout, d, want)
 			}
 		}
 	})
@@ -376,21 +352,13 @@ func TestSetDefaultServerIndex(t *testing.T) {
 	}
 
 	cfg.SetDefaultServerIndex(1)
-	if !cfg.Servers[1].Default {
-		t.Error("server 1 should be default")
-	}
-	if cfg.Servers[0].Default || cfg.Servers[2].Default {
-		t.Error("only server 1 should be default")
-	}
+	assert.True(t, cfg.Servers[1].Default, "server 1 should be default")
+	assert.False(t, cfg.Servers[0].Default || cfg.Servers[2].Default, "only server 1 should be default")
 
 	// 切换到另一个索引
 	cfg.SetDefaultServerIndex(2)
-	if !cfg.Servers[2].Default {
-		t.Error("server 2 should be default")
-	}
-	if cfg.Servers[1].Default {
-		t.Error("server 1 should no longer be default")
-	}
+	assert.True(t, cfg.Servers[2].Default, "server 2 should be default")
+	assert.False(t, cfg.Servers[1].Default, "server 1 should no longer be default")
 }
 
 func TestServerListNames(t *testing.T) {
@@ -404,27 +372,23 @@ func TestServerListNames(t *testing.T) {
 	}
 	want := []string{"香港节点", "s2.example.com:8443", "s3.example.com:443", "IPv6 节点"}
 	names := cfg.ServerListNames()
-	if len(names) != len(want) {
-		t.Fatalf("len = %d, want %d: %v", len(names), len(want), names)
-	}
+	require.Len(t, names, len(want), "len = %d, want %d: %v", len(names), len(want), names)
 	for i := range want {
-		if names[i] != want[i] {
-			t.Errorf("names[%d] = %q, want %q", i, names[i], want[i])
-		}
+		assert.Equal(t, want[i], names[i], "names[%d] = %q, want %q", i, names[i], want[i])
 	}
 }
 
 // name 是纯展示字段：JSON 解析不能丢，也不能改变默认服务器地址。
 func TestServerListNamesFromJSON(t *testing.T) {
 	cfg, err := ParseConfigJSON(`{"version":3,"servers":[{"host":"example.com","name":"香港节点","default":true}]}`)
-	if err != nil {
-		t.Fatal(err)
+	require.NoError(t, err)
+	{
+		names := cfg.ServerListNames()
+		assert.False(t, len(names) != 1 || names[0] != "香港节点", "names = %v, want [香港节点]", names)
 	}
-	if names := cfg.ServerListNames(); len(names) != 1 || names[0] != "香港节点" {
-		t.Errorf("names = %v, want [香港节点]", names)
-	}
-	if addr := cfg.DefaultServerAddr(); addr != "example.com:443" {
-		t.Errorf("default server = %q, want example.com:443", addr)
+	{
+		addr := cfg.DefaultServerAddr()
+		assert.Equal(t, "example.com:443", addr, "default server = %q, want example.com:443", addr)
 	}
 }
 
@@ -437,15 +401,9 @@ func TestServerListAddrs(t *testing.T) {
 			},
 		}
 		addrs := cfg.ServerListAddrs()
-		if len(addrs) != 2 {
-			t.Fatalf("len = %d, want 2", len(addrs))
-		}
-		if addrs[0] != "s1.example.com:443" {
-			t.Errorf("addrs[0] = %q", addrs[0])
-		}
-		if addrs[1] != "s2.example.com:8443" {
-			t.Errorf("addrs[1] = %q", addrs[1])
-		}
+		require.Len(t, addrs, 2, "len = %d, want 2", len(addrs))
+		assert.Equal(t, "s1.example.com:443", addrs[0], "addrs[0] = %q", addrs[0])
+		assert.Equal(t, "s2.example.com:8443", addrs[1], "addrs[1] = %q", addrs[1])
 	})
 
 	t.Run("IPv6 字面量自动加方括号", func(t *testing.T) {
@@ -453,17 +411,13 @@ func TestServerListAddrs(t *testing.T) {
 			Servers: []*ServerProfile{{Host: "2001:db8::1", Port: 443}},
 		}
 		addrs := cfg.ServerListAddrs()
-		if len(addrs) != 1 || addrs[0] != "[2001:db8::1]:443" {
-			t.Errorf("addrs = %v", addrs)
-		}
+		assert.False(t, len(addrs) != 1 || addrs[0] != "[2001:db8::1]:443", "addrs = %v", addrs)
 	})
 
 	t.Run("空列表", func(t *testing.T) {
 		cfg := &ClientConfig{}
 		addrs := cfg.ServerListAddrs()
-		if len(addrs) != 0 {
-			t.Errorf("len = %d, want 0", len(addrs))
-		}
+		assert.Empty(t, addrs, "len = %d, want 0", len(addrs))
 	})
 }
 
@@ -474,8 +428,9 @@ func TestDefaultServerAddr(t *testing.T) {
 				{Host: "example.com", Port: 443, Default: true},
 			},
 		}
-		if addr := cfg.DefaultServerAddr(); addr != "example.com:443" {
-			t.Errorf("DefaultServerAddr = %q", addr)
+		{
+			addr := cfg.DefaultServerAddr()
+			assert.Equal(t, "example.com:443", addr, "DefaultServerAddr = %q", addr)
 		}
 	})
 
@@ -485,15 +440,17 @@ func TestDefaultServerAddr(t *testing.T) {
 				{Host: "2001:db8::1", Port: 443, Default: true},
 			},
 		}
-		if addr := cfg.DefaultServerAddr(); addr != "[2001:db8::1]:443" {
-			t.Errorf("DefaultServerAddr = %q, want bracketed IPv6", addr)
+		{
+			addr := cfg.DefaultServerAddr()
+			assert.Equal(t, "[2001:db8::1]:443", addr, "DefaultServerAddr = %q, want bracketed IPv6", addr)
 		}
 	})
 
 	t.Run("无服务器", func(t *testing.T) {
 		cfg := &ClientConfig{}
-		if addr := cfg.DefaultServerAddr(); addr != "" {
-			t.Errorf("DefaultServerAddr = %q, want empty", addr)
+		{
+			addr := cfg.DefaultServerAddr()
+			assert.Empty(t, addr, "DefaultServerAddr = %q, want empty", addr)
 		}
 	})
 }
@@ -506,8 +463,9 @@ func TestDefaultServerIndex(t *testing.T) {
 				{Host: "s2.example.com", Default: true},
 			},
 		}
-		if idx := cfg.DefaultServerIndex(); idx != 1 {
-			t.Errorf("DefaultServerIndex = %d, want 1", idx)
+		{
+			idx := cfg.DefaultServerIndex()
+			assert.Equal(t, 1, idx, "DefaultServerIndex = %d, want 1", idx)
 		}
 	})
 
@@ -518,15 +476,17 @@ func TestDefaultServerIndex(t *testing.T) {
 				{Host: "s2.example.com"},
 			},
 		}
-		if idx := cfg.DefaultServerIndex(); idx != 0 {
-			t.Errorf("DefaultServerIndex = %d, want 0", idx)
+		{
+			idx := cfg.DefaultServerIndex()
+			assert.Equal(t, 0, idx, "DefaultServerIndex = %d, want 0", idx)
 		}
 	})
 
 	t.Run("空列表返回0", func(t *testing.T) {
 		cfg := &ClientConfig{}
-		if idx := cfg.DefaultServerIndex(); idx != 0 {
-			t.Errorf("DefaultServerIndex = %d, want 0", idx)
+		{
+			idx := cfg.DefaultServerIndex()
+			assert.Equal(t, 0, idx, "DefaultServerIndex = %d, want 0", idx)
 		}
 	})
 }
@@ -557,46 +517,20 @@ func TestBuildSimpleConfig(t *testing.T) {
 		}
 
 		v3, err := BuildSimpleConfig(&v2)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
+		require.NoError(t, err, "unexpected error")
 
-		if v3.ConfigVersion != 3 {
-			t.Errorf("ConfigVersion = %d", v3.ConfigVersion)
-		}
-		if v3.Servers[0].Host != "example.com" {
-			t.Errorf("Host = %q", v3.Servers[0].Host)
-		}
-		if v3.Servers[0].Port != 443 {
-			t.Errorf("Port = %d", v3.Servers[0].Port)
-		}
-		if v3.Servers[0].SNI != "sni.example.com" {
-			t.Errorf("SNI = %q", v3.Servers[0].SNI)
-		}
-		if v3.Local.SocksPort != 1080 {
-			t.Errorf("SocksPort = %d", v3.Local.SocksPort)
-		}
-		if !v3.Local.BindAll {
-			t.Error("BindAll should be true")
-		}
-		if v3.AuthUsername != "user" || v3.AuthPassword != "pass" {
-			t.Errorf("auth = %q/%q, want user/pass", v3.AuthUsername, v3.AuthPassword)
-		}
-		if v3.Transport.Protocol != "h2" {
-			t.Errorf("Protocol = %q", v3.Transport.Protocol)
-		}
-		if v3.Routing.ProxyRule != "proxy" {
-			t.Errorf("ProxyRule = %q", v3.Routing.ProxyRule)
-		}
-		if v3.Routing.IPV6Rule != "enable" {
-			t.Errorf("IPV6Rule = %q", v3.Routing.IPV6Rule)
-		}
-		if v3.Timeout != 60 {
-			t.Errorf("Timeout = %d", v3.Timeout)
-		}
-		if v3.Log.Level != "debug" {
-			t.Errorf("LogLevel = %q", v3.Log.Level)
-		}
+		assert.Equal(t, 3, v3.ConfigVersion, "ConfigVersion = %d", v3.ConfigVersion)
+		assert.Equal(t, "example.com", v3.Servers[0].Host, "Host = %q", v3.Servers[0].Host)
+		assert.Equal(t, 443, v3.Servers[0].Port, "Port = %d", v3.Servers[0].Port)
+		assert.Equal(t, "sni.example.com", v3.Servers[0].SNI, "SNI = %q", v3.Servers[0].SNI)
+		assert.Equal(t, 1080, v3.Local.SocksPort, "SocksPort = %d", v3.Local.SocksPort)
+		assert.True(t, v3.Local.BindAll, "BindAll should be true")
+		assert.False(t, v3.AuthUsername != "user" || v3.AuthPassword != "pass", "auth = %q/%q, want user/pass", v3.AuthUsername, v3.AuthPassword)
+		assert.Equal(t, "h2", v3.Transport.Protocol, "Protocol = %q", v3.Transport.Protocol)
+		assert.Equal(t, "proxy", v3.Routing.ProxyRule, "ProxyRule = %q", v3.Routing.ProxyRule)
+		assert.Equal(t, "enable", v3.Routing.IPV6Rule, "IPV6Rule = %q", v3.Routing.IPV6Rule)
+		assert.Equal(t, 60, v3.Timeout, "Timeout = %d", v3.Timeout)
+		assert.Equal(t, "debug", v3.Log.Level, "LogLevel = %q", v3.Log.Level)
 	})
 
 	t.Run("简化配置默认值填充", func(t *testing.T) {
@@ -606,25 +540,13 @@ func TestBuildSimpleConfig(t *testing.T) {
 		}
 
 		v3, err := BuildSimpleConfig(&v2)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
+		require.NoError(t, err, "unexpected error")
 
-		if v3.Servers[0].Port != 443 {
-			t.Errorf("Port = %d, want 443", v3.Servers[0].Port)
-		}
-		if v3.Servers[0].Method != "aes-256-gcm" {
-			t.Errorf("Method = %q, want aes-256-gcm", v3.Servers[0].Method)
-		}
-		if v3.Timeout != 30 {
-			t.Errorf("Timeout = %d, want 30", v3.Timeout)
-		}
-		if v3.Log.Level != "info" {
-			t.Errorf("LogLevel = %q, want info", v3.Log.Level)
-		}
-		if v3.Routing.ProxyRule != "auto" {
-			t.Errorf("ProxyRule = %q, want auto", v3.Routing.ProxyRule)
-		}
+		assert.Equal(t, 443, v3.Servers[0].Port, "Port = %d, want 443", v3.Servers[0].Port)
+		assert.Equal(t, "aes-256-gcm", v3.Servers[0].Method, "Method = %q, want aes-256-gcm", v3.Servers[0].Method)
+		assert.Equal(t, 30, v3.Timeout, "Timeout = %d, want 30", v3.Timeout)
+		assert.Equal(t, "info", v3.Log.Level, "LogLevel = %q, want info", v3.Log.Level)
+		assert.Equal(t, "auto", v3.Routing.ProxyRule, "ProxyRule = %q, want auto", v3.Routing.ProxyRule)
 	})
 
 	t.Run("简化配置 HTTPPort 自动计算", func(t *testing.T) {
@@ -636,13 +558,9 @@ func TestBuildSimpleConfig(t *testing.T) {
 		}
 
 		v3, err := BuildSimpleConfig(&v2)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
+		require.NoError(t, err, "unexpected error")
 
-		if v3.Local.HTTPPort != 2080 {
-			t.Errorf("HTTPPort = %d, want 2080 (SocksPort + 1000)", v3.Local.HTTPPort)
-		}
+		assert.Equal(t, 2080, v3.Local.HTTPPort, "HTTPPort = %d, want 2080 (SocksPort + 1000)", v3.Local.HTTPPort)
 	})
 
 	t.Run("简化配置 OutboundProto 校验", func(t *testing.T) {
@@ -653,27 +571,22 @@ func TestBuildSimpleConfig(t *testing.T) {
 		}
 
 		_, err := BuildSimpleConfig(&v2)
-		if err == nil {
-			t.Error("expected error for invalid outbound_proto")
-		}
+		require.Error(t, err, "expected error for invalid outbound_proto")
 	})
 
 	t.Run("简化配置 tun_config 校验", func(t *testing.T) {
 		valid := config.SimpleConfig{Server: "example.com", Password: "secret", TunConfig: `{"device":"utun9"}`}
 		v3, err := BuildSimpleConfig(&valid)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if string(v3.Local.TunConfig) != `{"device":"utun9"}` {
-			t.Errorf("TunConfig = %q", v3.Local.TunConfig)
-		}
+		require.NoError(t, err, "unexpected error")
+		assert.JSONEq(t, `{"device":"utun9"}`, string(v3.Local.TunConfig), "TunConfig = %q", v3.Local.TunConfig)
 
 		// 拼写错误、非对象与类型不匹配都必须在加载期失败：消费点只读 device，其余形状
 		// 会静默退回默认设备名。
 		for _, raw := range []string{`{invalid`, `{"devce":"utun9"}`, `[1,2]`, `"utun9"`, `{"device":123}`} {
 			invalid := config.SimpleConfig{Server: "example.com", Password: "secret", TunConfig: raw}
-			if _, err := BuildSimpleConfig(&invalid); err == nil {
-				t.Errorf("expected error for tun_config %s", raw)
+			{
+				_, err := BuildSimpleConfig(&invalid)
+				require.Error(t, err, "expected error for tun_config %s", raw)
 			}
 		}
 	})
@@ -685,16 +598,13 @@ func TestParseConfigJSONValidatesTunConfig(t *testing.T) {
 	const tmpl = `{"version":3,"servers":[{"host":"example.com"}],"local":{"tun_config":%s}}`
 
 	cfg, err := ParseConfigJSON(fmt.Sprintf(tmpl, `{"device":"utun9"}`))
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if string(cfg.Local.TunConfig) != `{"device":"utun9"}` {
-		t.Errorf("TunConfig = %q", cfg.Local.TunConfig)
-	}
+	require.NoError(t, err, "unexpected error")
+	assert.JSONEq(t, `{"device":"utun9"}`, string(cfg.Local.TunConfig), "TunConfig = %q", cfg.Local.TunConfig)
 
 	for _, raw := range []string{`"utun9"`, `[1,2]`, `{"devce":"utun9"}`} {
-		if _, err := ParseConfigJSON(fmt.Sprintf(tmpl, raw)); err == nil {
-			t.Errorf("expected error for tun_config %s", raw)
+		{
+			_, err := ParseConfigJSON(fmt.Sprintf(tmpl, raw))
+			require.Error(t, err, "expected error for tun_config %s", raw)
 		}
 	}
 }
@@ -720,12 +630,8 @@ func TestParseTunConfig(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := ParseTunConfig(json.RawMessage(tc.raw))
-			if (err != nil) != tc.wantErr {
-				t.Fatalf("ParseTunConfig(%q) err = %v, wantErr %v", tc.raw, err, tc.wantErr)
-			}
-			if got.Device != tc.want {
-				t.Errorf("Device = %q, want %q", got.Device, tc.want)
-			}
+			require.Equal(t, tc.wantErr, (err != nil), "ParseTunConfig(%q) err = %v, wantErr %v", tc.raw, err, tc.wantErr)
+			assert.Equal(t, tc.want, got.Device, "Device = %q, want %q", got.Device, tc.want)
 		})
 	}
 }
@@ -736,15 +642,12 @@ func TestSimpleOverridesUseHost(t *testing.T) {
 	cfg := &ClientConfig{
 		Servers: []*ServerProfile{{Host: "old.example", Port: 443}},
 	}
-	if err := ApplySimpleOverrides(cfg, &config.SimpleConfig{Server: "new.example", ServerPort: 8443}); err != nil {
-		t.Fatal(err)
+	{
+		err := ApplySimpleOverrides(cfg, &config.SimpleConfig{Server: "new.example", ServerPort: 8443})
+		require.NoError(t, err)
 	}
-	if cfg.Servers[0].Host != "new.example" {
-		t.Errorf("Host = %q, want new.example", cfg.Servers[0].Host)
-	}
-	if cfg.Servers[0].Port != 8443 {
-		t.Errorf("Port = %d, want 8443", cfg.Servers[0].Port)
-	}
+	assert.Equal(t, "new.example", cfg.Servers[0].Host, "Host = %q, want new.example", cfg.Servers[0].Host)
+	assert.Equal(t, 8443, cfg.Servers[0].Port, "Port = %d, want 8443", cfg.Servers[0].Port)
 }
 
 // TestApplySimpleOverridesAuth 固定简化模式也能覆盖本地代理鉴权，且未给出的字段
@@ -755,15 +658,12 @@ func TestApplySimpleOverridesAuth(t *testing.T) {
 		AuthUsername: "keep",
 		AuthPassword: "oldpass",
 	}
-	if err := ApplySimpleOverrides(cfg, &config.SimpleConfig{AuthPassword: "newpass"}); err != nil {
-		t.Fatal(err)
+	{
+		err := ApplySimpleOverrides(cfg, &config.SimpleConfig{AuthPassword: "newpass"})
+		require.NoError(t, err)
 	}
-	if cfg.AuthPassword != "newpass" {
-		t.Errorf("AuthPassword = %q, want newpass", cfg.AuthPassword)
-	}
-	if cfg.AuthUsername != "keep" {
-		t.Errorf("AuthUsername = %q, want keep", cfg.AuthUsername)
-	}
+	assert.Equal(t, "newpass", cfg.AuthPassword, "AuthPassword = %q, want newpass", cfg.AuthPassword)
+	assert.Equal(t, "keep", cfg.AuthUsername, "AuthUsername = %q, want keep", cfg.AuthUsername)
 }
 
 // TestApplySimpleOverridesRejectsHostWithPort 固定命令行覆盖也要过与文件加载
@@ -771,12 +671,8 @@ func TestApplySimpleOverridesAuth(t *testing.T) {
 func TestApplySimpleOverridesRejectsHostWithPort(t *testing.T) {
 	cfg := &ClientConfig{Servers: []*ServerProfile{{Host: "old.example", Port: 443}}}
 	err := ApplySimpleOverrides(cfg, &config.SimpleConfig{Server: "new.example:443"})
-	if err == nil {
-		t.Fatal("expected error for host with port")
-	}
-	if !strings.Contains(err.Error(), "must not include a port") {
-		t.Errorf("error = %v, want port hint", err)
-	}
+	require.Error(t, err, "expected error for host with port")
+	assert.Contains(t, err.Error(), "must not include a port", "error = %v, want port hint", err)
 }
 
 // TestApplySimpleOverridesRejectsInvalidTunConfig 与 tun_config 的加载路径同一条判据：
@@ -785,12 +681,8 @@ func TestApplySimpleOverridesRejectsInvalidTunConfig(t *testing.T) {
 	for _, raw := range []string{`{invalid`, `{"devce":"utun9"}`} {
 		cfg := &ClientConfig{Servers: []*ServerProfile{{Host: "old.example", Port: 443}}}
 		err := ApplySimpleOverrides(cfg, &config.SimpleConfig{TunConfig: raw})
-		if err == nil {
-			t.Fatalf("expected error for tun_config %s", raw)
-		}
-		if !strings.Contains(err.Error(), "tun_config") {
-			t.Errorf("error = %v, want tun_config hint", err)
-		}
+		require.Error(t, err, "expected error for tun_config %s", raw)
+		assert.Contains(t, err.Error(), "tun_config", "error = %v, want tun_config hint", err)
 	}
 }
 
@@ -814,25 +706,23 @@ func TestValidateServers(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := &ClientConfig{Servers: []*ServerProfile{{Host: tc.host}}}
 			err := cfg.validateServers()
-			if tc.wantErr && err == nil {
-				t.Errorf("expected error for host %q", tc.host)
-			}
-			if !tc.wantErr && err != nil {
-				t.Errorf("host %q: unexpected error: %v", tc.host, err)
-			}
+			assert.False(t, tc.wantErr && err == nil, "expected error for host %q", tc.host)
+			assert.False(t, !tc.wantErr && err != nil, "host %q: unexpected error: %v", tc.host, err)
 		})
 	}
 
-	if err := (&ClientConfig{Servers: []*ServerProfile{nil}}).validateServers(); err == nil {
-		t.Error("expected error for nil server entry")
+	{
+		err := (&ClientConfig{Servers: []*ServerProfile{nil}}).validateServers()
+		require.Error(t, err, "expected error for nil server entry")
 	}
 }
 
 // TestBuildSimpleConfigRejectsHostWithPort 固定简化模式也不会把 host:port 当成
 // 合法主机名，避免迁移时在运行期才拼出错误地址。
 func TestBuildSimpleConfigRejectsHostWithPort(t *testing.T) {
-	if _, err := BuildSimpleConfig(&config.SimpleConfig{Server: "example.com:443", Password: "secret"}); err == nil {
-		t.Error("expected error for host with port")
+	{
+		_, err := BuildSimpleConfig(&config.SimpleConfig{Server: "example.com:443", Password: "secret"})
+		require.Error(t, err, "expected error for host with port")
 	}
 }
 
@@ -856,16 +746,10 @@ func TestOutboundProtoToProtocol(t *testing.T) {
 		t.Run(tt.proto, func(t *testing.T) {
 			got, err := OutboundProtoToProtocol(tt.proto)
 			if tt.wantErr {
-				if err == nil {
-					t.Error("expected error, got nil")
-				}
+				require.Error(t, err, "expected error, got nil")
 			} else {
-				if err != nil {
-					t.Errorf("unexpected error: %v", err)
-				}
-				if got != tt.want {
-					t.Errorf("got %q, want %q", got, tt.want)
-				}
+				require.NoError(t, err, "unexpected error")
+				assert.Equal(t, tt.want, got, "got %q, want %q", got, tt.want)
 			}
 		})
 	}
@@ -886,23 +770,16 @@ func TestLoadConfig(t *testing.T) {
 			"log": {"level": "debug"},
 			"timeout": 60
 		}`
-		if err := os.WriteFile(path, []byte(v3JSON), 0644); err != nil {
-			t.Fatal(err)
+		{
+			err := os.WriteFile(path, []byte(v3JSON), 0644)
+			require.NoError(t, err)
 		}
 
 		cfg, err := LoadConfig(path)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if cfg.Servers[0].Host != "example.com" {
-			t.Errorf("Host = %q", cfg.Servers[0].Host)
-		}
-		if cfg.Routing.ProxyRule != "proxy" {
-			t.Errorf("ProxyRule = %q", cfg.Routing.ProxyRule)
-		}
-		if cfg.Log.Level != "debug" {
-			t.Errorf("LogLevel = %q", cfg.Log.Level)
-		}
+		require.NoError(t, err, "unexpected error")
+		assert.Equal(t, "example.com", cfg.Servers[0].Host, "Host = %q", cfg.Servers[0].Host)
+		assert.Equal(t, "proxy", cfg.Routing.ProxyRule, "ProxyRule = %q", cfg.Routing.ProxyRule)
+		assert.Equal(t, "debug", cfg.Log.Level, "LogLevel = %q", cfg.Log.Level)
 	})
 
 	t.Run("旧 address 兼容", func(t *testing.T) {
@@ -912,52 +789,43 @@ func TestLoadConfig(t *testing.T) {
 			"version": 3,
 			"servers": [{"address": "example.com", "port": 8443, "password": "secret"}]
 		}`
-		if err := os.WriteFile(path, []byte(body), 0644); err != nil {
-			t.Fatal(err)
+		{
+			err := os.WriteFile(path, []byte(body), 0644)
+			require.NoError(t, err)
 		}
 		cfg, err := LoadConfig(path)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if cfg.Servers[0].Host != "example.com" {
-			t.Errorf("Host = %q", cfg.Servers[0].Host)
-		}
-		if cfg.Servers[0].Port != 8443 {
-			t.Errorf("Port = %d", cfg.Servers[0].Port)
-		}
+		require.NoError(t, err, "unexpected error")
+		assert.Equal(t, "example.com", cfg.Servers[0].Host, "Host = %q", cfg.Servers[0].Host)
+		assert.Equal(t, 8443, cfg.Servers[0].Port, "Port = %d", cfg.Servers[0].Port)
 	})
 
 	t.Run("host 与 address 冲突", func(t *testing.T) {
 		_, err := ParseConfigJSON(`{"servers":[{"host":"a.example","address":"b.example"}]}`)
-		if err == nil {
-			t.Error("expected error for host+address")
-		}
+		require.Error(t, err, "expected error for host+address")
 	})
 
 	t.Run("host 带端口启动失败", func(t *testing.T) {
 		dir := t.TempDir()
 		path := filepath.Join(dir, "config.json")
 		body := `{"version":3,"servers":[{"host":"example.com:443","port":443,"password":"secret"}]}`
-		if err := os.WriteFile(path, []byte(body), 0644); err != nil {
-			t.Fatal(err)
+		{
+			err := os.WriteFile(path, []byte(body), 0644)
+			require.NoError(t, err)
 		}
 		_, err := LoadConfig(path)
-		if err == nil {
-			t.Error("expected error for host with port")
-		}
+		require.Error(t, err, "expected error for host with port")
 	})
 
 	t.Run("host 为空启动失败", func(t *testing.T) {
 		dir := t.TempDir()
 		path := filepath.Join(dir, "config.json")
 		body := `{"version":3,"servers":[{"port":443,"password":"secret"}]}`
-		if err := os.WriteFile(path, []byte(body), 0644); err != nil {
-			t.Fatal(err)
+		{
+			err := os.WriteFile(path, []byte(body), 0644)
+			require.NoError(t, err)
 		}
 		_, err := LoadConfig(path)
-		if err == nil {
-			t.Error("expected error for empty host")
-		}
+		require.Error(t, err, "expected error for empty host")
 	})
 
 	t.Run("序列化只输出 host", func(t *testing.T) {
@@ -966,20 +834,21 @@ func TestLoadConfig(t *testing.T) {
 			Servers:       []*ServerProfile{{Host: "example.com", Port: 443}},
 		}
 		data, err := json.Marshal(cfg)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		var raw struct {
 			Servers []map[string]json.RawMessage `json:"servers"`
 		}
-		if err := json.Unmarshal(data, &raw); err != nil {
-			t.Fatal(err)
+		{
+			err := json.Unmarshal(data, &raw)
+			require.NoError(t, err)
 		}
-		if _, ok := raw.Servers[0]["host"]; !ok {
-			t.Errorf("serialized config missing host: %s", data)
+		{
+			_, ok := raw.Servers[0]["host"]
+			assert.True(t, ok, "serialized config missing host: %s", data)
 		}
-		if _, ok := raw.Servers[0]["address"]; ok {
-			t.Errorf("serialized config must not contain address: %s", data)
+		{
+			_, ok := raw.Servers[0]["address"]
+			assert.False(t, ok, "serialized config must not contain address: %s", data)
 		}
 	})
 
@@ -1006,20 +875,15 @@ func TestLoadConfig(t *testing.T) {
 					"servers": [{"host": "example.com", "port": 443, "password": "secret"}],
 					"local": ` + tt.localJSON + `
 				}`
-				if err := os.WriteFile(path, []byte(v3JSON), 0644); err != nil {
-					t.Fatal(err)
+				{
+					err := os.WriteFile(path, []byte(v3JSON), 0644)
+					require.NoError(t, err)
 				}
 
 				cfg, err := LoadConfig(path)
-				if err != nil {
-					t.Fatalf("unexpected error: %v", err)
-				}
-				if cfg.Local.SocksPort != tt.wantSocks {
-					t.Errorf("SocksPort = %d, want %d", cfg.Local.SocksPort, tt.wantSocks)
-				}
-				if cfg.Local.HTTPPort != tt.wantHTTP {
-					t.Errorf("HTTPPort = %d, want %d", cfg.Local.HTTPPort, tt.wantHTTP)
-				}
+				require.NoError(t, err, "unexpected error")
+				assert.Equal(t, tt.wantSocks, cfg.Local.SocksPort, "SocksPort = %d, want %d", cfg.Local.SocksPort, tt.wantSocks)
+				assert.Equal(t, tt.wantHTTP, cfg.Local.HTTPPort, "HTTPPort = %d, want %d", cfg.Local.HTTPPort, tt.wantHTTP)
 			})
 		}
 	})
@@ -1038,46 +902,34 @@ func TestLoadConfig(t *testing.T) {
 			"auth_password": "pass",
 			"proxy_rule": "auto"
 		}`
-		if err := os.WriteFile(path, []byte(v2JSON), 0644); err != nil {
-			t.Fatal(err)
+		{
+			err := os.WriteFile(path, []byte(v2JSON), 0644)
+			require.NoError(t, err)
 		}
 
 		cfg, err := LoadConfig(path)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if cfg.ConfigVersion != 3 {
-			t.Errorf("ConfigVersion = %d, want 3", cfg.ConfigVersion)
-		}
-		if cfg.Servers[0].Host != "example.com" {
-			t.Errorf("Host = %q", cfg.Servers[0].Host)
-		}
-		if cfg.Servers[0].Port != 8443 {
-			t.Errorf("Port = %d", cfg.Servers[0].Port)
-		}
-		if cfg.AuthUsername != "user" || cfg.AuthPassword != "pass" {
-			t.Errorf("auth = %q/%q, want user/pass", cfg.AuthUsername, cfg.AuthPassword)
-		}
+		require.NoError(t, err, "unexpected error")
+		assert.Equal(t, 3, cfg.ConfigVersion, "ConfigVersion = %d, want 3", cfg.ConfigVersion)
+		assert.Equal(t, "example.com", cfg.Servers[0].Host, "Host = %q", cfg.Servers[0].Host)
+		assert.Equal(t, 8443, cfg.Servers[0].Port, "Port = %d", cfg.Servers[0].Port)
+		assert.False(t, cfg.AuthUsername != "user" || cfg.AuthPassword != "pass", "auth = %q/%q, want user/pass", cfg.AuthUsername, cfg.AuthPassword)
 	})
 
 	t.Run("加载无效 JSON", func(t *testing.T) {
 		dir := t.TempDir()
 		path := filepath.Join(dir, "config.json")
-		if err := os.WriteFile(path, []byte("not json"), 0644); err != nil {
-			t.Fatal(err)
+		{
+			err := os.WriteFile(path, []byte("not json"), 0644)
+			require.NoError(t, err)
 		}
 
 		_, err := LoadConfig(path)
-		if err == nil {
-			t.Error("expected error for invalid JSON")
-		}
+		require.Error(t, err, "expected error for invalid JSON")
 	})
 
 	t.Run("文件不存在", func(t *testing.T) {
 		_, err := LoadConfig("/nonexistent/config.json")
-		if err == nil {
-			t.Error("expected error for missing file")
-		}
+		require.Error(t, err, "expected error for missing file")
 	})
 }
 
@@ -1091,51 +943,27 @@ func TestApplyDefaults(t *testing.T) {
 		}
 		applyDefaults(cfg)
 
-		if cfg.Timeout != config.DefaultTimeout {
-			t.Errorf("Timeout = %d", cfg.Timeout)
-		}
-		if cfg.Transport.Protocol != config.DefaultProtocol {
-			t.Errorf("Protocol = %q", cfg.Transport.Protocol)
-		}
-		if cfg.Transport.ConnCountMax != config.DefaultConnCountMax {
-			t.Errorf("ConnCountMax = %d", cfg.Transport.ConnCountMax)
-		}
-		if cfg.Transport.StreamThreshold != config.DefaultStreamThreshold {
-			t.Errorf("StreamThreshold = %d", cfg.Transport.StreamThreshold)
-		}
-		if cfg.Transport.ConnMaxBytes != config.DefaultConnMaxBytes {
-			t.Errorf("ConnMaxBytes = %d", cfg.Transport.ConnMaxBytes)
-		}
+		assert.Equal(t, config.DefaultTimeout, cfg.Timeout, "Timeout = %d", cfg.Timeout)
+		assert.Equal(t, config.DefaultProtocol, cfg.Transport.Protocol, "Protocol = %q", cfg.Transport.Protocol)
+		assert.Equal(t, config.DefaultConnCountMax, cfg.Transport.ConnCountMax, "ConnCountMax = %d", cfg.Transport.ConnCountMax)
+		assert.Equal(t, config.DefaultStreamThreshold, cfg.Transport.StreamThreshold, "StreamThreshold = %d", cfg.Transport.StreamThreshold)
+		assert.Equal(t, int64(config.DefaultConnMaxBytes), cfg.Transport.ConnMaxBytes, "ConnMaxBytes = %d", cfg.Transport.ConnMaxBytes)
 		// 此处保持 shaper 取值原样：其默认值与边界由 shaper.Config.Normalize
 		// 负责（在 shaper/shaper_test.go 中固定）。
-		if cfg.Shaper.BatchWindowMS != 0 {
-			t.Errorf("BatchWindowMS = %d, want 0 (normalized at the shaper)", cfg.Shaper.BatchWindowMS)
-		}
-		if cfg.Routing.ProxyRule != "auto" {
-			t.Errorf("ProxyRule = %q", cfg.Routing.ProxyRule)
-		}
-		if cfg.Routing.IPV6Rule != "auto" {
-			t.Errorf("IPV6Rule = %q", cfg.Routing.IPV6Rule)
-		}
-		if cfg.Log.Level != "info" {
-			t.Errorf("LogLevel = %q", cfg.Log.Level)
-		}
+		assert.Equal(t, 0, cfg.Shaper.BatchWindowMS, "BatchWindowMS = %d, want 0 (normalized at the shaper)", cfg.Shaper.BatchWindowMS)
+		assert.Equal(t, "auto", cfg.Routing.ProxyRule, "ProxyRule = %q", cfg.Routing.ProxyRule)
+		assert.Equal(t, "auto", cfg.Routing.IPV6Rule, "IPV6Rule = %q", cfg.Routing.IPV6Rule)
+		assert.Equal(t, "info", cfg.Log.Level, "LogLevel = %q", cfg.Log.Level)
 		for _, srv := range cfg.Servers {
-			if srv.Port != 443 {
-				t.Errorf("Port = %d", srv.Port)
-			}
-			if srv.Method != "aes-256-gcm" {
-				t.Errorf("Method = %q", srv.Method)
-			}
+			assert.Equal(t, 443, srv.Port, "Port = %d", srv.Port)
+			assert.Equal(t, "aes-256-gcm", srv.Method, "Method = %q", srv.Method)
 		}
 	})
 
 	t.Run("Shaper 取值原样保留，归一化在 shaper 层", func(t *testing.T) {
 		cfg := &ClientConfig{Shaper: shaper.Config{BatchWindowMS: 100}}
 		applyDefaults(cfg)
-		if cfg.Shaper.BatchWindowMS != 100 {
-			t.Errorf("BatchWindowMS = %d, want 100 (untouched)", cfg.Shaper.BatchWindowMS)
-		}
+		assert.Equal(t, 100, cfg.Shaper.BatchWindowMS, "BatchWindowMS = %d, want 100 (untouched)", cfg.Shaper.BatchWindowMS)
 	})
 
 	t.Run("已有值不被覆盖", func(t *testing.T) {
@@ -1152,21 +980,11 @@ func TestApplyDefaults(t *testing.T) {
 		}
 		applyDefaults(cfg)
 
-		if cfg.Timeout != 45 {
-			t.Errorf("Timeout = %d, want 45 (not overwritten)", cfg.Timeout)
-		}
-		if cfg.Transport.Protocol != "h3" {
-			t.Errorf("Protocol = %q, want h3 (not overwritten)", cfg.Transport.Protocol)
-		}
-		if cfg.Routing.ProxyRule != "direct" {
-			t.Errorf("ProxyRule = %q, want direct (not overwritten)", cfg.Routing.ProxyRule)
-		}
-		if cfg.Routing.IPV6Rule != "disable" {
-			t.Errorf("IPV6Rule = %q, want disable (not overwritten)", cfg.Routing.IPV6Rule)
-		}
-		if cfg.Log.Level != "error" {
-			t.Errorf("LogLevel = %q, want error (not overwritten)", cfg.Log.Level)
-		}
+		assert.Equal(t, 45, cfg.Timeout, "Timeout = %d, want 45 (not overwritten)", cfg.Timeout)
+		assert.Equal(t, "h3", cfg.Transport.Protocol, "Protocol = %q, want h3 (not overwritten)", cfg.Transport.Protocol)
+		assert.Equal(t, "direct", cfg.Routing.ProxyRule, "ProxyRule = %q, want direct (not overwritten)", cfg.Routing.ProxyRule)
+		assert.Equal(t, "disable", cfg.Routing.IPV6Rule, "IPV6Rule = %q, want disable (not overwritten)", cfg.Routing.IPV6Rule)
+		assert.Equal(t, "error", cfg.Log.Level, "LogLevel = %q, want error (not overwritten)", cfg.Log.Level)
 	})
 
 	t.Run("钳制退化配置到合法范围", func(t *testing.T) {
@@ -1183,9 +1001,7 @@ func TestApplyDefaults(t *testing.T) {
 		}
 		applyDefaults(cfg)
 
-		if cfg.Transport.ConnCountMax != config.MinConnCountMax {
-			t.Errorf("ConnCountMax = %d, want clamped to %d", cfg.Transport.ConnCountMax, config.MinConnCountMax)
-		}
+		assert.Equal(t, config.MinConnCountMax, cfg.Transport.ConnCountMax, "ConnCountMax = %d, want clamped to %d", cfg.Transport.ConnCountMax, config.MinConnCountMax)
 
 		cfg2 := &ClientConfig{
 			Servers: []*ServerProfile{
@@ -1198,12 +1014,8 @@ func TestApplyDefaults(t *testing.T) {
 		}
 		applyDefaults(cfg2)
 
-		if cfg2.Transport.ConnCountMax != config.MaxConnCountMax {
-			t.Errorf("ConnCountMax = %d, want clamped to %d", cfg2.Transport.ConnCountMax, config.MaxConnCountMax)
-		}
-		if cfg2.Transport.StreamThreshold != config.MaxStreamThreshold {
-			t.Errorf("StreamThreshold = %d, want clamped to %d", cfg2.Transport.StreamThreshold, config.MaxStreamThreshold)
-		}
+		assert.Equal(t, config.MaxConnCountMax, cfg2.Transport.ConnCountMax, "ConnCountMax = %d, want clamped to %d", cfg2.Transport.ConnCountMax, config.MaxConnCountMax)
+		assert.Equal(t, config.MaxStreamThreshold, cfg2.Transport.StreamThreshold, "StreamThreshold = %d, want clamped to %d", cfg2.Transport.StreamThreshold, config.MaxStreamThreshold)
 	})
 
 	t.Run("timeout 越界钳制到合法区间", func(t *testing.T) {
@@ -1223,9 +1035,7 @@ func TestApplyDefaults(t *testing.T) {
 		for _, tt := range tests {
 			cfg := &ClientConfig{Timeout: tt.in}
 			applyDefaults(cfg)
-			if cfg.Timeout != tt.want {
-				t.Errorf("%s: Timeout = %d, want %d", tt.name, cfg.Timeout, tt.want)
-			}
+			assert.Equal(t, tt.want, cfg.Timeout, "%s: Timeout = %d, want %d", tt.name, cfg.Timeout, tt.want)
 		}
 	})
 }
@@ -1236,38 +1046,28 @@ func TestApplyDefaults(t *testing.T) {
 func TestTimeoutClampedOnEveryEntry(t *testing.T) {
 	t.Run("简化模式构建", func(t *testing.T) {
 		cfg, err := BuildSimpleConfig(&config.SimpleConfig{Server: "example.com", Password: "secret", Timeout: 600})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if cfg.Timeout != config.MaxTimeout {
-			t.Errorf("Timeout = %d, want clamped to %d", cfg.Timeout, config.MaxTimeout)
-		}
+		require.NoError(t, err)
+		assert.Equal(t, config.MaxTimeout, cfg.Timeout, "Timeout = %d, want clamped to %d", cfg.Timeout, config.MaxTimeout)
 
 		cfg, err = BuildSimpleConfig(&config.SimpleConfig{Server: "example.com", Password: "secret"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if cfg.Timeout != config.DefaultTimeout {
-			t.Errorf("Timeout = %d, want default %d", cfg.Timeout, config.DefaultTimeout)
-		}
+		require.NoError(t, err)
+		assert.Equal(t, config.DefaultTimeout, cfg.Timeout, "Timeout = %d, want default %d", cfg.Timeout, config.DefaultTimeout)
 	})
 
 	t.Run("简单模式覆盖", func(t *testing.T) {
 		cfg := &ClientConfig{Timeout: config.DefaultTimeout}
-		if err := ApplySimpleOverrides(cfg, &config.SimpleConfig{Timeout: 1}); err != nil {
-			t.Fatal(err)
+		{
+			err := ApplySimpleOverrides(cfg, &config.SimpleConfig{Timeout: 1})
+			require.NoError(t, err)
 		}
-		if cfg.Timeout != config.MinTimeout {
-			t.Errorf("Timeout = %d, want clamped to %d", cfg.Timeout, config.MinTimeout)
-		}
+		assert.Equal(t, config.MinTimeout, cfg.Timeout, "Timeout = %d, want clamped to %d", cfg.Timeout, config.MinTimeout)
 
 		// 未提供覆盖（0）时保持配置中的值，不会被当成"钳制到下限"。
-		if err := ApplySimpleOverrides(cfg, &config.SimpleConfig{}); err != nil {
-			t.Fatal(err)
+		{
+			err := ApplySimpleOverrides(cfg, &config.SimpleConfig{})
+			require.NoError(t, err)
 		}
-		if cfg.Timeout != config.MinTimeout {
-			t.Errorf("Timeout = %d, want unchanged %d", cfg.Timeout, config.MinTimeout)
-		}
+		assert.Equal(t, config.MinTimeout, cfg.Timeout, "Timeout = %d, want unchanged %d", cfg.Timeout, config.MinTimeout)
 	})
 }
 
@@ -1276,9 +1076,7 @@ func TestResolveFilePaths(t *testing.T) {
 	relCA := "ca.pem"
 	relLog := filepath.Join("logs", "easyss.log")
 	abs, err := filepath.Abs("proxy.txt")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 
 	cfg := &ClientConfig{
 		Routing: RoutingConfig{
@@ -1294,20 +1092,19 @@ func TestResolveFilePaths(t *testing.T) {
 
 	cfg.ResolveFilePaths()
 
-	if want := filepath.Join(util.CurrentDir(), relDirect); cfg.Routing.DirectFile != want {
-		t.Errorf("DirectFile = %q, want %q", cfg.Routing.DirectFile, want)
+	{
+		want := filepath.Join(util.CurrentDir(), relDirect)
+		assert.Equal(t, want, cfg.Routing.DirectFile, "DirectFile = %q, want %q", cfg.Routing.DirectFile, want)
 	}
-	if cfg.Routing.ProxyFile != abs {
-		t.Errorf("ProxyFile = %q, want %q (absolute unchanged)", cfg.Routing.ProxyFile, abs)
+	assert.Equal(t, abs, cfg.Routing.ProxyFile, "ProxyFile = %q, want %q (absolute unchanged)", cfg.Routing.ProxyFile, abs)
+	{
+		want := filepath.Join(util.CurrentDir(), relCA)
+		assert.Equal(t, want, cfg.Servers[0].CAPath, "Servers[0].CAPath = %q, want %q", cfg.Servers[0].CAPath, want)
 	}
-	if want := filepath.Join(util.CurrentDir(), relCA); cfg.Servers[0].CAPath != want {
-		t.Errorf("Servers[0].CAPath = %q, want %q", cfg.Servers[0].CAPath, want)
-	}
-	if cfg.Servers[1].CAPath != "" {
-		t.Errorf("Servers[1].CAPath = %q, want empty (unchanged)", cfg.Servers[1].CAPath)
-	}
-	if want := filepath.Join(util.CurrentDir(), relLog); cfg.Log.FilePath != want {
-		t.Errorf("Log.FilePath = %q, want %q", cfg.Log.FilePath, want)
+	assert.Empty(t, cfg.Servers[1].CAPath, "Servers[1].CAPath = %q, want empty (unchanged)", cfg.Servers[1].CAPath)
+	{
+		want := filepath.Join(util.CurrentDir(), relLog)
+		assert.Equal(t, want, cfg.Log.FilePath, "Log.FilePath = %q, want %q", cfg.Log.FilePath, want)
 	}
 }
 
@@ -1318,13 +1115,11 @@ func TestResolveFilePaths(t *testing.T) {
 func TestTunMTU(t *testing.T) {
 	t.Run("未配置取默认值", func(t *testing.T) {
 		cfg := testDefaultConfig()
-		if got := cfg.TunMTU(); got != config.DefaultTunMTU {
-			t.Errorf("TunMTU() = %d, want %d", got, config.DefaultTunMTU)
+		{
+			got := cfg.TunMTU()
+			assert.Equal(t, config.DefaultTunMTU, got, "TunMTU() = %d, want %d", got, config.DefaultTunMTU)
 		}
-		if cfg.Local.TunMTU != config.DefaultTunMTU {
-			t.Errorf("Local.TunMTU = %d, want %d (applyDefaults must write it back)",
-				cfg.Local.TunMTU, config.DefaultTunMTU)
-		}
+		assert.Equal(t, config.DefaultTunMTU, cfg.Local.TunMTU, "Local.TunMTU = %d, want %d (applyDefaults must write it back)", cfg.Local.TunMTU, config.DefaultTunMTU)
 	})
 
 	t.Run("越界值在加载时钳制", func(t *testing.T) {
@@ -1336,28 +1131,26 @@ func TestTunMTU(t *testing.T) {
 			"servers": [{"host": "example.com", "port": 443, "password": "secret", "default": true}],
 			"local": {"socks_port": 1080, "tun_mtu": 64000}
 		}`
-		if err := os.WriteFile(path, []byte(v3JSON), 0644); err != nil {
-			t.Fatal(err)
+		{
+			err := os.WriteFile(path, []byte(v3JSON), 0644)
+			require.NoError(t, err)
 		}
 
 		cfg, err := LoadConfig(path)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if cfg.Local.TunMTU != config.MaxTunMTU {
-			t.Errorf("Local.TunMTU = %d, want %d (clamped at load time)",
-				cfg.Local.TunMTU, config.MaxTunMTU)
-		}
-		if got := cfg.TunMTU(); got != config.MaxTunMTU {
-			t.Errorf("TunMTU() = %d, want %d", got, config.MaxTunMTU)
+		require.NoError(t, err, "unexpected error")
+		assert.Equal(t, config.MaxTunMTU, cfg.Local.TunMTU, "Local.TunMTU = %d, want %d (clamped at load time)", cfg.Local.TunMTU, config.MaxTunMTU)
+		{
+			got := cfg.TunMTU()
+			assert.Equal(t, config.MaxTunMTU, got, "TunMTU() = %d, want %d", got, config.MaxTunMTU)
 		}
 	})
 
 	t.Run("区间内的值原样保留", func(t *testing.T) {
 		cfg := &ClientConfig{Local: LocalConfig{TunMTU: 8500}}
 		applyDefaults(cfg)
-		if got := cfg.TunMTU(); got != 8500 {
-			t.Errorf("TunMTU() = %d, want 8500 (a valid value must survive normalization)", got)
+		{
+			got := cfg.TunMTU()
+			assert.Equal(t, 8500, got, "TunMTU() = %d, want 8500 (a valid value must survive normalization)", got)
 		}
 	})
 
@@ -1367,38 +1160,34 @@ func TestTunMTU(t *testing.T) {
 		built, err := BuildSimpleConfig(&config.SimpleConfig{
 			Server: "example.com", Password: "secret", TunMTU: 60000,
 		})
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if built.Local.TunMTU != config.MaxTunMTU {
-			t.Errorf("built Local.TunMTU = %d, want %d (clamped)", built.Local.TunMTU, config.MaxTunMTU)
-		}
+		require.NoError(t, err, "unexpected error")
+		assert.Equal(t, config.MaxTunMTU, built.Local.TunMTU, "built Local.TunMTU = %d, want %d (clamped)", built.Local.TunMTU, config.MaxTunMTU)
 
 		valid, err := BuildSimpleConfig(&config.SimpleConfig{
 			Server: "example.com", Password: "secret", TunMTU: 8500,
 		})
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if got := valid.TunMTU(); got != 8500 {
-			t.Errorf("built TunMTU() = %d, want 8500 (a valid value must survive normalization)", got)
+		require.NoError(t, err, "unexpected error")
+		{
+			got := valid.TunMTU()
+			assert.Equal(t, 8500, got, "built TunMTU() = %d, want 8500 (a valid value must survive normalization)", got)
 		}
 
 		overridden := testDefaultConfig()
-		if err := ApplySimpleOverrides(overridden, &config.SimpleConfig{TunMTU: 100}); err != nil {
-			t.Fatal(err)
+		{
+			err := ApplySimpleOverrides(overridden, &config.SimpleConfig{TunMTU: 100})
+			require.NoError(t, err)
 		}
-		if overridden.Local.TunMTU != config.MinTunMTU {
-			t.Errorf("overridden Local.TunMTU = %d, want %d (clamped)", overridden.Local.TunMTU, config.MinTunMTU)
-		}
+		assert.Equal(t, config.MinTunMTU, overridden.Local.TunMTU, "overridden Local.TunMTU = %d, want %d (clamped)", overridden.Local.TunMTU, config.MinTunMTU)
 
 		// 未提供覆盖值时不得改动已有配置：0 表示"未配置"，而不是"设成默认值"。
 		untouched := &ClientConfig{Local: LocalConfig{TunMTU: 8500}}
-		if err := ApplySimpleOverrides(untouched, &config.SimpleConfig{}); err != nil {
-			t.Fatal(err)
+		{
+			err := ApplySimpleOverrides(untouched, &config.SimpleConfig{})
+			require.NoError(t, err)
 		}
-		if got := untouched.TunMTU(); got != 8500 {
-			t.Errorf("TunMTU() = %d, want 8500 (an empty override must not reset it)", got)
+		{
+			got := untouched.TunMTU()
+			assert.Equal(t, 8500, got, "TunMTU() = %d, want 8500 (an empty override must not reset it)", got)
 		}
 	})
 }

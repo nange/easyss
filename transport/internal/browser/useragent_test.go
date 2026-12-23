@@ -1,10 +1,10 @@
 package browser
 
 import (
-	"strings"
 	"testing"
 
 	utls "github.com/refraction-networking/utls"
+	"github.com/stretchr/testify/require"
 )
 
 func TestChromeUserAgentMatchesUTLSVersionAndPlatform(t *testing.T) {
@@ -19,8 +19,7 @@ func TestChromeUserAgentMatchesUTLSVersionAndPlatform(t *testing.T) {
 		{"linux", "X11; Linux x86_64"},
 	} {
 		got := ChromeUserAgentFor(tc.goos)
-		if !strings.Contains(got, tc.want) || !strings.Contains(got, ver) {
-			t.Fatalf("ChromeUserAgentFor(%q) = %q, want platform %q and version %q", tc.goos, got, tc.want, ver)
-		}
+		require.Contains(t, got, tc.want, "ChromeUserAgentFor(%q) = %q, want platform %q and version %q", tc.goos, got, tc.want, ver)
+		require.Contains(t, got, ver, "ChromeUserAgentFor(%q) = %q, want platform %q and version %q", tc.goos, got, tc.want, ver)
 	}
 }

@@ -7,13 +7,14 @@ import (
 
 	"github.com/nange/easyss/v3/config"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestSysGatewayAndDevice(t *testing.T) {
 	gw, dev, err := SysGatewayAndDevice()
 	switch runtime.GOOS {
 	case "linux", "darwin", "windows":
-		assert.Nil(t, err)
+		require.NoError(t, err)
 		assert.NotEmpty(t, gw)
 		assert.NotEmpty(t, dev)
 	default:
@@ -28,13 +29,13 @@ func TestSysDefaultRoute(t *testing.T) {
 		t.SkipNow()
 	}
 	iface, gw, err := SysDefaultRoute()
-	assert.Nil(t, err)
+	require.NoError(t, err)
 	assert.NotNil(t, iface)
 	assert.NotNil(t, gw)
 	if iface != nil {
 		assert.NotEmpty(t, iface.Name)
 		assert.False(t, IsTunIface(iface), "default interface must not be the easyss TUN device")
-		assert.True(t, iface.Flags&net.FlagUp != 0, "default interface should be up")
+		assert.NotZero(t, iface.Flags&net.FlagUp, "default interface should be up")
 	}
 }
 
@@ -65,8 +66,9 @@ func TestIsTunSubnetAddr(t *testing.T) {
 		{"127.0.0.1", false},
 	}
 	for _, c := range cases {
-		if got := IsTunSubnetAddr(net.ParseIP(c.ip)); got != c.want {
-			t.Fatalf("IsTunSubnetAddr(%s) = %v, want %v", c.ip, got, c.want)
+		{
+			got := IsTunSubnetAddr(net.ParseIP(c.ip))
+			require.Equal(t, c.want, got, "IsTunSubnetAddr(%s) = %v, want %v", c.ip, got, c.want)
 		}
 	}
 }
@@ -78,16 +80,10 @@ func TestIsTunIface(t *testing.T) {
 		config.DefaultTunDeviceName,
 		config.DefaultTunDeviceNameDarwin,
 	} {
-		if !IsTunIface(&net.Interface{Name: name}) {
-			t.Fatalf("expected %s to be recognized as the TUN device", name)
-		}
+		require.True(t, IsTunIface(&net.Interface{Name: name}), "expected %s to be recognized as the TUN device", name)
 	}
 	// Index 取一个不可能存在的值：darwin 上 Index 为 0 会让 Addrs() 返回所有主机
 	// 接口的地址（含 TUN 的 198.18.0.1），反向断言就失去意义了。
-	if IsTunIface(&net.Interface{Name: "Ethernet", Index: 1 << 24}) {
-		t.Fatal("expected a plain interface name to not be recognized")
-	}
-	if IsTunIface(nil) {
-		t.Fatal("expected nil interface to not be recognized")
-	}
+	require.False(t, IsTunIface(&net.Interface{Name: "Ethernet", Index: 1 << 24}), "expected a plain interface name to not be recognized")
+	require.False(t, IsTunIface(nil), "expected nil interface to not be recognized")
 }

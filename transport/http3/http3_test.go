@@ -18,6 +18,8 @@ import (
 
 	"github.com/apernet/quic-go"
 	qhttp3 "github.com/apernet/quic-go/http3"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/transport"
@@ -26,9 +28,7 @@ import (
 func selfSignedCert(t *testing.T) tls.Certificate {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	tmpl := &x509.Certificate{
 		SerialNumber:          big.NewInt(1),
 		Subject:               pkix.Name{CommonName: "easyss-test"},
@@ -41,9 +41,7 @@ func selfSignedCert(t *testing.T) tls.Certificate {
 		BasicConstraintsValid: true,
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
 }
 
@@ -51,9 +49,7 @@ func selfSignedCert(t *testing.T) tls.Certificate {
 func TestOpenAndRoundTrip(t *testing.T) {
 	cert := selfSignedCert(t)
 	ln, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	srv := &qhttp3.Server{
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path != config.EndpointTCP {
@@ -83,9 +79,7 @@ func TestOpenAndRoundTrip(t *testing.T) {
 		},
 		Timeouts: config.Timeouts{Base: 3 * time.Second},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	t.Cleanup(func() { _ = tr.Close() })
 
 	stream, err := tr.Open(context.Background(), transport.OpenRequest{
@@ -93,32 +87,30 @@ func TestOpenAndRoundTrip(t *testing.T) {
 		Salt:         "dGVzdHNhbHR0ZXN0c2FsdA",
 		HighPriority: true,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	t.Cleanup(func() { _ = stream.Close() })
 
-	if _, err := stream.Write([]byte("ping")); err != nil {
-		t.Fatalf("write: %v", err)
+	{
+		_, err := stream.Write([]byte("ping"))
+		require.NoError(t, err, "write")
 	}
 	waitCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := stream.AwaitResponse(waitCtx); err != nil {
-		t.Fatalf("await response: %v", err)
+	{
+		err := stream.AwaitResponse(waitCtx)
+		require.NoError(t, err, "await response")
 	}
 	body, err := io.ReadAll(stream)
-	if err != nil {
-		t.Fatalf("read: %v", err)
-	}
-	if string(body) != "pong" {
-		t.Fatalf("body = %q, want pong", body)
-	}
+	require.NoError(t, err, "read")
+	require.Equal(t, "pong", string(body), "body = %q, want pong", body)
 	// h3 冷启动只建一条连接：第二条只在拥挤或轮换时生长，槽位不分 priority/bulk。
-	if got := tr.Stats().Conns; got != 1 {
-		t.Errorf("conns = %d, want 1 (h3 cold start dials a single connection)", got)
+	{
+		got := tr.Stats().Conns
+		assert.Equal(t, 1, got, "conns = %d, want 1 (h3 cold start dials a single connection)", got)
 	}
-	if got := tr.Stats().Conns; got > 2 {
-		t.Errorf("conns = %d, want at most 2", got)
+	{
+		got := tr.Stats().Conns
+		assert.LessOrEqual(t, got, 2, "conns = %d, want at most 2", got)
 	}
 }
 
@@ -130,14 +122,14 @@ func TestClientQUICConfigWiresReceiveWindowCeilings(t *testing.T) {
 		timeouts: config.NewTimeouts(5 * time.Second),
 	}
 	pool, ok := f.NewPool(nil).(*quicPool)
-	if !ok {
-		t.Fatal("factory did not return an h3 pool")
+	require.True(t, ok, "factory did not return an h3 pool")
+	{
+		got := pool.tr.QUICConfig.MaxStreamReceiveWindow
+		assert.EqualValues(t, config.HTTP3ClientMaxStreamRecvWindow, got, "MaxStreamReceiveWindow = %d, want %d", got, config.HTTP3ClientMaxStreamRecvWindow)
 	}
-	if got := pool.tr.QUICConfig.MaxStreamReceiveWindow; got != config.HTTP3ClientMaxStreamRecvWindow {
-		t.Errorf("MaxStreamReceiveWindow = %d, want %d", got, config.HTTP3ClientMaxStreamRecvWindow)
-	}
-	if got := pool.tr.QUICConfig.MaxConnectionReceiveWindow; got != config.HTTP3ClientMaxConnRecvWindow {
-		t.Errorf("MaxConnectionReceiveWindow = %d, want %d", got, config.HTTP3ClientMaxConnRecvWindow)
+	{
+		got := pool.tr.QUICConfig.MaxConnectionReceiveWindow
+		assert.EqualValues(t, config.HTTP3ClientMaxConnRecvWindow, got, "MaxConnectionReceiveWindow = %d, want %d", got, config.HTTP3ClientMaxConnRecvWindow)
 	}
 }
 
@@ -145,9 +137,7 @@ func TestClientQUICConfigWiresReceiveWindowCeilings(t *testing.T) {
 // 完全依赖这一点，超时太长会让每个请求都白等。
 func TestUnreachableServerFailsFast(t *testing.T) {
 	ln, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	port := ln.LocalAddr().(*net.UDPAddr).Port
 	_ = ln.Close() // 端口关掉：ICMP 不可达或静默丢弃
 
@@ -159,9 +149,7 @@ func TestUnreachableServerFailsFast(t *testing.T) {
 		},
 		Timeouts: config.Timeouts{Base: 2 * time.Second},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	t.Cleanup(func() { _ = tr.Close() })
 
 	start := time.Now()
@@ -176,10 +164,9 @@ func TestUnreachableServerFailsFast(t *testing.T) {
 		cancel()
 		_ = stream.Close()
 	}
-	if err == nil {
-		t.Fatal("expected an error when the server does not answer QUIC")
-	}
-	if elapsed := time.Since(start); elapsed > config.HTTP3HandshakeTimeoutMax+3*time.Second {
-		t.Fatalf("failure took %v, want within the handshake timeout", elapsed)
+	require.Error(t, err, "expected an error when the server does not answer QUIC")
+	{
+		elapsed := time.Since(start)
+		require.LessOrEqual(t, elapsed, config.HTTP3HandshakeTimeoutMax+3*time.Second, "failure took %v, want within the handshake timeout", elapsed)
 	}
 }

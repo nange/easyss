@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nange/easyss/v3/config"
+	"github.com/stretchr/testify/require"
 )
 
 // newTunTestServer 构建一个配置了代理凭据的 HTTPProxyServer，模拟真实部署场景：
@@ -22,9 +23,7 @@ func newTunTestServer(t *testing.T) *HTTPProxyServer {
 		Password:   "pass",
 		Timeouts:   config.Timeouts{Base: 5 * time.Second},
 	})
-	if err != nil {
-		t.Fatalf("NewHTTPProxyServer: %v", err)
-	}
+	require.NoError(t, err, "NewHTTPProxyServer")
 	return s
 }
 
@@ -53,16 +52,13 @@ func TestTunEndpointServedWithoutProxyAuth(t *testing.T) {
 	rec := httptest.NewRecorder()
 	s.ServeHTTP(rec, req)
 
-	if rec.Code != http.StatusOK {
-		t.Fatalf("GET /tun from loopback without proxy auth: code = %d, body = %s", rec.Code, rec.Body.String())
-	}
+	require.Equal(t, http.StatusOK, rec.Code, "GET /tun from loopback without proxy auth: code = %d, body = %s", rec.Code, rec.Body.String())
 	var got TunConfig
-	if err := json.NewDecoder(rec.Body).Decode(&got); err != nil {
-		t.Fatalf("decode tun config: %v", err)
+	{
+		err := json.NewDecoder(rec.Body).Decode(&got)
+		require.NoError(t, err, "decode tun config")
 	}
-	if got.Device != "utun9" || got.Socks5Addr != "socks5://127.0.0.1:4080" {
-		t.Fatalf("unexpected tun config: %+v", got)
-	}
+	require.False(t, got.Device != "utun9" || got.Socks5Addr != "socks5://127.0.0.1:4080", "unexpected tun config: %+v", got)
 }
 
 // TestTunEndpointRejectsNonLoopbackSource 验证 /tun 绝不会提供给非回环客户端
@@ -76,9 +72,7 @@ func TestTunEndpointRejectsNonLoopbackSource(t *testing.T) {
 	rec := httptest.NewRecorder()
 	s.ServeHTTP(rec, req)
 
-	if rec.Code != http.StatusForbidden {
-		t.Fatalf("GET /tun from non-loopback source: code = %d, want %d", rec.Code, http.StatusForbidden)
-	}
+	require.Equal(t, http.StatusForbidden, rec.Code, "GET /tun from non-loopback source: code = %d, want %d", rec.Code, http.StatusForbidden)
 }
 
 // TestTunEndpointNotConfiguredReturns503 验证当父进程尚未注册 TUN 配置时，
@@ -92,9 +86,7 @@ func TestTunEndpointNotConfiguredReturns503(t *testing.T) {
 	rec := httptest.NewRecorder()
 	s.ServeHTTP(rec, req)
 
-	if rec.Code != http.StatusServiceUnavailable {
-		t.Fatalf("GET /tun before SetTunConfig: code = %d, want %d", rec.Code, http.StatusServiceUnavailable)
-	}
+	require.Equal(t, http.StatusServiceUnavailable, rec.Code, "GET /tun before SetTunConfig: code = %d, want %d", rec.Code, http.StatusServiceUnavailable)
 }
 
 // TestProxyAuthRequiredForNonLoopbackRequests 固定鉴权只作用于非回环来源：
@@ -107,7 +99,5 @@ func TestProxyAuthRequiredForNonLoopbackRequests(t *testing.T) {
 	rec := httptest.NewRecorder()
 	s.ServeHTTP(rec, req)
 
-	if rec.Code != http.StatusProxyAuthRequired {
-		t.Fatalf("proxy request without credentials: code = %d, want %d", rec.Code, http.StatusProxyAuthRequired)
-	}
+	require.Equal(t, http.StatusProxyAuthRequired, rec.Code, "proxy request without credentials: code = %d, want %d", rec.Code, http.StatusProxyAuthRequired)
 }

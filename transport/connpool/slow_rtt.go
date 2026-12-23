@@ -68,6 +68,11 @@ func (l *slowRTTLogLimiter) quotaPerWindow() int {
 // log 提交一次 RTT 样本：低于阈值丢弃，有配额就逐条打印，否则只记账。nil 接收者表示
 // 未配置限流，仍按阈值打印——限流是噪声策略，不该决定日志是否存在。
 func (l *slowRTTLogLimiter) log(d time.Duration, s slowRTTSample) {
+	l.logAt(time.Now(), d, s)
+}
+
+// logAt 是 log 的显式时刻版本，供测试用假时钟推进窗口滚动。
+func (l *slowRTTLogLimiter) logAt(now time.Time, d time.Duration, s slowRTTSample) {
 	if d < config.SlowRTTWarnThreshold {
 		return
 	}
@@ -76,7 +81,6 @@ func (l *slowRTTLogLimiter) log(d time.Duration, s slowRTTSample) {
 		return
 	}
 
-	now := time.Now()
 	l.mu.Lock()
 	summary := l.rollLocked(now)
 	emit := l.logged < l.quotaPerWindow()

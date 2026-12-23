@@ -2,7 +2,6 @@ package connpool
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/http"
 	"sync"
@@ -12,6 +11,7 @@ import (
 
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/transport"
+	"github.com/stretchr/testify/require"
 )
 
 // idleRetirePool 模拟 net/http 池：RoundTrip 入口检查拨号门禁；CloseIdleConnections 关闭
@@ -90,9 +90,7 @@ func TestOpenRetriesOnNextGenerationAfterIdleCloseRace(t *testing.T) {
 		MaxSlotCount:    1,
 		StreamThreshold: 1,
 	})
-	if err != nil {
-		t.Fatalf("NewH2: %v", err)
-	}
+	require.NoError(t, err, "NewH2")
 	t.Cleanup(func() { _ = tr.Close() })
 	pt := tr.(*poolTransport)
 	slot := h2Sched(t, pt).priority.slots[0]
@@ -100,17 +98,15 @@ func TestOpenRetriesOnNextGenerationAfterIdleCloseRace(t *testing.T) {
 	p0.tok = p0.gen.RegisterConn(p0)
 
 	streamA, err := tr.Open(context.Background(), transport.OpenRequest{Endpoint: config.EndpointTCP, Salt: "a", HighPriority: true})
-	if err != nil {
-		t.Fatalf("Open A: %v", err)
-	}
+	require.NoError(t, err, "Open A")
 	go func() { _, _ = streamA.Write([]byte("x")) }()
-	if err := streamA.AwaitResponse(context.Background()); err != nil {
-		t.Fatalf("AwaitResponse A: %v", err)
+	{
+		err := streamA.AwaitResponse(context.Background())
+		require.NoError(t, err, "AwaitResponse A")
 	}
 	_ = streamA.Close()
-	for slot.inUse() {
-		time.Sleep(time.Millisecond)
-	}
+	require.Eventually(t, func() bool { return !slot.inUse() }, 2*time.Second, time.Millisecond,
+		"stream A did not release the slot")
 	genBefore := slot.generation()
 
 	p0.rtBlock = make(chan struct{})
@@ -120,23 +116,19 @@ func TestOpenRetriesOnNextGenerationAfterIdleCloseRace(t *testing.T) {
 	select {
 	case <-p0.idleIn:
 	case <-time.After(2 * time.Second):
-		t.Fatal("CloseIdleConnections not entered")
+		require.Fail(t, "CloseIdleConnections not entered")
 	}
 
 	streamB, err := tr.Open(context.Background(), transport.OpenRequest{Endpoint: config.EndpointTCP, Salt: "b", HighPriority: true})
-	if err != nil {
-		t.Fatalf("Open B: %v", err)
-	}
+	require.NoError(t, err, "Open B")
 	t.Cleanup(func() { _ = streamB.Close() })
 	go func() { _, _ = streamB.Write([]byte("x")) }()
 	select {
 	case <-p0.rtEntered:
 	case <-time.After(2 * time.Second):
-		t.Fatal("stream B did not reach the old generation's pool")
+		require.Fail(t, "stream B did not reach the old generation's pool")
 	}
-	if slot.active.Load() != 1 {
-		t.Fatalf("active = %d, want 1", slot.active.Load())
-	}
+	require.Equal(t, int32(1), slot.active.Load(), "active = %d, want 1", slot.active.Load())
 
 	// 放行空闲关闭：旧连接关闭 -> Retire -> 换代 + 旧池封门禁，随后放行 B 的旧代 RoundTrip。
 	close(p0.idleGo)
@@ -145,19 +137,17 @@ func TestOpenRetriesOnNextGenerationAfterIdleCloseRace(t *testing.T) {
 
 	waitCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	if err := streamB.AwaitResponse(waitCtx); err != nil {
-		t.Fatalf("stream B should transparently move to the new generation, got %v", err)
+	{
+		err := streamB.AwaitResponse(waitCtx)
+		require.NoError(t, err, "stream B should transparently move to the new generation, got %v", err)
 	}
-	if slot.generation() == genBefore {
-		t.Fatal("expected the slot generation to advance after the idle close")
-	}
+	require.NotSame(t, genBefore, slot.generation(), "expected the slot generation to advance after the idle close")
 	p1 := f.pool(1)
-	if got := p1.rtCalls.Load(); got != 1 {
-		t.Fatalf("new generation RoundTrip calls = %d, want 1", got)
+	{
+		got := p1.rtCalls.Load()
+		require.Equal(t, int32(1), got, "new generation RoundTrip calls = %d, want 1", got)
 	}
-	if !slot.inUse() {
-		t.Fatal("stream B should still hold the slot")
-	}
+	require.True(t, slot.inUse(), "stream B should still hold the slot")
 }
 
 type dialRetiredPool struct {
@@ -215,9 +205,7 @@ func TestOpenDoesNotRetryDialRetiredError(t *testing.T) {
 		MaxSlotCount:    1,
 		StreamThreshold: 1,
 	})
-	if err != nil {
-		t.Fatalf("NewH2: %v", err)
-	}
+	require.NoError(t, err, "NewH2")
 	t.Cleanup(func() { _ = tr.Close() })
 	pt := tr.(*poolTransport)
 	slot := h2Sched(t, pt).priority.slots[0]
@@ -225,27 +213,18 @@ func TestOpenDoesNotRetryDialRetiredError(t *testing.T) {
 	p0.tok = p0.gen.RegisterConn(p0)
 
 	stream, err := tr.Open(context.Background(), transport.OpenRequest{Endpoint: config.EndpointTCP, Salt: "a", HighPriority: true})
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
+	require.NoError(t, err, "Open")
 	t.Cleanup(func() { _ = stream.Close() })
 	go func() { _, _ = stream.Write([]byte("x")) }()
 	waitCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	awErr := stream.AwaitResponse(waitCtx)
-	if !errors.Is(awErr, transport.ErrDialRetired) {
-		t.Fatalf("AwaitResponse err = %v, want ErrDialRetired", awErr)
+	require.ErrorIs(t, awErr, transport.ErrDialRetired, "AwaitResponse err = %v, want ErrDialRetired", awErr)
+	require.NotErrorIs(t, awErr, transport.ErrConnRetired, "dial-retired error must not be wrapped as ErrConnRetired: %v", awErr)
+	{
+		got := p0.calls.Load()
+		require.Equal(t, int32(1), got, "old-generation RoundTrip calls = %d, want 1 (no retry with the same request)", got)
 	}
-	if errors.Is(awErr, transport.ErrConnRetired) {
-		t.Fatalf("dial-retired error must not be wrapped as ErrConnRetired: %v", awErr)
-	}
-	if got := p0.calls.Load(); got != 1 {
-		t.Fatalf("old-generation RoundTrip calls = %d, want 1 (no retry with the same request)", got)
-	}
-	if len(f.pools) != 2 || f.pool(1).calls.Load() != 0 {
-		t.Fatalf("engine retried on the new generation with the same request: pools=%d newCalls=%d", len(f.pools), f.pool(1).calls.Load())
-	}
-	if slot.generation() == p0.gen {
-		t.Fatal("slot must have advanced to the new generation")
-	}
+	require.False(t, len(f.pools) != 2 || f.pool(1).calls.Load() != 0, "engine retried on the new generation with the same request: pools=%d newCalls=%d", len(f.pools), f.pool(1).calls.Load())
+	require.NotSame(t, p0.gen, slot.generation(), "slot must have advanced to the new generation")
 }

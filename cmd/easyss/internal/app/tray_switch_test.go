@@ -179,21 +179,30 @@ func TestSwitchServerSerializesConcurrentSwitches(t *testing.T) {
 		return nil
 	}
 
+	ready := make(chan struct{}, 3)
+	start := make(chan struct{})
 	var wg sync.WaitGroup
 	for i := range 3 {
 		wg.Go(func() {
+			ready <- struct{}{}
+			<-start
 			_ = a.switchServer(i, restart)
 		})
 	}
+	for range 3 {
+		<-ready
+	}
+	close(start)
 
-	// 等第一个真的进入 restart，再给"未串行化"的实现一点时间暴露重叠：
-	// 断言发生在放行之前，因此串行化实现里根本不可能有第二个进来。
+	// 第一个调用进入 restart 后被 release 卡住，串行化实现里的其余调用只能阻塞在
+	// 会话序列锁上。负面并发断言需要一段有界观察窗口：同时放行的三个 goroutine
+	// 若绕过序列锁会在窗口内并发进入 restart，maxActive 随之超过 1。
 	<-started
-	time.Sleep(50 * time.Millisecond)
-	mu.Lock()
-	overlap := maxActive
-	mu.Unlock()
-	require.Equal(t, 1, overlap, "并发的服务器切换必须被串行化")
+	require.Never(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return maxActive > 1
+	}, 50*time.Millisecond, time.Millisecond, "并发的服务器切换必须被串行化")
 
 	close(release)
 	wg.Wait()
@@ -360,7 +369,7 @@ func TestSwitchServerIsRaceFreeWithStatsReads(t *testing.T) {
 	wg.Wait()
 	select {
 	case err := <-writeErr:
-		t.Fatalf("switchServer: %v", err)
+		require.NoError(t, err, "switchServer")
 	default:
 	}
 	require.NotNil(t, a.currentCore(), "最后一次切换之后服务必须在运行")
@@ -395,7 +404,7 @@ func TestCloseServiceIsSerializedWithSwitches(t *testing.T) {
 
 	select {
 	case <-exited:
-		t.Fatal("closeService 与切换并发执行了：退出拆除必须在会话序列锁上排队")
+		require.Fail(t, "closeService 与切换并发执行了：退出拆除必须在会话序列锁上排队")
 	case <-time.After(100 * time.Millisecond):
 	}
 

@@ -14,6 +14,8 @@ import (
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/protocol"
 	"github.com/nange/easyss/v3/util"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestIsLocalConnClosedError(t *testing.T) {
@@ -42,16 +44,12 @@ func TestIsLocalConnClosedError(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			got := isLocalConnClosedError(tt.err)
-			if got != tt.want {
-				t.Errorf("isLocalConnClosedError(%v) = %v, want %v", tt.err, got, tt.want)
-			}
+			assert.Equal(t, tt.want, got, "isLocalConnClosedError(%v) = %v, want %v", tt.err, got, tt.want)
 		})
 	}
 
 	// reset 情形是瞬态的，且仅此而已。
-	if !isTransientStreamError(errors.New("connection reset by peer")) {
-		t.Error("isTransientStreamError(connection reset by peer) = false, want true")
-	}
+	assert.True(t, isTransientStreamError(errors.New("connection reset by peer")), "isTransientStreamError(connection reset by peer) = false, want true")
 }
 
 func TestParseBasicAuth(t *testing.T) {
@@ -75,15 +73,9 @@ func TestParseBasicAuth(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			user, pass, ok := parseBasicAuth(tt.auth)
-			if ok != tt.wantOK {
-				t.Errorf("ok = %v, want %v", ok, tt.wantOK)
-			}
-			if user != tt.wantUser {
-				t.Errorf("user = %q, want %q", user, tt.wantUser)
-			}
-			if pass != tt.wantPass {
-				t.Errorf("pass = %q, want %q", pass, tt.wantPass)
-			}
+			assert.Equal(t, tt.wantOK, ok, "ok = %v, want %v", ok, tt.wantOK)
+			assert.Equal(t, tt.wantUser, user, "user = %q, want %q", user, tt.wantUser)
+			assert.Equal(t, tt.wantPass, pass, "pass = %q, want %q", pass, tt.wantPass)
 		})
 	}
 }
@@ -110,9 +102,7 @@ func TestConnectTarget(t *testing.T) {
 				Host: tt.reqHost,
 			}
 			got := connectTarget(r)
-			if got != tt.want {
-				t.Errorf("connectTarget() = %q, want %q", got, tt.want)
-			}
+			assert.Equal(t, tt.want, got, "connectTarget() = %q, want %q", got, tt.want)
 		})
 	}
 }
@@ -143,9 +133,7 @@ func TestIsDNSRequest(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			got := util.IsDNSRequest(tt.msg)
-			if got != tt.want {
-				t.Errorf("IsDNSRequest() = %v, want %v", got, tt.want)
-			}
+			assert.Equal(t, tt.want, got, "IsDNSRequest() = %v, want %v", got, tt.want)
 		})
 	}
 }
@@ -171,9 +159,7 @@ func TestIsDNSResponse(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			got := util.IsDNSResponse(tt.msg)
-			if got != tt.want {
-				t.Errorf("IsDNSResponse() = %v, want %v", got, tt.want)
-			}
+			assert.Equal(t, tt.want, got, "IsDNSResponse() = %v, want %v", got, tt.want)
 		})
 	}
 }
@@ -193,16 +179,15 @@ func TestIsServerDomain(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := s.isServerDomain(tt.domain); got != tt.want {
-				t.Errorf("isServerDomain(%q) = %v, want %v", tt.domain, got, tt.want)
+			{
+				got := s.isServerDomain(tt.domain)
+				assert.Equal(t, tt.want, got, "isServerDomain(%q) = %v, want %v", tt.domain, got, tt.want)
 			}
 		})
 	}
 
 	empty := &dnsInterceptor{serverDomain: ""}
-	if empty.isServerDomain("mysite.net") {
-		t.Error("isServerDomain should be false when serverDomain is empty")
-	}
+	assert.False(t, empty.isServerDomain("mysite.net"), "isServerDomain should be false when serverDomain is empty")
 }
 
 // newTestSocks5Server 构造关闭/启动生命周期测试共用的最小 SOCKS5 服务器：
@@ -222,8 +207,6 @@ func newTestSocks5Server(t *testing.T, addr string) *Socks5Server {
 			StreamIdle: 30 * time.Second,
 		},
 	})
-	if err != nil {
-		t.Fatalf("NewSocks5Server: %v", err)
-	}
+	require.NoError(t, err, "NewSocks5Server")
 	return srv
 }

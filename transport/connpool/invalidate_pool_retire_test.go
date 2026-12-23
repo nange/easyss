@@ -4,6 +4,8 @@ import (
 	"net/http"
 	"sync/atomic"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 // retireOnlyPool 记录整池关闭与封拨号入口的调用；ConnAlive 恒为 true，模拟 h3 适配器。
@@ -36,25 +38,22 @@ func TestInvalidatePoolRetiresWithoutHardClosingGeneration(t *testing.T) {
 	oldGen := &slotTransport{slot: slot, pool: oldPool}
 	slot.gen.Store(oldGen)
 
-	if got := slot.acquireGeneration(); got != oldGen {
-		t.Fatalf("acquireGeneration = %p, want old generation %p", got, oldGen)
+	{
+		got := slot.acquireGeneration()
+		require.Same(t, oldGen, got, "acquireGeneration = %p, want old generation %p", got, oldGen)
 	}
 	s := &poolStream{slot: slot}
 	s.gen.Store(oldGen) // 流尚未拿到 GotConn 身份
 	s.beginAttempt(oldGen)
-	if !s.InvalidateConn() {
-		t.Fatal("no-identity invalidation on a live pool must be handled")
+	require.True(t, s.InvalidateConn(), "no-identity invalidation on a live pool must be handled")
+	{
+		got := oldPool.closed.Load()
+		require.Zero(t, got, "old pool hard-closed %d times, want 0: in-flight streams on other conns must survive", got)
 	}
-	if got := oldPool.closed.Load(); got != 0 {
-		t.Fatalf("old pool hard-closed %d times, want 0: in-flight streams on other conns must survive", got)
+	{
+		got := oldPool.retired.Load()
+		require.Equal(t, int32(1), got, "old pool RetireNewDials calls = %d, want 1", got)
 	}
-	if got := oldPool.retired.Load(); got != 1 {
-		t.Fatalf("old pool RetireNewDials calls = %d, want 1", got)
-	}
-	if slot.generation() == oldGen {
-		t.Fatal("invalidation must advance the slot to a new generation")
-	}
-	if !oldPool.ConnAlive() {
-		t.Fatal("retiring must not hard-close the live pool's connections")
-	}
+	require.NotSame(t, oldGen, slot.generation(), "invalidation must advance the slot to a new generation")
+	require.True(t, oldPool.ConnAlive(), "retiring must not hard-close the live pool's connections")
 }

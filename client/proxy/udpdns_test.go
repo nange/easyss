@@ -13,6 +13,8 @@ import (
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/protocol"
 	"github.com/nange/easyss/v3/transport"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // startUDPDNSResponderAny 启动一个本地 UDP DNS 应答器：无论 qtype 一律回一条 A
@@ -20,9 +22,7 @@ import (
 func startUDPDNSResponderAny(t *testing.T, answerIP string) string {
 	t.Helper()
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen udp responder: %v", err)
-	}
+	require.NoError(t, err, "listen udp responder")
 	t.Cleanup(func() { pc.Close() }) //nolint:errcheck
 	go func() {
 		buf := make([]byte, 2048)
@@ -59,9 +59,7 @@ func newUDPDNSTestServer(t *testing.T, rt *router.Router) (*Socks5Server, *net.U
 	// 单个 UDP socket 同时充当"客户端来源地址"和 SOCKS5 服务器的 UDPConn：应答
 	// 会被发回查询的来源地址，因此可以直接从这个 socket 读回来断言。
 	sock, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatalf("listen udp socket: %v", err)
-	}
+	require.NoError(t, err, "listen udp socket")
 	t.Cleanup(func() { sock.Close() }) //nolint:errcheck
 
 	// 候选列表是 [请求的解析器, 内置列表...] 并发竞争，因此只统计请求地址是否
@@ -94,9 +92,7 @@ func TestHandleUDPInterceptsNonAddressQtype(t *testing.T) {
 	t.Cleanup(func() { clientconfig.DirectDNSServers = oldDNS })
 
 	rt, err := router.New(router.Config{ProxyRule: router.ProxyRuleAuto, IPV6Rule: router.IPV6RuleDisable})
-	if err != nil {
-		t.Fatalf("router.New: %v", err)
-	}
+	require.NoError(t, err, "router.New")
 	rt.AddDirectDomain("direct.example.com")
 
 	srv, sock, dialed := newUDPDNSTestServer(t, rt)
@@ -106,42 +102,33 @@ func TestHandleUDPInterceptsNonAddressQtype(t *testing.T) {
 	query.SetQuestion("direct.example.com.", dns.TypeMX)
 	query.Id = 0x4321
 	data, err := query.Pack()
-	if err != nil {
-		t.Fatalf("pack query: %v", err)
-	}
+	require.NoError(t, err, "pack query")
 	// 这里走 handleDNS 而不是 handleUDP：handleUDP 只把 53 端口的数据报交给 DNS 拦截，
 	// 而本用例需要应答器监听可绑定的高位端口（CI 上无法绑定 53）。
 	requested := responder
 	frame, _ := buildUDPFrame(t, requested, data)
-	if err := srv.handleDNS(srv.registerTestUDPRelay(sock, clientAddr), frame, query, data, clientAddr, clientAddr.String()); err != nil {
-		t.Fatalf("handleDNS: %v", err)
+	{
+		err := srv.handleDNS(srv.registerTestUDPRelay(sock, clientAddr), frame, query, data, clientAddr, clientAddr.String())
+		require.NoError(t, err, "handleDNS")
 	}
 
-	if err := sock.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
-		t.Fatalf("set deadline: %v", err)
+	{
+		err := sock.SetReadDeadline(time.Now().Add(3 * time.Second))
+		require.NoError(t, err, "set deadline")
 	}
 	buf := make([]byte, 2048)
 	n, _, err := sock.ReadFromUDP(buf)
-	if err != nil {
-		t.Fatalf("read udp reply: %v", err)
-	}
+	require.NoError(t, err, "read udp reply")
 	gotTarget, gotData := parseUDPFrame(t, buf[:n])
-	if gotTarget != requested {
-		t.Errorf("reply source = %s, want the client's target %s", gotTarget, requested)
-	}
+	assert.Equal(t, requested, gotTarget, "reply source = %s, want the client's target %s", gotTarget, requested)
 	resp := new(dns.Msg)
-	if err := resp.Unpack(gotData); err != nil {
-		t.Fatalf("unpack reply: %v", err)
+	{
+		err := resp.Unpack(gotData)
+		require.NoError(t, err, "unpack reply")
 	}
-	if resp.Id != 0x4321 {
-		t.Errorf("response id = %#x, want 0x4321", resp.Id)
-	}
-	if resp.Rcode != dns.RcodeSuccess {
-		t.Errorf("rcode = %d, want NOERROR", resp.Rcode)
-	}
-	if len(resp.Answer) != 1 {
-		t.Errorf("answers = %d, want 1 (MX query must be intercepted, not relayed as plain UDP)", len(resp.Answer))
-	}
+	assert.Equal(t, uint16(0x4321), resp.Id, "response id = %#x, want 0x4321", resp.Id)
+	assert.Equal(t, dns.RcodeSuccess, resp.Rcode, "rcode = %d, want NOERROR", resp.Rcode)
+	assert.Len(t, resp.Answer, 1, "answers = %d, want 1 (MX query must be intercepted, not relayed as plain UDP)", len(resp.Answer))
 
 	// 请求的解析器必须真的被拨到：内置列表在这里是拨不通的 127.0.0.1:1，因此拿到
 	// 应答只能来自 requested。
@@ -157,9 +144,7 @@ func TestHandleUDPInterceptsNonAddressQtype(t *testing.T) {
 		}
 		break
 	}
-	if !sawRequested {
-		t.Errorf("requested resolver %s was never dialed", requested)
-	}
+	assert.True(t, sawRequested, "requested resolver %s was never dialed", requested)
 }
 
 // newDNSMultiplexTestServer 的 DNSResp 取生产量级而不是短超时：交换空闲回收是独立机制，
@@ -178,9 +163,7 @@ func newDNSMultiplexTestServer(t *testing.T) (*Socks5Server, *mockTransport) {
 			DNSResp:    60 * time.Second,
 		},
 	})
-	if err != nil {
-		t.Fatalf("NewSocks5Server: %v", err)
-	}
+	require.NoError(t, err, "NewSocks5Server")
 	return srv, tr
 }
 
@@ -193,16 +176,12 @@ func newDNSProxyTestServer(t *testing.T) (*Socks5Server, *mockTransport, *net.UD
 	t.Cleanup(func() { clientconfig.DirectDNSServers = oldDNS })
 
 	rt, err := router.New(router.Config{ProxyRule: router.ProxyRuleProxy, IPV6Rule: router.IPV6RuleDisable})
-	if err != nil {
-		t.Fatalf("router.New: %v", err)
-	}
+	require.NoError(t, err, "router.New")
 	srv, tr := newDNSMultiplexTestServer(t)
 	srv.router, srv.dns.router = rt, rt
 
 	sock, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatalf("listen udp socket: %v", err)
-	}
+	require.NoError(t, err, "listen udp socket")
 	t.Cleanup(func() { sock.Close() }) //nolint:errcheck
 	return srv, tr, sock.LocalAddr().(*net.UDPAddr)
 }
@@ -215,27 +194,27 @@ func TestProxyDNSQueriesShareOneTunnelExchange(t *testing.T) {
 
 	for _, domain := range []string{"mtalk.google.com", "www.example.com"} {
 		msg := mustUnpackDNS(t, mustPackDNSQuery(t, domain))
-		if err := srv.dns.handleUDPQuery(clientAddr, udpDNSQuery{
-			relayID: 1,
-			raw:     mustPackDNSQuery(t, domain),
-			msg:     msg,
-			src:     clientAddr.String(),
-			dst:     clientconfig.ProxyDNSServer,
-			reply:   udpReply{msg: func(*dns.Msg) error { return nil }, raw: func([]byte) {}},
-		}); err != nil {
-			t.Fatalf("handleUDPQuery(%s): %v", domain, err)
+		{
+			err := srv.dns.handleUDPQuery(clientAddr, udpDNSQuery{
+				relayID: 1,
+				raw:     mustPackDNSQuery(t, domain),
+				msg:     msg,
+				src:     clientAddr.String(),
+				dst:     clientconfig.ProxyDNSServer,
+				reply:   udpReply{msg: func(*dns.Msg) error { return nil }, raw: func([]byte) {}},
+			})
+			require.NoError(t, err, "handleUDPQuery(%s)", domain)
 		}
 	}
 
 	tr.mu.Lock()
 	opens := tr.openCount
 	tr.mu.Unlock()
-	if opens != 1 {
-		t.Fatalf("transport opens = %d, want 1 (both domains must share one tunnel stream)", opens)
-	}
+	require.Equal(t, 1, opens, "transport opens = %d, want 1 (both domains must share one tunnel stream)", opens)
 	key := dnsExchangeKey(1, clientAddr, clientconfig.ProxyDNSServer)
-	if _, ok := srv.udp.exchangeFor(key); !ok {
-		t.Fatalf("the shared exchange must be registered under %q", key)
+	{
+		_, ok := srv.udp.exchangeFor(key)
+		require.True(t, ok, "the shared exchange must be registered under %q", key)
 	}
 }
 
@@ -250,28 +229,28 @@ func TestProxyDNSDifferentResolversUseSeparateExchanges(t *testing.T) {
 	}
 	for _, q := range queries {
 		msg := mustUnpackDNS(t, mustPackDNSQuery(t, q.domain))
-		if err := srv.dns.handleUDPQuery(clientAddr, udpDNSQuery{
-			relayID: 1,
-			raw:     mustPackDNSQuery(t, q.domain),
-			msg:     msg,
-			src:     clientAddr.String(),
-			dst:     q.dst,
-			reply:   udpReply{msg: func(*dns.Msg) error { return nil }, raw: func([]byte) {}},
-		}); err != nil {
-			t.Fatalf("handleUDPQuery(%s): %v", q.domain, err)
+		{
+			err := srv.dns.handleUDPQuery(clientAddr, udpDNSQuery{
+				relayID: 1,
+				raw:     mustPackDNSQuery(t, q.domain),
+				msg:     msg,
+				src:     clientAddr.String(),
+				dst:     q.dst,
+				reply:   udpReply{msg: func(*dns.Msg) error { return nil }, raw: func([]byte) {}},
+			})
+			require.NoError(t, err, "handleUDPQuery(%s)", q.domain)
 		}
 	}
 
 	tr.mu.Lock()
 	opens := tr.openCount
 	tr.mu.Unlock()
-	if opens != len(queries) {
-		t.Fatalf("transport opens = %d, want %d (one exchange per resolver)", opens, len(queries))
-	}
+	require.Equal(t, len(queries), opens, "transport opens = %d, want %d (one exchange per resolver)", opens, len(queries))
 	for _, q := range queries {
 		key := dnsExchangeKey(1, clientAddr, q.dst)
-		if _, ok := srv.udp.exchangeFor(key); !ok {
-			t.Errorf("missing exchange for resolver %s", q.dst)
+		{
+			_, ok := srv.udp.exchangeFor(key)
+			assert.True(t, ok, "missing exchange for resolver %s", q.dst)
 		}
 	}
 }
@@ -281,18 +260,14 @@ func TestProxyDNSDifferentResolversUseSeparateExchanges(t *testing.T) {
 // 域名都属于"走代理"这一支——服务端无法从客户端行为预判它的 next_proxy 规则会不会命中。
 func TestDirectClassifiedQueryOpensNoTunnelExchange(t *testing.T) {
 	rt, err := router.New(router.Config{ProxyRule: router.ProxyRuleAuto, IPV6Rule: router.IPV6RuleDisable})
-	if err != nil {
-		t.Fatalf("router.New: %v", err)
-	}
+	require.NoError(t, err, "router.New")
 	rt.AddDirectDomain("direct.example.com")
 
 	srv, tr := newDNSMultiplexTestServer(t)
 	srv.router, srv.dns.router = rt, rt
 
 	sock, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatalf("listen udp socket: %v", err)
-	}
+	require.NoError(t, err, "listen udp socket")
 	t.Cleanup(func() { sock.Close() }) //nolint:errcheck
 
 	// 直连解析在这一步真的去拨解析器（测试环境必然失败），但它绝不该打开隧道流。
@@ -308,9 +283,7 @@ func TestDirectClassifiedQueryOpensNoTunnelExchange(t *testing.T) {
 	tr.mu.Lock()
 	opens := tr.openCount
 	tr.mu.Unlock()
-	if opens != 0 {
-		t.Fatalf("transport opens = %d, want 0 (a direct-classified domain must not open a tunnel stream)", opens)
-	}
+	require.Equal(t, 0, opens, "transport opens = %d, want 0 (a direct-classified domain must not open a tunnel stream)", opens)
 }
 
 // mustPackDNSQuery / mustUnpackDNS 是这两条用例的小工具。
@@ -319,17 +292,16 @@ func mustPackDNSQuery(t *testing.T, domain string) []byte {
 	q := new(dns.Msg)
 	q.SetQuestion(dns.Fqdn(domain), dns.TypeA)
 	raw, err := q.Pack()
-	if err != nil {
-		t.Fatalf("pack query: %v", err)
-	}
+	require.NoError(t, err, "pack query")
 	return raw
 }
 
 func mustUnpackDNS(t *testing.T, raw []byte) *dns.Msg {
 	t.Helper()
 	m := new(dns.Msg)
-	if err := m.Unpack(raw); err != nil {
-		t.Fatalf("unpack query: %v", err)
+	{
+		err := m.Unpack(raw)
+		require.NoError(t, err, "unpack query")
 	}
 	return m
 }

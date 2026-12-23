@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
 )
 
 func TestIsSelfTarget(t *testing.T) {
@@ -27,8 +29,9 @@ func TestIsSelfTarget(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			r := httptest.NewRequest(http.MethodGet, "http://"+tt.target+"/", nil)
-			if got := s.isSelfTarget(r); got != tt.want {
-				t.Errorf("isSelfTarget(%q) = %v, want %v", tt.target, got, tt.want)
+			{
+				got := s.isSelfTarget(r)
+				assert.Equal(t, tt.want, got, "isSelfTarget(%q) = %v, want %v", tt.target, got, tt.want)
 			}
 		})
 	}
@@ -48,12 +51,8 @@ func TestIsSelfTarget_LocalInterfaceIP(t *testing.T) {
 
 	s := &HTTPProxyServer{listenAddr: "[::]:8080"}
 	r := httptest.NewRequest(http.MethodGet, "http://"+net.JoinHostPort(local, "8080")+"/", nil)
-	if !s.isSelfTarget(r) {
-		t.Errorf("isSelfTarget(%s:8080) should be true (local interface IP)", local)
-	}
+	assert.True(t, s.isSelfTarget(r), "isSelfTarget(%s:8080) should be true (local interface IP)", local)
 
 	r = httptest.NewRequest(http.MethodGet, "http://"+net.JoinHostPort(local, "9090")+"/", nil)
-	if s.isSelfTarget(r) {
-		t.Errorf("isSelfTarget(%s:9090) should be false (different port)", local)
-	}
+	assert.False(t, s.isSelfTarget(r), "isSelfTarget(%s:9090) should be false (different port)", local)
 }

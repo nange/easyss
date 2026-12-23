@@ -10,6 +10,8 @@ import (
 
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/transport/diag"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // h3SpyPool 记录关闭次数，并让测试控制"这一代还有没有可用的连接"。
@@ -105,14 +107,11 @@ func TestH3ColdStartSingleSlot(t *testing.T) {
 	slot := sched.Acquire(true)
 	defer slot.releaseStream()
 
-	if sched.live != 1 {
-		t.Fatalf("live slots = %d, want 1", sched.live)
-	}
-	if slot != sched.slots[0] {
-		t.Fatal("the first stream must land on the only slot")
-	}
-	if got := sched.Stats().Priority.Live; got != 1 {
-		t.Errorf("stats live = %d, want 1", got)
+	require.Equal(t, 1, sched.live, "live slots = %d, want 1", sched.live)
+	require.Same(t, sched.slots[0], slot, "the first stream must land on the only slot")
+	{
+		got := sched.Stats().Priority.Live
+		assert.Equal(t, 1, got, "stats live = %d, want 1", got)
 	}
 }
 
@@ -125,9 +124,7 @@ func TestH3NoPriorityBulkSplit(t *testing.T) {
 	defer interactive.releaseStream()
 	defer bulk.releaseStream()
 
-	if interactive != bulk {
-		t.Fatal("h3 must not split streams by priority")
-	}
+	require.Same(t, bulk, interactive, "h3 must not split streams by priority")
 }
 
 // 在飞流吃满基准时才为容量生长第二个槽位。
@@ -136,25 +133,16 @@ func TestH3GrowOnCrowding(t *testing.T) {
 
 	first := sched.Acquire(false)
 	second := sched.Acquire(false)
-	if sched.live != 1 {
-		t.Fatalf("live slots = %d below the baseline, want 1", sched.live)
-	}
+	require.Equal(t, 1, sched.live, "live slots = %d below the baseline, want 1", sched.live)
 
 	third := sched.Acquire(false)
-	if sched.live != 2 {
-		t.Fatalf("live slots = %d when crowded, want 2", sched.live)
-	}
-	if third == first || third == second {
-		t.Fatal("the crowded stream must land on the fresh slot")
-	}
+	require.Equal(t, 2, sched.live, "live slots = %d when crowded, want 2", sched.live)
+	require.NotSame(t, first, third, "the crowded stream must land on the fresh slot")
+	require.NotSame(t, second, third, "the crowded stream must land on the fresh slot")
 
 	fourth := sched.Acquire(false)
-	if sched.live != h3MaxSlots {
-		t.Fatalf("live slots = %d, want the cap %d", sched.live, h3MaxSlots)
-	}
-	if fourth.active.Load() > 2 {
-		t.Errorf("streams piled on one slot: active = %d", fourth.active.Load())
-	}
+	require.Equal(t, h3MaxSlots, sched.live, "live slots = %d, want the cap %d", sched.live, h3MaxSlots)
+	assert.LessOrEqual(t, fourth.active.Load(), int32(2), "streams piled on one slot: active = %d", fourth.active.Load())
 }
 
 // 到期后标记 expiring 并生长替身：新流绕开老槽位，老槽位才能在排空后被移除。
@@ -166,18 +154,12 @@ func TestH3RotationGrowsSuccessor(t *testing.T) {
 
 	sched.Tick(time.Now(), time.Second)
 
-	if !first.expiring.Load() {
-		t.Fatal("a slot past its lifetime must be marked expiring")
-	}
-	if sched.live != 2 {
-		t.Fatalf("live slots = %d after rotation, want a successor", sched.live)
-	}
+	require.True(t, first.expiring.Load(), "a slot past its lifetime must be marked expiring")
+	require.Equal(t, 2, sched.live, "live slots = %d after rotation, want a successor", sched.live)
 
 	slot := sched.Acquire(true)
 	defer slot.releaseStream()
-	if slot == first {
-		t.Fatal("new streams must avoid the expiring slot")
-	}
+	require.NotSame(t, first, slot, "new streams must avoid the expiring slot")
 }
 
 // 至多一个槽位处于 expiring：前一个还在排空时，本轮推迟轮换。
@@ -192,20 +174,14 @@ func TestH3OneExpiringAtMost(t *testing.T) {
 	defer busy.releaseStream()
 	expireNow(first)
 	sched.Tick(time.Now(), time.Second)
-	if !first.expiring.Load() || sched.live != 2 {
-		t.Fatalf("rotation did not happen: expiring=%v live=%d", first.expiring.Load(), sched.live)
-	}
+	require.False(t, !first.expiring.Load() || sched.live != 2, "rotation did not happen: expiring=%v live=%d", first.expiring.Load(), sched.live)
 
 	second := sched.slots[1]
 	expireNow(second)
 	sched.Tick(time.Now(), time.Second)
 
-	if second.expiring.Load() {
-		t.Fatal("a second slot must not expire while the predecessor is still draining")
-	}
-	if sched.live != 2 {
-		t.Fatalf("live slots = %d, want the cap", sched.live)
-	}
+	require.False(t, second.expiring.Load(), "a second slot must not expire while the predecessor is still draining")
+	require.Equal(t, 2, sched.live, "live slots = %d, want the cap", sched.live)
 }
 
 // 排空后的到期槽位被移除，并把它那一代的池关掉（含 UDP socket）。
@@ -214,20 +190,17 @@ func TestH3DrainedSlotIsRemovedAndPoolClosed(t *testing.T) {
 	f.pool(0).alive.Store(true)
 	expireNow(sched.slots[0])
 	sched.Tick(time.Now(), time.Second)
-	if sched.live != 2 {
-		t.Fatalf("live slots = %d, want 2", sched.live)
-	}
+	require.Equal(t, 2, sched.live, "live slots = %d, want 2", sched.live)
 
 	before := f.closed()
 	// 老槽位没有在飞流：下一个 tick 排空并回收它的池。
 	sched.Tick(time.Now(), time.Second)
 
-	if sched.live != 1 {
-		t.Fatalf("live slots = %d after the drain, want 1", sched.live)
-	}
+	require.Equal(t, 1, sched.live, "live slots = %d after the drain, want 1", sched.live)
 	waitFor(t, "drained pool closed", func() bool { return f.closed()-before == 1 })
-	if got := f.closed() - before; got != 1 {
-		t.Errorf("closed pools = %d, want exactly the retired generation", got)
+	{
+		got := f.closed() - before
+		assert.Equal(t, 1, got, "closed pools = %d, want exactly the retired generation", got)
 	}
 }
 
@@ -237,17 +210,13 @@ func TestH3CloseIdleDropsIdleCapacitySlot(t *testing.T) {
 
 	busy := sched.Acquire(false)
 	extra := sched.Acquire(false)
-	if sched.live != 2 {
-		t.Fatalf("live slots = %d, want 2", sched.live)
-	}
+	require.Equal(t, 2, sched.live, "live slots = %d, want 2", sched.live)
 	busy.releaseStream()
 	extra.releaseStream()
 
 	sched.CloseIdle()
 
-	if sched.live != 1 {
-		t.Fatalf("live slots = %d after close idle, want 1", sched.live)
-	}
+	require.Equal(t, 1, sched.live, "live slots = %d after close idle, want 1", sched.live)
 }
 
 // 空闲回收不碰承载在飞流的槽位：h3 只认响应头回来就判空闲，会连整条连接一起关掉。
@@ -258,11 +227,10 @@ func TestH3CloseIdleSkipsActiveSlot(t *testing.T) {
 
 	sched.CloseIdle()
 
-	if sched.live != 1 {
-		t.Fatalf("live slots = %d, want 1", sched.live)
-	}
-	if got := f.pool(0).idleCloses.Load(); got != 0 {
-		t.Errorf("CloseIdleConnections calls on an active slot = %d, want 0", got)
+	require.Equal(t, 1, sched.live, "live slots = %d, want 1", sched.live)
+	{
+		got := f.pool(0).idleCloses.Load()
+		assert.Zero(t, got, "CloseIdleConnections calls on an active slot = %d, want 0", got)
 	}
 }
 
@@ -273,18 +241,12 @@ func TestH3RotationFromPoolLiveness(t *testing.T) {
 	f.pool(0).alive.Store(true)
 
 	sched.Tick(base, time.Second)
-	if sched.slots[0].expireAt.Load() == 0 {
-		t.Fatal("a live pool must start the rotation clock on its own")
-	}
+	require.NotZero(t, sched.slots[0].expireAt.Load(), "a live pool must start the rotation clock on its own")
 
 	// 抖动最多 +30%：推进到 2 倍生命周期就一定到期。
 	sched.Tick(base.Add(2*time.Minute), time.Second)
-	if !sched.slots[0].expiring.Load() {
-		t.Fatal("a slot past its lifetime must be marked expiring")
-	}
-	if sched.live != 2 {
-		t.Fatalf("live slots = %d after rotation, want a successor", sched.live)
-	}
+	require.True(t, sched.slots[0].expiring.Load(), "a slot past its lifetime must be marked expiring")
+	require.Equal(t, 2, sched.live, "live slots = %d after rotation, want a successor", sched.live)
 }
 
 // 字节预算与时间预算互补：重度传输的连接不必等到时间到期，就能把新流引到继任槽位。
@@ -296,12 +258,8 @@ func TestH3ByteBudgetTriggersRotation(t *testing.T) {
 	sched.slots[0].connBytes.Store(config.HTTP3ConnMaxBytes)
 	sched.Tick(time.Now(), time.Second)
 
-	if !sched.slots[0].expiring.Load() {
-		t.Fatal("a connection past the byte budget must be marked expiring")
-	}
-	if sched.live != 2 {
-		t.Fatalf("live slots = %d, want a successor", sched.live)
-	}
+	require.True(t, sched.slots[0].expiring.Load(), "a connection past the byte budget must be marked expiring")
+	require.Equal(t, 2, sched.live, "live slots = %d, want a successor", sched.live)
 }
 
 // 两个预算共用一个 epoch：起算轮换时钟时清掉旧连接累计的字节数。
@@ -312,23 +270,18 @@ func TestH3ArmingClockResetsByteEpoch(t *testing.T) {
 
 	sched.Tick(time.Now(), time.Second)
 
-	if got := sched.slots[0].connBytes.Load(); got != 0 {
-		t.Fatalf("byte epoch = %d after arming the clock, want 0", got)
+	{
+		got := sched.slots[0].connBytes.Load()
+		require.Zero(t, got, "byte epoch = %d after arming the clock, want 0", got)
 	}
-	if sched.slots[0].expireAt.Load() == 0 {
-		t.Fatal("the rotation clock must be armed")
-	}
-	if sched.slots[0].expiring.Load() {
-		t.Fatal("128 MiB is below the budget: the slot must not expire")
-	}
+	require.NotZero(t, sched.slots[0].expireAt.Load(), "the rotation clock must be armed")
+	require.False(t, sched.slots[0].expiring.Load(), "128 MiB is below the budget: the slot must not expire")
 }
 
 // 轮换时钟必须存在：字节 epoch 与它共用起算点，没有时间预算就没有 epoch 可对齐。
 func TestH3SchedulerRequiresPositiveLifetime(t *testing.T) {
 	defer func() {
-		if recover() == nil {
-			t.Fatal("a zero conn lifetime must be rejected at construction")
-		}
+		require.NotNil(t, recover(), "a zero conn lifetime must be rejected at construction")
 	}()
 	f := &h3SpyFactory{}
 	slots := newSlots(f, config.Timeouts{Base: time.Second}.Normalize(), h3MaxSlots)
@@ -344,17 +297,17 @@ func TestH3ReconnectRestartsClock(t *testing.T) {
 
 	f.pool(0).alive.Store(false)                 // 空闲回收：连接没了
 	sched.Tick(base.Add(time.Hour), time.Second) // 时钟作废，不算轮换
-	if sched.slots[0].expiring.Load() {
-		t.Fatal("a closed connection must not expire the slot")
-	}
-	if got := sched.slots[0].expireAt.Load(); got != 0 {
-		t.Fatalf("stale deadline after the connection went away: %d", got)
+	require.False(t, sched.slots[0].expiring.Load(), "a closed connection must not expire the slot")
+	{
+		got := sched.slots[0].expireAt.Load()
+		require.Zero(t, got, "stale deadline after the connection went away: %d", got)
 	}
 
 	f.pool(0).alive.Store(true) // 重拨成功
 	sched.Tick(base.Add(time.Hour), time.Second)
-	if got := sched.slots[0].expireAt.Load(); got <= base.Add(time.Hour).UnixNano() {
-		t.Fatalf("the redialed connection must restart the rotation clock, got %d", got)
+	{
+		got := sched.slots[0].expireAt.Load()
+		require.Greater(t, got, base.Add(time.Hour).UnixNano(), "the redialed connection must restart the rotation clock, got %d", got)
 	}
 }
 
@@ -366,12 +319,8 @@ func TestH3NoRotationWithoutConn(t *testing.T) {
 	sched.Tick(base, time.Second)
 	sched.Tick(base.Add(time.Hour), time.Second)
 
-	if sched.slots[0].expiring.Load() {
-		t.Fatal("a slot without a connection must not expire")
-	}
-	if sched.live != 1 {
-		t.Fatalf("live slots = %d, want 1", sched.live)
-	}
+	require.False(t, sched.slots[0].expiring.Load(), "a slot without a connection must not expire")
+	require.Equal(t, 1, sched.live, "live slots = %d, want 1", sched.live)
 }
 
 // 没有探测令牌时不得按嫌疑标记槽位：没有复核手段的嫌疑等于按嫌疑判死。
@@ -381,9 +330,7 @@ func TestH3SuspendRequiresProbeToken(t *testing.T) {
 
 	sched.OnSuspend(time.Now())
 
-	if sched.slots[0].reverify.Load() {
-		t.Fatal("a slot must not be armed without any way to reverify")
-	}
+	require.False(t, sched.slots[0].reverify.Load(), "a slot must not be armed without any way to reverify")
 }
 
 // 排空期间不能收回承接方：否则到期槽位无处可去，新流会被迫回到它上面。
@@ -394,15 +341,11 @@ func TestH3CloseIdleKeepsSuccessorWhileDraining(t *testing.T) {
 	defer busy.releaseStream()
 	expireNow(sched.slots[0])
 	sched.Tick(time.Now(), time.Second)
-	if sched.live != 2 {
-		t.Fatalf("live slots = %d, want 2", sched.live)
-	}
+	require.Equal(t, 2, sched.live, "live slots = %d, want 2", sched.live)
 
 	sched.CloseIdle()
 
-	if sched.live != 2 {
-		t.Fatalf("live slots = %d, want the successor kept during the drain", sched.live)
-	}
+	require.Equal(t, 2, sched.live, "live slots = %d, want the successor kept during the drain", sched.live)
 }
 
 // 只有一个槽位到期时不能把它移出活跃区间：原地换代，开流永远有落点。
@@ -415,18 +358,16 @@ func TestH3OnlySlotRotatesInPlace(t *testing.T) {
 	before := f.closed()
 	sched.drainLocked()
 
-	if sched.live != 1 {
-		t.Fatalf("live slots = %d after draining the only slot, want 1", sched.live)
-	}
-	if first.expiring.Load() {
-		t.Error("the slot must leave expiring once rotated in place")
-	}
+	require.Equal(t, 1, sched.live, "live slots = %d after draining the only slot, want 1", sched.live)
+	assert.False(t, first.expiring.Load(), "the slot must leave expiring once rotated in place")
 	waitFor(t, "in-place rotated pool closed", func() bool { return f.closed()-before == 1 })
-	if got := f.closed() - before; got != 1 {
-		t.Errorf("closed pools = %d, want 1", got)
+	{
+		got := f.closed() - before
+		assert.Equal(t, 1, got, "closed pools = %d, want 1", got)
 	}
-	if slot := sched.Acquire(true); slot == nil {
-		t.Fatal("acquire must never fail")
+	{
+		slot := sched.Acquire(true)
+		require.NotNil(t, slot, "acquire must never fail")
 	}
 }
 
@@ -434,17 +375,14 @@ func TestH3OnlySlotRotatesInPlace(t *testing.T) {
 func TestH3StatsConns(t *testing.T) {
 	sched, f := newH3Fixture(t, 8)
 
-	if got := sched.Stats().Priority.Conns; got != 0 {
-		t.Fatalf("conns without a dial = %d, want 0", got)
+	{
+		got := sched.Stats().Priority.Conns
+		require.Equal(t, 0, got, "conns without a dial = %d, want 0", got)
 	}
 	f.pool(0).alive.Store(true)
 	st := sched.Stats()
-	if st.Priority.Conns != 1 || st.Priority.Live != 1 {
-		t.Fatalf("stats = %+v, want conns 1 live 1", st.Priority)
-	}
-	if st.Bulk != (PoolStats{}) {
-		t.Errorf("h3 must not report a bulk pool: %+v", st.Bulk)
-	}
+	require.False(t, st.Priority.Conns != 1 || st.Priority.Live != 1, "stats = %+v, want conns 1 live 1", st.Priority)
+	assert.Equal(t, (PoolStats{}), st.Bulk, "h3 must not report a bulk pool: %+v", st.Bulk)
 }
 
 // h3 的逐槽位状态既要进调度器的 Priority 视图，也要以 h3_conns_status 暴露；
@@ -457,13 +395,7 @@ func TestH3StatsReportsSlotStatus(t *testing.T) {
 
 	ts := (&poolTransport{protocol: config.ProtocolH3, sched: sched}).Stats()
 	const want = "[0:1:active]"
-	if ts.H3ConnsStatus != want {
-		t.Fatalf("h3 slot status = %q, want %q", ts.H3ConnsStatus, want)
-	}
-	if ts.PriorityConnsStatus != want {
-		t.Fatalf("priority alias = %q, want %q", ts.PriorityConnsStatus, want)
-	}
-	if ts.H3Conns != 1 || ts.H3ActiveStreams != 1 {
-		t.Fatalf("h3 counts = conns %d active %d, want 1/1", ts.H3Conns, ts.H3ActiveStreams)
-	}
+	require.Equal(t, want, ts.H3ConnsStatus, "h3 slot status = %q, want %q", ts.H3ConnsStatus, want)
+	require.Equal(t, want, ts.PriorityConnsStatus, "priority alias = %q, want %q", ts.PriorityConnsStatus, want)
+	require.False(t, ts.H3Conns != 1 || ts.H3ActiveStreams != 1, "h3 counts = conns %d active %d, want 1/1", ts.H3Conns, ts.H3ActiveStreams)
 }

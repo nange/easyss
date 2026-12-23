@@ -50,9 +50,7 @@ func TestIsIP_EdgeCases(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.input, func(t *testing.T) {
 			got := IsIP(tt.input)
-			if got != tt.want {
-				t.Errorf("IsIP(%q) = %v, want %v", tt.input, got, tt.want)
-			}
+			assert.Equal(t, tt.want, got, "IsIP(%q) = %v, want %v", tt.input, got, tt.want)
 		})
 	}
 }
@@ -110,9 +108,7 @@ func TestIsLANIP_EdgeCases(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.input, func(t *testing.T) {
 			got := IsLANIP(tt.input)
-			if got != tt.want {
-				t.Errorf("IsLANIP(%q) = %v, want %v", tt.input, got, tt.want)
-			}
+			assert.Equal(t, tt.want, got, "IsLANIP(%q) = %v, want %v", tt.input, got, tt.want)
 		})
 	}
 }
@@ -138,9 +134,7 @@ func TestIsIPV6_EdgeCases(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.input, func(t *testing.T) {
 			got := IsIPV6(tt.input)
-			if got != tt.want {
-				t.Errorf("IsIPV6(%q) = %v, want %v", tt.input, got, tt.want)
-			}
+			assert.Equal(t, tt.want, got, "IsIPV6(%q) = %v, want %v", tt.input, got, tt.want)
 		})
 	}
 }
@@ -161,9 +155,7 @@ func TestIsIPV6Addr(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.input, func(t *testing.T) {
 			got := IsIPV6Addr(tt.input)
-			if got != tt.want {
-				t.Errorf("IsIPV6Addr(%q) = %v, want %v", tt.input, got, tt.want)
-			}
+			assert.Equal(t, tt.want, got, "IsIPV6Addr(%q) = %v, want %v", tt.input, got, tt.want)
 		})
 	}
 }
@@ -197,8 +189,9 @@ func TestResolveHostIPs(t *testing.T) {
 
 	t.Run("解析失败返回错误", func(t *testing.T) {
 		for _, addr := range []string{"", "invalid:0", "no-such-host-for-easyss-test.invalid:80"} {
-			if _, err := ResolveHostIPs(ctx, addr); err == nil {
-				t.Errorf("ResolveHostIPs(%q) returned no error", addr)
+			{
+				_, err := ResolveHostIPs(ctx, addr)
+				require.Error(t, err, "ResolveHostIPs(%q) returned no error", addr)
 			}
 		}
 	})
@@ -206,8 +199,9 @@ func TestResolveHostIPs(t *testing.T) {
 	t.Run("ctx 已取消", func(t *testing.T) {
 		canceled, cancel := context.WithCancel(ctx)
 		cancel()
-		if _, err := ResolveHostIPs(canceled, "example.com:443"); err == nil {
-			t.Error("a canceled context should fail the resolution")
+		{
+			_, err := ResolveHostIPs(canceled, "example.com:443")
+			require.Error(t, err, "a canceled context should fail the resolution")
 		}
 	})
 }
@@ -235,15 +229,17 @@ func TestResolveUDPAddrs(t *testing.T) {
 	}
 
 	for _, port := range []int{0, 65536} {
-		if _, err := ResolveUDPAddrs(ctx, "127.0.0.1", port); err == nil {
-			t.Errorf("ResolveUDPAddrs accepted invalid port %d", port)
+		{
+			_, err := ResolveUDPAddrs(ctx, "127.0.0.1", port)
+			require.Error(t, err, "ResolveUDPAddrs accepted invalid port %d", port)
 		}
 	}
 
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
-	if addrs, err := ResolveUDPAddrs(canceled, "localhost", 80); err == nil {
-		t.Fatalf("canceled context resolved %v, want a context error", addrs)
+	{
+		addrs, err := ResolveUDPAddrs(canceled, "localhost", 80)
+		require.Error(t, err, "canceled context resolved %v, want a context error", addrs)
 	}
 }
 

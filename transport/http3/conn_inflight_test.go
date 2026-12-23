@@ -75,9 +75,7 @@ func TestOldH3ConnClosesAfterItsOwnStreamsDrain(t *testing.T) {
 	m2 := p.connMgr
 	p.mu.Unlock()
 	require.NotNil(t, m2)
-	if m1 == m2 {
-		t.Fatal("installing m2 must replace the current connection identity")
-	}
+	require.NotSame(t, m2, m1, "installing m2 must replace the current connection identity")
 	require.Zero(t, pc1.closed.Load(), "old connection is still carrying its stream")
 
 	newReq := httptest.NewRequest(http.MethodPost, "https://example.com/v3/tcp", nil)

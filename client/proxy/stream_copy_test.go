@@ -80,7 +80,7 @@ func TestCopyRemoteToLocal(t *testing.T) {
 		select {
 		case <-conn.started:
 		case <-time.After(2 * time.Second):
-			t.Fatal("first local write did not start")
+			require.Fail(t, "first local write did not start")
 		}
 
 		require.Eventually(t, func() bool {
@@ -89,7 +89,7 @@ func TestCopyRemoteToLocal(t *testing.T) {
 
 		select {
 		case err := <-result:
-			t.Fatalf("copy finished while the first local write was still blocked: %v", err)
+			require.Failf(t, "copy finished while the first local write was still blocked", "err=%v", err)
 		default:
 		}
 

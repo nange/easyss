@@ -6,6 +6,7 @@ import (
 
 	"github.com/nange/easyss/v3/stats"
 	"github.com/nange/easyss/v3/transport/diag"
+	"github.com/stretchr/testify/require"
 )
 
 func attrsMap(attrs []any) map[string]any {
@@ -55,9 +56,7 @@ func TestH3StatsAttrsUpgradeDiagnostics(t *testing.T) {
 		"h3_upgrade_last_probe_at":    "2026-12-17T18:50:00+08:00",
 		"h3_upgrade_probe_round":      uint64(4),
 	} {
-		if got[key] != want {
-			t.Fatalf("%s = %v, want %v (attrs=%v)", key, got[key], want, got)
-		}
+		require.Equal(t, want, got[key], "%s = %v, want %v (attrs=%v)", key, got[key], want, got)
 	}
 
 	off := stats.Snapshot{
@@ -66,24 +65,19 @@ func TestH3StatsAttrsUpgradeDiagnostics(t *testing.T) {
 		},
 	}
 	got = attrsMap(h3StatsAttrs(off))
-	if got["h3_upgrade_phase"] != "off" || got["h3_upgrade_last_exit"] != "h3 did not meet the quality threshold" ||
-		got["h3_upgrade_cooldown_ms"] != int64(300000) {
-		t.Fatalf("off phase diagnostics missing: %v", got)
-	}
-	if _, ok := got["h2_goodput_kb_s"]; ok {
-		t.Fatalf("off phase must not log quality values: %v", got)
-	}
+	require.Equal(t, "off", got["h3_upgrade_phase"], "off phase diagnostics missing: %v", got)
+	require.Equal(t, "h3 did not meet the quality threshold", got["h3_upgrade_last_exit"], "off phase diagnostics missing: %v", got)
+	require.Equal(t, int64(300000), got["h3_upgrade_cooldown_ms"], "off phase diagnostics missing: %v", got)
+	require.NotContains(t, got, "h2_goodput_kb_s", "off phase must not log quality values: %v", got)
 
 	disabled := stats.Snapshot{}
-	if attrs := h3StatsAttrs(disabled); len(attrs) != 0 {
-		t.Fatalf("disabled upgrade must not add attrs: %v", attrs)
-	}
+	attrs := h3StatsAttrs(disabled)
+	require.Empty(t, attrs, "disabled upgrade must not add attrs: %v", attrs)
 
 	withStatus := stats.Snapshot{
 		H3State:       "upgraded",
 		H3ConnsStatus: "[0:2:active, 1:0:idle]",
 	}
-	if got := attrsMap(h3StatsAttrs(withStatus)); got["h3_conns_status"] != "[0:2:active, 1:0:idle]" {
-		t.Fatalf("h3 slot status missing from periodic stats: %v", got)
-	}
+	got = attrsMap(h3StatsAttrs(withStatus))
+	require.Equal(t, "[0:2:active, 1:0:idle]", got["h3_conns_status"], "h3 slot status missing from periodic stats: %v", got)
 }

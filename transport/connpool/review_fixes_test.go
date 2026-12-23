@@ -2,7 +2,6 @@ package connpool
 
 import (
 	"context"
-	"errors"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -12,6 +11,7 @@ import (
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/stats"
 	"github.com/nange/easyss/v3/transport"
+	"github.com/stretchr/testify/require"
 )
 
 // reviewFactory 记录每个池的关闭次数，并可让下一次 NewPool 阻塞，用来把并发窗口稳定留在测试里。
@@ -107,12 +107,11 @@ func (f *reviewFactory) assertClosedExactlyOnce(t *testing.T) {
 	f.mu.Lock()
 	pools := append([]*reviewPool(nil), f.pools...)
 	f.mu.Unlock()
-	if len(pools) == 0 {
-		t.Fatal("the factory created no pools")
-	}
+	require.NotEmpty(t, pools, "the factory created no pools")
 	for i, p := range pools {
-		if got := p.closed.Load(); got != 1 {
-			t.Fatalf("pool %d closed %d times, want exactly 1", i, got)
+		{
+			got := p.closed.Load()
+			require.Equal(t, int32(1), got, "pool %d closed %d times, want exactly 1", i, got)
 		}
 	}
 }
@@ -127,9 +126,7 @@ func TestTransportCloseCoversConcurrentAdvanceAndIsTerminal(t *testing.T) {
 			MaxSlotCount:    1,
 			StreamThreshold: 1,
 		})
-		if err != nil {
-			t.Fatalf("iteration %d: NewH2: %v", iter, err)
-		}
+		require.NoError(t, err, "iteration %d: NewH2", iter)
 		pt := tr.(*poolTransport)
 		slot := h2Sched(t, pt).priority.slots[0]
 
@@ -157,11 +154,10 @@ func TestTransportCloseCoversConcurrentAdvanceAndIsTerminal(t *testing.T) {
 		f.assertClosedExactlyOnce(t)
 		createdBefore := f.created()
 		gen := slot.generation()
-		if slot.advanceGeneration(gen) {
-			t.Fatalf("iteration %d: advanceGeneration succeeded after Close", iter)
-		}
-		if got := f.created(); got != createdBefore {
-			t.Fatalf("iteration %d: Close allowed %d new pools after it returned", iter, got-createdBefore)
+		require.False(t, slot.advanceGeneration(gen), "iteration %d: advanceGeneration succeeded after Close", iter)
+		{
+			got := f.created()
+			require.Equal(t, createdBefore, got, "iteration %d: Close allowed %d new pools after it returned", iter, got-createdBefore)
 		}
 	}
 }
@@ -177,9 +173,7 @@ func TestTransportCloseCoversGenerationInstalledDuringClose(t *testing.T) {
 		MaxSlotCount:    1,
 		StreamThreshold: 1,
 	})
-	if err != nil {
-		t.Fatalf("NewH2: %v", err)
-	}
+	require.NoError(t, err, "NewH2")
 	pt := tr.(*poolTransport)
 	slot := h2Sched(t, pt).priority.slots[0]
 	oldGen := slot.generation()
@@ -193,34 +187,27 @@ func TestTransportCloseCoversGenerationInstalledDuringClose(t *testing.T) {
 	select {
 	case <-entered:
 	case <-time.After(time.Second):
-		t.Fatal("advanceGeneration never reached the pool factory")
+		require.Fail(t, "advanceGeneration never reached the pool factory")
 	}
 
 	closeDone := make(chan error, 1)
 	go func() { closeDone <- tr.Close() }()
-	deadline := time.Now().Add(time.Second)
-	for !pt.closing.Load() && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
-	if !pt.closing.Load() {
-		t.Fatal("Close never started")
-	}
-	// 给 Close 足够时间走到封存：它应当在这里等换代释放槽位锁，而不是跳过新代。
+	require.Eventually(t, pt.closing.Load, time.Second, time.Millisecond, "Close never started")
+	// 没有可观测的封存入口信号：保留短暂等待让 Close 走到 sealAll 并等换代释放槽位锁，
+	// 从而覆盖"Close 开始后才装上的新代"窗口；提前放行会退化成顺序执行。
 	time.Sleep(20 * time.Millisecond)
 	release()
 
 	select {
 	case <-advanceDone:
 	case <-time.After(time.Second):
-		t.Fatal("advanceGeneration did not finish")
+		require.Fail(t, "advanceGeneration did not finish")
 	}
 	select {
 	case err := <-closeDone:
-		if err != nil {
-			t.Fatalf("Close: %v", err)
-		}
+		require.NoError(t, err, "Close")
 	case <-time.After(time.Second):
-		t.Fatal("Close did not return")
+		require.Fail(t, "Close did not return")
 	}
 	f.assertClosedExactlyOnce(t)
 }
@@ -236,9 +223,7 @@ func TestOpenAbortsWhenTransportClosesDuringReverify(t *testing.T) {
 		MaxSlotCount:    2,
 		StreamThreshold: 1,
 	})
-	if err != nil {
-		t.Fatalf("NewH2: %v", err)
-	}
+	require.NoError(t, err, "NewH2")
 	pt := tr.(*poolTransport)
 	sched := h2Sched(t, pt)
 	// 先让槽位处于已激活状态，避免 Open 冷启动 Grow 的 resetRotation 清掉复核标记。
@@ -268,37 +253,37 @@ func TestOpenAbortsWhenTransportClosesDuringReverify(t *testing.T) {
 	select {
 	case <-entered:
 	case <-time.After(time.Second):
-		t.Fatal("Open never entered the suspend reverify")
+		require.Fail(t, "Open never entered the suspend reverify")
 	}
 
-	if err := tr.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
+	{
+		err := tr.Close()
+		require.NoError(t, err, "Close")
 	}
 	close(release)
 
 	select {
 	case err := <-openDone:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("Open after Close = %v, want context.Canceled", err)
-		}
+		require.ErrorIs(t, err, context.Canceled, "Open after Close = %v, want context.Canceled", err)
 	case <-time.After(time.Second):
-		t.Fatal("Open did not return after Close released the reverify")
+		require.Fail(t, "Open did not return after Close released the reverify")
 	}
-	if got := f.roundTrips(); got != 0 {
-		t.Fatalf("Open submitted %d round trips after Close began", got)
+	{
+		got := f.roundTrips()
+		require.Zero(t, got, "Open submitted %d round trips after Close began", got)
 	}
 	for _, s := range sched.Slots() {
-		if s.active.Load() != 0 || s.probeActive.Load() != 0 {
-			t.Fatalf("slot counters after aborted Open: active=%d probe=%d", s.active.Load(), s.probeActive.Load())
-		}
+		require.False(t, s.active.Load() != 0 || s.probeActive.Load() != 0, "slot counters after aborted Open: active=%d probe=%d", s.active.Load(), s.probeActive.Load())
 	}
 	f.assertClosedExactlyOnce(t)
 
-	if _, err := tr.Open(context.Background(), transport.OpenRequest{Probe: true}); !errors.Is(err, context.Canceled) {
-		t.Fatalf("Open after Close returned = %v, want context.Canceled", err)
+	{
+		_, err := tr.Open(context.Background(), transport.OpenRequest{Probe: true})
+		require.ErrorIs(t, err, context.Canceled, "Open after Close returned = %v, want context.Canceled", err)
 	}
-	if got := f.roundTrips(); got != 0 {
-		t.Fatalf("Open after Close returned submitted %d round trips", got)
+	{
+		got := f.roundTrips()
+		require.Zero(t, got, "Open after Close returned submitted %d round trips", got)
 	}
 }
 
@@ -343,13 +328,9 @@ func TestSuspendBaselineResetSerializedWithHealthSampling(t *testing.T) {
 
 	for i, s := range sch.priority.slots {
 		lc.onSuspend(base)
-		if s.lastHeavy != 0 {
-			t.Fatalf("slot %d: lastHeavy = %d after suspend, want baseline reset", i, s.lastHeavy)
-		}
+		require.Equal(t, 0, s.lastHeavy, "slot %d: lastHeavy = %d after suspend, want baseline reset", i, s.lastHeavy)
 		lc.evaluateSlotHealth(0, s, config.HealthCheckInterval, true)
-		if s.lowCycles != 0 {
-			t.Fatalf("slot %d: lowCycles = %d on the baseline-reset tick, want 0", i, s.lowCycles)
-		}
+		require.Equal(t, 0, s.lowCycles, "slot %d: lowCycles = %d on the baseline-reset tick, want 0", i, s.lowCycles)
 	}
 }
 
@@ -364,9 +345,7 @@ func TestH2RetireRemovesAndAdvancesUnderSchedulerLock(t *testing.T) {
 		MaxSlotCount:    1,
 		StreamThreshold: 4,
 	})
-	if err != nil {
-		t.Fatalf("NewH2: %v", err)
-	}
+	require.NoError(t, err, "NewH2")
 	t.Cleanup(func() { _ = tr.Close() })
 	pt := tr.(*poolTransport)
 	sch := h2Sched(t, pt)
@@ -385,16 +364,16 @@ func TestH2RetireRemovesAndAdvancesUnderSchedulerLock(t *testing.T) {
 	select {
 	case <-entered:
 	case <-time.After(time.Second):
-		t.Fatal("retire never reached the pool factory")
+		require.Fail(t, "retire never reached the pool factory")
 	}
 
 	if sch.mu.TryLock() {
 		sch.mu.Unlock()
-		t.Fatal("retire must hold the scheduler write lock while advancing the generation")
+		require.Fail(t, "retire must hold the scheduler write lock while advancing the generation")
 	}
 	if slot.genMu.TryLock() {
 		slot.genMu.Unlock()
-		t.Fatal("retire must hold the generation lock while creating the new generation")
+		require.Fail(t, "retire must hold the generation lock while creating the new generation")
 	}
 
 	acquired := make(chan *transportSlot, 1)
@@ -405,7 +384,7 @@ func TestH2RetireRemovesAndAdvancesUnderSchedulerLock(t *testing.T) {
 	select {
 	case s := <-acquired:
 		s.releaseStream()
-		t.Fatalf("Grow/Acquire completed during retire on generation %p (old %p)", s.generation(), oldGen)
+		require.Failf(t, "Grow/Acquire completed during retire", "generation %p (old %p)", s.generation(), oldGen)
 	case <-time.After(30 * time.Millisecond):
 		// 调度写锁尚未释放：并发 Grow/Acquire 必须等换代完成。
 	}
@@ -414,25 +393,25 @@ func TestH2RetireRemovesAndAdvancesUnderSchedulerLock(t *testing.T) {
 	select {
 	case <-retireDone:
 	case <-time.After(time.Second):
-		t.Fatal("retire did not finish")
+		require.Fail(t, "retire did not finish")
 	}
 	var next *transportSlot
 	select {
 	case next = <-acquired:
 	case <-time.After(time.Second):
-		t.Fatal("Grow/Acquire did not resume after retire")
+		require.Fail(t, "Grow/Acquire did not resume after retire")
 	}
-	if next.generation() == oldGen {
-		t.Fatal("concurrent Grow/Acquire landed on the retired generation")
-	}
+	require.NotSame(t, oldGen, next.generation(), "concurrent Grow/Acquire landed on the retired generation")
 	oldPool := oldGen.pool.(*reviewPool)
 	waitFor(t, "retired pool closed", func() bool { return oldPool.closed.Load() == 1 })
-	if got := oldPool.closed.Load(); got != 1 {
-		t.Fatalf("retired generation pool closed %d times, want 1", got)
+	{
+		got := oldPool.closed.Load()
+		require.Equal(t, int32(1), got, "retired generation pool closed %d times, want 1", got)
 	}
 	next.releaseStream()
-	if err := tr.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
+	{
+		err := tr.Close()
+		require.NoError(t, err, "Close")
 	}
 	f.assertClosedExactlyOnce(t)
 }
@@ -444,38 +423,34 @@ func TestH3DisappearedConnResetsDeadlineAndByteBudget(t *testing.T) {
 	base := time.Now()
 	f.pool(0).alive.Store(true)
 	sched.Tick(base, time.Second)
-	if s.expireAt.Load() == 0 {
-		t.Fatal("a live pool must arm the rotation deadline")
-	}
+	require.NotZero(t, s.expireAt.Load(), "a live pool must arm the rotation deadline")
 	s.connBytes.Store(config.HTTP3ConnMaxBytes)
 	f.pool(0).alive.Store(false)
 	sched.Tick(base.Add(2*time.Minute), time.Second)
 
-	if got := s.expireAt.Load(); got != 0 {
-		t.Fatalf("expireAt = %d after the connection disappeared, want 0", got)
+	{
+		got := s.expireAt.Load()
+		require.Zero(t, got, "expireAt = %d after the connection disappeared, want 0", got)
 	}
-	if got := s.connBytes.Load(); got != 0 {
-		t.Fatalf("connBytes = %d after the connection disappeared, want 0", got)
+	{
+		got := s.connBytes.Load()
+		require.Zero(t, got, "connBytes = %d after the connection disappeared, want 0", got)
 	}
-	if s.expiring.Load() {
-		t.Fatal("a disappeared connection must not be rotated by the old byte budget")
-	}
-	if sched.live != 1 {
-		t.Fatalf("live slots = %d, want 1 (no successor for a dead connection)", sched.live)
-	}
+	require.False(t, s.expiring.Load(), "a disappeared connection must not be rotated by the old byte budget")
+	require.Equal(t, 1, sched.live, "live slots = %d, want 1 (no successor for a dead connection)", sched.live)
 
 	f.pool(0).alive.Store(true)
 	nextNow := base.Add(2*time.Minute + time.Second)
 	sched.Tick(nextNow, time.Second)
-	if got := s.expireAt.Load(); got <= nextNow.UnixNano() {
-		t.Fatalf("redialed connection deadline = %d, want after %d", got, nextNow.UnixNano())
+	{
+		got := s.expireAt.Load()
+		require.Greater(t, got, nextNow.UnixNano(), "redialed connection deadline = %d, want after %d", got, nextNow.UnixNano())
 	}
-	if got := s.connBytes.Load(); got != 0 {
-		t.Fatalf("redialed connection inherited connBytes = %d, want 0", got)
+	{
+		got := s.connBytes.Load()
+		require.Zero(t, got, "redialed connection inherited connBytes = %d, want 0", got)
 	}
-	if s.expiring.Load() {
-		t.Fatal("redialed connection must not inherit the old byte budget")
-	}
+	require.False(t, s.expiring.Load(), "redialed connection must not inherit the old byte budget")
 }
 
 // h3：新连接经 Gen.RegisterConn 登记时必须真正复位连接作用域状态。
@@ -490,18 +465,15 @@ func TestH3RegisterConnResetsConnectionState(t *testing.T) {
 	s.connBytes.Store(config.HTTP3ConnMaxBytes)
 
 	tok := gen.RegisterConn(&countingConn{})
-	if tok == nil || gen.conn.Load() != tok {
-		t.Fatal("RegisterConn must publish the connection identity on the current generation")
+	require.False(t, tok == nil || gen.conn.Load() != tok, "RegisterConn must publish the connection identity on the current generation")
+	require.False(t, s.degraded.Load() || s.expiring.Load() || s.reverify.Load(), "connection-scoped marks survived RegisterConn: degraded=%v expiring=%v reverify=%v", s.degraded.Load(), s.expiring.Load(), s.reverify.Load())
+	{
+		got := s.connBytes.Load()
+		require.Zero(t, got, "connBytes = %d after RegisterConn, want 0", got)
 	}
-	if s.degraded.Load() || s.expiring.Load() || s.reverify.Load() {
-		t.Fatalf("connection-scoped marks survived RegisterConn: degraded=%v expiring=%v reverify=%v",
-			s.degraded.Load(), s.expiring.Load(), s.reverify.Load())
-	}
-	if got := s.connBytes.Load(); got != 0 {
-		t.Fatalf("connBytes = %d after RegisterConn, want 0", got)
-	}
-	if got := s.expireAt.Load(); got <= time.Now().UnixNano() {
-		t.Fatalf("expireAt = %d after RegisterConn, want a future deadline", got)
+	{
+		got := s.expireAt.Load()
+		require.Greater(t, got, time.Now().UnixNano(), "expireAt = %d after RegisterConn, want a future deadline", got)
 	}
 }
 
@@ -510,21 +482,14 @@ func TestH3RegisterConnOnRetiredGenerationIsIgnored(t *testing.T) {
 	sched, _ := newH3Fixture(t, 8)
 	s := sched.slots[0]
 	oldGen := s.generation()
-	if !s.advanceGenerationReset(oldGen) {
-		t.Fatal("advanceGenerationReset must replace the generation")
-	}
+	require.True(t, s.advanceGenerationReset(oldGen), "advanceGenerationReset must replace the generation")
 	s.expireAt.Store(12345)
 	s.connBytes.Store(67890)
 
 	oldGen.RegisterConn(&countingConn{})
 
-	if s.expireAt.Load() != 12345 || s.connBytes.Load() != 67890 {
-		t.Fatalf("late RegisterConn touched the current slot state: expireAt=%d connBytes=%d",
-			s.expireAt.Load(), s.connBytes.Load())
-	}
-	if s.connIdentity() != nil {
-		t.Fatal("late RegisterConn must not publish an identity on the current generation")
-	}
+	require.False(t, s.expireAt.Load() != 12345 || s.connBytes.Load() != 67890, "late RegisterConn touched the current slot state: expireAt=%d connBytes=%d", s.expireAt.Load(), s.connBytes.Load())
+	require.Nil(t, s.connIdentity(), "late RegisterConn must not publish an identity on the current generation")
 }
 
 // h3：旧连接晚关闭时不能淘汰新代，也不能清掉新代已登记的新连接身份。
@@ -542,12 +507,11 @@ func TestH3LateOldConnRetireKeepsNewGeneration(t *testing.T) {
 	sched.mu.Lock()
 	sched.drainLocked()
 	sched.mu.Unlock()
-	if s.generation() == oldGen {
-		t.Fatal("draining the only slot must rotate it in place")
-	}
+	require.NotSame(t, oldGen, s.generation(), "draining the only slot must rotate it in place")
 	waitFor(t, "old generation pool closed", func() bool { return f.closed()-closedBefore == 1 })
-	if got := oldPool.closes.Load(); got != 1 {
-		t.Fatalf("old generation pool closed %d times, want 1", got)
+	{
+		got := oldPool.closes.Load()
+		require.Equal(t, int32(1), got, "old generation pool closed %d times, want 1", got)
 	}
 
 	newGen := s.generation()
@@ -555,14 +519,11 @@ func TestH3LateOldConnRetireKeepsNewGeneration(t *testing.T) {
 	closedBefore = f.closed()
 	oldGen.Retire(oldTok)
 
-	if s.generation() != newGen {
-		t.Fatal("late close of the old connection replaced the current generation")
-	}
-	if newGen.conn.Load() != newTok {
-		t.Fatal("late close of the old connection cleared the current connection identity")
-	}
-	if got := f.closed() - closedBefore; got != 0 {
-		t.Fatalf("late close of the old connection closed %d pools, want 0", got)
+	require.Same(t, newGen, s.generation(), "late close of the old connection replaced the current generation")
+	require.Same(t, newTok, newGen.conn.Load(), "late close of the old connection cleared the current connection identity")
+	{
+		got := f.closed() - closedBefore
+		require.Zero(t, got, "late close of the old connection closed %d pools, want 0", got)
 	}
 }
 
@@ -580,16 +541,9 @@ func TestH3ConnRetireResetsStateAndIgnoresReplacedToken(t *testing.T) {
 
 		gen.Retire(tok)
 
-		if s.generation() == gen {
-			t.Fatal("retiring the current connection must advance the generation")
-		}
-		if s.connIdentity() != nil {
-			t.Fatal("new generation must not keep the retired connection identity")
-		}
-		if s.expireAt.Load() != 0 || s.connBytes.Load() != 0 || s.degraded.Load() || s.expiring.Load() {
-			t.Fatalf("retired connection state leaked into the new generation: expireAt=%d connBytes=%d degraded=%v expiring=%v",
-				s.expireAt.Load(), s.connBytes.Load(), s.degraded.Load(), s.expiring.Load())
-		}
+		require.NotSame(t, gen, s.generation(), "retiring the current connection must advance the generation")
+		require.Nil(t, s.connIdentity(), "new generation must not keep the retired connection identity")
+		require.False(t, s.expireAt.Load() != 0 || s.connBytes.Load() != 0 || s.degraded.Load() || s.expiring.Load(), "retired connection state leaked into the new generation: expireAt=%d connBytes=%d degraded=%v expiring=%v", s.expireAt.Load(), s.connBytes.Load(), s.degraded.Load(), s.expiring.Load())
 	})
 
 	t.Run("late retire of a replaced token is a no-op", func(t *testing.T) {
@@ -601,9 +555,7 @@ func TestH3ConnRetireResetsStateAndIgnoresReplacedToken(t *testing.T) {
 
 		gen.Retire(oldTok)
 
-		if s.generation() != gen || gen.conn.Load() != newTok {
-			t.Fatal("late retire of a replaced token killed the current connection")
-		}
+		require.False(t, s.generation() != gen || gen.conn.Load() != newTok, "late retire of a replaced token killed the current connection")
 	})
 }
 
@@ -665,9 +617,7 @@ func TestProbeOpenIsolatedFromBusinessAccounting(t *testing.T) {
 		MaxSlotCount:    1,
 		StreamThreshold: 1,
 	})
-	if err != nil {
-		t.Fatalf("NewH2: %v", err)
-	}
+	require.NoError(t, err, "NewH2")
 	t.Cleanup(func() { _ = tr.Close() })
 	pt := tr.(*poolTransport)
 	sched := h2Sched(t, pt)
@@ -682,58 +632,44 @@ func TestProbeOpenIsolatedFromBusinessAccounting(t *testing.T) {
 		Probe:        true,
 		Target:       "probe",
 	})
-	if err != nil {
-		t.Fatalf("Open(probe): %v", err)
-	}
+	require.NoError(t, err, "Open(probe)")
 
-	if got := sched.priority.liveCount.Load(); got != 0 {
-		t.Fatalf("probe triggered Grow: priority liveCount = %d, want 0", got)
+	{
+		got := sched.priority.liveCount.Load()
+		require.Zero(t, got, "probe triggered Grow: priority liveCount = %d, want 0", got)
 	}
-	if len(tr.Stats().GrowEvents) != 0 {
-		t.Fatalf("GrowEvents = %d, want 0 for a probe", len(tr.Stats().GrowEvents))
-	}
+	require.Empty(t, tr.Stats().GrowEvents, "GrowEvents = %d, want 0 for a probe", len(tr.Stats().GrowEvents))
 	var probeSlot *transportSlot
 	for _, s := range sched.Slots() {
 		if s.probeActive.Load() == 1 {
 			probeSlot = s
 		}
-		if s.active.Load() != 0 {
-			t.Fatalf("probe incremented business active to %d", s.active.Load())
-		}
+		require.Zero(t, s.active.Load(), "probe incremented business active to %d", s.active.Load())
 	}
-	if probeSlot == nil {
-		t.Fatal("probe must occupy a slot while in flight")
-	}
+	require.NotNil(t, probeSlot, "probe must occupy a slot while in flight")
 	ts := tr.Stats()
-	if ts.ActiveStreams != 0 || ts.PriorityActiveStreams != 0 || ts.BulkActiveStreams != 0 {
-		t.Fatalf("transport stats counted probe as active: %+v", ts)
-	}
+	require.False(t, ts.ActiveStreams != 0 || ts.PriorityActiveStreams != 0 || ts.BulkActiveStreams != 0, "transport stats counted probe as active: %+v", ts)
 	snap := stats.Collect()
-	if snap.TotalStreamsOpened != 0 || snap.PriorityStreamsOpened != 0 || snap.BulkStreamsOpened != 0 {
-		t.Fatalf("probe counted as a business stream: opened=%d priority=%d bulk=%d",
-			snap.TotalStreamsOpened, snap.PriorityStreamsOpened, snap.BulkStreamsOpened)
-	}
-	if snap.SlotGrownPriority != 0 || snap.SlotGrownBulk != 0 || snap.SlotGrownH3 != 0 {
-		t.Fatalf("probe recorded growth: priority=%d bulk=%d h3=%d",
-			snap.SlotGrownPriority, snap.SlotGrownBulk, snap.SlotGrownH3)
-	}
+	require.False(t, snap.TotalStreamsOpened != 0 || snap.PriorityStreamsOpened != 0 || snap.BulkStreamsOpened != 0, "probe counted as a business stream: opened=%d priority=%d bulk=%d", snap.TotalStreamsOpened, snap.PriorityStreamsOpened, snap.BulkStreamsOpened)
+	require.False(t, snap.SlotGrownPriority != 0 || snap.SlotGrownBulk != 0 || snap.SlotGrownH3 != 0, "probe recorded growth: priority=%d bulk=%d h3=%d", snap.SlotGrownPriority, snap.SlotGrownBulk, snap.SlotGrownH3)
 
 	// 探针在飞期间槽位不可被回收/关闭。
 	pool := probeSlot.pool().(*probeReviewPool)
 	tr.CloseIdle()
-	if got := pool.idle.Load(); got != 0 {
-		t.Fatalf("CloseIdle closed the probe-held slot %d times, want 0", got)
+	{
+		got := pool.idle.Load()
+		require.Zero(t, got, "CloseIdle closed the probe-held slot %d times, want 0", got)
 	}
-	if err := stream.Close(); err != nil {
-		t.Fatalf("stream.Close: %v", err)
+	{
+		err := stream.Close()
+		require.NoError(t, err, "stream.Close")
 	}
-	if got := probeSlot.probeActive.Load(); got != 0 {
-		t.Fatalf("probeActive = %d after stream close, want 0", got)
+	{
+		got := probeSlot.probeActive.Load()
+		require.Zero(t, got, "probeActive = %d after stream close, want 0", got)
 	}
 	snap = stats.Collect()
-	if snap.TotalStreamsClosed != 0 {
-		t.Fatalf("probe counted as a closed business stream: %d", snap.TotalStreamsClosed)
-	}
+	require.Zero(t, snap.TotalStreamsClosed, "probe counted as a closed business stream: %d", snap.TotalStreamsClosed)
 }
 
 // 探针位必须阻止 h2 槽位被退化退役、空闲收缩、挂起空闲回收与 CloseIdle 关闭连接，
@@ -747,9 +683,7 @@ func TestProbeOccupancyProtectsH2SlotFromReclaimAndRetire(t *testing.T) {
 		MaxSlotCount:    1,
 		StreamThreshold: 4,
 	})
-	if err != nil {
-		t.Fatalf("NewH2: %v", err)
-	}
+	require.NoError(t, err, "NewH2")
 	t.Cleanup(func() { _ = tr.Close() })
 	pt := tr.(*poolTransport)
 	sch := h2Sched(t, pt)
@@ -761,43 +695,40 @@ func TestProbeOccupancyProtectsH2SlotFromReclaimAndRetire(t *testing.T) {
 	oldPool := oldGen.pool.(*reviewPool)
 
 	got := sch.AcquireProbe(true)
-	if got != slot {
-		t.Fatalf("AcquireProbe returned slot %p, want %p", got, slot)
-	}
-	if slot.active.Load() != 0 || slot.probeActive.Load() != 1 {
-		t.Fatalf("probe counters: active=%d probe=%d, want 0/1", slot.active.Load(), slot.probeActive.Load())
-	}
-	if live := sch.priority.liveCount.Load(); live != 1 {
-		t.Fatalf("probe changed liveCount to %d, want 1", live)
+	require.Same(t, slot, got, "AcquireProbe returned slot %p, want %p", got, slot)
+	require.False(t, slot.active.Load() != 0 || slot.probeActive.Load() != 1, "probe counters: active=%d probe=%d, want 0/1", slot.active.Load(), slot.probeActive.Load())
+	{
+		live := sch.priority.liveCount.Load()
+		require.Equal(t, int32(1), live, "probe changed liveCount to %d, want 1", live)
 	}
 
 	// CloseIdle 的关闭连接阶段必须跳过在飞探针的槽位。
 	tr.CloseIdle()
-	if got := oldPool.idleCloses.Load(); got != 0 {
-		t.Fatalf("CloseIdle sent %d idle closes to a probe-held slot, want 0", got)
+	{
+		got := oldPool.idleCloses.Load()
+		require.Zero(t, got, "CloseIdle sent %d idle closes to a probe-held slot, want 0", got)
 	}
-	if live := sch.priority.liveCount.Load(); live != 1 {
-		t.Fatalf("CloseIdle shrank a probe-held slot: liveCount=%d", live)
+	{
+		live := sch.priority.liveCount.Load()
+		require.Equal(t, int32(1), live, "CloseIdle shrank a probe-held slot: liveCount=%d", live)
 	}
 
 	// 健康循环的退化退役必须被探针位挡住。
 	lc.retire(0, slot)
-	if sch.priority.liveCount.Load() != 1 || slot.generation() != oldGen {
-		t.Fatal("retire removed/replaced a probe-held slot")
-	}
-	if got := oldPool.closed.Load(); got != 0 {
-		t.Fatalf("retire closed the probe-held generation %d times, want 0", got)
+	require.False(t, sch.priority.liveCount.Load() != 1 || slot.generation() != oldGen, "retire removed/replaced a probe-held slot")
+	{
+		got := oldPool.closed.Load()
+		require.Zero(t, got, "retire closed the probe-held generation %d times, want 0", got)
 	}
 
 	// 挂起空闲回收同样必须跳过。
 	lc.idleTimeout = time.Minute
 	slot.idleSince.Store(time.Now().Add(-2 * time.Minute).UnixNano())
-	if n := lc.retireIdlePastH2Timeout(time.Now()); n != 0 {
-		t.Fatalf("suspend idle sweep retired %d probe-held slots, want 0", n)
+	{
+		n := lc.retireIdlePastH2Timeout(time.Now())
+		require.Equal(t, 0, n, "suspend idle sweep retired %d probe-held slots, want 0", n)
 	}
-	if slot.generation() != oldGen {
-		t.Fatal("suspend idle sweep replaced the probe-held generation")
-	}
+	require.Same(t, oldGen, slot.generation(), "suspend idle sweep replaced the probe-held generation")
 
 	// 槽位饱和时探针也不能触发扩容/增长统计。
 	stats.ResetCounters()
@@ -807,29 +738,22 @@ func TestProbeOccupancyProtectsH2SlotFromReclaimAndRetire(t *testing.T) {
 	liveBefore := sch.priority.liveCount.Load()
 	probe := sch.AcquireProbe(true)
 	probe.releaseProbe()
-	if sch.priority.liveCount.Load() != liveBefore {
-		t.Fatal("AcquireProbe grew the pool")
-	}
+	require.Equal(t, liveBefore, sch.priority.liveCount.Load(), "AcquireProbe grew the pool")
 	snap := stats.Collect()
-	if snap.PriorityFallback != 0 || snap.SlotGrownPriority != 0 || snap.TierDegradedScheduled != 0 ||
-		snap.TierRetiringSkipped != 0 {
-		t.Fatalf("AcquireProbe recorded business scheduling stats: %+v", snap.DispatchStats)
-	}
+	require.False(t, snap.PriorityFallback != 0 || snap.SlotGrownPriority != 0 || snap.TierDegradedScheduled != 0 ||
+		snap.TierRetiringSkipped != 0, "AcquireProbe recorded business scheduling stats: %+v", snap.DispatchStats)
 
 	// 释放后退役路径恢复：槽位被移除、换代并关掉旧池。
 	slot.active.Store(0)
 	slot.probeActive.Store(1)
 	slot.releaseProbe()
 	lc.retire(0, slot)
-	if sch.priority.liveCount.Load() != 0 {
-		t.Fatalf("liveCount = %d after releasing the probe and retiring, want 0", sch.priority.liveCount.Load())
-	}
-	if slot.generation() == oldGen {
-		t.Fatal("retire after probe release must advance the generation")
-	}
+	require.Zero(t, sch.priority.liveCount.Load(), "liveCount = %d after releasing the probe and retiring, want 0", sch.priority.liveCount.Load())
+	require.NotSame(t, oldGen, slot.generation(), "retire after probe release must advance the generation")
 	waitFor(t, "degraded slot pool closed", func() bool { return oldPool.closed.Load() == 1 })
-	if got := oldPool.closed.Load(); got != 1 {
-		t.Fatalf("old pool closed %d times after retire, want 1", got)
+	{
+		got := oldPool.closed.Load()
+		require.Equal(t, int32(1), got, "old pool closed %d times after retire, want 1", got)
 	}
 }
 
@@ -843,23 +767,15 @@ func TestH3ProbeIsolatedAndProtectsSlot(t *testing.T) {
 	t.Cleanup(stats.ResetCounters)
 
 	first := sched.AcquireProbe(true)
-	if first != sched.slots[0] {
-		t.Fatal("the first probe must land on the only live slot")
-	}
-	if first.active.Load() != 0 || first.probeActive.Load() != 1 {
-		t.Fatalf("probe counters: active=%d probe=%d, want 0/1", first.active.Load(), first.probeActive.Load())
-	}
-	if sched.live != 1 {
-		t.Fatalf("live slots = %d after a probe, want 1 (no growth)", sched.live)
-	}
+	require.Same(t, sched.slots[0], first, "the first probe must land on the only live slot")
+	require.False(t, first.active.Load() != 0 || first.probeActive.Load() != 1, "probe counters: active=%d probe=%d, want 0/1", first.active.Load(), first.probeActive.Load())
+	require.Equal(t, 1, sched.live, "live slots = %d after a probe, want 1 (no growth)", sched.live)
 	// 业务流进来时探针不参与拥挤判定：active 从 0 起算，不会因此生长第二个槽位。
 	biz := sched.Acquire(false)
-	if sched.live != 1 {
-		sched.mu.Lock()
-		live := sched.live
-		sched.mu.Unlock()
-		t.Fatalf("live slots = %d after one business stream plus probe, want 1 (no crowding)", live)
-	}
+	sched.mu.Lock()
+	live := sched.live
+	sched.mu.Unlock()
+	require.Equal(t, 1, live, "live slots = %d after one business stream plus probe, want 1 (no crowding)", live)
 	biz.releaseStream()
 
 	// 探针在飞时，到期槽位不能被 drainLocked 原地轮换。
@@ -869,23 +785,21 @@ func TestH3ProbeIsolatedAndProtectsSlot(t *testing.T) {
 	first.expiring.Store(true)
 	sched.drainLocked()
 	sched.mu.Unlock()
-	if first.generation() != oldGen || !first.expiring.Load() {
-		t.Fatal("drainLocked rotated a probe-held expiring slot")
-	}
-	if got := oldPool.closes.Load(); got != 0 {
-		t.Fatalf("probe-held expiring pool closed %d times, want 0", got)
+	require.False(t, first.generation() != oldGen || !first.expiring.Load(), "drainLocked rotated a probe-held expiring slot")
+	{
+		got := oldPool.closes.Load()
+		require.Zero(t, got, "probe-held expiring pool closed %d times, want 0", got)
 	}
 	first.releaseProbe()
 	// 释放后下一次 drain 完成原地轮换。
 	sched.mu.Lock()
 	sched.drainLocked()
 	sched.mu.Unlock()
-	if first.generation() == oldGen {
-		t.Fatal("expiring slot must rotate in place once the probe released it")
-	}
+	require.NotSame(t, oldGen, first.generation(), "expiring slot must rotate in place once the probe released it")
 	waitFor(t, "rotated pool closed", func() bool { return oldPool.closes.Load() == 1 })
-	if got := oldPool.closes.Load(); got != 1 {
-		t.Fatalf("expiring pool closed %d times after probe release, want 1", got)
+	{
+		got := oldPool.closes.Load()
+		require.Equal(t, int32(1), got, "expiring pool closed %d times after probe release, want 1", got)
 	}
 
 	// CloseIdle 不关闭也不缩掉探针占用的槽位。
@@ -895,27 +809,21 @@ func TestH3ProbeIsolatedAndProtectsSlot(t *testing.T) {
 	f2.pool(1).alive.Store(true)
 	s1 := sched2.Acquire(false)
 	s2 := sched2.Acquire(false)
-	if sched2.live != 2 {
-		t.Fatalf("live slots = %d, want 2 after crowding", sched2.live)
-	}
+	require.Equal(t, 2, sched2.live, "live slots = %d, want 2 after crowding", sched2.live)
 	s1.releaseStream()
 	s2.releaseStream()
 	held := sched2.AcquireProbe(false)
-	if held != sched2.slots[0] {
-		t.Fatalf("probe landed on slot %p, want slot0 %p", held, sched2.slots[0])
-	}
+	require.Same(t, sched2.slots[0], held, "probe landed on slot %p, want slot0 %p", held, sched2.slots[0])
 	sched2.CloseIdle()
-	if sched2.live != 1 || sched2.slots[0] != held {
-		t.Fatalf("CloseIdle dropped a probe-held slot: live=%d, slot0=%p", sched2.live, sched2.slots[0])
+	require.False(t, sched2.live != 1 || sched2.slots[0] != held, "CloseIdle dropped a probe-held slot: live=%d, slot0=%p", sched2.live, sched2.slots[0])
+	{
+		got := f2.pool(0).idleCloses.Load()
+		require.Zero(t, got, "CloseIdle sent %d idle closes to the probe-held slot, want 0", got)
 	}
-	if got := f2.pool(0).idleCloses.Load(); got != 0 {
-		t.Fatalf("CloseIdle sent %d idle closes to the probe-held slot, want 0", got)
+	{
+		got := f2.pool(1).idleCloses.Load()
+		require.Equal(t, int32(1), got, "CloseIdle sent %d idle closes to the other idle slot, want 1", got)
 	}
-	if got := f2.pool(1).idleCloses.Load(); got != 1 {
-		t.Fatalf("CloseIdle sent %d idle closes to the other idle slot, want 1", got)
-	}
-	if held.probeActive.Load() != 1 {
-		t.Fatalf("probeActive = %d after CloseIdle, want 1", held.probeActive.Load())
-	}
+	require.Equal(t, int32(1), held.probeActive.Load(), "probeActive = %d after CloseIdle, want 1", held.probeActive.Load())
 	held.releaseProbe()
 }

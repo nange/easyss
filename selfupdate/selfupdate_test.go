@@ -125,7 +125,7 @@ func TestRunCheck(t *testing.T) {
 
 	// 已是最新版本。
 	_, err := runCheck(context.Background(), c, "v9.9.9")
-	assert.ErrorIs(t, err, errUpToDate)
+	require.ErrorIs(t, err, errUpToDate)
 
 	// 有更新版本可用（runCheck 从不下载）。
 	rel, err := runCheck(context.Background(), c, "v0.0.1")
@@ -209,13 +209,13 @@ func TestCheckTag(t *testing.T) {
 	// tag 不存在：必须可被调用方识别，以便给出「tag 需完全一致」的提示。
 	_, err = checkTag(context.Background(), c, "v9.9.9")
 	require.Error(t, err)
-	assert.ErrorIs(t, err, errReleaseNotFound)
+	require.ErrorIs(t, err, errReleaseNotFound)
 	assert.Contains(t, err.Error(), "v9.9.9")
 
 	// 其它状态的错误不得被误判为「版本不存在」。
 	_, err = checkTag(context.Background(), c, "boom")
 	require.Error(t, err)
-	assert.NotErrorIs(t, err, errReleaseNotFound)
+	require.NotErrorIs(t, err, errReleaseNotFound)
 }
 
 func TestResolveReleaseExplicitVersion(t *testing.T) {
@@ -246,7 +246,7 @@ func TestResolveReleaseExplicitVersion(t *testing.T) {
 
 	// 未指定版本时保持原语义：本地已不落后于最新 release 即 errUpToDate。
 	_, err = resolveRelease(context.Background(), c, "v9.9.9", "")
-	assert.ErrorIs(t, err, errUpToDate)
+	require.ErrorIs(t, err, errUpToDate)
 }
 
 func TestRunCLICommandVersionNotFound(t *testing.T) {

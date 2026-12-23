@@ -136,6 +136,7 @@ Makefile 用 `-ldflags -X` 只注入 `version.Name`、`GitTag`、`BuildDate`；`
   - 唯一例外是 `client.sysDeps` 的 nil 字段——它的 `dialBound` 默认值必须引用所属 `Client`，没法在结构体字面量里填。
   - `t.Parallel` 已按包启用；仍需串行的只有共享进程级状态的测试（fd 号、全局 logger、`t.Setenv`、真实端口），它们在文件顶部或测试函数上注明原因。
 - **导入别名**：根 `config` 包（默认值、`Timeouts`、`SimpleConfig`）按包名裸导入，不写 `sharedconfig` 之类的别名；同一文件还要引入 `client/config` 或 `server/config` 时，把别名给后者（`clientconfig` / `serverconfig`），让 `config.` 在整仓恒定指向根包。同一个包内 `config.` 只能指向一个包，不得按文件各取所需。
+- **测试断言**：测试统一使用 testify 的 `require` / `assert`；`require` 用于失败后继续无意义的前置检查和 error 断言，`assert` 用于可继续收集的非致命断言。不要在测试派生的 goroutine 中调用 `require` 或 `t.Fatal*`，把错误送回测试 goroutine 再断言。优先使用语义化断言（`ErrorIs`、`ErrorContains`、`Len`、`ElementsMatch` 等）；等待状态用通道/条件同步，时间相关逻辑优先注入时钟或使用 `testing/synctest`，确需固定延迟模拟慢 peer 时注明原因。
 - **注释**：代码注释只写"读代码看不出来、写错会静默出错"的两类事实——顺序/锁/生命周期约束，以及外部系统行为或跨包契约。不写代码演进史（"过去…现在…"、"取代了某某"），不写枚举式清单（"只有这五个方法会写这个字段"）——这类表述一旦过时就成了错误文档；设计取舍与历史写在 commit message 或本文件。单个注释块不超过 3 行，函数名已经说清楚的不要再加 godoc。
 
 ### 提交与分支

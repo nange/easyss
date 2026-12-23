@@ -1,6 +1,10 @@
 package connpool
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
 
 // 探针流不进入槽位字节与 heavy 计数：它只走传输层测量路径，不污染槽位健康信号。
 func TestProbeStreamSkipsSlotAccounting(t *testing.T) {
@@ -10,10 +14,7 @@ func TestProbeStreamSkipsSlotAccounting(t *testing.T) {
 	s.trackRead(1000)
 	s.trackWrite(500)
 
-	if slot.bytesRecv.Load() != 0 || slot.connBytes.Load() != 0 || slot.heavy.Load() != 0 {
-		t.Fatalf("probe stream polluted slot: recv=%d conn=%d heavy=%d",
-			slot.bytesRecv.Load(), slot.connBytes.Load(), slot.heavy.Load())
-	}
+	require.False(t, slot.bytesRecv.Load() != 0 || slot.connBytes.Load() != 0 || slot.heavy.Load() != 0, "probe stream polluted slot: recv=%d conn=%d heavy=%d", slot.bytesRecv.Load(), slot.connBytes.Load(), slot.heavy.Load())
 }
 
 func TestRealStreamStillAccountsSlot(t *testing.T) {
@@ -23,10 +24,12 @@ func TestRealStreamStillAccountsSlot(t *testing.T) {
 	s.trackRead(1000)
 	s.trackWrite(500)
 
-	if got := slot.bytesRecv.Load(); got != 1000 {
-		t.Fatalf("slot bytesRecv = %d, want 1000", got)
+	{
+		got := slot.bytesRecv.Load()
+		require.Equal(t, int64(1000), got, "slot bytesRecv = %d, want 1000", got)
 	}
-	if got := slot.connBytes.Load(); got != 1500 {
-		t.Fatalf("slot connBytes = %d, want 1500", got)
+	{
+		got := slot.connBytes.Load()
+		require.Equal(t, int64(1500), got, "slot connBytes = %d, want 1500", got)
 	}
 }

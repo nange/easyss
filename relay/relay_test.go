@@ -5,6 +5,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 // blockPair 返回两个会阻塞到 onClose 触发的拷贝函数，以及 onClose 回调本身；
@@ -27,12 +29,9 @@ func TestBidirectionalCompletion(t *testing.T) {
 		func(signal func()) error { return nil },
 		func(signal func()) error { return nil },
 	)
-	if result.Err != nil || result.TimedOut || result.Drained {
-		t.Fatalf("unexpected result: %+v", result)
-	}
-	if closed != 1 {
-		t.Fatalf("onClose called %d times, want 1", closed)
-	}
+	require.NoError(t, result.Err, "unexpected result: %+v", result)
+	require.False(t, result.TimedOut || result.Drained, "unexpected result: %+v", result)
+	require.Equal(t, 1, closed, "onClose called %d times, want 1", closed)
 }
 
 func TestBidirectionalFirstError(t *testing.T) {
@@ -43,15 +42,9 @@ func TestBidirectionalFirstError(t *testing.T) {
 		func(signal func()) error { return sentinel },
 		copy2,
 	)
-	if !errors.Is(result.Err, sentinel) {
-		t.Fatalf("expected sentinel error, got %v", result.Err)
-	}
-	if result.TimedOut || result.Drained {
-		t.Fatalf("unexpected flags: %+v", result)
-	}
-	if closed != 1 {
-		t.Fatalf("onClose called %d times, want 1", closed)
-	}
+	require.ErrorIs(t, result.Err, sentinel, "expected sentinel error, got %v", result.Err)
+	require.False(t, result.TimedOut || result.Drained, "unexpected flags: %+v", result)
+	require.Equal(t, 1, closed, "onClose called %d times, want 1", closed)
 }
 
 func TestBidirectionalIdleTimeout(t *testing.T) {
@@ -59,17 +52,12 @@ func TestBidirectionalIdleTimeout(t *testing.T) {
 	closed := 0
 	start := time.Now()
 	result := Bidirectional(50*time.Millisecond, func() { closed++; onClose() }, copy1, copy2)
-	if !result.TimedOut {
-		t.Fatalf("expected TimedOut, got %+v", result)
-	}
-	if result.Drained {
-		t.Fatal("plain Bidirectional must never report Drained")
-	}
-	if closed != 1 {
-		t.Fatalf("onClose called %d times, want 1", closed)
-	}
-	if elapsed := time.Since(start); elapsed > time.Second {
-		t.Fatalf("timeout took %v, want ~50ms", elapsed)
+	require.True(t, result.TimedOut, "expected TimedOut, got %+v", result)
+	require.False(t, result.Drained, "plain Bidirectional must never report Drained")
+	require.Equal(t, 1, closed, "onClose called %d times, want 1", closed)
+	{
+		elapsed := time.Since(start)
+		require.LessOrEqual(t, elapsed, time.Second, "timeout took %v, want ~50ms", elapsed)
 	}
 }
 
@@ -81,14 +69,11 @@ func TestBidirectionalWithDrainFires(t *testing.T) {
 	start := time.Now()
 	result := BidirectionalWithDrain(time.Minute, func() bool { return true }, 100*time.Millisecond,
 		func() { closed++; onClose() }, copy1, copy2)
-	if !result.Drained || !result.TimedOut {
-		t.Fatalf("expected drained+timed out result, got %+v", result)
-	}
-	if closed != 1 {
-		t.Fatalf("onClose called %d times, want 1", closed)
-	}
-	if elapsed := time.Since(start); elapsed > 2*time.Second {
-		t.Fatalf("drain took %v, want ~100ms", elapsed)
+	require.True(t, result.Drained && result.TimedOut, "expected drained+timed out result, got %+v", result)
+	require.Equal(t, 1, closed, "onClose called %d times, want 1", closed)
+	{
+		elapsed := time.Since(start)
+		require.LessOrEqual(t, elapsed, 2*time.Second, "drain took %v, want ~100ms", elapsed)
 	}
 }
 
@@ -106,23 +91,19 @@ func TestBidirectionalWithDrainNotFiredWithoutSlotMark(t *testing.T) {
 			deadline := time.Now().Add(300 * time.Millisecond)
 			for time.Now().Before(deadline) {
 				signal()
+				// 真实时间心跳：drain 按真实空闲时长判定，持续信号必须跨过多个 drain 检查周期。
 				time.Sleep(10 * time.Millisecond)
 			}
 			return errors.New("copy done")
 		},
 		copy2,
 	)
-	if result.Drained || result.TimedOut {
-		t.Fatalf("expected a plain copy-error result, got %+v", result)
-	}
-	if result.Err == nil {
-		t.Fatal("expected the copy error")
-	}
-	if closed != 1 {
-		t.Fatalf("onClose called %d times, want 1", closed)
-	}
-	if elapsed := time.Since(start); elapsed > 2*time.Second {
-		t.Fatalf("relay took %v, want ~300ms", elapsed)
+	require.False(t, result.Drained || result.TimedOut, "expected a plain copy-error result, got %+v", result)
+	require.Error(t, result.Err, "expected the copy error")
+	require.Equal(t, 1, closed, "onClose called %d times, want 1", closed)
+	{
+		elapsed := time.Since(start)
+		require.LessOrEqual(t, elapsed, 2*time.Second, "relay took %v, want ~300ms", elapsed)
 	}
 }
 
@@ -139,21 +120,16 @@ func TestBidirectionalWithDrainResetByActivity(t *testing.T) {
 			deadline := time.Now().Add(400 * time.Millisecond)
 			for time.Now().Before(deadline) {
 				signal()
+				// 真实时间心跳：drain 按真实空闲时长判定，持续信号必须跨过多个 drain 检查周期。
 				time.Sleep(10 * time.Millisecond)
 			}
 			return errors.New("copy done")
 		},
 		copyBlock,
 	)
-	if result.Drained {
-		t.Fatal("expected not drained while activity keeps flowing")
-	}
-	if result.Err == nil {
-		t.Fatal("expected the copy error")
-	}
-	if closed != 1 {
-		t.Fatalf("onClose called %d times, want 1", closed)
-	}
+	require.False(t, result.Drained, "expected not drained while activity keeps flowing")
+	require.Error(t, result.Err, "expected the copy error")
+	require.Equal(t, 1, closed, "onClose called %d times, want 1", closed)
 }
 
 // TestBidirectionalNilOnClose 覆盖 onClose 的入口归一化：三个终止路径都不允许 nil 回调。
@@ -163,9 +139,7 @@ func TestBidirectionalNilOnClose(t *testing.T) {
 			func(func()) error { return nil },
 			func(func()) error { return nil },
 		)
-		if result.Err != nil {
-			t.Fatalf("unexpected result: %+v", result)
-		}
+		require.NoError(t, result.Err, "unexpected result: %+v", result)
 	})
 
 	t.Run("idle timeout", func(t *testing.T) {
@@ -173,9 +147,7 @@ func TestBidirectionalNilOnClose(t *testing.T) {
 		defer close(block)
 		copyBlock := func(func()) error { <-block; return nil }
 		result := Bidirectional(50*time.Millisecond, nil, copyBlock, copyBlock)
-		if !result.TimedOut {
-			t.Fatalf("expected TimedOut, got %+v", result)
-		}
+		require.True(t, result.TimedOut, "expected TimedOut, got %+v", result)
 	})
 
 	t.Run("drain", func(t *testing.T) {
@@ -184,8 +156,6 @@ func TestBidirectionalNilOnClose(t *testing.T) {
 		copyBlock := func(func()) error { <-block; return nil }
 		result := BidirectionalWithDrain(time.Minute, func() bool { return true }, 50*time.Millisecond,
 			nil, copyBlock, copyBlock)
-		if !result.Drained || !result.TimedOut {
-			t.Fatalf("expected drained+timed out result, got %+v", result)
-		}
+		require.True(t, result.Drained && result.TimedOut, "expected drained+timed out result, got %+v", result)
 	})
 }

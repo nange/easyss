@@ -5,6 +5,9 @@ import (
 	"net"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // TestUDPPoolKeysIncludeRelayID 固定会话池键按 ASSOCIATE 隔离：同一个本地源地址被新
@@ -27,9 +30,7 @@ func TestUDPPoolKeysIncludeRelayID(t *testing.T) {
 		{"dns", dnsExchangeKey(r1.id, src, "8.8.8.8:53"), dnsExchangeKey(r2.id, src, "8.8.8.8:53")},
 	}
 	for _, tc := range tests {
-		if tc.k1 == tc.k2 {
-			t.Errorf("%s key collides across relay IDs: %q", tc.name, tc.k1)
-		}
+		assert.NotEqual(t, tc.k2, tc.k1, "%s key collides across relay IDs: %q", tc.name, tc.k1)
 	}
 }
 
@@ -64,18 +65,22 @@ func TestUDPPoolRemoveRelayOnlyDropsItsEntries(t *testing.T) {
 	p.removeRelay(r1.id)
 
 	for _, key := range []string{r1Proxy, r1DNS} {
-		if _, ok := p.exchanges[key]; ok {
-			t.Errorf("exchange %q of the removed relay is still registered", key)
+		{
+			_, ok := p.exchanges[key]
+			assert.False(t, ok, "exchange %q of the removed relay is still registered", key)
 		}
 	}
-	if _, ok := p.direct[r1Direct]; ok {
-		t.Errorf("direct session %q of the removed relay is still registered", r1Direct)
+	{
+		_, ok := p.direct[r1Direct]
+		assert.False(t, ok, "direct session %q of the removed relay is still registered", r1Direct)
 	}
-	if _, ok := p.exchanges[r2Proxy]; !ok {
-		t.Errorf("exchange %q of another relay was removed", r2Proxy)
+	{
+		_, ok := p.exchanges[r2Proxy]
+		assert.True(t, ok, "exchange %q of another relay was removed", r2Proxy)
 	}
-	if _, ok := p.direct[r2Direct]; !ok {
-		t.Errorf("direct session %q of another relay was removed", r2Direct)
+	{
+		_, ok := p.direct[r2Direct]
+		assert.True(t, ok, "direct session %q of another relay was removed", r2Direct)
 	}
 }
 
@@ -91,82 +96,76 @@ func TestDirectUDPNewRelayDoesNotReuseOldSessionAfterSourcePortReuse(t *testing.
 	})
 
 	clientConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatalf("listen client udp: %v", err)
-	}
+	require.NoError(t, err, "listen client udp")
 	t.Cleanup(func() { _ = clientConn.Close() })
 	clientAddr := clientConn.LocalAddr().(*net.UDPAddr)
 
 	oldRelay := newDisposableUDPRelay(t, srv, clientAddr)
 	oldKey := oldRelay.directKey(clientAddr.String(), echoAddr)
-	if err := srv.directUDPRelay(oldRelay, echoAddr, []byte("old"), clientAddr.String()); err != nil {
-		t.Fatalf("directUDPRelay(old): %v", err)
+	{
+		err := srv.directUDPRelay(oldRelay, echoAddr, []byte("old"), clientAddr.String())
+		require.NoError(t, err, "directUDPRelay(old)")
 	}
-	if got := readDirectUDPReply(t, clientConn, echoAddr); got != "old" {
-		t.Fatalf("old relay reply = %q, want %q", got, "old")
+	{
+		got := readDirectUDPReply(t, clientConn, echoAddr)
+		require.Equal(t, "old", got, "old relay reply = %q, want %q", got, "old")
 	}
 	oldDC, ok := srv.udp.directFor(oldKey)
-	if !ok {
-		t.Fatal("old direct session not registered")
-	}
+	require.True(t, ok, "old direct session not registered")
 
 	// 旧 relay 的 UDP socket 已随控制连接结束，但池条目还在清理前的宽限窗口里。
-	if err := oldRelay.socket.Close(); err != nil {
-		t.Fatalf("close old relay socket: %v", err)
+	{
+		err := oldRelay.socket.Close()
+		require.NoError(t, err, "close old relay socket")
 	}
 
 	newRelay := newDisposableUDPRelay(t, srv, clientAddr)
-	if newRelay.id == oldRelay.id {
-		t.Fatalf("new relay reused relay id %d", newRelay.id)
-	}
+	require.NotEqual(t, oldRelay.id, newRelay.id, "new relay reused relay id %d", newRelay.id)
 	newKey := newRelay.directKey(clientAddr.String(), echoAddr)
-	if newKey == oldKey {
-		t.Fatalf("new relay reused pool key %q", newKey)
+	require.NotEqual(t, oldKey, newKey, "new relay reused pool key %q", newKey)
+	{
+		err := srv.directUDPRelay(newRelay, echoAddr, []byte("new"), clientAddr.String())
+		require.NoError(t, err, "directUDPRelay(new)")
 	}
-	if err := srv.directUDPRelay(newRelay, echoAddr, []byte("new"), clientAddr.String()); err != nil {
-		t.Fatalf("directUDPRelay(new): %v", err)
-	}
-	if got := readDirectUDPReply(t, clientConn, echoAddr); got != "new" {
-		t.Fatalf("new relay reply = %q, want %q", got, "new")
+	{
+		got := readDirectUDPReply(t, clientConn, echoAddr)
+		require.Equal(t, "new", got, "new relay reply = %q, want %q", got, "new")
 	}
 	newDC, ok := srv.udp.directFor(newKey)
-	if !ok || newDC == nil {
-		t.Fatal("new direct session not registered")
-	}
-	if newDC == oldDC {
-		t.Fatal("new relay reused the old direct session")
-	}
+	require.False(t, !ok || newDC == nil, "new direct session not registered")
+	require.NotSame(t, oldDC, newDC, "new relay reused the old direct session")
 
 	srv.udp.removeRelay(oldRelay.id)
-	if _, ok := srv.udp.directFor(oldKey); ok {
-		t.Fatal("old relay cleanup left its direct session behind")
+	{
+		_, ok := srv.udp.directFor(oldKey)
+		require.False(t, ok, "old relay cleanup left its direct session behind")
 	}
-	if _, ok := srv.udp.directFor(newKey); !ok {
-		t.Fatal("old relay cleanup removed the new relay's direct session")
+	{
+		_, ok := srv.udp.directFor(newKey)
+		require.True(t, ok, "old relay cleanup removed the new relay's direct session")
 	}
 
-	if err := srv.directUDPRelay(newRelay, echoAddr, []byte("again"), clientAddr.String()); err != nil {
-		t.Fatalf("directUDPRelay(new, again): %v", err)
+	{
+		err := srv.directUDPRelay(newRelay, echoAddr, []byte("again"), clientAddr.String())
+		require.NoError(t, err, "directUDPRelay(new, again)")
 	}
-	if got := readDirectUDPReply(t, clientConn, echoAddr); got != "again" {
-		t.Fatalf("new relay reply after old cleanup = %q, want %q", got, "again")
+	{
+		got := readDirectUDPReply(t, clientConn, echoAddr)
+		require.Equal(t, "again", got, "new relay reply after old cleanup = %q, want %q", got, "again")
 	}
 }
 
 func readDirectUDPReply(t *testing.T, conn *net.UDPConn, wantTarget string) string {
 	t.Helper()
-	if err := conn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
-		t.Fatalf("set read deadline: %v", err)
+	{
+		err := conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+		require.NoError(t, err, "set read deadline")
 	}
 	buf := make([]byte, 4096)
 	n, _, err := conn.ReadFromUDP(buf)
-	if err != nil {
-		t.Fatalf("read relayed reply: %v", err)
-	}
+	require.NoError(t, err, "read relayed reply")
 	target, data := parseUDPFrame(t, buf[:n])
-	if target != wantTarget {
-		t.Fatalf("reply target = %q, want %q", target, wantTarget)
-	}
+	require.Equal(t, wantTarget, target, "reply target = %q, want %q", target, wantTarget)
 	return string(data)
 }
 

@@ -7,6 +7,8 @@ import (
 
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/transport"
+	"github.com/nange/easyss/v3/transport/diag"
+	"github.com/stretchr/testify/require"
 )
 
 // 服务端在首记录写入阶段就明确拒绝时同样不是传输层失败：写错误必须原样抛出，h2 不判死。
@@ -18,21 +20,17 @@ func TestRejectionDuringBootstrapWriteDoesNotSwitch(t *testing.T) {
 	tr := newTestTransport(primary, secondary, nil)
 
 	stream, err := tr.Open(context.Background(), transport.OpenRequest{})
-	if err != nil {
-		t.Fatalf("Open: %v", err)
+	require.NoError(t, err, "Open")
+	{
+		_, err := stream.Write([]byte("record"))
+		require.True(t, transport.IsHandshakeRejected(err), "write error = %v, want the rejection passed through unchanged", err)
 	}
-	if _, err := stream.Write([]byte("record")); !transport.IsHandshakeRejected(err) {
-		t.Fatalf("write error = %v, want the rejection passed through unchanged", err)
+	require.False(t, tr.h2Down.Load(), "a rejection during the bootstrap write must not mark h2 down")
+	{
+		_, err := tr.Open(context.Background(), transport.OpenRequest{})
+		require.NoError(t, err, "second Open")
 	}
-	if tr.h2Down.Load() {
-		t.Fatal("a rejection during the bootstrap write must not mark h2 down")
-	}
-	if _, err := tr.Open(context.Background(), transport.OpenRequest{}); err != nil {
-		t.Fatalf("second Open: %v", err)
-	}
-	if secondary.opened.Load() != 0 {
-		t.Fatal("a rejected handshake must not switch to h3")
-	}
+	require.EqualValues(t, 0, secondary.opened.Load(), "a rejected handshake must not switch to h3")
 }
 
 // 救援流拿不到响应（服务端没开 h3、UDP 被封锁）时，连续失败达到阈值就暂停 h3：
@@ -43,32 +41,35 @@ func TestRescueFailuresPauseH3(t *testing.T) {
 	tr := newTestTransport(primary, secondary, nil)
 
 	// 第一次 Open 把 h2 的开流错误如实返回并判死，之后才走 h3 救援。
-	if _, err := tr.Open(context.Background(), transport.OpenRequest{}); err == nil {
-		t.Fatal("the first Open must surface the h2 error")
+	{
+		_, err := tr.Open(context.Background(), transport.OpenRequest{})
+		require.Error(t, err, "the first Open must surface the h2 error")
 	}
 	rescue := func() {
 		stream, err := tr.Open(context.Background(), transport.OpenRequest{})
-		if err != nil {
-			t.Fatalf("rescue Open: %v", err)
-		}
+		require.NoError(t, err, "rescue Open")
 		_ = stream.AwaitResponse(context.Background())
 	}
 	for range config.HTTP3RescueFailThreshold {
 		rescue()
 	}
-	if got := secondary.opened.Load(); got != config.HTTP3RescueFailThreshold {
-		t.Fatalf("h3 opened %d times, want %d", got, config.HTTP3RescueFailThreshold)
+	{
+		got := secondary.opened.Load()
+		require.EqualValues(t, config.HTTP3RescueFailThreshold, got, "h3 opened %d times, want %d", got, config.HTTP3RescueFailThreshold)
 	}
 
 	// 冷却期内不再尝试 h3：请求立刻失败，而不是再等一次握手超时。
-	if _, err := tr.Open(context.Background(), transport.OpenRequest{}); err == nil {
-		t.Fatal("expected a fast failure while h3 is cooling down")
+	{
+		_, err := tr.Open(context.Background(), transport.OpenRequest{})
+		require.Error(t, err, "expected a fast failure while h3 is cooling down")
 	}
-	if got := secondary.opened.Load(); got != config.HTTP3RescueFailThreshold {
-		t.Fatalf("h3 was retried during the cooldown: %d opens", got)
+	{
+		got := secondary.opened.Load()
+		require.EqualValues(t, config.HTTP3RescueFailThreshold, got, "h3 was retried during the cooldown: %d opens", got)
 	}
-	if state := tr.Stats().H3State; state != "cooling" {
-		t.Fatalf("H3State = %q, want cooling", state)
+	{
+		state := tr.Stats().H3State
+		require.Equal(t, diag.H3StateCooling, state, "H3State = %q, want cooling", state)
 	}
 }
 
@@ -79,14 +80,13 @@ func TestRescueSuccessResetsFailures(t *testing.T) {
 	tr := newTestTransport(primary, secondary, nil)
 
 	// 第一次 Open 把 h2 的开流错误如实返回并判死，之后才走 h3 救援。
-	if _, err := tr.Open(context.Background(), transport.OpenRequest{}); err == nil {
-		t.Fatal("the first Open must surface the h2 error")
+	{
+		_, err := tr.Open(context.Background(), transport.OpenRequest{})
+		require.Error(t, err, "the first Open must surface the h2 error")
 	}
 	rescue := func() {
 		stream, err := tr.Open(context.Background(), transport.OpenRequest{})
-		if err != nil {
-			t.Fatalf("rescue Open: %v", err)
-		}
+		require.NoError(t, err, "rescue Open")
 		_ = stream.AwaitResponse(context.Background())
 	}
 
@@ -95,9 +95,7 @@ func TestRescueSuccessResetsFailures(t *testing.T) {
 	rescue()
 	rescue() // 重新从 1 开始计数
 
-	if tr.h3CoolingDown() {
-		t.Fatal("a successful rescue must reset the failure count")
-	}
+	require.False(t, tr.h3CoolingDown(), "a successful rescue must reset the failure count")
 }
 
 // 关闭后并发到达的 Open 不能惰性建出 h3 传输：Close 已经跑完，那个传输（及其 UDP
@@ -107,17 +105,17 @@ func TestOpenAfterCloseDoesNotBuildSecondary(t *testing.T) {
 	secondary := &fakeTransport{}
 	tr := newTestTransport(primary, secondary, nil)
 
-	if err := tr.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
+	{
+		err := tr.Close()
+		require.NoError(t, err, "Close")
 	}
 	tr.h2Down.Store(true) // 让 Open 走 h3 救援分支
 
-	if _, err := tr.Open(context.Background(), transport.OpenRequest{}); !errors.Is(err, errClosed) {
-		t.Fatalf("Open after Close = %v, want errClosed", err)
+	{
+		_, err := tr.Open(context.Background(), transport.OpenRequest{})
+		require.ErrorIs(t, err, errClosed, "Open after Close = %v, want errClosed", err)
 	}
-	if secondary.opened.Load() != 0 {
-		t.Fatal("a closed transport must not build the h3 transport")
-	}
+	require.EqualValues(t, 0, secondary.opened.Load(), "a closed transport must not build the h3 transport")
 }
 
 // h3 构建立即失败时 secondary 始终为 nil：Stats 仍必须报 unsupported，而不是被"池还没建"
@@ -126,11 +124,13 @@ func TestStatsKeepUnsupportedWithoutPool(t *testing.T) {
 	tr := newTestTransport(&fakeTransport{}, nil, nil)
 	tr.h2Down.Store(true)
 
-	if _, err := tr.Open(context.Background(), transport.OpenRequest{}); err == nil {
-		t.Fatal("expected the rescue to fail when h3 cannot be built")
+	{
+		_, err := tr.Open(context.Background(), transport.OpenRequest{})
+		require.Error(t, err, "expected the rescue to fail when h3 cannot be built")
 	}
-	if state := tr.Stats().H3State; state != "unsupported" {
-		t.Fatalf("H3State = %q, want unsupported", state)
+	{
+		state := tr.Stats().H3State
+		require.Equal(t, diag.H3StateUnsupported, state, "H3State = %q, want unsupported", state)
 	}
 }
 
@@ -140,8 +140,9 @@ func TestServerAddrDelegated(t *testing.T) {
 	tr := New(Config{Primary: primary, BuildSecondary: func() (transport.Transport, error) {
 		return &fakeTransport{}, nil
 	}})
-	if got, want := tr.ServerAddr(), "example.com:443"; got != want {
-		t.Fatalf("ServerAddr = %q, want %q", got, want)
+	{
+		got, want := tr.ServerAddr(), "example.com:443"
+		require.Equal(t, want, got, "ServerAddr = %q, want %q", got, want)
 	}
 }
 

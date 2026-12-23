@@ -6,13 +6,17 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func writeTempFile(t *testing.T, content string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "rules.txt")
-	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
-		t.Fatalf("write temp rule file: %v", err)
+	{
+		err := os.WriteFile(path, []byte(content), 0o600)
+		require.NoError(t, err, "write temp rule file")
 	}
 	return path
 }
@@ -29,17 +33,11 @@ func TestParseLinesKinds(t *testing.T) {
 		"",
 		"# 整行注释",
 	})
-	if len(errs) != 0 {
-		t.Fatalf("unexpected parse errors: %v", errs)
-	}
+	require.Empty(t, errs, "unexpected parse errors: %v", errs)
 
 	domains, ips, cidrs, patterns := set.Counts()
-	if domains != 1 || ips != 1 || cidrs != 1 || patterns != 2 {
-		t.Fatalf("Counts() = (%d,%d,%d,%d), want (1,1,1,2)", domains, ips, cidrs, patterns)
-	}
-	if set.Len() != 5 {
-		t.Fatalf("Len() = %d, want 5", set.Len())
-	}
+	require.False(t, domains != 1 || ips != 1 || cidrs != 1 || patterns != 2, "Counts() = (%d,%d,%d,%d), want (1,1,1,2)", domains, ips, cidrs, patterns)
+	require.Equal(t, 5, set.Len(), "Len() = %d, want 5", set.Len())
 }
 
 // TestParseLinesReportsErrors 固定"不再静默失败"：无法编译的正则必须带行号
@@ -50,18 +48,10 @@ func TestParseLinesReportsErrors(t *testing.T) {
 		`regexp:[invalid`,
 		"another.example",
 	})
-	if len(errs) != 1 {
-		t.Fatalf("errs = %v, want exactly one", errs)
-	}
-	if errs[0].Index != 1 {
-		t.Errorf("errs[0].Index = %d, want 1", errs[0].Index)
-	}
-	if !strings.Contains(errs[0].Error(), "line 2") {
-		t.Errorf("error text %q should name the line number", errs[0].Error())
-	}
-	if !set.MatchHost("ok.example") || !set.MatchHost("another.example") {
-		t.Error("valid rules should still be loaded when another line fails")
-	}
+	require.Len(t, errs, 1, "errs = %v, want exactly one", errs)
+	assert.Equal(t, 1, errs[0].Index, "errs[0].Index = %d, want 1", errs[0].Index)
+	assert.Contains(t, errs[0].Error(), "line 2", "error text %q should name the line number", errs[0].Error())
+	assert.False(t, !set.MatchHost("ok.example") || !set.MatchHost("another.example"), "valid rules should still be loaded when another line fails")
 }
 
 // TestMatchHostDomainSemantics 固定域名匹配语义：自身、父域名、glob、regexp，
@@ -72,9 +62,7 @@ func TestMatchHostDomainSemantics(t *testing.T) {
 		"*.cdn.example.org",
 		`regexp:^ads\d+\.tracker\.net$`,
 	})
-	if len(errs) != 0 {
-		t.Fatalf("unexpected errors: %v", errs)
-	}
+	require.Empty(t, errs, "unexpected errors: %v", errs)
 
 	cases := []struct {
 		host string
@@ -91,8 +79,9 @@ func TestMatchHostDomainSemantics(t *testing.T) {
 		{"", false},
 	}
 	for _, tt := range cases {
-		if got := set.MatchHost(tt.host); got != tt.want {
-			t.Errorf("MatchHost(%q) = %v, want %v", tt.host, got, tt.want)
+		{
+			got := set.MatchHost(tt.host)
+			assert.Equal(t, tt.want, got, "MatchHost(%q) = %v, want %v", tt.host, got, tt.want)
 		}
 	}
 }
@@ -111,9 +100,7 @@ func TestMatchHostIsCaseInsensitive(t *testing.T) {
 		"www.google.com", "WWW.GOOGLE.COM",
 		"ads7.tracker.net", "ADS7.TRACKER.NET",
 	} {
-		if !set.MatchHost(host) {
-			t.Errorf("MatchHost(%q) = false, want true (case-insensitive)", host)
-		}
+		assert.True(t, set.MatchHost(host), "MatchHost(%q) = false, want true (case-insensitive)", host)
 	}
 }
 
@@ -129,14 +116,10 @@ func TestMatchHostStripsPortAndTrailingDot(t *testing.T) {
 		"EXAMPLE.COM:8443",
 		"sub.example.com:80",
 	} {
-		if !set.MatchHost(host) {
-			t.Errorf("MatchHost(%q) = false, want true", host)
-		}
+		assert.True(t, set.MatchHost(host), "MatchHost(%q) = false, want true", host)
 	}
 	for _, host := range []string{"1.2.3.4", "1.2.3.4:53", "[::ffff:1.2.3.4]", "10.9.8.7"} {
-		if !set.MatchHost(host) {
-			t.Errorf("MatchHost(%q) = false, want true", host)
-		}
+		assert.True(t, set.MatchHost(host), "MatchHost(%q) = false, want true", host)
 	}
 }
 
@@ -145,17 +128,11 @@ func TestMatchHostStripsPortAndTrailingDot(t *testing.T) {
 func TestMatchHostIPv4Mapped(t *testing.T) {
 	set := New()
 	set.AddIP("::ffff:1.2.3.4")
-	if !set.MatchHost("1.2.3.4") {
-		t.Error("IPv4-mapped entry should match the plain IPv4 host")
-	}
+	assert.True(t, set.MatchHost("1.2.3.4"), "IPv4-mapped entry should match the plain IPv4 host")
 
 	parsed, errs := ParseLines([]string{"::ffff:5.6.7.8"})
-	if len(errs) != 0 {
-		t.Fatalf("unexpected errors: %v", errs)
-	}
-	if !parsed.MatchHost("5.6.7.8") {
-		t.Error("IPv4-mapped literal in a rule file should match the plain IPv4 host")
-	}
+	require.Empty(t, errs, "unexpected errors: %v", errs)
+	assert.True(t, parsed.MatchHost("5.6.7.8"), "IPv4-mapped literal in a rule file should match the plain IPv4 host")
 }
 
 // TestAddIPAndDomainAreIdempotent 固定学习路径的幂等性：重复加入同一条目不会
@@ -169,37 +146,25 @@ func TestAddIPAndDomainAreIdempotent(t *testing.T) {
 	set.AddDomain("example.com")
 
 	domains, ips, _, _ := set.Counts()
-	if domains != 1 {
-		t.Errorf("domains = %d, want 1", domains)
-	}
-	if ips != 1 {
-		t.Errorf("ips = %d, want 1", ips)
-	}
+	assert.Equal(t, 1, domains, "domains = %d, want 1", domains)
+	assert.Equal(t, 1, ips, "ips = %d, want 1", ips)
 }
 
 // TestHasDomainIgnoresIPShape 固定 HasDomain 与 MatchHost 的分工：前者绝不按
 // IP 处理，因此"长得像 IP 的域名"不会被误判成 IP 命中。
 func TestHasDomainIgnoresIPShape(t *testing.T) {
 	set, _ := ParseLines([]string{"1.2.3.4"})
-	if !set.MatchHost("1.2.3.4") {
-		t.Fatal("MatchHost should match the IP entry")
-	}
-	if set.HasDomain("1.2.3.4") {
-		t.Error("HasDomain must not treat an IP literal as a domain")
-	}
+	require.True(t, set.MatchHost("1.2.3.4"), "MatchHost should match the IP entry")
+	assert.False(t, set.HasDomain("1.2.3.4"), "HasDomain must not treat an IP literal as a domain")
 }
 
 // TestNilSet 固定 nil 接收者的安全性：router 与 nextproxy 都允许"未配置"。
 func TestNilSet(t *testing.T) {
 	var set *Set
-	if set.MatchHost("example.com") || set.HasDomain("example.com") {
-		t.Error("nil Set must never match")
-	}
+	assert.False(t, set.MatchHost("example.com") || set.HasDomain("example.com"), "nil Set must never match")
 	set.AddIP("1.2.3.4") // 不应 panic
 	set.AddDomain("x")
-	if set.Len() != 0 {
-		t.Error("nil Set must report zero length")
-	}
+	assert.Equal(t, 0, set.Len(), "nil Set must report zero length")
 }
 
 // TestParseFile 固定文件解析：路径为空返回空集；文件不存在返回错误；行级错误
@@ -207,34 +172,22 @@ func TestNilSet(t *testing.T) {
 func TestParseFile(t *testing.T) {
 	t.Run("空路径", func(t *testing.T) {
 		set, errs, err := ParseFile("")
-		if err != nil || len(errs) != 0 || set.Len() != 0 {
-			t.Fatalf("ParseFile(\"\") = (%v, %v, %v)", set, errs, err)
-		}
+		require.False(t, err != nil || len(errs) != 0 || set.Len() != 0, "ParseFile(\"\") = (%v, %v, %v)", set, errs, err)
 	})
 
 	t.Run("文件不存在", func(t *testing.T) {
 		_, _, err := ParseFile(filepath.Join(t.TempDir(), "missing.txt"))
-		if err == nil {
-			t.Fatal("expected an error for a missing rule file")
-		}
+		require.Error(t, err, "expected an error for a missing rule file")
 	})
 
 	t.Run("行级错误汇总", func(t *testing.T) {
 		path := writeTempFile(t, "bad.example\nregexp:[oops\nregexp:(unclosed\n")
 		set, errs, err := ParseFile(path)
-		if err != nil {
-			t.Fatalf("ParseFile: %v", err)
-		}
-		if len(errs) != 2 {
-			t.Fatalf("errs = %d, want 2", len(errs))
-		}
-		if !set.MatchHost("bad.example") {
-			t.Error("valid rule should still be loaded")
-		}
+		require.NoError(t, err, "ParseFile")
+		require.Len(t, errs, 2, "errs = %d, want 2", len(errs))
+		assert.True(t, set.MatchHost("bad.example"), "valid rule should still be loaded")
 		joined := FileError(path, errs)
-		if joined == nil || !strings.Contains(joined.Error(), "rules.txt") {
-			t.Fatalf("FileError = %v, want it to name the file", joined)
-		}
+		require.False(t, joined == nil || !strings.Contains(joined.Error(), "rules.txt"), "FileError = %v, want it to name the file", joined)
 	})
 
 	t.Run("行尾注释不被截断", func(t *testing.T) {
@@ -242,15 +195,9 @@ func TestParseFile(t *testing.T) {
 		// 有效规则改写成另一条。这里固定"原样当成规则处理"的行为。
 		path := writeTempFile(t, "example.com # comment\n")
 		set, _, err := ParseFile(path)
-		if err != nil {
-			t.Fatalf("ParseFile: %v", err)
-		}
-		if set.MatchHost("example.com") {
-			t.Error("an inline comment must not silently produce a matching rule")
-		}
-		if set.Len() != 1 {
-			t.Errorf("Len() = %d, want 1 (the whole line stays as a rule)", set.Len())
-		}
+		require.NoError(t, err, "ParseFile")
+		assert.False(t, set.MatchHost("example.com"), "an inline comment must not silently produce a matching rule")
+		assert.Equal(t, 1, set.Len(), "Len() = %d, want 1 (the whole line stays as a rule)", set.Len())
 	})
 }
 
@@ -261,47 +208,27 @@ func TestParseFileSkipsCommentLines(t *testing.T) {
 
 	t.Run("注释与空行不产生规则", func(t *testing.T) {
 		set, errs, err := ParseFile(writeTempFile(t, content))
-		if err != nil {
-			t.Fatalf("ParseFile: %v", err)
-		}
-		if len(errs) != 0 {
-			t.Fatalf("comment lines must not produce parse errors: %v", errs)
-		}
-		if set.Len() != 1 {
-			t.Fatalf("Len() = %d, want 1 (only ok.example)", set.Len())
-		}
-		if !set.MatchHost("ok.example") {
-			t.Error("the valid rule next to the comments should be loaded")
-		}
+		require.NoError(t, err, "ParseFile")
+		require.Empty(t, errs, "comment lines must not produce parse errors: %v", errs)
+		require.Equal(t, 1, set.Len(), "Len() = %d, want 1 (only ok.example)", set.Len())
+		assert.True(t, set.MatchHost("ok.example"), "the valid rule next to the comments should be loaded")
 		for _, line := range []string{"# 整行注释", "# 缩进注释"} {
-			if set.HasDomain(line) {
-				t.Errorf("comment %q must not become a rule", line)
-			}
+			assert.False(t, set.HasDomain(line), "comment %q must not become a rule", line)
 		}
 	})
 
 	t.Run("只有注释的文件是空集", func(t *testing.T) {
 		set, errs, err := ParseFile(writeTempFile(t, "# a\n# b\n\n"))
-		if err != nil || len(errs) != 0 {
-			t.Fatalf("ParseFile = (%v, %v), want no error", errs, err)
-		}
-		if set.Len() != 0 {
-			t.Errorf("Len() = %d, want 0", set.Len())
-		}
+		require.False(t, err != nil || len(errs) != 0, "ParseFile = (%v, %v), want no error", errs, err)
+		assert.Equal(t, 0, set.Len(), "Len() = %d, want 0", set.Len())
 	})
 
 	t.Run("注释行不会变成可匹配规则", func(t *testing.T) {
 		// 注释跳过是无条件的：'#' 开头的行既不会成为域名，也不会因为含 '*' 变成 glob。
 		set, errs, err := ParseFile(writeTempFile(t, "# *google*\n# goog*le.com\n"))
-		if err != nil || len(errs) != 0 {
-			t.Fatalf("ParseFile = (%v, %v), want no error", errs, err)
-		}
-		if set.Len() != 0 {
-			t.Errorf("Len() = %d, want 0", set.Len())
-		}
-		if set.MatchHost("www.google.com") {
-			t.Error("a commented-out glob must not match")
-		}
+		require.False(t, err != nil || len(errs) != 0, "ParseFile = (%v, %v), want no error", errs, err)
+		assert.Equal(t, 0, set.Len(), "Len() = %d, want 0", set.Len())
+		assert.False(t, set.MatchHost("www.google.com"), "a commented-out glob must not match")
 	})
 }
 
@@ -314,9 +241,7 @@ regexp:^sub\d+\.pattern\.com$
 # 注释
 regexp:[broken
 `))
-	if skipped != 1 {
-		t.Errorf("skipped = %d, want 1", skipped)
-	}
+	assert.Equal(t, 1, skipped, "skipped = %d, want 1", skipped)
 
 	cases := []struct {
 		domain  string
@@ -335,8 +260,9 @@ regexp:[broken
 		{"", true, false},
 	}
 	for _, tt := range cases {
-		if got := ds.Match(tt.domain, tt.withSub); got != tt.want {
-			t.Errorf("Match(%q, %v) = %v, want %v", tt.domain, tt.withSub, got, tt.want)
+		{
+			got := ds.Match(tt.domain, tt.withSub)
+			assert.Equal(t, tt.want, got, "Match(%q, %v) = %v, want %v", tt.domain, tt.withSub, got, tt.want)
 		}
 	}
 }
@@ -344,12 +270,8 @@ regexp:[broken
 // TestParseDomainSetNil 固定 nil 接收者语义（未配置的内置列表）。
 func TestParseDomainSetNil(t *testing.T) {
 	var ds *DomainSet
-	if ds.Match("example.com", true) {
-		t.Error("nil DomainSet must never match")
-	}
-	if ds.Len() != 0 {
-		t.Error("nil DomainSet must report zero length")
-	}
+	assert.False(t, ds.Match("example.com", true), "nil DomainSet must never match")
+	assert.Equal(t, 0, ds.Len(), "nil DomainSet must report zero length")
 }
 
 // TestNormalizeHost 固定归一化本身：端口、方括号、尾部点号、大小写。
@@ -364,8 +286,9 @@ func TestNormalizeHost(t *testing.T) {
 		{"1.2.3.4:53", "1.2.3.4"},
 	}
 	for _, tt := range cases {
-		if got := NormalizeHost(tt.in); got != tt.want {
-			t.Errorf("NormalizeHost(%q) = %q, want %q", tt.in, got, tt.want)
+		{
+			got := NormalizeHost(tt.in)
+			assert.Equal(t, tt.want, got, "NormalizeHost(%q) = %q, want %q", tt.in, got, tt.want)
 		}
 	}
 }
@@ -373,11 +296,13 @@ func TestNormalizeHost(t *testing.T) {
 // TestCanonicalIP 固定 IP 规范形式：IPv4 与 IPv4-mapped 折叠成同一字符串。
 func TestCanonicalIP(t *testing.T) {
 	for _, ip := range []string{"1.2.3.4", "::ffff:1.2.3.4"} {
-		if got := canonicalIP(net.ParseIP(ip)); got != "1.2.3.4" {
-			t.Errorf("canonicalIP(%q) = %q, want 1.2.3.4", ip, got)
+		{
+			got := canonicalIP(net.ParseIP(ip))
+			assert.Equal(t, "1.2.3.4", got, "canonicalIP(%q) = %q, want 1.2.3.4", ip, got)
 		}
 	}
-	if got := canonicalIP(net.ParseIP("2001:db8::1")); got != "2001:db8::1" {
-		t.Errorf("canonicalIP(IPv6) = %q", got)
+	{
+		got := canonicalIP(net.ParseIP("2001:db8::1"))
+		assert.Equal(t, "2001:db8::1", got, "canonicalIP(IPv6) = %q", got)
 	}
 }

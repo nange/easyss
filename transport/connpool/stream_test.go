@@ -12,6 +12,8 @@ import (
 
 	"github.com/nange/easyss/v3/stats"
 	"github.com/nange/easyss/v3/transport"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func newTestStream() (*poolStream, *io.PipeReader) {
@@ -37,15 +39,9 @@ func TestHTTP2Stream_WriteSurfacesRoundTripErr(t *testing.T) {
 	pr.Close() //nolint:errcheck
 
 	_, err := s.Write([]byte("payload"))
-	if err == nil {
-		t.Fatal("expected error from Write, got nil")
-	}
-	if !errors.Is(err, io.ErrClosedPipe) {
-		t.Errorf("expected error to wrap io.ErrClosedPipe, got: %v", err)
-	}
-	if !errors.Is(err, sentinel) {
-		t.Errorf("expected error to wrap sentinel error, got: %v", err)
-	}
+	require.Error(t, err, "expected error from Write, got nil")
+	require.ErrorIs(t, err, io.ErrClosedPipe, "expected error to wrap io.ErrClosedPipe, got: %v", err)
+	require.ErrorIs(t, err, sentinel, "expected error to wrap sentinel error, got: %v", err)
 }
 
 func TestHTTP2Stream_WriteNoRoundTripErr(t *testing.T) {
@@ -57,15 +53,9 @@ func TestHTTP2Stream_WriteNoRoundTripErr(t *testing.T) {
 	pr.Close() //nolint:errcheck
 
 	_, err := s.Write([]byte("payload"))
-	if err == nil {
-		t.Fatal("expected error from Write, got nil")
-	}
-	if !errors.Is(err, io.ErrClosedPipe) {
-		t.Errorf("expected io.ErrClosedPipe, got: %v", err)
-	}
-	if err != io.ErrClosedPipe {
-		t.Errorf("expected bare io.ErrClosedPipe (no wrapping), got: %v", err)
-	}
+	require.Error(t, err, "expected error from Write, got nil")
+	require.ErrorIs(t, err, io.ErrClosedPipe, "expected io.ErrClosedPipe, got: %v", err)
+	assert.Same(t, io.ErrClosedPipe, err, "expected bare io.ErrClosedPipe (no wrapping), got: %v", err)
 }
 
 func TestHTTP2Stream_WriteSuccess(t *testing.T) {
@@ -79,21 +69,15 @@ func TestHTTP2Stream_WriteSuccess(t *testing.T) {
 		buf := make([]byte, 16)
 		n, err := pr.Read(buf)
 		if err != nil {
-			t.Errorf("unexpected read error: %v", err)
+			assert.NoError(t, err, "unexpected read error: %v", err)
 			return
 		}
-		if string(buf[:n]) != "hello" {
-			t.Errorf("read = %q, want %q", buf[:n], "hello")
-		}
+		assert.Equal(t, "hello", string(buf[:n]), "read = %q, want %q", buf[:n], "hello")
 	}()
 
 	n, err := s.Write([]byte("hello"))
-	if err != nil {
-		t.Fatalf("unexpected write error: %v", err)
-	}
-	if n != 5 {
-		t.Errorf("write count = %d, want 5", n)
-	}
+	require.NoError(t, err, "unexpected write error")
+	assert.Equal(t, 5, n, "write count = %d, want 5", n)
 	<-done
 }
 
@@ -111,9 +95,7 @@ func TestSetRoundTripErr_Concurrent(t *testing.T) {
 	wg.Wait()
 
 	s.rtErrMu.Lock()
-	if s.rtErr == nil {
-		t.Error("expected rtErr to be set after concurrent calls")
-	}
+	require.Error(t, s.rtErr, "expected rtErr to be set after concurrent calls")
 	s.rtErrMu.Unlock()
 }
 
@@ -131,12 +113,14 @@ func TestHTTP2Stream_ConnBytesCountsBothDirections(t *testing.T) {
 	s.trackRead(1000)
 	s.trackWrite(2000)
 
-	if got := slot.connBytes.Load(); got != 3000 {
-		t.Fatalf("connBytes = %d, want 3000 (both directions)", got)
+	{
+		got := slot.connBytes.Load()
+		require.Equal(t, int64(3000), got, "connBytes = %d, want 3000 (both directions)", got)
 	}
 	// 吞吐健康样本保持仅下载口径：bytesRecv 不得包含上传字节。
-	if got := slot.bytesRecv.Load(); got != 1000 {
-		t.Fatalf("bytesRecv = %d, want 1000 (download only)", got)
+	{
+		got := slot.bytesRecv.Load()
+		require.Equal(t, int64(1000), got, "bytesRecv = %d, want 1000 (download only)", got)
 	}
 }
 
@@ -149,9 +133,7 @@ func TestHTTP2Stream_TrackWriteNilSlotNoOp(t *testing.T) {
 
 	s.trackWrite(1 << 20) // 不得 panic
 
-	if s.heavyState.Load() != heavyIdle {
-		t.Fatal("nil slot must not mark heavy")
-	}
+	require.Equal(t, heavyIdle, s.heavyState.Load(), "nil slot must not mark heavy")
 }
 
 // TestHTTP2Stream_RecordsPathRTTOnResponse 验证 MarkBootstrapSent 之后
@@ -169,25 +151,22 @@ func TestHTTP2Stream_RecordsPathRTTOnResponse(t *testing.T) {
 		s := newStream()
 		defer s.Close() //nolint:errcheck
 
-		s.MarkBootstrapSent()
-		time.Sleep(2 * time.Millisecond)
+		// 直接回拨 bootstrap 打戳时间：deliver 仍走同一条 RTT 计算路径，不依赖真实 sleep。
+		s.bootstrapSentAt.Store(time.Now().Add(-2 * time.Millisecond).UnixNano())
 		s.deliver(roundTripResult{
 			resp: &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(""))},
 			err:  nil,
 		})
 
 		buf := make([]byte, 16)
-		if _, err := s.Read(buf); err != io.EOF {
-			t.Fatalf("Read = %v, want io.EOF", err)
+		{
+			_, err := s.Read(buf)
+			require.Same(t, io.EOF, err, "Read = %v, want io.EOF", err)
 		}
 
 		snap := stats.Collect()
-		if snap.RTTCount != 1 {
-			t.Fatalf("RTTCount = %d, want 1", snap.RTTCount)
-		}
-		if snap.AvgRTT() < time.Millisecond {
-			t.Fatalf("AvgRTT = %v, want >= 1ms", snap.AvgRTT())
-		}
+		require.Equal(t, int64(1), snap.RTTCount, "RTTCount = %d, want 1", snap.RTTCount)
+		require.GreaterOrEqual(t, snap.AvgRTT(), time.Millisecond, "AvgRTT = %v, want >= 1ms", snap.AvgRTT())
 	})
 
 	t.Run("unstamped stream records nothing", func(t *testing.T) {
@@ -201,12 +180,14 @@ func TestHTTP2Stream_RecordsPathRTTOnResponse(t *testing.T) {
 		})
 
 		buf := make([]byte, 16)
-		if _, err := s.Read(buf); err != io.EOF {
-			t.Fatalf("Read = %v, want io.EOF", err)
+		{
+			_, err := s.Read(buf)
+			require.Same(t, io.EOF, err, "Read = %v, want io.EOF", err)
 		}
 
-		if got := stats.Collect().RTTCount; got != 0 {
-			t.Fatalf("RTTCount = %d, want 0 without MarkBootstrapSent", got)
+		{
+			got := stats.Collect().RTTCount
+			require.Zero(t, got, "RTTCount = %d, want 0 without MarkBootstrapSent", got)
 		}
 	})
 }
@@ -222,28 +203,18 @@ func TestHTTP2Stream_SlotDraining(t *testing.T) {
 	slot := &transportSlot{}
 	s.slot = slot
 
-	if s.SlotDraining() {
-		t.Fatal("fresh slot must not report draining")
-	}
+	require.False(t, s.SlotDraining(), "fresh slot must not report draining")
 	slot.expiring.Store(true)
-	if !s.SlotDraining() {
-		t.Fatal("expected draining when the slot is expiring")
-	}
+	require.True(t, s.SlotDraining(), "expected draining when the slot is expiring")
 	slot.expiring.Store(false)
 	slot.degraded.Store(true)
-	if !s.SlotDraining() {
-		t.Fatal("expected draining when the slot is degraded")
-	}
+	require.True(t, s.SlotDraining(), "expected draining when the slot is degraded")
 	slot.expiring.Store(true)
-	if !s.SlotDraining() {
-		t.Fatal("expected draining when the slot is expiring+degraded")
-	}
+	require.True(t, s.SlotDraining(), "expected draining when the slot is expiring+degraded")
 
 	// 没有槽位的流不得 panic，也永不排空。
 	ns := &poolStream{}
-	if ns.SlotDraining() {
-		t.Fatal("nil slot must not report draining")
-	}
+	require.False(t, ns.SlotDraining(), "nil slot must not report draining")
 }
 
 // TestHTTP2StreamWrapRetired 固定"连接代作废"的 typed 标记：同一代里的错误
@@ -256,44 +227,41 @@ func TestHTTP2StreamWrapRetired(t *testing.T) {
 	s.gen.Store(gen)
 
 	raw := errors.New("read: client connection lost")
-	if got := s.wrapRetired(raw); got != raw {
-		t.Fatalf("same-generation error = %v, want the original", got)
+	{
+		got := s.wrapRetired(raw)
+		require.Same(t, raw, got, "same-generation error = %v, want the original", got)
 	}
 
-	if !slot.advanceGeneration(gen) {
-		t.Fatal("advanceGeneration must replace the generation")
-	}
+	require.True(t, slot.advanceGeneration(gen), "advanceGeneration must replace the generation")
 	waitFor(t, "old generation pool closed", func() bool {
 		slot.genMu.Lock()
 		defer slot.genMu.Unlock()
 		return gen.state == genClosed
 	})
 	got := s.wrapRetired(raw)
-	if !errors.Is(got, transport.ErrConnRetired) {
-		t.Fatalf("retired-generation error = %v, want ErrConnRetired", got)
-	}
-	if !errors.Is(got, raw) {
-		t.Fatalf("retired-generation error = %v, want the original cause preserved", got)
-	}
-	if again := s.wrapRetired(got); again != got {
-		t.Fatalf("already wrapped error = %v, want no double wrap", again)
+	require.ErrorIs(t, got, transport.ErrConnRetired, "retired-generation error = %v, want ErrConnRetired", got)
+	require.ErrorIs(t, got, raw, "retired-generation error = %v, want the original cause preserved", got)
+	{
+		again := s.wrapRetired(got)
+		require.Same(t, got, again, "already wrapped error = %v, want no double wrap", again)
 	}
 	// 连接池换代把未发出的请求拒之门外不是连接判死：不得再包 ErrConnRetired 让 failover 判死 h2。
 	for _, poolErr := range []error{
 		fmt.Errorf("%w: %w", transport.ErrPoolRetired, io.ErrClosedPipe),
 		fmt.Errorf("%w: %w", transport.ErrDialRetired, io.ErrClosedPipe),
 	} {
-		if wrapped := s.wrapRetired(poolErr); wrapped != poolErr {
-			t.Fatalf("pool-retired error = %v, want original %v unchanged", wrapped, poolErr)
+		{
+			wrapped := s.wrapRetired(poolErr)
+			require.Same(t, poolErr, wrapped, "pool-retired error = %v, want original %v unchanged", wrapped, poolErr)
 		}
-		if errors.Is(s.wrapRetired(poolErr), transport.ErrConnRetired) {
-			t.Fatalf("pool-retired error = %v, must not gain ErrConnRetired", poolErr)
-		}
+		require.NotErrorIs(t, s.wrapRetired(poolErr), transport.ErrConnRetired, "pool-retired error = %v, must not gain ErrConnRetired", poolErr)
 	}
-	if got := s.wrapRetired(io.EOF); got != io.EOF {
-		t.Fatalf("io.EOF = %v, want io.EOF unchanged", got)
+	{
+		got := s.wrapRetired(io.EOF)
+		require.Same(t, io.EOF, got, "io.EOF = %v, want io.EOF unchanged", got)
 	}
-	if got := s.wrapRetired(nil); got != nil {
-		t.Fatalf("nil = %v, want nil", got)
+	{
+		got := s.wrapRetired(nil)
+		require.NoError(t, got, "nil = %v, want nil", got)
 	}
 }

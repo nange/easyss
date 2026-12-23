@@ -8,6 +8,7 @@ import (
 
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/transport"
+	"github.com/stretchr/testify/require"
 )
 
 // idleCountPool 记录 CloseIdleConnections 的下发次数：承载活跃流的槽位一次都不该收到它。
@@ -50,13 +51,11 @@ func activeSlotPool(t *testing.T, pt *poolTransport) *idleCountPool {
 				continue
 			}
 			p, ok := s.pool().(*idleCountPool)
-			if !ok {
-				t.Fatalf("slot pool = %T, want *idleCountPool", s.pool())
-			}
+			require.True(t, ok, "slot pool = %T, want *idleCountPool", s.pool())
 			return p
 		}
 	}
-	t.Fatal("no slot carries the active stream")
+	require.Fail(t, "no slot carries the active stream")
 	return nil
 }
 
@@ -70,9 +69,7 @@ func TestCloseIdleSkipsSlotsWithActiveStreams(t *testing.T) {
 		MaxSlotCount:    2,
 		StreamThreshold: 1,
 	})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
+	require.NoError(t, err, "New")
 	t.Cleanup(func() { _ = tr.Close() })
 	pt := tr.(*poolTransport)
 
@@ -81,23 +78,24 @@ func TestCloseIdleSkipsSlotsWithActiveStreams(t *testing.T) {
 		Salt:         "salt",
 		HighPriority: true,
 	})
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
+	require.NoError(t, err, "Open")
 	pool := activeSlotPool(t, pt)
 
 	tr.CloseIdle()
-	if got := pool.idle.Load(); got != 0 {
-		t.Fatalf("CloseIdleConnections calls with an active stream = %d, want 0", got)
+	{
+		got := pool.idle.Load()
+		require.Zero(t, got, "CloseIdleConnections calls with an active stream = %d, want 0", got)
 	}
 
 	close(f.release)
-	if err := stream.Close(); err != nil {
-		t.Fatalf("stream.Close: %v", err)
+	{
+		err := stream.Close()
+		require.NoError(t, err, "stream.Close")
 	}
 
 	tr.CloseIdle()
-	if got := pool.idle.Load(); got != 1 {
-		t.Fatalf("CloseIdleConnections calls after the stream closed = %d, want 1", got)
+	{
+		got := pool.idle.Load()
+		require.Equal(t, int32(1), got, "CloseIdleConnections calls after the stream closed = %d, want 1", got)
 	}
 }

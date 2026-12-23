@@ -3,14 +3,18 @@ package config
 import (
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // TestTimeoutsNormalizeFillsDefaults 守护单一事实来源：零值字段必须由
 // Timeouts.Normalize 按默认基础超时算一次，不允许出现第二个魔法数字。
 func TestTimeoutsNormalizeFillsDefaults(t *testing.T) {
 	want := NewTimeouts(time.Duration(DefaultTimeout) * time.Second)
-	if got := (Timeouts{}).Normalize(); got != want {
-		t.Errorf("Timeouts{}.Normalize() = %#v, want %#v", got, want)
+	{
+		got := (Timeouts{}).Normalize()
+		assert.Equal(t, want, got, "Timeouts{}.Normalize() = %#v, want %#v", got, want)
 	}
 	for name, d := range map[string]time.Duration{
 		"Base":         want.Base,
@@ -21,9 +25,7 @@ func TestTimeoutsNormalizeFillsDefaults(t *testing.T) {
 		"IdleConn":     want.IdleConn,
 		"ConnLifetime": want.ConnLifetime,
 	} {
-		if d <= 0 {
-			t.Errorf("%s must be positive, got %v", name, d)
-		}
+		assert.Positive(t, d, "%s must be positive, got %v", name, d)
 	}
 }
 
@@ -39,8 +41,9 @@ func TestTimeoutsNormalizeKeepsExplicitValues(t *testing.T) {
 		IdleConn:     5 * time.Second,
 		ConnLifetime: 6 * time.Second,
 	}
-	if got := in.Normalize(); got != in {
-		t.Errorf("Normalize() = %#v, want the explicit values untouched", got)
+	{
+		got := in.Normalize()
+		assert.Equal(t, in, got, "Normalize() = %#v, want the explicit values untouched", got)
 	}
 }
 
@@ -48,24 +51,12 @@ func TestTimeoutsNormalizeKeepsExplicitValues(t *testing.T) {
 // Base 重新派生（而不是退回默认基础超时）。
 func TestTimeoutsNormalizePartial(t *testing.T) {
 	got := (Timeouts{Base: 5 * time.Second}).Normalize()
-	if got.Dial != DialTimeout(5*time.Second) {
-		t.Errorf("Dial = %v, want %v", got.Dial, DialTimeout(5*time.Second))
-	}
-	if got.StreamIdle != StreamIdleTimeout(5*time.Second) {
-		t.Errorf("StreamIdle = %v, want %v", got.StreamIdle, StreamIdleTimeout(5*time.Second))
-	}
-	if got.UDPIdle != UDPIdleTimeout(5*time.Second) {
-		t.Errorf("UDPIdle = %v, want %v", got.UDPIdle, UDPIdleTimeout(5*time.Second))
-	}
-	if got.DNSResp != 5*time.Second/3 {
-		t.Errorf("DNSResp = %v, want %v", got.DNSResp, 5*time.Second/3)
-	}
-	if got.IdleConn != IdleConnTimeout(5*time.Second) {
-		t.Errorf("IdleConn = %v, want %v", got.IdleConn, IdleConnTimeout(5*time.Second))
-	}
-	if got.ConnLifetime != ConnLifetime(5*time.Second) {
-		t.Errorf("ConnLifetime = %v, want %v", got.ConnLifetime, ConnLifetime(5*time.Second))
-	}
+	assert.Equal(t, DialTimeout(5*time.Second), got.Dial, "Dial = %v, want %v", got.Dial, DialTimeout(5*time.Second))
+	assert.Equal(t, StreamIdleTimeout(5*time.Second), got.StreamIdle, "StreamIdle = %v, want %v", got.StreamIdle, StreamIdleTimeout(5*time.Second))
+	assert.Equal(t, UDPIdleTimeout(5*time.Second), got.UDPIdle, "UDPIdle = %v, want %v", got.UDPIdle, UDPIdleTimeout(5*time.Second))
+	assert.Equal(t, 5*time.Second/3, got.DNSResp, "DNSResp = %v, want %v", got.DNSResp, 5*time.Second/3)
+	assert.Equal(t, IdleConnTimeout(5*time.Second), got.IdleConn, "IdleConn = %v, want %v", got.IdleConn, IdleConnTimeout(5*time.Second))
+	assert.Equal(t, ConnLifetime(5*time.Second), got.ConnLifetime, "ConnLifetime = %v, want %v", got.ConnLifetime, ConnLifetime(5*time.Second))
 }
 
 // TestTimeoutsNormalizeDoesNotClamp 固定归一化的边界：它只填零值，**不**钳制
@@ -73,8 +64,9 @@ func TestTimeoutsNormalizePartial(t *testing.T) {
 // timeout 秒数），测试与嵌入式调用方因此仍可以用远小于 MinTimeout 的值构建集合。
 func TestTimeoutsNormalizeDoesNotClamp(t *testing.T) {
 	for _, base := range []time.Duration{time.Second, time.Hour} {
-		if got := (Timeouts{Base: base}).Normalize().Base; got != base {
-			t.Errorf("Normalize() with explicit Base = %v changed it to %v", base, got)
+		{
+			got := (Timeouts{Base: base}).Normalize().Base
+			assert.Equal(t, base, got, "Normalize() with explicit Base = %v changed it to %v", base, got)
 		}
 	}
 }
@@ -95,12 +87,14 @@ func TestNormalizeTimeout(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := NormalizeTimeout(tt.in); got != tt.want {
-				t.Errorf("NormalizeTimeout(%d) = %d, want %d", tt.in, got, tt.want)
+			{
+				got := NormalizeTimeout(tt.in)
+				assert.Equal(t, tt.want, got, "NormalizeTimeout(%d) = %d, want %d", tt.in, got, tt.want)
 			}
 			want := time.Duration(tt.want) * time.Second
-			if got := TimeoutDuration(tt.in); got != want {
-				t.Errorf("TimeoutDuration(%d) = %v, want %v", tt.in, got, want)
+			{
+				got := TimeoutDuration(tt.in)
+				assert.Equal(t, want, got, "TimeoutDuration(%d) = %v, want %v", tt.in, got, want)
 			}
 		})
 	}
@@ -109,15 +103,9 @@ func TestNormalizeTimeout(t *testing.T) {
 // TestTimeoutBounds 守护区间自身的合法性：默认值必须落在 [MinTimeout, MaxTimeout]
 // 内，否则"未配置"与"越界"两条归一化路径会互相矛盾。
 func TestTimeoutBounds(t *testing.T) {
-	if MinTimeout <= 0 {
-		t.Fatalf("MinTimeout must be positive, got %d", MinTimeout)
-	}
-	if MaxTimeout < MinTimeout {
-		t.Fatalf("MaxTimeout = %d must not be below MinTimeout = %d", MaxTimeout, MinTimeout)
-	}
-	if DefaultTimeout < MinTimeout || DefaultTimeout > MaxTimeout {
-		t.Fatalf("DefaultTimeout = %d must lie in [%d, %d]", DefaultTimeout, MinTimeout, MaxTimeout)
-	}
+	require.Positive(t, MinTimeout, "MinTimeout must be positive, got %d", MinTimeout)
+	require.GreaterOrEqual(t, MaxTimeout, MinTimeout, "MaxTimeout = %d must not be below MinTimeout = %d", MaxTimeout, MinTimeout)
+	require.False(t, DefaultTimeout < MinTimeout || DefaultTimeout > MaxTimeout, "DefaultTimeout = %d must lie in [%d, %d]", DefaultTimeout, MinTimeout, MaxTimeout)
 }
 
 func TestStreamIdleTimeout(t *testing.T) {
@@ -133,8 +121,9 @@ func TestStreamIdleTimeout(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := StreamIdleTimeout(tt.timeout); got != tt.want {
-				t.Errorf("StreamIdleTimeout(%v) = %v, want %v", tt.timeout, got, tt.want)
+			{
+				got := StreamIdleTimeout(tt.timeout)
+				assert.Equal(t, tt.want, got, "StreamIdleTimeout(%v) = %v, want %v", tt.timeout, got, tt.want)
 			}
 		})
 	}
@@ -153,8 +142,9 @@ func TestIdleConnTimeout(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := IdleConnTimeout(tt.timeout); got != tt.want {
-				t.Errorf("IdleConnTimeout(%v) = %v, want %v", tt.timeout, got, tt.want)
+			{
+				got := IdleConnTimeout(tt.timeout)
+				assert.Equal(t, tt.want, got, "IdleConnTimeout(%v) = %v, want %v", tt.timeout, got, tt.want)
 			}
 		})
 	}
@@ -173,8 +163,9 @@ func TestConnLifetime(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := ConnLifetime(tt.timeout); got != tt.want {
-				t.Errorf("ConnLifetime(%v) = %v, want %v", tt.timeout, got, tt.want)
+			{
+				got := ConnLifetime(tt.timeout)
+				assert.Equal(t, tt.want, got, "ConnLifetime(%v) = %v, want %v", tt.timeout, got, tt.want)
 			}
 		})
 	}
@@ -184,10 +175,7 @@ func TestConnLifetime(t *testing.T) {
 // 必须长于流空闲（8 倍），使一条流不会因为所在连接被安排轮换而提前结束。
 func TestConnLifetimeExceedsStreamIdle(t *testing.T) {
 	for _, base := range []time.Duration{time.Second, 5 * time.Second, 30 * time.Second, 2 * time.Minute} {
-		if ConnLifetime(base) <= StreamIdleTimeout(base) {
-			t.Errorf("ConnLifetime(%v) = %v must exceed StreamIdleTimeout(%v) = %v",
-				base, ConnLifetime(base), base, StreamIdleTimeout(base))
-		}
+		assert.Greater(t, ConnLifetime(base), StreamIdleTimeout(base), "ConnLifetime(%v) = %v must exceed StreamIdleTimeout(%v) = %v", base, ConnLifetime(base), base, StreamIdleTimeout(base))
 	}
 }
 
@@ -204,8 +192,9 @@ func TestUDPIdleTimeout(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := UDPIdleTimeout(tt.timeout); got != tt.want {
-				t.Errorf("UDPIdleTimeout(%v) = %v, want %v", tt.timeout, got, tt.want)
+			{
+				got := UDPIdleTimeout(tt.timeout)
+				assert.Equal(t, tt.want, got, "UDPIdleTimeout(%v) = %v, want %v", tt.timeout, got, tt.want)
 			}
 		})
 	}
@@ -227,8 +216,9 @@ func TestDialTimeout(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := DialTimeout(tt.timeout); got != tt.want {
-				t.Errorf("DialTimeout(%v) = %v, want %v", tt.timeout, got, tt.want)
+			{
+				got := DialTimeout(tt.timeout)
+				assert.Equal(t, tt.want, got, "DialTimeout(%v) = %v, want %v", tt.timeout, got, tt.want)
 			}
 		})
 	}

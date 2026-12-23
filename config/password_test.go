@@ -1,9 +1,11 @@
 package config
 
 import (
-	"errors"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestCheckPassword(t *testing.T) {
@@ -26,14 +28,10 @@ func TestCheckPassword(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			err := CheckPassword(tc.password)
 			if tc.wantErr {
-				if !errors.Is(err, ErrPasswordTooShort) {
-					t.Fatalf("CheckPassword(%q) = %v, want ErrPasswordTooShort", tc.password, err)
-				}
+				require.ErrorIs(t, err, ErrPasswordTooShort, "CheckPassword(%q) = %v, want ErrPasswordTooShort", tc.password, err)
 				return
 			}
-			if err != nil {
-				t.Fatalf("CheckPassword(%q) = %v, want nil", tc.password, err)
-			}
+			require.NoError(t, err, "CheckPassword(%q) = %v, want nil", tc.password, err)
 		})
 	}
 }
@@ -53,8 +51,9 @@ func TestPasswordWeak(t *testing.T) {
 		{strings.Repeat("口令", 8), false},
 	}
 	for _, tc := range tests {
-		if got := PasswordWeak(tc.password); got != tc.want {
-			t.Errorf("PasswordWeak(%q) = %v, want %v", tc.password, got, tc.want)
+		{
+			got := PasswordWeak(tc.password)
+			assert.Equal(t, tc.want, got, "PasswordWeak(%q) = %v, want %v", tc.password, got, tc.want)
 		}
 	}
 }

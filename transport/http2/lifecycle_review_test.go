@@ -12,6 +12,7 @@ import (
 	"time"
 
 	utls "github.com/refraction-networking/utls"
+	"github.com/stretchr/testify/require"
 
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/transport"
@@ -43,13 +44,12 @@ func TestDialBudgetCoversTLSHandshake(t *testing.T) {
 	}()
 	select {
 	case err := <-done:
-		if !errors.Is(err, transport.ErrInternalDialTimeout) || !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("handshake budget error = %v, want internal timeout + DeadlineExceeded", err)
-		}
+		require.ErrorIs(t, err, transport.ErrInternalDialTimeout, "handshake budget error = %v, want internal timeout + DeadlineExceeded", err)
+		require.ErrorIs(t, err, context.DeadlineExceeded, "handshake budget error = %v, want internal timeout + DeadlineExceeded", err)
 	case <-time.After(time.Second):
 		_ = server.Close()
 		err := <-done
-		t.Fatalf("silent TLS handshake exceeded its 20ms dial budget without returning: %v", err)
+		require.FailNowf(t, "silent TLS handshake exceeded its 20ms dial budget without returning", "%v", err)
 	}
 }
 
@@ -77,15 +77,14 @@ func TestInternalDialTimeoutSourceSurvivesCallerCancelBeforeReturn(t *testing.T)
 	select {
 	case <-dialExpired:
 	case <-time.After(time.Second):
-		t.Fatal("internal dial budget did not expire")
+		require.FailNow(t, "internal dial budget did not expire")
 	}
 	// 内部预算已经到期，调用方在包装错误返回前才取消：来源判定必须仍是内部超时。
 	cancelCaller()
 	close(returnDialError)
 	err := <-errc
-	if !errors.Is(err, transport.ErrInternalDialTimeout) || !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("dial error = %v, want ErrInternalDialTimeout + DeadlineExceeded", err)
-	}
+	require.ErrorIs(t, err, transport.ErrInternalDialTimeout, "dial error = %v, want ErrInternalDialTimeout + DeadlineExceeded", err)
+	require.ErrorIs(t, err, context.DeadlineExceeded, "dial error = %v, want ErrInternalDialTimeout + DeadlineExceeded", err)
 }
 
 type retiredTestGen struct{ registered atomic.Int32 }
@@ -115,30 +114,37 @@ func TestRetiredHTTP2PoolRejectsNewRoundTripsAndDials(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "https://example.com/v3/tcp", nil)
 	// 引擎靠 ErrPoolRetired 识别"入口即被退役代拒绝、请求体未读"，据此改投新一代重试；
 	// 它不是连接判死（ErrConnRetired），不会让 failover 把 h2 判死。
-	if _, err := pool.RoundTrip(req); !errors.Is(err, transport.ErrPoolRetired) || !errors.Is(err, net.ErrClosed) || errors.Is(err, transport.ErrConnRetired) {
-		t.Fatalf("RoundTrip after retire = %v, want ErrPoolRetired + net.ErrClosed without ErrConnRetired", err)
+	{
+		_, err := pool.RoundTrip(req)
+		require.ErrorIs(t, err, transport.ErrPoolRetired, "RoundTrip after retire = %v, want ErrPoolRetired + net.ErrClosed without ErrConnRetired", err)
+		require.ErrorIs(t, err, net.ErrClosed, "RoundTrip after retire = %v, want ErrPoolRetired + net.ErrClosed without ErrConnRetired", err)
+		require.NotErrorIs(t, err, transport.ErrConnRetired, "RoundTrip after retire = %v, want ErrPoolRetired + net.ErrClosed without ErrConnRetired", err)
 	}
 	// 拨号阶段被拒时 net/http 已可能关闭请求体：标记为 ErrDialRetired（换新流重试、非路径
 	// 故障），既不是可复用原请求重试的 ErrPoolRetired，也不是连接判死的 ErrConnRetired。
-	if _, err := tr.DialTLSContext(context.Background(), "tcp", "example.com:443"); !errors.Is(err, transport.ErrDialRetired) || !errors.Is(err, net.ErrClosed) ||
-		errors.Is(err, transport.ErrPoolRetired) || errors.Is(err, transport.ErrConnRetired) {
-		t.Fatalf("late dial after retire = %v, want ErrDialRetired + net.ErrClosed only", err)
+	{
+		_, err := tr.DialTLSContext(context.Background(), "tcp", "example.com:443")
+		require.ErrorIs(t, err, transport.ErrDialRetired, "late dial after retire = %v, want ErrDialRetired + net.ErrClosed only", err)
+		require.ErrorIs(t, err, net.ErrClosed, "late dial after retire = %v, want ErrDialRetired + net.ErrClosed only", err)
+		require.NotErrorIs(t, err, transport.ErrPoolRetired, "late dial after retire = %v, want ErrDialRetired + net.ErrClosed only", err)
+		require.NotErrorIs(t, err, transport.ErrConnRetired, "late dial after retire = %v, want ErrDialRetired + net.ErrClosed only", err)
 	}
-	if _, ok := gate.registerIfActive(gen, nil); ok {
-		t.Fatal("retired gate accepted a final handshake registration")
+	{
+		_, ok := gate.registerIfActive(gen, nil)
+		require.False(t, ok, "retired gate accepted a final handshake registration")
 	}
-	if got := dialCalls.Load(); got != 0 {
-		t.Fatalf("dial calls = %d, want 0", got)
+	{
+		got := dialCalls.Load()
+		require.EqualValues(t, 0, got, "dial calls = %d, want 0", got)
 	}
-	if got := gen.registered.Load(); got != 0 {
-		t.Fatalf("registered late connections = %d, want 0", got)
+	{
+		got := gen.registered.Load()
+		require.EqualValues(t, 0, got, "registered late connections = %d, want 0", got)
 	}
 }
 
 func TestH2SameGenerationRedialIsAnomalous(t *testing.T) {
-	if (&netHTTPPool{}).SameGenerationRedial() {
-		t.Fatal("h2 same-generation second connection must stay an anomalous metric")
-	}
+	require.False(t, (&netHTTPPool{}).SameGenerationRedial(), "h2 same-generation second connection must stay an anomalous metric")
 }
 
 // 拨号阶段 gate 退役：net/http 在 getConn 失败后会先关闭请求体再返回错误。该错误必须只
@@ -167,9 +173,7 @@ func TestDialPhaseRetirementReturnsErrDialRetiredAndClosesBody(t *testing.T) {
 		writeErr <- err
 	}()
 	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, srv.URL+"/v3/tcp", pr)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	rtErr := make(chan error, 1)
 	go func() {
 		_, err := pool.RoundTrip(req)
@@ -178,23 +182,20 @@ func TestDialPhaseRetirementReturnsErrDialRetiredAndClosesBody(t *testing.T) {
 	select {
 	case <-dialStarted:
 	case <-time.After(3 * time.Second):
-		t.Fatal("dial did not start")
+		require.FailNow(t, "dial did not start")
 	}
 	// 入口检查已通过，随后 gate 在拨号途中退役。
 	pool.RetireNewDials()
 	close(dialRelease)
 	err = <-rtErr
-	if err == nil {
-		t.Fatal("RoundTrip succeeded on a retired gate")
-	}
-	if !errors.Is(err, transport.ErrDialRetired) || !errors.Is(err, net.ErrClosed) {
-		t.Fatalf("RoundTrip error = %v, want ErrDialRetired + net.ErrClosed", err)
-	}
-	if errors.Is(err, transport.ErrPoolRetired) || errors.Is(err, transport.ErrConnRetired) {
-		t.Fatalf("dial-phase rejection must not be entry-retryable or connection death: %v", err)
-	}
+	require.Error(t, err, "RoundTrip succeeded on a retired gate")
+	require.ErrorIs(t, err, transport.ErrDialRetired, "RoundTrip error = %v, want ErrDialRetired + net.ErrClosed", err)
+	require.ErrorIs(t, err, net.ErrClosed, "RoundTrip error = %v, want ErrDialRetired + net.ErrClosed", err)
+	require.NotErrorIs(t, err, transport.ErrPoolRetired, "dial-phase rejection must not be entry-retryable or connection death: %v", err)
+	require.NotErrorIs(t, err, transport.ErrConnRetired, "dial-phase rejection must not be entry-retryable or connection death: %v", err)
 	// net/http 已关闭请求体：原 io.PipeReader 不能重放。
-	if werr := <-writeErr; !errors.Is(werr, io.ErrClosedPipe) {
-		t.Fatalf("pipe write after dial failure = %v, want io.ErrClosedPipe", werr)
+	{
+		werr := <-writeErr
+		require.ErrorIs(t, werr, io.ErrClosedPipe, "pipe write after dial failure = %v, want io.ErrClosedPipe", werr)
 	}
 }

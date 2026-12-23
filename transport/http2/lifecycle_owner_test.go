@@ -13,6 +13,7 @@ import (
 	"time"
 
 	utls "github.com/refraction-networking/utls"
+	"github.com/stretchr/testify/require"
 
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/transport"
@@ -172,9 +173,7 @@ func newH2OwnerTransport(t *testing.T, serverURL string) (transport.Transport, *
 		StreamThreshold: 1,
 		Timeouts:        timeouts,
 	})
-	if err != nil {
-		t.Fatalf("NewH2: %v", err)
-	}
+	require.NoError(t, err, "NewH2")
 	t.Cleanup(func() { _ = tr.Close() })
 	return tr, f
 }
@@ -188,20 +187,18 @@ func openOwnerH2Stream(t *testing.T, tr transport.Transport) transport.Stream {
 			HighPriority: true,
 			Target:       "example.com:443",
 		})
-		if err != nil {
-			t.Fatalf("Open: %v", err)
-		}
+		require.NoError(t, err, "Open")
 		if _, err := stream.Write([]byte("abcd")); err != nil {
 			_ = stream.Close()
 			// 与代理层一致：拨号/收尾登记阶段被退役代拒绝时换一条流重试，原请求未送达。
 			if errors.Is(err, transport.ErrDialRetired) || errors.Is(err, transport.ErrPoolRetired) {
 				continue
 			}
-			t.Fatalf("Write: %v", err)
+			require.NoError(t, err, "Write")
 		}
 		return stream
 	}
-	t.Fatal("stream never submitted after retired-generation retries")
+	require.FailNow(t, "stream never submitted after retired-generation retries")
 	return nil
 }
 
@@ -212,7 +209,7 @@ func openBlockedH2Stream(t *testing.T, tr transport.Transport, srv *h2OwnerServe
 	case conn := <-srv.started:
 		return stream, conn
 	case <-time.After(5 * time.Second):
-		t.Fatal("blocked request never reached the server")
+		require.FailNow(t, "blocked request never reached the server")
 		return nil, nil
 	}
 }
@@ -226,21 +223,16 @@ func warmupH2OwnerTransport(t *testing.T, tr transport.Transport) {
 
 func waitH2Owner(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
-	for !cond() {
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for %s", what)
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	require.Eventuallyf(t, cond, 3*time.Second, 5*time.Millisecond, "timed out waiting for %s", what)
 }
 
 func awaitH2OwnerError(t *testing.T, stream transport.Stream) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	if err := stream.AwaitResponse(ctx); err == nil {
-		t.Fatal("AwaitResponse = nil after the current connection was closed, want error")
+	{
+		err := stream.AwaitResponse(ctx)
+		require.Error(t, err, "AwaitResponse = nil after the current connection was closed, want error")
 	}
 }
 
@@ -275,7 +267,7 @@ func openH2OwnerPair(t *testing.T) *h2OwnerPair {
 		_ = tr.Close()
 		srv.unblock()
 	}
-	t.Fatal("two streams never landed on two connections of the same generation")
+	require.FailNow(t, "two streams never landed on two connections of the same generation")
 	return nil
 }
 
@@ -290,13 +282,15 @@ func TestH2RetiredGenerationClosesAfterLastLease(t *testing.T) {
 	waitH2Owner(t, "closed connection forgotten by the pool", func() bool { return pair.cf.connCount() == 1 })
 	_ = pair.second.Close()
 	// 即使引擎在换代后为失败流建立了替代连接，旧代仍被第一条流的租约保护。
-	time.Sleep(30 * time.Millisecond)
-	if got := pair.oldPool.closes.Load(); got != 0 {
-		t.Fatalf("old generation pool closed %d times while its stream lease was still active", got)
+	require.Never(t, func() bool {
+		return pair.oldPool.closes.Load() != 0 || pair.srv.isClosed(pair.conn1)
+	}, 30*time.Millisecond, 5*time.Millisecond,
+		"old generation pool/connection closed while its stream lease was still active")
+	{
+		got := pair.oldPool.closes.Load()
+		require.EqualValues(t, 0, got, "old generation pool closed %d times while its stream lease was still active", got)
 	}
-	if pair.srv.isClosed(pair.conn1) {
-		t.Fatal("first connection closed while its stream lease was still active")
-	}
+	require.False(t, pair.srv.isClosed(pair.conn1), "first connection closed while its stream lease was still active")
 	// 第一流的租约仍持有旧代；关闭它之后旧池才关闭第一条连接。
 	_ = pair.first.Close()
 	waitH2Owner(t, "old generation pool closed after last lease", func() bool { return pair.oldPool.closes.Load() == 1 })
@@ -312,17 +306,20 @@ func TestH2TransportCloseClosesRetiredAndActiveConnections(t *testing.T) {
 	awaitH2OwnerError(t, pair.second)
 	waitH2Owner(t, "current connection retired", func() bool { return pair.cf.connCount() == 1 })
 
-	if err := pair.tr.Close(); err != nil {
-		t.Fatalf("Transport.Close: %v", err)
+	{
+		err := pair.tr.Close()
+		require.NoError(t, err, "Transport.Close")
 	}
 	pair.srv.waitConnClosed(t, pair.conn1)
-	if got := pair.oldPool.closes.Load(); got != 1 {
-		t.Fatalf("retired leased pool closed %d times by Transport.Close, want 1", got)
+	{
+		got := pair.oldPool.closes.Load()
+		require.EqualValues(t, 1, got, "retired leased pool closed %d times by Transport.Close, want 1", got)
 	}
 	_ = pair.first.Close()
 	_ = pair.second.Close()
-	if got := pair.oldPool.closes.Load(); got != 1 {
-		t.Fatalf("retired pool closed %d times after late stream cleanup, want 1", got)
+	{
+		got := pair.oldPool.closes.Load()
+		require.EqualValues(t, 1, got, "retired pool closed %d times after late stream cleanup, want 1", got)
 	}
 }
 
@@ -333,8 +330,9 @@ func TestH2TransportCloseClosesActiveConnection(t *testing.T) {
 	warmupH2OwnerTransport(t, tr)
 	stream, conn := openBlockedH2Stream(t, tr, srv)
 
-	if err := tr.Close(); err != nil {
-		t.Fatalf("Transport.Close: %v", err)
+	{
+		err := tr.Close()
+		require.NoError(t, err, "Transport.Close")
 	}
 	srv.waitConnClosed(t, conn)
 	_ = stream.Close()
@@ -367,37 +365,31 @@ func TestH2TransportCloseCancelsInFlightDial(t *testing.T) {
 		StreamThreshold: 1,
 		Timeouts:        timeouts,
 	})
-	if err != nil {
-		t.Fatalf("NewH2: %v", err)
-	}
+	require.NoError(t, err, "NewH2")
 	stream, err := tr.Open(context.Background(), transport.OpenRequest{
 		Endpoint:     config.EndpointTCP,
 		Salt:         "dGVzdHNhbHR0ZXN0c2FsdA",
 		HighPriority: true,
 	})
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
+	require.NoError(t, err, "Open")
 	select {
 	case <-entered:
 	case <-time.After(2 * time.Second):
-		t.Fatal("dial never started")
+		require.FailNow(t, "dial never started")
 	}
 
 	closeDone := make(chan error, 1)
 	go func() { closeDone <- tr.Close() }()
 	select {
 	case err := <-closeDone:
-		if err != nil {
-			t.Fatalf("Transport.Close: %v", err)
-		}
+		require.NoError(t, err, "Transport.Close")
 	case <-time.After(2 * time.Second):
-		t.Fatal("Transport.Close did not cancel the in-flight dial")
+		require.FailNow(t, "Transport.Close did not cancel the in-flight dial")
 	}
 	select {
 	case <-exited:
 	default:
-		t.Fatal("Transport.Close returned before the in-flight dial exited")
+		require.FailNow(t, "Transport.Close returned before the in-flight dial exited")
 	}
 	_ = stream.Close()
 }
@@ -410,33 +402,22 @@ func TestH2RetireConnKeepsInflightStreamAndMovesNewStream(t *testing.T) {
 	warmupH2OwnerTransport(t, tr)
 	first, conn1 := openBlockedH2Stream(t, tr, srv)
 	oldPool := cf.poolWithConns(1)
-	if oldPool == nil {
-		t.Fatal("blocked stream did not register a connection")
+	require.NotNil(t, oldPool, "blocked stream did not register a connection")
+	require.True(t, first.RetireConn(), "RetireConn = false, want true")
+	{
+		got := oldPool.closes.Load()
+		require.EqualValues(t, 0, got, "old pool closed %d times while the in-flight stream was still active, want 0", got)
 	}
-	if !first.RetireConn() {
-		t.Fatal("RetireConn = false, want true")
-	}
-	if got := oldPool.closes.Load(); got != 0 {
-		t.Fatalf("old pool closed %d times while the in-flight stream was still active, want 0", got)
-	}
-	if srv.isClosed(conn1) {
-		t.Fatal("old connection closed while its stream was still active")
-	}
+	require.False(t, srv.isClosed(conn1), "old connection closed while its stream was still active")
 
 	srv.unblock()
 	awaitCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	err := first.AwaitResponse(awaitCtx)
 	cancel()
-	if err != nil {
-		t.Fatalf("in-flight stream response after soft retire: %v", err)
-	}
+	require.NoError(t, err, "in-flight stream response after soft retire")
 	body, err := io.ReadAll(first)
-	if err != nil {
-		t.Fatalf("read in-flight stream body after soft retire: %v", err)
-	}
-	if string(body) != "ok" {
-		t.Fatalf("in-flight stream body = %q, want %q", body, "ok")
-	}
+	require.NoError(t, err, "read in-flight stream body after soft retire")
+	require.Equal(t, "ok", string(body), "in-flight stream body = %q, want %q", body, "ok")
 	_ = first.Close()
 	waitH2Owner(t, "old generation pool closed after its stream ended", func() bool { return oldPool.closes.Load() == 1 })
 
@@ -444,11 +425,10 @@ func TestH2RetireConnKeepsInflightStreamAndMovesNewStream(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	err = fresh.AwaitResponse(ctx)
 	cancel()
-	if err != nil {
-		t.Fatalf("new stream response on replacement generation: %v", err)
-	}
-	if _, err := io.ReadAll(fresh); err != nil {
-		t.Fatalf("new stream read: %v", err)
+	require.NoError(t, err, "new stream response on replacement generation")
+	{
+		_, err := io.ReadAll(fresh)
+		require.NoError(t, err, "new stream read")
 	}
 	_ = fresh.Close()
 	waitH2Owner(t, "new stream used a replacement connection", func() bool { return cf.connCount() >= 1 })

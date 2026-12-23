@@ -6,11 +6,12 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/log"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // testSimpleConfig 构造可离线启动的最小配置：字面 IP 服务端 + 禁用 IPv6，启动时不发真实 DNS 查询。
@@ -57,42 +58,32 @@ func TestStartAppliesLogConfig(t *testing.T) {
 	original := log.Logger()
 	defer log.SetLogger(original)
 
-	if log.Logger().Enabled(ctx, slog.LevelDebug) {
-		t.Fatal("debug records are enabled before Start")
-	}
+	require.False(t, log.Logger().Enabled(ctx, slog.LevelDebug), "debug records are enabled before Start")
 
 	logFile := filepath.Join(t.TempDir(), "easyss.log")
 	cfg := testSimpleConfig(t, logFile, "debug")
 
-	if err := Start(cfg); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
+	require.NoError(t, Start(cfg), "Start")
 	// 兜底停止核心（显式 Stop 之后的重复调用是空操作）；defer 后进先出，它先于上面那行还原执行。
 	defer Stop()
 
-	if !log.Logger().Enabled(ctx, slog.LevelDebug) {
-		t.Error("log_level from SimpleConfig is not applied: debug records are filtered out")
-	}
+	assert.True(t, log.Logger().Enabled(ctx, slog.LevelDebug), "log_level from SimpleConfig is not applied: debug records are filtered out")
 
 	const marker = "mobile log config probe"
 	log.Info(marker)
 
 	data, err := os.ReadFile(logFile)
-	if err != nil {
-		t.Fatalf("read log file %s: %v", logFile, err)
-	}
-	if !strings.Contains(string(data), marker) {
-		t.Errorf("log_file_path from SimpleConfig is not applied, file content: %q", data)
-	}
+	require.NoError(t, err, "read log file %s", logFile)
+	assert.Contains(t, string(data), marker, "log_file_path from SimpleConfig is not applied, file content: %q", data)
 
-	if n, ok := openFdsFor(t, logFile); ok && n == 0 {
-		t.Error("the configured log file was never opened")
+	if n, ok := openFdsFor(t, logFile); ok {
+		assert.Positive(t, n, "the configured log file was never opened")
 	}
 
 	Stop()
 
-	if n, ok := openFdsFor(t, logFile); ok && n != 0 {
-		t.Errorf("Stop left %d open descriptor(s) on the log file", n)
+	if n, ok := openFdsFor(t, logFile); ok {
+		assert.Zero(t, n, "Stop left %d open descriptor(s) on the log file", n)
 	}
 }
 
@@ -105,9 +96,7 @@ func TestStartFailureReleasesFileOutput(t *testing.T) {
 
 	// 占住 SOCKS 端口使 runner.Run 绑定失败。
 	occupied, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("occupy port: %v", err)
-	}
+	require.NoError(t, err, "occupy port")
 	defer occupied.Close() //nolint:errcheck
 	occupiedPort := occupied.Addr().(*net.TCPAddr).Port
 
@@ -117,17 +106,16 @@ func TestStartFailureReleasesFileOutput(t *testing.T) {
 
 	if err := Start(cfg); err == nil {
 		Stop()
-		t.Fatalf("Start succeeded although port %d is occupied", occupiedPort)
+		require.Fail(t, "Start succeeded although the port is occupied", "port=%d", occupiedPort)
 	}
 
 	// 先确认失败路径确实写过文件，否则下面的 fd 断言会退化成恒真式。
 	data, err := os.ReadFile(logFile)
-	if err != nil || !strings.Contains(string(data), "client core ready") {
-		t.Fatalf("failed Start did not write to the log file before failing: %v, content: %q", err, data)
-	}
+	require.NoError(t, err, "read log file %s", logFile)
+	require.Contains(t, string(data), "client core ready", "failed Start did not write to the log file before failing, content: %q", data)
 
-	if n, ok := openFdsFor(t, logFile); ok && n != 0 {
-		t.Errorf("failed Start left %d open descriptor(s) on the log file", n)
+	if n, ok := openFdsFor(t, logFile); ok {
+		assert.Zero(t, n, "failed Start left %d open descriptor(s) on the log file", n)
 	}
 }
 
@@ -137,9 +125,7 @@ func TestStartRejectsForwardDNS(t *testing.T) {
 	// 占住 SOCKS 端口：去掉入口拒绝后 Start 会先因端口占用失败，错误里不会有下面的关键字，
 	// 用例因此不会"因为别的原因失败"而假通过。
 	occupied, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("occupy port: %v", err)
-	}
+	require.NoError(t, err, "occupy port")
 	defer occupied.Close() //nolint:errcheck
 
 	cfg := testSimpleConfig(t, "", "info")
@@ -149,9 +135,7 @@ func TestStartRejectsForwardDNS(t *testing.T) {
 	err = Start(cfg)
 	if err == nil {
 		Stop()
-		t.Fatal("Start accepted enable_forward_dns, which is unsupported on mobile")
+		require.Fail(t, "Start accepted enable_forward_dns, which is unsupported on mobile")
 	}
-	if !strings.Contains(err.Error(), "enable_forward_dns") {
-		t.Fatalf("Start failed for another reason, got: %v", err)
-	}
+	require.ErrorContains(t, err, "enable_forward_dns", "Start failed for another reason, got: %v", err)
 }

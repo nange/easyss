@@ -6,41 +6,42 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestAllocGet(t *testing.T) {
 	alloc := NewAllocator()
 	assert.Nil(t, alloc.Get(0))
-	assert.Equal(t, 1, len(alloc.Get(1)))
-	assert.Equal(t, 2, len(alloc.Get(2)))
-	assert.Equal(t, 3, len(alloc.Get(3)))
+	assert.Len(t, alloc.Get(1), 1)
+	assert.Len(t, alloc.Get(2), 2)
+	assert.Len(t, alloc.Get(3), 3)
 	assert.Equal(t, 4, cap(alloc.Get(3)))
 	assert.Equal(t, 4, cap(alloc.Get(4)))
-	assert.Equal(t, 1023, len(alloc.Get(1023)))
+	assert.Len(t, alloc.Get(1023), 1023)
 	assert.Equal(t, 1024, cap(alloc.Get(1023)))
-	assert.Equal(t, 1024, len(alloc.Get(1024)))
-	assert.Equal(t, 65536, len(alloc.Get(65536)))
+	assert.Len(t, alloc.Get(1024), 1024)
+	assert.Len(t, alloc.Get(65536), 65536)
 	assert.Equal(t, 131072, cap(alloc.Get(65537)))
-	assert.Equal(t, 131072, len(alloc.Get(131072)))
+	assert.Len(t, alloc.Get(131072), 131072)
 	assert.Nil(t, alloc.Get(131073))
 }
 
 func TestAllocPut(t *testing.T) {
 	alloc := NewAllocator()
-	assert.NotNil(t, alloc.Put(nil), "put nil misbehavior")
-	assert.NotNil(t, alloc.Put(make([]byte, 3)), "put elem:3 []bytes misbehavior")
-	assert.Nil(t, alloc.Put(make([]byte, 4)), "put elem:4 []bytes misbehavior")
-	assert.Nil(t, alloc.Put(make([]byte, 1023, 1024)), "put elem:1024 []bytes misbehavior")
-	assert.Nil(t, alloc.Put(make([]byte, 65536)), "put elem:65536 []bytes misbehavior")
-	assert.NotNil(t, alloc.Put(make([]byte, 65537)), "put elem:65537 []bytes misbehavior")
-	assert.Nil(t, alloc.Put(make([]byte, 131072)), "put elem:131072 []bytes misbehavior")
-	assert.NotNil(t, alloc.Put(make([]byte, 131073)), "put elem:131073 []bytes misbehavior")
+	require.Error(t, alloc.Put(nil), "put nil misbehavior")
+	require.Error(t, alloc.Put(make([]byte, 3)), "put elem:3 []bytes misbehavior")
+	require.NoError(t, alloc.Put(make([]byte, 4)), "put elem:4 []bytes misbehavior")
+	require.NoError(t, alloc.Put(make([]byte, 1023, 1024)), "put elem:1024 []bytes misbehavior")
+	require.NoError(t, alloc.Put(make([]byte, 65536)), "put elem:65536 []bytes misbehavior")
+	require.Error(t, alloc.Put(make([]byte, 65537)), "put elem:65537 []bytes misbehavior")
+	require.NoError(t, alloc.Put(make([]byte, 131072)), "put elem:131072 []bytes misbehavior")
+	require.Error(t, alloc.Put(make([]byte, 131073)), "put elem:131073 []bytes misbehavior")
 }
 
 func TestAllocPutThenGet(t *testing.T) {
 	alloc := NewAllocator()
 	data := alloc.Get(4)
-	assert.Nil(t, alloc.Put(data))
+	require.NoError(t, alloc.Put(data))
 	newData := alloc.Get(4)
 
 	assert.Equal(t, cap(data), cap(newData), "different cap while alloc.Get()")
@@ -53,7 +54,7 @@ func TestAllocRetentionLimitDoesNotBreakCallers(t *testing.T) {
 	alloc := NewAllocatorWithLimit(limit)
 
 	for range limit * 8 {
-		assert.Nil(t, alloc.Put(make([]byte, 1024)), "Put 在达到保留上限时不应报错")
+		require.NoError(t, alloc.Put(make([]byte, 1024)), "Put 在达到保留上限时不应报错")
 	}
 	for range limit * 4 {
 		assert.Equal(t, 1024, cap(alloc.Get(1024)), "Get 必须始终返回可用缓冲区")
@@ -68,7 +69,7 @@ func TestAllocRetentionLimitDropsInsteadOfAllocating(t *testing.T) {
 
 	// 先填满额度，让后续的 Put 全部走"丢弃"分支。
 	for range limit {
-		assert.Nil(t, alloc.Put(make([]byte, 1024)))
+		require.NoError(t, alloc.Put(make([]byte, 1024)))
 	}
 
 	const dropped = 1000
@@ -76,17 +77,23 @@ func TestAllocRetentionLimitDropsInsteadOfAllocating(t *testing.T) {
 	for i := range bufs {
 		bufs[i] = make([]byte, 1024)
 	}
+	errs := make([]error, len(bufs))
 
 	var before runtime.MemStats
 	runtime.ReadMemStats(&before)
-	for _, b := range bufs {
-		assert.Nil(t, alloc.Put(b), "超额 Put 不应报错")
+	for i, b := range bufs {
+		errs[i] = alloc.Put(b)
 	}
 	var after runtime.MemStats
 	runtime.ReadMemStats(&after)
 
-	if grown := after.Mallocs - before.Mallocs; grown > 0 {
-		t.Fatalf("丢弃 %d 个超额缓冲区时发生了 %d 次分配，期望 0 次", dropped, grown)
+	// 断言放在测量窗口外：testify 首次调用本身可能分配，测的是 Put 不分配。
+	for _, err := range errs {
+		require.NoError(t, err, "超额 Put 不应报错")
+	}
+	{
+		grown := after.Mallocs - before.Mallocs
+		require.Zero(t, grown, "丢弃 %d 个超额缓冲区时发生了 %d 次分配，期望 0 次", dropped, grown)
 	}
 }
 
@@ -95,7 +102,7 @@ func TestAllocRetentionLimitDropsInsteadOfAllocating(t *testing.T) {
 func TestAllocRetentionLimitUnlimited(t *testing.T) {
 	alloc := NewAllocatorWithLimit(0)
 	for range 200 {
-		assert.Nil(t, alloc.Put(make([]byte, 256)), "无上限模式下 Put 不应报错")
+		require.NoError(t, alloc.Put(make([]byte, 256)), "无上限模式下 Put 不应报错")
 	}
 	for range 100 {
 		assert.Equal(t, 256, cap(alloc.Get(256)), "无上限模式下 Get 必须可用")
@@ -110,7 +117,7 @@ func TestAllocRetainedCounterDoesNotBlockReuse(t *testing.T) {
 	alloc.retained[msb(512)].Store(1 << 20)
 
 	buf := alloc.Get(512)
-	assert.Equal(t, 512, len(buf))
+	assert.Len(t, buf, 512)
 	assert.Equal(t, 512, cap(buf))
 }
 
@@ -130,7 +137,7 @@ func TestAllocGetClearsPhantomRetainedCount(t *testing.T) {
 	assert.Less(t, alloc.retained[idx].Load(), int64(1000), "Get 应递减保留计数")
 
 	// 幻影未排空期间，Put 一律被判定为超额而丢弃。
-	assert.Nil(t, alloc.Put(make([]byte, 512)))
+	require.NoError(t, alloc.Put(make([]byte, 512)))
 	assert.LessOrEqual(t, alloc.retained[idx].Load(), int64(1000)-1,
 		"幻影未排空时 Put 不应递增计数")
 
@@ -141,7 +148,7 @@ func TestAllocGetClearsPhantomRetainedCount(t *testing.T) {
 	assert.Zero(t, alloc.retained[idx].Load(), "幻影计数应被排空")
 
 	// 排空之后 Put 必须重新开始保留：借"计数器被占用"这一可观测状态断言。
-	assert.Nil(t, alloc.Put(make([]byte, 512)))
+	require.NoError(t, alloc.Put(make([]byte, 512)))
 	assert.Equal(t, int64(1), alloc.retained[idx].Load(), "幻影排空后 Put 应重新开始保留")
 }
 

@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/nange/easyss/v3/client/config"
 )
@@ -15,12 +17,8 @@ func TestNewCache(t *testing.T) {
 	t.Parallel()
 
 	c := NewCache("")
-	if c == nil {
-		t.Fatal("NewCache returned nil")
-	}
-	if c.proxied == nil || c.direct == nil {
-		t.Error("internal caches should be non-nil")
-	}
+	require.NotNil(t, c, "NewCache returned nil")
+	assert.False(t, c.proxied == nil || c.direct == nil, "internal caches should be non-nil")
 }
 
 func TestCache_SetAndGet(t *testing.T) {
@@ -31,30 +29,21 @@ func TestCache_SetAndGet(t *testing.T) {
 	msg := &dns.Msg{}
 	msg.SetQuestion("example.com.", dns.TypeA)
 	rr, err := dns.NewRR("example.com. 3600 IN A 1.2.3.4")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	msg.Answer = append(msg.Answer, rr)
 
-	if err := c.Set(msg, false); err != nil {
-		t.Fatalf("Set error: %v", err)
+	{
+		err := c.Set(msg, false)
+		require.NoError(t, err, "Set error")
 	}
 
 	got := c.Get("example.com.", "A", false)
-	if got == nil {
-		t.Fatal("Get returned nil")
-	}
-	if len(got.Answer) != 1 {
-		t.Fatalf("expected 1 answer, got %d", len(got.Answer))
-	}
-	if got.Answer[0].Header().Rrtype != dns.TypeA {
-		t.Errorf("expected A record")
-	}
+	require.NotNil(t, got, "Get returned nil")
+	require.Len(t, got.Answer, 1, "expected 1 answer, got %d", len(got.Answer))
+	assert.Equal(t, dns.TypeA, got.Answer[0].Header().Rrtype, "expected A record")
 
 	// proxied 与 direct 缓存必须隔离。
-	if c.Get("example.com.", "A", true) != nil {
-		t.Error("direct cache should not have proxied entry")
-	}
+	assert.Nil(t, c.Get("example.com.", "A", true), "direct cache should not have proxied entry")
 }
 
 func TestCache_SetAndGet_AAAA(t *testing.T) {
@@ -65,22 +54,17 @@ func TestCache_SetAndGet_AAAA(t *testing.T) {
 	msg := &dns.Msg{}
 	msg.SetQuestion("example.com.", dns.TypeAAAA)
 	rr, err := dns.NewRR("example.com. 3600 IN AAAA ::1")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	msg.Answer = append(msg.Answer, rr)
 
-	if err := c.Set(msg, true); err != nil {
-		t.Fatalf("Set error: %v", err)
+	{
+		err := c.Set(msg, true)
+		require.NoError(t, err, "Set error")
 	}
 
 	got := c.Get("example.com.", "AAAA", true)
-	if got == nil {
-		t.Fatal("Get returned nil")
-	}
-	if len(got.Answer) != 1 {
-		t.Fatalf("expected 1 answer, got %d", len(got.Answer))
-	}
+	require.NotNil(t, got, "Get returned nil")
+	require.Len(t, got.Answer, 1, "expected 1 answer, got %d", len(got.Answer))
 }
 
 func TestCache_Get_Miss(t *testing.T) {
@@ -88,8 +72,9 @@ func TestCache_Get_Miss(t *testing.T) {
 
 	c := NewCache("")
 
-	if got := c.Get("nonexistent.com.", "A", false); got != nil {
-		t.Error("expected nil for cache miss")
+	{
+		got := c.Get("nonexistent.com.", "A", false)
+		assert.Nil(t, got, "expected nil for cache miss")
 	}
 }
 
@@ -98,8 +83,9 @@ func TestCache_Set_NilMsg(t *testing.T) {
 
 	c := NewCache("")
 
-	if err := c.Set(nil, false); err != nil {
-		t.Errorf("unexpected error: %v", err)
+	{
+		err := c.Set(nil, false)
+		require.NoError(t, err, "unexpected error")
 	}
 }
 
@@ -109,8 +95,9 @@ func TestCache_Set_EmptyQuestion(t *testing.T) {
 	c := NewCache("")
 
 	msg := &dns.Msg{} // 无 Question
-	if err := c.Set(msg, false); err != nil {
-		t.Errorf("unexpected error: %v", err)
+	{
+		err := c.Set(msg, false)
+		require.NoError(t, err, "unexpected error")
 	}
 }
 
@@ -122,18 +109,18 @@ func TestCache_Set_NonARecord(t *testing.T) {
 	msg := &dns.Msg{}
 	msg.SetQuestion("example.com.", dns.TypeMX)
 	rr, err := dns.NewRR("example.com. 3600 IN MX 10 mail.example.com.")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	msg.Answer = append(msg.Answer, rr)
 
-	if err := c.Set(msg, false); err != nil {
-		t.Fatalf("Set error: %v", err)
+	{
+		err := c.Set(msg, false)
+		require.NoError(t, err, "Set error")
 	}
 
 	// MX 记录不应被缓存。
-	if got := c.Get("example.com.", "MX", false); got != nil {
-		t.Error("MX records should not be cached")
+	{
+		got := c.Get("example.com.", "MX", false)
+		assert.Nil(t, got, "MX records should not be cached")
 	}
 }
 
@@ -142,9 +129,7 @@ func TestCache_SetNegativeResponse(t *testing.T) {
 
 	newSOA := func(ttl, minttl uint32) *dns.SOA {
 		rr, err := dns.NewRR("example.com. 600 IN SOA ns.example.com. host.example.com. 2024010101 3600 600 86400 60")
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		soa := rr.(*dns.SOA)
 		soa.Hdr.Ttl = ttl
 		soa.Minttl = minttl
@@ -185,30 +170,21 @@ func TestCache_SetNegativeResponse(t *testing.T) {
 				msg.Ns = append(msg.Ns, tt.soa)
 			}
 			ttl, ok := cacheTTL(msg, "")
-			if ok != tt.wantHit {
-				t.Fatalf("cacheTTL ok = %v, want %v", ok, tt.wantHit)
-			}
-			if ok && ttl != tt.wantTTL {
-				t.Fatalf("cacheTTL = %d, want %d", ttl, tt.wantTTL)
-			}
+			require.Equal(t, tt.wantHit, ok, "cacheTTL ok = %v, want %v", ok, tt.wantHit)
+			require.False(t, ok && ttl != tt.wantTTL, "cacheTTL = %d, want %d", ttl, tt.wantTTL)
 
 			c := NewCache("")
-			if err := c.Set(msg, false); err != nil {
-				t.Fatalf("Set: %v", err)
+			{
+				err := c.Set(msg, false)
+				require.NoError(t, err, "Set")
 			}
 			got := c.Get("example.com.", "A", false)
 			if !tt.wantHit {
-				if got != nil {
-					t.Fatalf("negative response was cached: %v", got)
-				}
+				require.Nil(t, got, "negative response was cached: %v", got)
 				return
 			}
-			if got == nil {
-				t.Fatal("negative response was not cached")
-			}
-			if got.Rcode != tt.rcode {
-				t.Fatalf("cached Rcode = %d, want %d", got.Rcode, tt.rcode)
-			}
+			require.NotNil(t, got, "negative response was not cached")
+			require.Equal(t, tt.rcode, got.Rcode, "cached Rcode = %d, want %d", got.Rcode, tt.rcode)
 		})
 	}
 }
@@ -221,20 +197,21 @@ func TestCache_SetSkipsTruncatedPositiveAnswer(t *testing.T) {
 	msg.Response = true
 	msg.Truncated = true
 	rr, err := dns.NewRR("example.com. 3600 IN A 1.2.3.4")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	msg.Answer = append(msg.Answer, rr)
 
-	if ttl, ok := cacheTTL(msg, ""); ok {
-		t.Fatalf("cacheTTL = %d, true; truncated answer must not be cached", ttl)
+	{
+		ttl, ok := cacheTTL(msg, "")
+		require.False(t, ok, "cacheTTL = %d, true; truncated answer must not be cached", ttl)
 	}
 	c := NewCache("")
-	if err := c.Set(msg, false); err != nil {
-		t.Fatalf("Set: %v", err)
+	{
+		err := c.Set(msg, false)
+		require.NoError(t, err, "Set")
 	}
-	if got := c.Get("example.com.", "A", false); got != nil {
-		t.Fatalf("truncated answer was cached: %v", got)
+	{
+		got := c.Get("example.com.", "A", false)
+		require.Nil(t, got, "truncated answer was cached: %v", got)
 	}
 }
 
@@ -242,20 +219,14 @@ func TestCache_CNAMEOnlyNODATAUsesSOATTL(t *testing.T) {
 	t.Parallel()
 
 	soaRR, err := dns.NewRR("baidu.com. 600 IN SOA ns.baidu.com. host.baidu.com. 2024010101 3600 600 86400 60")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	soa := soaRR.(*dns.SOA)
 	soa.Hdr.Ttl = 600
 	soa.Minttl = 60
 	cnameRR, err := dns.NewRR("www.baidu.com. 4335 IN CNAME www.a.shifen.com.")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	aRR, err := dns.NewRR("www.a.shifen.com. 60 IN A 1.2.3.4")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 
 	newMsg := func(answer ...dns.RR) *dns.Msg {
 		msg := &dns.Msg{}
@@ -270,30 +241,21 @@ func TestCache_CNAMEOnlyNODATAUsesSOATTL(t *testing.T) {
 	// 不能被 CNAME 的 4335s TTL 抬成正缓存。
 	msg := newMsg(cnameRR)
 	ttl, ok := cacheTTL(msg, "")
-	if !ok || ttl != 60 {
-		t.Fatalf("cacheTTL(CNAME-only NODATA) = %d, %v; want 60, true", ttl, ok)
-	}
+	require.False(t, !ok || ttl != 60, "cacheTTL(CNAME-only NODATA) = %d, %v; want 60, true", ttl, ok)
 	c := NewCache("")
-	if err := c.Set(msg, false); err != nil {
-		t.Fatalf("Set: %v", err)
+	{
+		err := c.Set(msg, false)
+		require.NoError(t, err, "Set")
 	}
 	got := c.Get("www.baidu.com.", "AAAA", false)
-	if got == nil {
-		t.Fatal("CNAME-only NODATA was not cached")
-	}
-	if hasAnswerType(got, dns.TypeAAAA) {
-		t.Fatal("cached NODATA unexpectedly contains an AAAA record")
-	}
+	require.NotNil(t, got, "CNAME-only NODATA was not cached")
+	require.False(t, hasAnswerType(got, dns.TypeAAAA), "cached NODATA unexpectedly contains an AAAA record")
 
 	// 同一 CNAME 后面真的跟着 AAAA 时仍走正缓存。
 	aaaaRR, err := dns.NewRR("www.a.shifen.com. 60 IN AAAA 2001:db8::1")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	ttl, ok = cacheTTL(newMsg(cnameRR, aRR, aaaaRR), "")
-	if !ok || ttl < minCacheTTL {
-		t.Fatalf("cacheTTL(CNAME + AAAA) = %d, %v; want a positive TTL", ttl, ok)
-	}
+	require.False(t, !ok || ttl < minCacheTTL, "cacheTTL(CNAME + AAAA) = %d, %v; want a positive TTL", ttl, ok)
 }
 
 func TestCache_Get_UnpackError(t *testing.T) {
@@ -302,12 +264,14 @@ func TestCache_Get_UnpackError(t *testing.T) {
 	c := NewCache("")
 
 	key := []byte("test.com.A")
-	if err := c.proxied.Set(key, []byte("invalid-dns-data"), 3600); err != nil {
-		t.Fatal(err)
+	{
+		err := c.proxied.Set(key, []byte("invalid-dns-data"), 3600)
+		require.NoError(t, err)
 	}
 
-	if got := c.Get("test.com.", "A", false); got != nil {
-		t.Error("expected nil for corrupted cache data")
+	{
+		got := c.Get("test.com.", "A", false)
+		assert.Nil(t, got, "expected nil for corrupted cache data")
 	}
 }
 
@@ -329,14 +293,10 @@ func TestCache_DirectVsProxied(t *testing.T) {
 	c.Set(msgDirect, true) //nolint:errcheck
 
 	gotP := c.Get("example.com.", "A", false)
-	if gotP == nil || gotP.Answer[0].(*dns.A).A.String() != "1.1.1.1" {
-		t.Error("proxied cache returned wrong IP")
-	}
+	assert.False(t, gotP == nil || gotP.Answer[0].(*dns.A).A.String() != "1.1.1.1", "proxied cache returned wrong IP")
 
 	gotD := c.Get("example.com.", "A", true)
-	if gotD == nil || gotD.Answer[0].(*dns.A).A.String() != "2.2.2.2" {
-		t.Error("direct cache returned wrong IP")
-	}
+	assert.False(t, gotD == nil || gotD.Answer[0].(*dns.A).A.String() != "2.2.2.2", "direct cache returned wrong IP")
 }
 
 func TestDNSCacheTTL_Clamp(t *testing.T) {
@@ -348,9 +308,10 @@ func TestDNSCacheTTL_Clamp(t *testing.T) {
 	rrLow, _ := dns.NewRR("example.com. 5 IN A 1.2.3.4")
 	msgLow.Answer = append(msgLow.Answer, rrLow)
 	if ttl := dnsCacheTTL(msgLow, ""); ttl != 60*60 {
-		t.Errorf("low TTL expected %d, got %d", 60*60, ttl)
-	} else if eff := jitterTTL(ttl); eff < 60*60 || eff >= 120*60 {
-		t.Errorf("low TTL effective window = %d, want in [%d, %d)", eff, 60*60, 120*60)
+		assert.Equal(t, 60*60, ttl, "low TTL expected %d, got %d", 60*60, ttl)
+	} else {
+		eff := jitterTTL(ttl)
+		assert.False(t, eff < 60*60 || eff >= 120*60, "low TTL effective window = %d, want in [%d, %d)", eff, 60*60, 120*60)
 	}
 
 	// TTL=0 是"立即重新解析"（CDN 切换、动态 DNS），按专门的短下限缓存，不跟着 minCacheTTL 抬高。
@@ -358,8 +319,9 @@ func TestDNSCacheTTL_Clamp(t *testing.T) {
 	msgZero.SetQuestion("example.com.", dns.TypeA)
 	rrZero, _ := dns.NewRR("example.com. 0 IN A 1.2.3.4")
 	msgZero.Answer = append(msgZero.Answer, rrZero)
-	if ttl := dnsCacheTTL(msgZero, ""); ttl != 30*60 {
-		t.Errorf("zero TTL expected %d, got %d", 30*60, ttl)
+	{
+		ttl := dnsCacheTTL(msgZero, "")
+		assert.Equal(t, 30*60, ttl, "zero TTL expected %d, got %d", 30*60, ttl)
 	}
 
 	// TTL 高于上限 clamp 到 2 小时。
@@ -367,16 +329,18 @@ func TestDNSCacheTTL_Clamp(t *testing.T) {
 	msgHigh.SetQuestion("example.com.", dns.TypeA)
 	rrHigh, _ := dns.NewRR("example.com. 86400 IN A 1.2.3.4")
 	msgHigh.Answer = append(msgHigh.Answer, rrHigh)
-	if ttl := dnsCacheTTL(msgHigh, ""); ttl != 2*60*60 {
-		t.Errorf("high TTL expected %d, got %d", 2*60*60, ttl)
+	{
+		ttl := dnsCacheTTL(msgHigh, "")
+		assert.Equal(t, 2*60*60, ttl, "high TTL expected %d, got %d", 2*60*60, ttl)
 	}
 
 	msgMid := &dns.Msg{}
 	msgMid.SetQuestion("example.com.", dns.TypeA)
 	rrMid, _ := dns.NewRR("example.com. 3600 IN A 1.2.3.4")
 	msgMid.Answer = append(msgMid.Answer, rrMid)
-	if ttl := dnsCacheTTL(msgMid, ""); ttl != 3600 {
-		t.Errorf("mid TTL expected 3600, got %d", ttl)
+	{
+		ttl := dnsCacheTTL(msgMid, "")
+		assert.Equal(t, 3600, ttl, "mid TTL expected 3600, got %d", ttl)
 	}
 }
 
@@ -389,50 +353,63 @@ func TestDNSCacheTTL_ServerDomain(t *testing.T) {
 	msg.Answer = append(msg.Answer, rr)
 
 	// 服务器域名大小写不敏感匹配，永不过期。
-	if ttl := dnsCacheTTL(msg, "MySite.Net"); ttl != 0 {
-		t.Errorf("server domain expected ttl 0, got %d", ttl)
+	{
+		ttl := dnsCacheTTL(msg, "MySite.Net")
+		assert.Equal(t, 0, ttl, "server domain expected ttl 0, got %d", ttl)
 	}
 
-	if ttl := dnsCacheTTL(msg, "other.net"); ttl != 60*60 {
-		t.Errorf("non-server domain expected %d, got %d", 60*60, ttl)
+	{
+		ttl := dnsCacheTTL(msg, "other.net")
+		assert.Equal(t, 60*60, ttl, "non-server domain expected %d, got %d", 60*60, ttl)
 	}
 
-	if ttl := dnsCacheTTL(msg, ""); ttl != 60*60 {
-		t.Errorf("empty serverDomain expected %d, got %d", 60*60, ttl)
+	{
+		ttl := dnsCacheTTL(msg, "")
+		assert.Equal(t, 60*60, ttl, "empty serverDomain expected %d, got %d", 60*60, ttl)
 	}
 }
 
 func TestCache_ServerDomain_NeverExpires(t *testing.T) {
 	t.Parallel()
 
-	c := NewCache("mysite.net")
-
+	// 应答 TTL=1s：服务器域名写入 freecache 的秒数必须是 0（永不过期标记），
+	// 否则 1s 后就过期；直接断言写入 TTL，避免真实等待。
 	msg := &dns.Msg{}
 	msg.SetQuestion("mysite.net.", dns.TypeA)
 	rr, _ := dns.NewRR("mysite.net. 1 IN A 1.2.3.4")
 	msg.Answer = append(msg.Answer, rr)
-	if err := c.Set(msg, false); err != nil {
-		t.Fatalf("Set error: %v", err)
+	ttl, ok := cacheTTL(msg, "mysite.net")
+	require.True(t, ok, "server domain answer must be cacheable")
+	require.Zero(t, ttl, "server domain must be stored with TTL 0 so freecache never expires it")
+
+	c := NewCache("mysite.net")
+	{
+		err := c.Set(msg, false)
+		require.NoError(t, err, "Set error")
+	}
+	{
+		got := c.Get("mysite.net.", "A", false)
+		require.NotNil(t, got, "server domain entry expired, expected never-expiring cache")
 	}
 
-	// 应答 TTL=1s，服务器域名不受 TTL 影响。
-	time.Sleep(1500 * time.Millisecond)
-	if got := c.Get("mysite.net.", "A", false); got == nil {
-		t.Fatal("server domain entry expired, expected never-expiring cache")
-	}
-
-	// 普通域名仍按 clamp 下限缓存（验证 minCacheTTL）。
-	c2 := NewCache("")
+	// 普通域名仍按 clamp 下限缓存（验证 minCacheTTL），不能被当作永不过期。
 	msg2 := &dns.Msg{}
 	msg2.SetQuestion("example.com.", dns.TypeA)
 	rr2, _ := dns.NewRR("example.com. 1 IN A 1.2.3.4")
 	msg2.Answer = append(msg2.Answer, rr2)
-	if err := c2.Set(msg2, false); err != nil {
-		t.Fatalf("Set error: %v", err)
+	ttl, ok = cacheTTL(msg2, "")
+	require.True(t, ok, "regular domain answer must be cacheable")
+	require.GreaterOrEqual(t, ttl, minCacheTTL, "regular domain TTL must be clamped to minCacheTTL")
+	require.Less(t, ttl, 2*minCacheTTL, "regular domain TTL must include jitter but stay finite")
+
+	c2 := NewCache("")
+	{
+		err := c2.Set(msg2, false)
+		require.NoError(t, err, "Set error")
 	}
-	time.Sleep(1500 * time.Millisecond)
-	if got := c2.Get("example.com.", "A", false); got == nil {
-		t.Fatal("regular domain entry expired before minCacheTTL")
+	{
+		got := c2.Get("example.com.", "A", false)
+		require.NotNil(t, got, "regular domain entry must be retrievable right after Set")
 	}
 }
 
@@ -440,12 +417,14 @@ func TestJitterTTL_NeverExpire(t *testing.T) {
 	t.Parallel()
 
 	// TTL 0（服务器域名永不过期）必须原样返回。
-	if ttl := jitterTTL(0); ttl != 0 {
-		t.Errorf("jitterTTL(0) expected 0, got %d", ttl)
+	{
+		ttl := jitterTTL(0)
+		assert.Equal(t, 0, ttl, "jitterTTL(0) expected 0, got %d", ttl)
 	}
 	// 负数是防御性边界，不应 panic 也不应被改动。
-	if ttl := jitterTTL(-1); ttl != -1 {
-		t.Errorf("jitterTTL(-1) expected -1, got %d", ttl)
+	{
+		ttl := jitterTTL(-1)
+		assert.Equal(t, -1, ttl, "jitterTTL(-1) expected -1, got %d", ttl)
 	}
 }
 
@@ -457,15 +436,11 @@ func TestJitterTTL_Range(t *testing.T) {
 	for range 1000 {
 		ttl := jitterTTL(base)
 		// 结果必须在 [base, 2*base) 区间内。
-		if ttl < base || ttl >= 2*base {
-			t.Fatalf("jitterTTL(%d) = %d, want in [%d, %d)", base, ttl, base, 2*base)
-		}
+		require.False(t, ttl < base || ttl >= 2*base, "jitterTTL(%d) = %d, want in [%d, %d)", base, ttl, base, 2*base)
 		seen[ttl] = true
 	}
 	// 1000 次采样下结果应分散。
-	if len(seen) < 2 {
-		t.Errorf("jitterTTL(%d) always returned %d, expected random jitter", base, base)
-	}
+	assert.GreaterOrEqual(t, len(seen), 2, "jitterTTL(%d) always returned %d, expected random jitter", base, base)
 }
 
 func TestCachePrePopulateWithFallback(t *testing.T) {
@@ -478,11 +453,13 @@ func TestCachePrePopulateWithFallback(t *testing.T) {
 
 	c := NewCache("example.com")
 	c.system = sysServers
-	if err := c.PrePopulateWithFallback(context.Background(), "example.com", []string{failAddr}, true); err != nil {
-		t.Fatalf("PrePopulateWithFallback error: %v", err)
+	{
+		err := c.PrePopulateWithFallback(context.Background(), "example.com", []string{failAddr}, true)
+		require.NoError(t, err, "PrePopulateWithFallback error")
 	}
-	if got := c.Get("example.com.", "A", true); got == nil {
-		t.Fatal("direct cache should have the A record after fallback")
+	{
+		got := c.Get("example.com.", "A", true)
+		require.NotNil(t, got, "direct cache should have the A record after fallback")
 	}
 }
 
@@ -499,18 +476,18 @@ func TestCachePrePopulateWithFallbackRecordsSystemDNS(t *testing.T) {
 
 	c := NewCache("example.com")
 	c.system = sysServers
-	if err := c.PrePopulateWithFallback(context.Background(), "example.com", []string{failAddr}, true); err != nil {
-		t.Fatalf("PrePopulateWithFallback error: %v", err)
+	{
+		err := c.PrePopulateWithFallback(context.Background(), "example.com", []string{failAddr}, true)
+		require.NoError(t, err, "PrePopulateWithFallback error")
 	}
 
 	reachableDNSMu.Lock()
 	got := slices.Clone(reachableSystemDNS)
 	reachableDNSMu.Unlock()
-	if len(got) != 1 || got[0] != okAddr {
-		t.Fatalf("reachableSystemDNS = %v, want [%s]", got, okAddr)
-	}
-	if v := PreferredSystemDNS(); v != config.DefaultSystemDNS {
-		t.Fatalf("PreferredSystemDNS = %q, want %q (a loopback system dns must not be used)", v, config.DefaultSystemDNS)
+	require.False(t, len(got) != 1 || got[0] != okAddr, "reachableSystemDNS = %v, want [%s]", got, okAddr)
+	{
+		v := PreferredSystemDNS()
+		require.Equal(t, config.DefaultSystemDNS, v, "PreferredSystemDNS = %q, want %q (a loopback system dns must not be used)", v, config.DefaultSystemDNS)
 	}
 }
 
@@ -523,13 +500,12 @@ func TestCachePrePopulateWithFallbackAllFail(t *testing.T) {
 
 	c := NewCache("example.com")
 	c.system = sysServers
-	if err := c.PrePopulateWithFallback(context.Background(), "example.com", []string{failAddr}, true); err == nil {
-		t.Fatal("expected error")
+	{
+		err := c.PrePopulateWithFallback(context.Background(), "example.com", []string{failAddr}, true)
+		require.Error(t, err, "expected error")
 	}
 	// 没有系统 DNS 兜底时不得熔断内置服务器，否则冷却期内的解析会立刻失败
-	if !BuiltinDNSAvailable() {
-		t.Fatal("builtin dns must not be tripped when there is no system dns fallback")
-	}
+	require.True(t, BuiltinDNSAvailable(), "builtin dns must not be tripped when there is no system dns fallback")
 }
 
 // TestCachePrePopulateWithFallbackArmedBreakerWithoutSystemDNS 固定熔断置位后兜底消失时，冷却期不得变成
@@ -545,15 +521,15 @@ func TestCachePrePopulateWithFallbackArmedBreakerWithoutSystemDNS(t *testing.T) 
 
 	c := NewCache("example.com")
 	c.system = sysServers
-	if err := c.PrePopulateWithFallback(context.Background(), "example.com", []string{okAddr}, true); err != nil {
-		t.Fatalf("PrePopulateWithFallback error: %v", err)
+	{
+		err := c.PrePopulateWithFallback(context.Background(), "example.com", []string{okAddr}, true)
+		require.NoError(t, err, "PrePopulateWithFallback error")
 	}
-	if got := c.Get("example.com.", "A", true); got == nil {
-		t.Fatal("direct cache should have the A record after ignoring the armed breaker")
+	{
+		got := c.Get("example.com.", "A", true)
+		require.NotNil(t, got, "direct cache should have the A record after ignoring the armed breaker")
 	}
-	if !BuiltinDNSAvailable() {
-		t.Fatal("a successful builtin query must clear the breaker")
-	}
+	require.True(t, BuiltinDNSAvailable(), "a successful builtin query must clear the breaker")
 }
 
 // TestCachePrePopulateWithFallbackBlackholeBuiltin 验证内置 DNS 是黑洞时兜底仍能拿到时间预算：黑洞
@@ -577,38 +553,39 @@ func TestCachePrePopulateWithFallbackBlackholeBuiltin(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
 
-	if err := c.PrePopulateWithFallback(ctx, "example.com", []string{blackhole}, true); err != nil {
-		t.Fatalf("PrePopulateWithFallback error: %v (a reachable system dns must still be used)", err)
+	{
+		err := c.PrePopulateWithFallback(ctx, "example.com", []string{blackhole}, true)
+		require.NoError(t, err, "PrePopulateWithFallback error: %v (a reachable system dns must still be used)", err)
 	}
-	if got := c.Get("example.com.", "A", true); got == nil {
-		t.Fatal("direct cache should have the A record after the system dns fallback")
+	{
+		got := c.Get("example.com.", "A", true)
+		require.NotNil(t, got, "direct cache should have the A record after the system dns fallback")
 	}
 }
 
-// TestCachePrePopulateQueriesAAndAAAAConcurrently 验证同一个条目的 A 与 AAAA 并发查询：服务器对两种查询都
-// 延迟 60% 的条目预算才应答，串行实现只能赶上第一条。预算必须夹在「单条延迟」与「两条串行之和」之间，
-// 这是判别并发与串行的唯一依据，但绝对值要给足（本地 UDP 往返、Windows 定时器精度会吃掉几十毫秒）。
+// TestCachePrePopulateQueriesAAndAAAAConcurrently 验证同一个条目的 A 与 AAAA 并发查询：
+// 测试服务器要等两种查询都到达后才应答，串行实现只发出第一条，必然等到条目预算耗尽才失败。
 func TestCachePrePopulateQueriesAAndAAAAConcurrently(t *testing.T) {
-	const (
-		itemTimeout = 1 * time.Second        // > 单条延迟，且 < 两条串行之和（1.2s）
-		serverDelay = 600 * time.Millisecond // 即预算的 60%，串行实现赶不上第二条
-	)
+	const itemTimeout = 1 * time.Second
 
 	oldItem := ResolveItemTimeout
 	ResolveItemTimeout = itemTimeout
 	t.Cleanup(func() { ResolveItemTimeout = oldItem })
 
-	addr := startSlowTestDNSServer(t, serverDelay)
+	addr := startBarrierTestDNSServer(t)
 
 	c := NewCache("example.com")
-	if _, err := c.PrePopulate(context.Background(), "example.com", addr, true); err != nil {
-		t.Fatalf("PrePopulate error: %v", err)
+	{
+		_, err := c.PrePopulate(context.Background(), "example.com", addr, true)
+		require.NoError(t, err, "PrePopulate error")
 	}
-	if got := c.Get("example.com.", "A", true); got == nil {
-		t.Fatal("direct cache should have the A record")
+	{
+		got := c.Get("example.com.", "A", true)
+		require.NotNil(t, got, "direct cache should have the A record")
 	}
-	if got := c.Get("example.com.", "AAAA", true); got == nil {
-		t.Fatal("direct cache should have the AAAA record: A and AAAA must run concurrently within one item budget")
+	{
+		got := c.Get("example.com.", "AAAA", true)
+		require.NotNil(t, got, "direct cache should have the AAAA record: A and AAAA must run concurrently within one item budget")
 	}
 }
 
@@ -619,24 +596,17 @@ func TestCachePrePopulateNormalizesCorruptEDNS0Answer(t *testing.T) {
 
 	c := NewCache("example.com")
 	ips, err := c.PrePopulate(context.Background(), "example.com", addr, true)
-	if err != nil {
-		t.Fatalf("PrePopulate error: %v", err)
-	}
-	if want := []string{"1.2.3.4", "2001:db8::1"}; !slices.Equal(ips, want) {
-		t.Fatalf("resolved ips = %v, want %v", ips, want)
+	require.NoError(t, err, "PrePopulate error")
+	{
+		want := []string{"1.2.3.4", "2001:db8::1"}
+		require.Equal(t, want, ips, "resolved ips = %v, want %v", ips, want)
 	}
 
 	got := c.Get("example.com.", "A", true)
-	if got == nil || len(got.Answer) == 0 {
-		t.Fatal("direct cache should have the A record salvaged from the malformed answer")
-	}
+	require.False(t, got == nil || len(got.Answer) == 0, "direct cache should have the A record salvaged from the malformed answer")
 	a, ok := got.Answer[0].(*dns.A)
-	if !ok || a.A.String() != "1.2.3.4" {
-		t.Fatalf("cached answer = %v, want A 1.2.3.4", got.Answer)
-	}
-	if got.IsEdns0() != nil {
-		t.Fatal("cached answer must not carry an OPT record")
-	}
+	require.False(t, !ok || a.A.String() != "1.2.3.4", "cached answer = %v, want A 1.2.3.4", got.Answer)
+	require.Nil(t, got.IsEdns0(), "cached answer must not carry an OPT record")
 }
 
 // TestCachePrePopulateRejectsAnswerWithoutRecords 验证"NOERROR 但没有请求类型的记录"不算解析成功：
@@ -645,14 +615,17 @@ func TestCachePrePopulateRejectsAnswerWithoutRecords(t *testing.T) {
 	addr := startNODATADNSServer(t)
 
 	c := NewCache("example.com")
-	if _, err := c.PrePopulate(context.Background(), "example.com", addr, true); err == nil {
-		t.Fatal("expected error: a NOERROR answer without an A record is not a successful pre-resolve")
+	{
+		_, err := c.PrePopulate(context.Background(), "example.com", addr, true)
+		require.Error(t, err, "expected error: a NOERROR answer without an A record is not a successful pre-resolve")
 	}
-	if got := c.Get("example.com.", "A", true); got != nil {
-		t.Fatalf("nothing must be cached, got %v", got.Answer)
+	{
+		got := c.Get("example.com.", "A", true)
+		require.Nil(t, got, "nothing must be cached, got %v", got)
 	}
-	if got := c.Get("example.com.", "AAAA", true); got != nil {
-		t.Fatalf("nothing must be cached, got %v", got.Answer)
+	{
+		got := c.Get("example.com.", "AAAA", true)
+		require.Nil(t, got, "nothing must be cached, got %v", got)
 	}
 }
 
@@ -661,16 +634,19 @@ func TestCacheServerAddrs(t *testing.T) {
 
 	addr := startTestDNSServer(t, false)
 	c := NewCache("example.com")
-	if _, err := c.PrePopulate(context.Background(), "example.com", addr, true); err != nil {
-		t.Fatalf("PrePopulate error: %v", err)
+	{
+		_, err := c.PrePopulate(context.Background(), "example.com", addr, true)
+		require.NoError(t, err, "PrePopulate error")
 	}
 
 	want := []string{"1.2.3.4", "2001:db8::1"}
-	if got := c.ServerAddrs(); !slices.Equal(got, want) {
-		t.Fatalf("ServerAddrs = %v, want %v", got, want)
+	{
+		got := c.ServerAddrs()
+		require.Equal(t, want, got, "ServerAddrs = %v, want %v", got, want)
 	}
-	if got := NewCache("").ServerAddrs(); got != nil {
-		t.Fatalf("ServerAddrs without a server domain = %v, want nil", got)
+	{
+		got := NewCache("").ServerAddrs()
+		require.Nil(t, got, "ServerAddrs without a server domain = %v, want nil", got)
 	}
 }
 
@@ -690,11 +666,10 @@ func TestCachePrePopulateWithFallbackBoundedByContext(t *testing.T) {
 
 	start := time.Now()
 	err := c.PrePopulateWithFallback(ctx, "example.com", []string{blackhole}, true)
-	if err == nil {
-		t.Fatal("expected error against blackhole dns server")
-	}
-	if elapsed := time.Since(start); elapsed > 2*time.Second {
-		t.Fatalf("pre-population took %v, want bounded by the context deadline", elapsed)
+	require.Error(t, err, "expected error against blackhole dns server")
+	{
+		elapsed := time.Since(start)
+		require.LessOrEqual(t, elapsed, 2*time.Second, "pre-population took %v, want bounded by the context deadline", elapsed)
 	}
 }
 
@@ -714,10 +689,9 @@ func TestCachePrePopulateDoesNotProbeSystemDNSWhenBuiltinWorks(t *testing.T) {
 
 	c := NewCache("example.com")
 	c.system = sysServers
-	if err := c.PrePopulateWithFallback(context.Background(), "example.com", []string{okAddr}, true); err != nil {
-		t.Fatalf("PrePopulateWithFallback error: %v", err)
+	{
+		err := c.PrePopulateWithFallback(context.Background(), "example.com", []string{okAddr}, true)
+		require.NoError(t, err, "PrePopulateWithFallback error")
 	}
-	if probes != 0 {
-		t.Errorf("system DNS was probed %d time(s) while the builtin pool succeeded, want 0", probes)
-	}
+	assert.Equal(t, 0, probes, "system DNS was probed %d time(s) while the builtin pool succeeded, want 0", probes)
 }

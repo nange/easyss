@@ -5,6 +5,8 @@ package tray
 import (
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 // TestRequestExitWakesEveryWaiter 守住广播语义：统计、更新与信号处理协程各自在 select
@@ -28,7 +30,7 @@ func TestRequestExitWakesEveryWaiter(t *testing.T) {
 		select {
 		case <-woke:
 		case <-time.After(time.Second):
-			t.Fatal("requestExit did not wake every waiter")
+			require.Fail(t, "requestExit did not wake every waiter")
 		}
 	}
 }

@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/nange/easyss/v3/client/tun/scripts"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -44,18 +45,13 @@ func TestTunRouteBlocksAreCanonical(t *testing.T) {
 	for _, platform := range createScripts() {
 		t.Run(platform.name, func(t *testing.T) {
 			blocks := staticRouteBlocks(t, platform.source)
-			if len(blocks) == 0 {
-				t.Fatal("no static route block found: the parser and the script drifted apart")
-			}
+			require.NotEmpty(t, blocks, "no static route block found: the parser and the script drifted apart")
 			for _, block := range blocks {
 				if !block.prefix.IsValid() {
-					t.Errorf("%s: unparsable route block %q", platform.name, block.raw)
+					assert.Fail(t, fmt.Sprintf("%s: unparsable route block %q", platform.name, block.raw))
 					continue
 				}
-				if block.prefix.Masked() != block.prefix {
-					t.Errorf("%s: %s is not aligned, it normalizes to %s and cannot be installed",
-						platform.name, block.raw, block.prefix.Masked())
-				}
+				assert.Equal(t, block.prefix.Masked(), block.prefix, "%s: %s is not aligned, it normalizes to %s and cannot be installed", platform.name, block.raw, block.prefix.Masked())
 			}
 		})
 	}
@@ -68,10 +64,7 @@ func TestTunRouteProbeCoveredByScripts(t *testing.T) {
 		t.Run(platform.name, func(t *testing.T) {
 			blocks := staticRouteBlocks(t, platform.source)
 			for _, probe := range tunRouteProbes {
-				if !routedBy(blocks, probe) {
-					t.Errorf("%s: keep-alive probe %s is outside every route block %v",
-						platform.name, probe, blocks)
-				}
+				assert.True(t, routedBy(blocks, probe), "%s: keep-alive probe %s is outside every route block %v", platform.name, probe, blocks)
 			}
 		})
 	}
@@ -83,9 +76,7 @@ func TestCreateScriptsCoverIPv4ExceptProbeBlock(t *testing.T) {
 	for _, platform := range createScripts() {
 		t.Run(platform.name, func(t *testing.T) {
 			blocks := staticRouteBlocks(t, platform.source)
-			if len(blocks) == 0 {
-				t.Fatal("no static route block found: the parser and the script drifted apart")
-			}
+			require.NotEmpty(t, blocks, "no static route block found: the parser and the script drifted apart")
 			requireContiguousIPv4Coverage(t, platform.name, blocks)
 		})
 	}
@@ -112,10 +103,7 @@ func TestCloseScriptsDeleteCreateRoutes(t *testing.T) {
 				found := slices.ContainsFunc(deletes, func(deleted routeBlock) bool {
 					return deleted.prefix.IsValid() && deleted.prefix.Masked() == want
 				})
-				if !found {
-					t.Errorf("the close script does not delete %s, it deletes: %s",
-						block.raw, routeBlockRaws(deletes))
-				}
+				assert.True(t, found, "the close script does not delete %s, it deletes: %s", block.raw, routeBlockRaws(deletes))
 			}
 		})
 	}
@@ -135,7 +123,7 @@ func TestCreateScriptsKeepGatewayOutsideTun(t *testing.T) {
 				if !strings.Contains(line, "local_gateway") || !addsRoute(line) {
 					continue
 				}
-				t.Errorf("%s: %s routes the local gateway into the TUN device", platform.name, line)
+				assert.Fail(t, fmt.Sprintf("%s: %s routes the local gateway into the TUN device", platform.name, line))
 			}
 		})
 	}
@@ -157,9 +145,8 @@ func TestCreateTunScriptRoutesThroughTun(t *testing.T) {
 		out := inNetns(t, setup+"\n"+create+"\n"+create+"\n"+routesAndProbes())
 		requireRoutesThroughTun(t, out)
 
-		if n := strings.Count(out, "1.0.0.0/8"); n != 1 {
-			t.Errorf("1.0.0.0/8 appears %d times after a re-run, want 1:\n%s", n, out)
-		}
+		n := strings.Count(out, "1.0.0.0/8")
+		assert.Equal(t, 1, n, "1.0.0.0/8 appears %d times after a re-run, want 1:\n%s", n, out)
 	})
 }
 
@@ -184,16 +171,12 @@ func TestCloseTunScriptFlushesRoutes(t *testing.T) {
 
 	out := inNetns(t, body)
 
-	if !strings.Contains(out, keptMarker) {
-		t.Fatalf("the simulated device is gone, the route assertions below prove nothing:\n%s", out)
-	}
-	if table := routesTable(out); strings.Contains(table, "dev "+testTunDevice) {
-		t.Errorf("the close script left TUN routes behind:\n%s", table)
-	}
+	require.Contains(t, out, keptMarker, "the simulated device is gone, the route assertions below prove nothing:\n%s", out)
+	table := routesTable(out)
+	assert.NotContains(t, table, "dev "+testTunDevice, "the close script left TUN routes behind:\n%s", table)
 	for _, addr := range testCoveredAddrs {
-		if got := probeOutput(out, addr); strings.Contains(got, "dev "+testTunDevice) {
-			t.Errorf("ip route get %s = %q, want it to leave the TUN device", addr, got)
-		}
+		got := probeOutput(out, addr)
+		assert.NotContains(t, got, "dev "+testTunDevice, "ip route get %s = %q, want it to leave the TUN device", addr, got)
 	}
 }
 
@@ -201,9 +184,7 @@ func tunScriptPath(t *testing.T, name string) string {
 	t.Helper()
 
 	path, err := filepath.Abs(filepath.Join("..", "..", "..", "..", "client", "tun", "scripts", name))
-	if err != nil {
-		t.Fatalf("resolve %s: %v", name, err)
-	}
+	require.NoError(t, err, "resolve %s", name)
 	return path
 }
 
@@ -247,28 +228,22 @@ func requireRoutesThroughTun(t *testing.T, out string) {
 			prefix, ok := routedPrefix(line)
 			return ok && prefix.Masked() == want
 		})
-		if !found {
-			t.Errorf("route %s via %s dev %s is missing:\n%s", cidr, testTunGW, testTunDevice, table)
-		}
+		assert.True(t, found, "route %s via %s dev %s is missing:\n%s", cidr, testTunGW, testTunDevice, table)
 	}
 
 	for _, addr := range testCoveredAddrs {
-		if got := probeOutput(out, addr); !strings.Contains(got, "dev "+testTunDevice) {
-			t.Errorf("ip route get %s = %q, want it to resolve through %s", addr, got, testTunDevice)
-		}
+		got := probeOutput(out, addr)
+		assert.Contains(t, got, "dev "+testTunDevice, "ip route get %s = %q, want it to resolve through %s", addr, got, testTunDevice)
 	}
 
 	for _, addr := range testExcludedAddrs {
-		if got := probeOutput(out, addr); strings.Contains(got, "dev "+testTunDevice) {
-			t.Errorf("ip route get %s = %q, want it to stay outside the TUN routes", addr, got)
-		}
+		got := probeOutput(out, addr)
+		assert.NotContains(t, got, "dev "+testTunDevice, "ip route get %s = %q, want it to stay outside the TUN routes", addr, got)
 	}
 
 	// 网关经由物理接口可解析，它自己的存活探测与内核的回复都不进隧道。
-	if got := probeOutput(out, testRoutedGateway); !strings.Contains(got, "dev "+testPhysDevice) {
-		t.Errorf("ip route get %s = %q, want it to resolve through %s",
-			testRoutedGateway, got, testPhysDevice)
-	}
+	got := probeOutput(out, testRoutedGateway)
+	assert.Contains(t, got, "dev "+testPhysDevice, "ip route get %s = %q, want it to resolve through %s", testRoutedGateway, got, testPhysDevice)
 }
 
 func probeOutput(out, addr string) string {
@@ -305,11 +280,10 @@ func inNetns(t *testing.T, body string) string {
 			strings.Contains(res, "executable file not found") {
 			t.Skipf("unshare is unavailable in this environment: %v\n%s", err, res)
 		}
-		t.Fatalf("netns body failed: %v\n%s", err, res)
+		require.Failf(t, "netns body failed", "%v\n%s", err, res)
 	}
-	if res := string(out); strings.Contains(res, "[create_tun_dev]") {
-		t.Errorf("the create script reported a non-idempotent error:\n%s", res)
-	}
+	res := string(out)
+	assert.NotContains(t, res, "[create_tun_dev]", "the create script reported a non-idempotent error:\n%s", res)
 	return string(out)
 }
 
@@ -370,18 +344,15 @@ func requireContiguousIPv4Coverage(t *testing.T, name string, blocks []routeBloc
 	// 0.0.0.0/8 留在外面：直连拨号器探测 0.0.0.1 找物理默认接口，
 	// 被覆盖就会解析到 TUN 设备，拨号器绑定上去即形成路由环路。
 	for _, addr := range []string{"0.0.0.1", "0.255.255.255"} {
-		if routedBy(blocks, addr) {
-			t.Errorf("%s: %s is covered by a route block, want 0.0.0.0/8 to stay outside the TUN routes",
-				name, addr)
-		}
+		assert.False(t, routedBy(blocks, addr), "%s: %s is covered by a route block, want 0.0.0.0/8 to stay outside the TUN routes", name, addr)
 	}
 
 	// 第一个没有被块覆盖的地址就是一个缺口，其内每个目标都会泄漏出隧道。
 	for cur := uint32(1) << 24; ; {
 		last, ok := lastCoveringBlock(blocks, cur)
 		if !ok {
-			t.Errorf("%s: no route block covers %s, the range leaks outside the TUN device",
-				name, addrFromUint32(cur))
+			assert.Fail(t, fmt.Sprintf("%s: no route block covers %s, the range leaks outside the TUN device",
+				name, addrFromUint32(cur)))
 			return
 		}
 		if last == ^uint32(0) {
@@ -491,7 +462,7 @@ func parseRouteBlocks(t *testing.T, script []byte, verbs []string) []routeBlock 
 			case len(args) >= 3 && args[1] == "mask": // windows
 				appendStaticBlock(t, &blocks, args[0]+" "+args[2])
 			default:
-				t.Fatalf("unrecognized route line: %q", line)
+				require.Failf(t, "unrecognized route line", "%q", line)
 			}
 		}
 	}
@@ -545,9 +516,7 @@ func newRouteBlock(t *testing.T, raw string) routeBlock {
 		return routeBlock{raw: raw, prefix: prefix}
 	case 2:
 		addr, err := netip.ParseAddr(parts[0])
-		if err != nil {
-			t.Fatalf("route block %q: %v", raw, err)
-		}
+		require.NoError(t, err, "route block %q", raw)
 		mask := net.ParseIP(parts[1]).To4()
 		if mask == nil {
 			return routeBlock{raw: raw}
@@ -560,7 +529,7 @@ func newRouteBlock(t *testing.T, raw string) routeBlock {
 		// 因此用 PrefixFrom 保留原样，让非规范目标被 TestTunRouteBlocksAreCanonical 报出来。
 		return routeBlock{raw: raw, prefix: netip.PrefixFrom(addr, ones)}
 	default:
-		t.Fatalf("unrecognized route block %q", raw)
+		require.Failf(t, "unrecognized route block", "%q", raw)
 		return routeBlock{raw: raw}
 	}
 }

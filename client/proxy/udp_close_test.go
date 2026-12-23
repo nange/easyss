@@ -13,6 +13,7 @@ import (
 	"github.com/nange/easyss/v3/protocol"
 	"github.com/nange/easyss/v3/shaper"
 	"github.com/nange/easyss/v3/transport"
+	"github.com/stretchr/testify/require"
 )
 
 // stallingStream 模拟传输层背压：第一次写开始后一直阻塞到 Close。
@@ -97,17 +98,11 @@ func (s *recordingStream) bytes() []byte {
 func newTestUDPExchange(t *testing.T, stream transport.Stream) (*UDPExchange, *crypto.StreamKeys) {
 	t.Helper()
 	masterKey, err := crypto.DeriveMasterKey("udp-close-test")
-	if err != nil {
-		t.Fatalf("DeriveMasterKey: %v", err)
-	}
+	require.NoError(t, err, "DeriveMasterKey")
 	sk, err := crypto.NewStreamKeys(masterKey, []byte("1234567890123456"), config.EndpointUDP)
-	if err != nil {
-		t.Fatalf("NewStreamKeys: %v", err)
-	}
+	require.NoError(t, err, "NewStreamKeys")
 	rw, err := sk.NewWriter(stream, crypto.DirC2S, protocol.MethodAES256GCM)
-	if err != nil {
-		t.Fatalf("NewWriter: %v", err)
-	}
+	require.NoError(t, err, "NewWriter")
 	return &UDPExchange{
 		stream: stream,
 		tx:     shaper.New(rw, shaper.Config{BatchWindowMS: 10}),
@@ -134,7 +129,7 @@ func TestUDPExchangeCloseReturnsWhenWriteIsBlocked(t *testing.T) {
 	select {
 	case <-stream.writing:
 	case <-time.After(5 * time.Second):
-		t.Fatal("timeout waiting for a shaper write to block")
+		require.Fail(t, "timeout waiting for a shaper write to block")
 	}
 
 	closeDone := make(chan struct{})
@@ -146,19 +141,19 @@ func TestUDPExchangeCloseReturnsWhenWriteIsBlocked(t *testing.T) {
 	select {
 	case <-closeDone:
 	case <-time.After(2 * time.Second):
-		t.Fatal("Close blocked behind the shaper write lock")
+		require.Fail(t, "Close blocked behind the shaper write lock")
 	}
 
 	select {
 	case <-stream.closedCh:
 	case <-time.After(2 * time.Second):
-		t.Fatal("stream was not closed after Close returned")
+		require.Fail(t, "stream was not closed after Close returned")
 	}
 
 	select {
 	case <-sendDone:
 	case <-time.After(2 * time.Second):
-		t.Fatal("Send did not return after the stream was closed")
+		require.Fail(t, "Send did not return after the stream was closed")
 	}
 }
 
@@ -168,17 +163,17 @@ func TestUDPExchangeCloseFlushesFIN(t *testing.T) {
 	ue, sk := newTestUDPExchange(t, stream)
 
 	payload := []byte("dns query")
-	if err := ue.Send(payload); err != nil {
-		t.Fatalf("Send: %v", err)
+	{
+		err := ue.Send(payload)
+		require.NoError(t, err, "Send")
 	}
-	if err := ue.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
+	{
+		err := ue.Close()
+		require.NoError(t, err, "Close")
 	}
 
 	rr, err := sk.NewReader(bytes.NewReader(stream.bytes()), crypto.DirC2S, protocol.MethodAES256GCM)
-	if err != nil {
-		t.Fatalf("NewReader: %v", err)
-	}
+	require.NoError(t, err, "NewReader")
 	var frames []protocol.Frame
 	for {
 		frame, err := rr.ReadFrame()
@@ -186,7 +181,7 @@ func TestUDPExchangeCloseFlushesFIN(t *testing.T) {
 			if err == io.EOF {
 				break
 			}
-			t.Fatalf("ReadFrame: %v", err)
+			require.NoError(t, err, "ReadFrame")
 		}
 		frames = append(frames, frame)
 	}
@@ -196,7 +191,5 @@ func TestUDPExchangeCloseFlushesFIN(t *testing.T) {
 			seenFIN = true
 		}
 	}
-	if len(frames) < 2 || frames[0].Type != protocol.FrameDATAGRAM || !seenFIN {
-		t.Fatalf("unexpected frames: %+v", frames)
-	}
+	require.False(t, len(frames) < 2 || frames[0].Type != protocol.FrameDATAGRAM || !seenFIN, "unexpected frames: %+v", frames)
 }

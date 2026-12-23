@@ -7,6 +7,7 @@ import (
 
 	clientconfig "github.com/nange/easyss/v3/client/config"
 	"github.com/nange/easyss/v3/cmd/easyss/internal/tunhelper"
+	"github.com/stretchr/testify/require"
 )
 
 // TestNonRootTunStartClearsPreference 固定“跳过 TUN 必须落状态”：非 root 启动
@@ -21,12 +22,10 @@ func TestNonRootTunStartClearsPreference(t *testing.T) {
 	stubRunCore(a)
 	a.updateConfig(func(c *clientconfig.ClientConfig) { c.Local.EnableTun2socks = true })
 
-	if err := a.Start(); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
+	err := a.Start()
+	require.NoError(t, err, "Start")
 	t.Cleanup(a.Stop)
 
-	if got := a.currentConfig().Local.EnableTun2socks; got {
-		t.Fatal("EnableTun2socks must be cleared when TUN is skipped for lack of root")
-	}
+	got := a.currentConfig().Local.EnableTun2socks
+	require.False(t, got, "EnableTun2socks must be cleared when TUN is skipped for lack of root")
 }

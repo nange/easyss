@@ -10,6 +10,7 @@ import (
 
 	"github.com/nange/easyss/v3/transport"
 	"github.com/nange/easyss/v3/transport/diag"
+	"github.com/stretchr/testify/require"
 )
 
 // fakeStream 只有代理层真正用到的能力：失效信号与等待响应，便于验证降级判定。
@@ -167,17 +168,21 @@ func TestCloseClosesSecondaryBuiltDuringShutdown(t *testing.T) {
 	closed := make(chan error, 1)
 	go func() { closed <- tr.Close() }()
 	close(releaseBuild)
-	if err := <-built; err != nil {
-		t.Fatalf("secondaryTransport: %v", err)
+	{
+		err := <-built
+		require.NoError(t, err, "secondaryTransport")
 	}
-	if err := <-closed; err != nil {
-		t.Fatalf("Close: %v", err)
+	{
+		err := <-closed
+		require.NoError(t, err, "Close")
 	}
-	if got := secondary.closed.Load(); got != 1 {
-		t.Fatalf("secondary closed %d times, want 1", got)
+	{
+		got := secondary.closed.Load()
+		require.EqualValues(t, 1, got, "secondary closed %d times, want 1", got)
 	}
-	if _, err := tr.secondaryTransport(); !errors.Is(err, errClosed) {
-		t.Fatalf("secondaryTransport after Close = %v, want %v", err, errClosed)
+	{
+		_, err := tr.secondaryTransport()
+		require.ErrorIs(t, err, errClosed, "secondaryTransport after Close = %v, want %v", err, errClosed)
 	}
 }
 
@@ -191,12 +196,8 @@ func TestOpenDoesNotWaitForResponse(t *testing.T) {
 	start := time.Now()
 	stream, err := tr.Open(context.Background(), transport.OpenRequest{})
 	elapsed := time.Since(start)
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	if elapsed > 100*time.Millisecond {
-		t.Fatalf("Open blocked for %v: it must not wait for the response header", elapsed)
-	}
+	require.NoError(t, err, "Open")
+	require.LessOrEqual(t, elapsed, 100*time.Millisecond, "Open blocked for %v: it must not wait for the response header", elapsed)
 	close(block)
 	_ = stream.Close()
 }
@@ -208,23 +209,16 @@ func TestInvalidateSwitchesToH3(t *testing.T) {
 	tr := newTestTransport(primary, secondary, nil)
 
 	stream, err := tr.Open(context.Background(), transport.OpenRequest{})
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	if !proxyInvalidateConn(stream) {
-		t.Fatal("proxy invalidate should succeed")
-	}
+	require.NoError(t, err, "Open")
+	require.True(t, proxyInvalidateConn(stream), "proxy invalidate should succeed")
 
 	before := primary.opened.Load()
-	if _, err := tr.Open(context.Background(), transport.OpenRequest{}); err != nil {
-		t.Fatalf("second Open: %v", err)
+	{
+		_, err := tr.Open(context.Background(), transport.OpenRequest{})
+		require.NoError(t, err, "second Open")
 	}
-	if primary.opened.Load() != before {
-		t.Fatal("h2 must not be retried once it was declared down")
-	}
-	if secondary.opened.Load() != 1 {
-		t.Fatalf("h3 opened %d times, want 1", secondary.opened.Load())
-	}
+	require.Equal(t, before, primary.opened.Load(), "h2 must not be retried once it was declared down")
+	require.EqualValues(t, 1, secondary.opened.Load(), "h3 opened %d times, want 1", secondary.opened.Load())
 }
 
 // 流级失败无法确证连接已死时，代理层软退役本代并显式上报 PathUnresponsive：只机制换代，
@@ -235,29 +229,24 @@ func TestRetireConnSwitchesToH3WithoutInvalidating(t *testing.T) {
 	tr := newTestTransport(primary, secondary, nil)
 
 	stream, err := tr.Open(context.Background(), transport.OpenRequest{})
-	if err != nil {
-		t.Fatalf("Open: %v", err)
+	require.NoError(t, err, "Open")
+	require.True(t, proxyRetireConn(stream), "proxy retire should succeed")
+	{
+		got := primary.stream.retired.Load()
+		require.EqualValues(t, 1, got, "underlying RetireConn calls = %d, want 1", got)
 	}
-	if !proxyRetireConn(stream) {
-		t.Fatal("proxy retire should succeed")
-	}
-	if got := primary.stream.retired.Load(); got != 1 {
-		t.Fatalf("underlying RetireConn calls = %d, want 1", got)
-	}
-	if got := primary.stream.invalidated.Load(); got != 0 {
-		t.Fatalf("InvalidateConn calls = %d, want 0 (soft retire must not hard-close)", got)
+	{
+		got := primary.stream.invalidated.Load()
+		require.EqualValues(t, 0, got, "InvalidateConn calls = %d, want 0 (soft retire must not hard-close)", got)
 	}
 
 	before := primary.opened.Load()
-	if _, err := tr.Open(context.Background(), transport.OpenRequest{}); err != nil {
-		t.Fatalf("second Open: %v", err)
+	{
+		_, err := tr.Open(context.Background(), transport.OpenRequest{})
+		require.NoError(t, err, "second Open")
 	}
-	if primary.opened.Load() != before {
-		t.Fatal("h2 must not be retried once a stream retired its connection for retry")
-	}
-	if secondary.opened.Load() != 1 {
-		t.Fatalf("h3 opened %d times, want 1", secondary.opened.Load())
-	}
+	require.Equal(t, before, primary.opened.Load(), "h2 must not be retried once a stream retired its connection for retry")
+	require.EqualValues(t, 1, secondary.opened.Load(), "h3 opened %d times, want 1", secondary.opened.Load())
 }
 
 // RetireConn 失败（流未提交/传输层不支持）时代理不上报路径事件：h2 不能被判死。
@@ -268,21 +257,14 @@ func TestRetireConnFalseDoesNotMarkH2Down(t *testing.T) {
 	tr := newTestTransport(primary, secondary, nil)
 
 	opened, err := tr.Open(context.Background(), transport.OpenRequest{})
-	if err != nil {
-		t.Fatalf("Open: %v", err)
+	require.NoError(t, err, "Open")
+	require.False(t, proxyRetireConn(opened), "proxy retire = true, want false")
+	require.False(t, tr.h2Down.Load(), "a no-op RetireConn must not mark h2 down")
+	{
+		_, err := tr.Open(context.Background(), transport.OpenRequest{})
+		require.NoError(t, err, "second Open")
 	}
-	if proxyRetireConn(opened) {
-		t.Fatal("proxy retire = true, want false")
-	}
-	if tr.h2Down.Load() {
-		t.Fatal("a no-op RetireConn must not mark h2 down")
-	}
-	if _, err := tr.Open(context.Background(), transport.OpenRequest{}); err != nil {
-		t.Fatalf("second Open: %v", err)
-	}
-	if primary.opened.Load() != 2 {
-		t.Fatalf("h2 opens = %d, want 2 (must stay on h2)", primary.opened.Load())
-	}
+	require.EqualValues(t, 2, primary.opened.Load(), "h2 opens = %d, want 2 (must stay on h2)", primary.opened.Load())
 }
 
 // 单独调用 RetireConn/InvalidateConn 只治理连接，不再隐式触发降级；代理显式上报路径事件才降级。
@@ -303,33 +285,23 @@ func TestLifecycleMethodsAloneDoNotDegrade(t *testing.T) {
 			t.Cleanup(func() { _ = tr.Close() })
 
 			stream, err := tr.Open(context.Background(), transport.OpenRequest{})
-			if err != nil {
-				t.Fatalf("Open: %v", err)
-			}
-			if !tc.apply(stream) {
-				t.Fatalf("%s lifecycle action = false, want true", tc.name)
-			}
-			if tr.h2Down.Load() {
-				t.Fatalf("%s alone must not mark h2 down", tc.name)
-			}
+			require.NoError(t, err, "Open")
+			require.True(t, tc.apply(stream), "%s lifecycle action = false, want true", tc.name)
+			require.False(t, tr.h2Down.Load(), "%s alone must not mark h2 down", tc.name)
 			before := primary.opened.Load()
-			if _, err := tr.Open(context.Background(), transport.OpenRequest{}); err != nil {
-				t.Fatalf("second Open: %v", err)
+			{
+				_, err := tr.Open(context.Background(), transport.OpenRequest{})
+				require.NoError(t, err, "second Open")
 			}
-			if primary.opened.Load() != before+1 || secondary.opened.Load() != 0 {
-				t.Fatalf("%s alone must stay on h2: primary=%d secondary=%d", tc.name, primary.opened.Load(), secondary.opened.Load())
-			}
+			require.False(t, primary.opened.Load() != before+1 || secondary.opened.Load() != 0, "%s alone must stay on h2: primary=%d secondary=%d", tc.name, primary.opened.Load(), secondary.opened.Load())
 
 			stream.ReportPathEvent(tc.event)
-			if !tr.h2Down.Load() {
-				t.Fatalf("explicit %v must mark h2 down", tc.event)
+			require.True(t, tr.h2Down.Load(), "explicit %v must mark h2 down", tc.event)
+			{
+				_, err := tr.Open(context.Background(), transport.OpenRequest{})
+				require.NoError(t, err, "rescue Open")
 			}
-			if _, err := tr.Open(context.Background(), transport.OpenRequest{}); err != nil {
-				t.Fatalf("rescue Open: %v", err)
-			}
-			if secondary.opened.Load() != 1 {
-				t.Fatalf("h3 opened %d times, want 1 after %v", secondary.opened.Load(), tc.event)
-			}
+			require.EqualValues(t, 1, secondary.opened.Load(), "h3 opened %d times, want 1 after %v", secondary.opened.Load(), tc.event)
 		})
 	}
 }
@@ -359,19 +331,13 @@ func TestReportPathEventMapping(t *testing.T) {
 			}
 			stream.ReportPathEvent(tc.event)
 			if tc.wantDead == nil {
-				if len(deadCalls) != 0 {
-					t.Fatalf("onDead calls = %v, want none", deadCalls)
-				}
-			} else if len(deadCalls) != 1 || deadCalls[0] != tc.wantDead {
-				t.Fatalf("onDead calls = %v, want [%v]", deadCalls, tc.wantDead)
+				require.Empty(t, deadCalls, "onDead calls = %v, want none", deadCalls)
+			} else {
+				require.False(t, len(deadCalls) != 1 || deadCalls[0] != tc.wantDead, "onDead calls = %v, want [%v]", deadCalls, tc.wantDead)
 			}
-			if len(rescueCalls) != len(tc.wantRescue) {
-				t.Fatalf("onRescue calls = %v, want %v", rescueCalls, tc.wantRescue)
-			}
+			require.Len(t, rescueCalls, len(tc.wantRescue), "onRescue calls = %v, want %v", rescueCalls, tc.wantRescue)
 			for i := range rescueCalls {
-				if rescueCalls[i] != tc.wantRescue[i] {
-					t.Fatalf("onRescue calls = %v, want %v", rescueCalls, tc.wantRescue)
-				}
+				require.Equal(t, tc.wantRescue[i], rescueCalls[i], "onRescue calls = %v, want %v", rescueCalls, tc.wantRescue)
 			}
 		})
 	}
@@ -393,9 +359,7 @@ func TestReportPathEventWithoutOnDeadIsSafe(t *testing.T) {
 				onRescue: func(ok bool) { rescueCalls = append(rescueCalls, ok) },
 			}
 			stream.ReportPathEvent(tc.event)
-			if len(rescueCalls) != 1 || rescueCalls[0] {
-				t.Fatalf("onRescue calls = %v, want [false]", rescueCalls)
-			}
+			require.False(t, len(rescueCalls) != 1 || rescueCalls[0], "onRescue calls = %v, want [false]", rescueCalls)
 		})
 	}
 }
@@ -406,17 +370,17 @@ func TestReportPathEventHealthyClearsH3Failures(t *testing.T) {
 	secondary := &fakeTransport{stream: &fakeStream{}}
 	tr := newTestTransport(primary, secondary, []time.Duration{time.Hour})
 	t.Cleanup(func() { _ = tr.Close() })
-	if _, err := tr.Open(context.Background(), transport.OpenRequest{}); err == nil {
-		t.Fatal("expected the h2 open error")
+	{
+		_, err := tr.Open(context.Background(), transport.OpenRequest{})
+		require.Error(t, err, "expected the h2 open error")
 	}
 	tr.h3Failures.Store(1)
 	stream, err := tr.Open(context.Background(), transport.OpenRequest{})
-	if err != nil {
-		t.Fatalf("rescue Open: %v", err)
-	}
+	require.NoError(t, err, "rescue Open")
 	stream.ReportPathEvent(transport.PathHealthy)
-	if got := tr.h3Failures.Load(); got != 0 {
-		t.Fatalf("h3Failures after PathHealthy = %d, want 0", got)
+	{
+		got := tr.h3Failures.Load()
+		require.EqualValues(t, 0, got, "h3Failures after PathHealthy = %d, want 0", got)
 	}
 }
 
@@ -434,25 +398,24 @@ func TestReportPathEventNegativeIsOneShotForH3(t *testing.T) {
 			secondary := &fakeTransport{stream: &fakeStream{}}
 			tr := newTestTransport(primary, secondary, []time.Duration{time.Hour})
 			t.Cleanup(func() { _ = tr.Close() })
-			if _, err := tr.Open(context.Background(), transport.OpenRequest{}); err == nil {
-				t.Fatal("expected the h2 open error")
+			{
+				_, err := tr.Open(context.Background(), transport.OpenRequest{})
+				require.Error(t, err, "expected the h2 open error")
 			}
 			stream, err := tr.Open(context.Background(), transport.OpenRequest{})
-			if err != nil {
-				t.Fatalf("rescue Open: %v", err)
-			}
+			require.NoError(t, err, "rescue Open")
 			stream.ReportPathEvent(tc.event)
-			if got := tr.h3Failures.Load(); got != 1 {
-				t.Fatalf("h3Failures after %v = %d, want 1", tc.event, got)
+			{
+				got := tr.h3Failures.Load()
+				require.EqualValues(t, 1, got, "h3Failures after %v = %d, want 1", tc.event, got)
 			}
 			stream.ReportPathEvent(tc.event)
 			stream.ReportPathEvent(transport.PathHealthy)
-			if got := tr.h3Failures.Load(); got != 1 {
-				t.Fatalf("h3 negative feedback must be one-shot: h3Failures = %d, want 1", got)
+			{
+				got := tr.h3Failures.Load()
+				require.EqualValues(t, 1, got, "h3 negative feedback must be one-shot: h3Failures = %d, want 1", got)
 			}
-			if tr.h3CoolingDown() {
-				t.Fatal("one negative result must not arm the h3 rescue cooldown")
-			}
+			require.False(t, tr.h3CoolingDown(), "one negative result must not arm the h3 rescue cooldown")
 		})
 	}
 }
@@ -466,28 +429,19 @@ func TestStatsCarriesH3Congestion(t *testing.T) {
 	}}
 	tr := newTestTransport(primary, secondary, nil)
 
-	if tr.Stats().H3Congestion != nil {
-		t.Fatal("h3 must not be reported before it is built")
-	}
+	require.Nil(t, tr.Stats().H3Congestion, "h3 must not be reported before it is built")
 
 	stream, err := tr.Open(context.Background(), transport.OpenRequest{})
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	if !proxyInvalidateConn(stream) {
-		t.Fatal("proxy invalidate should succeed")
-	}
-	if _, err := tr.Open(context.Background(), transport.OpenRequest{}); err != nil {
-		t.Fatalf("second Open: %v", err)
+	require.NoError(t, err, "Open")
+	require.True(t, proxyInvalidateConn(stream), "proxy invalidate should succeed")
+	{
+		_, err := tr.Open(context.Background(), transport.OpenRequest{})
+		require.NoError(t, err, "second Open")
 	}
 
 	cs := tr.Stats().H3Congestion
-	if cs == nil {
-		t.Fatal("h3 congestion snapshot must survive the failover aggregation")
-	}
-	if cs.Active != "brutal" {
-		t.Fatalf("active = %q, want brutal", cs.Active)
-	}
+	require.NotNil(t, cs, "h3 congestion snapshot must survive the failover aggregation")
+	require.Equal(t, "brutal", cs.Active, "active = %q, want brutal", cs.Active)
 }
 
 // h3 的逐槽位状态来自 secondary 自己的 Stats；failover 汇总不能只留下计数而丢掉列表。
@@ -502,19 +456,17 @@ func TestStatsCarriesH3SlotStatus(t *testing.T) {
 	}}
 	tr := newTestTransport(primary, secondary, nil)
 
-	if got := tr.Stats().H3ConnsStatus; got != "" {
-		t.Fatalf("h3 slot status before the pool is built = %q, want empty", got)
+	{
+		got := tr.Stats().H3ConnsStatus
+		require.Empty(t, got, "h3 slot status before the pool is built = %q, want empty", got)
 	}
-	if _, err := tr.secondaryTransport(); err != nil {
-		t.Fatalf("build secondary: %v", err)
+	{
+		_, err := tr.secondaryTransport()
+		require.NoError(t, err, "build secondary")
 	}
 	got := tr.Stats()
-	if got.H3ConnsStatus != status {
-		t.Fatalf("h3 slot status = %q, want %q", got.H3ConnsStatus, status)
-	}
-	if got.PriorityConnsStatus != "[0:1:active]" {
-		t.Fatalf("primary slot status = %q, must stay the h2 pool's", got.PriorityConnsStatus)
-	}
+	require.Equal(t, status, got.H3ConnsStatus, "h3 slot status = %q, want %q", got.H3ConnsStatus, status)
+	require.Equal(t, "[0:1:active]", got.PriorityConnsStatus, "primary slot status = %q, must stay the h2 pool's", got.PriorityConnsStatus)
 }
 
 // 开流阶段失败同样说明 h2 不可用：本次如实报错，下一次直接走 h3。
@@ -523,15 +475,15 @@ func TestPrimaryOpenErrorSwitchesNextRequest(t *testing.T) {
 	secondary := &fakeTransport{}
 	tr := newTestTransport(primary, secondary, nil)
 
-	if _, err := tr.Open(context.Background(), transport.OpenRequest{}); err == nil {
-		t.Fatal("the first request must surface the h2 error")
+	{
+		_, err := tr.Open(context.Background(), transport.OpenRequest{})
+		require.Error(t, err, "the first request must surface the h2 error")
 	}
-	if _, err := tr.Open(context.Background(), transport.OpenRequest{}); err != nil {
-		t.Fatalf("second Open: %v", err)
+	{
+		_, err := tr.Open(context.Background(), transport.OpenRequest{})
+		require.NoError(t, err, "second Open")
 	}
-	if secondary.opened.Load() != 1 {
-		t.Fatalf("h3 opened %d times, want 1", secondary.opened.Load())
-	}
+	require.EqualValues(t, 1, secondary.opened.Load(), "h3 opened %d times, want 1", secondary.opened.Load())
 }
 
 // 服务端明确拒绝（口令/端点错）不是传输层失败：它会由代理层分类，绝不能切换协议。
@@ -542,18 +494,16 @@ func TestRejectionDoesNotSwitch(t *testing.T) {
 	tr := newTestTransport(primary, secondary, nil)
 
 	stream, err := tr.Open(context.Background(), transport.OpenRequest{})
-	if err != nil {
-		t.Fatalf("Open: %v", err)
+	require.NoError(t, err, "Open")
+	{
+		err := stream.AwaitResponse(context.Background())
+		require.Error(t, err, "the rejection must be returned unchanged")
 	}
-	if err := stream.AwaitResponse(context.Background()); err == nil {
-		t.Fatal("the rejection must be returned unchanged")
+	{
+		_, err := tr.Open(context.Background(), transport.OpenRequest{})
+		require.NoError(t, err, "second Open")
 	}
-	if _, err := tr.Open(context.Background(), transport.OpenRequest{}); err != nil {
-		t.Fatalf("second Open: %v", err)
-	}
-	if secondary.opened.Load() != 0 {
-		t.Fatal("a rejected handshake must not switch to h3")
-	}
+	require.EqualValues(t, 0, secondary.opened.Load(), "a rejected handshake must not switch to h3")
 }
 
 // h3 也失败时记负缓存：后续请求不再尝试 h3。
@@ -563,12 +513,14 @@ func TestH3FailureIsCached(t *testing.T) {
 	tr := newTestTransport(primary, secondary, nil)
 
 	for range 3 {
-		if _, err := tr.Open(context.Background(), transport.OpenRequest{}); err == nil {
-			t.Fatal("expected an error when both transports fail")
+		{
+			_, err := tr.Open(context.Background(), transport.OpenRequest{})
+			require.Error(t, err, "expected an error when both transports fail")
 		}
 	}
-	if got := secondary.opened.Load(); got != 1 {
-		t.Fatalf("h3 opened %d times, want 1 (negative cache)", got)
+	{
+		got := secondary.opened.Load()
+		require.EqualValues(t, 1, got, "h3 opened %d times, want 1 (negative cache)", got)
 	}
 }
 
@@ -578,13 +530,9 @@ func TestBootstrapSentIsForwarded(t *testing.T) {
 	tr := newTestTransport(&fakeTransport{stream: inner}, &fakeTransport{}, nil)
 
 	stream, err := tr.Open(context.Background(), transport.OpenRequest{})
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
+	require.NoError(t, err, "Open")
 	stream.MarkBootstrapSent()
-	if inner.bootstrapped.Load() != 1 {
-		t.Fatalf("inner MarkBootstrapSent called %d times, want 1", inner.bootstrapped.Load())
-	}
+	require.EqualValues(t, 1, inner.bootstrapped.Load(), "inner MarkBootstrapSent called %d times, want 1", inner.bootstrapped.Load())
 }
 
 // h2 恢复后要能切回：退避探测成功即清掉判死状态，下一次 Open 重新走 h2。
@@ -595,31 +543,18 @@ func TestRecoverySwitchesBack(t *testing.T) {
 	tr.cfg.ProbeToken = "token"
 
 	stream, err := tr.Open(context.Background(), transport.OpenRequest{})
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	if !proxyInvalidateConn(stream) {
-		t.Fatal("proxy invalidate should succeed")
-	}
-	if !tr.h2Down.Load() {
-		t.Fatal("h2 must be marked down after PathDead")
-	}
+	require.NoError(t, err, "Open")
+	require.True(t, proxyInvalidateConn(stream), "proxy invalidate should succeed")
+	require.True(t, tr.h2Down.Load(), "h2 must be marked down after PathDead")
 
-	deadline := time.Now().Add(3 * time.Second)
-	for tr.h2Down.Load() && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if tr.h2Down.Load() {
-		t.Fatal("h2 was never marked recovered")
-	}
+	require.Eventually(t, func() bool { return !tr.h2Down.Load() }, 3*time.Second, 5*time.Millisecond, "h2 was never marked recovered")
 
 	before := primary.opened.Load()
-	if _, err := tr.Open(context.Background(), transport.OpenRequest{}); err != nil {
-		t.Fatalf("Open after recovery: %v", err)
+	{
+		_, err := tr.Open(context.Background(), transport.OpenRequest{})
+		require.NoError(t, err, "Open after recovery")
 	}
-	if primary.opened.Load() != before+1 {
-		t.Fatal("requests must go back to h2 after recovery")
-	}
+	require.Equal(t, before+1, primary.opened.Load(), "requests must go back to h2 after recovery")
 }
 
 // 写 bootstrap 记录失败（h2 拨号被阻断时就是这样）必须让代理层换流重试，且重试落到 h3：
@@ -631,22 +566,15 @@ func TestPrimaryWriteFailureRetriesOnH3(t *testing.T) {
 	tr := newTestTransport(primary, secondary, nil)
 
 	stream, err := tr.Open(context.Background(), transport.OpenRequest{})
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
+	require.NoError(t, err, "Open")
 	_, writeErr := stream.Write([]byte("bootstrap"))
-	if !errors.Is(writeErr, io.ErrClosedPipe) {
-		t.Fatalf("write error = %v, want it to wrap io.ErrClosedPipe so the proxy retries", writeErr)
+	require.ErrorIs(t, writeErr, io.ErrClosedPipe, "write error = %v, want it to wrap io.ErrClosedPipe so the proxy retries", writeErr)
+	require.True(t, tr.h2Down.Load(), "a failed bootstrap write must mark h2 down")
+	{
+		_, err := tr.Open(context.Background(), transport.OpenRequest{})
+		require.NoError(t, err, "retry Open")
 	}
-	if !tr.h2Down.Load() {
-		t.Fatal("a failed bootstrap write must mark h2 down")
-	}
-	if _, err := tr.Open(context.Background(), transport.OpenRequest{}); err != nil {
-		t.Fatalf("retry Open: %v", err)
-	}
-	if secondary.opened.Load() != 1 {
-		t.Fatalf("h3 opened %d times, want 1", secondary.opened.Load())
-	}
+	require.EqualValues(t, 1, secondary.opened.Load(), "h3 opened %d times, want 1", secondary.opened.Load())
 }
 
 // bootstrap 之后的写失败是流级收尾（目标先关、服务端 handler 返回），不能判死整条传输，
@@ -658,24 +586,17 @@ func TestLateWriteDoesNotJudgeH2(t *testing.T) {
 	tr := newTestTransport(primary, secondary, nil)
 
 	stream, err := tr.Open(context.Background(), transport.OpenRequest{})
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
+	require.NoError(t, err, "Open")
 	stream.MarkBootstrapSent()
 
 	_, writeErr := stream.Write([]byte("late"))
-	if errors.Is(writeErr, io.ErrClosedPipe) {
-		t.Fatal("a post-bootstrap write error must keep its original type")
+	require.NotErrorIs(t, writeErr, io.ErrClosedPipe, "a post-bootstrap write error must keep its original type")
+	require.False(t, tr.h2Down.Load(), "a post-bootstrap write failure must not mark h2 down")
+	{
+		_, err := tr.Open(context.Background(), transport.OpenRequest{})
+		require.NoError(t, err, "second Open")
 	}
-	if tr.h2Down.Load() {
-		t.Fatal("a post-bootstrap write failure must not mark h2 down")
-	}
-	if _, err := tr.Open(context.Background(), transport.OpenRequest{}); err != nil {
-		t.Fatalf("second Open: %v", err)
-	}
-	if secondary.opened.Load() != 0 {
-		t.Fatal("the next request must still use h2")
-	}
+	require.EqualValues(t, 0, secondary.opened.Load(), "the next request must still use h2")
 }
 
 // h3 的连接换代由连接池自己重拨：单条 QUIC 连接死掉不能被记成"服务端不支持 h3"。
@@ -685,26 +606,20 @@ func TestH3StreamDeathDoesNotDisableH3(t *testing.T) {
 	secondary := &fakeTransport{stream: h3Stream}
 	tr := newTestTransport(primary, secondary, nil)
 
-	if _, err := tr.Open(context.Background(), transport.OpenRequest{}); err == nil {
-		t.Fatal("the first request must surface the h2 error")
+	{
+		_, err := tr.Open(context.Background(), transport.OpenRequest{})
+		require.Error(t, err, "the first request must surface the h2 error")
 	}
 	stream, err := tr.Open(context.Background(), transport.OpenRequest{})
-	if err != nil {
-		t.Fatalf("rescue Open: %v", err)
-	}
-	if !proxyInvalidateConn(stream) {
-		t.Fatal("proxy invalidate should succeed")
-	}
+	require.NoError(t, err, "rescue Open")
+	require.True(t, proxyInvalidateConn(stream), "proxy invalidate should succeed")
 
-	if tr.h3Unsupported.Load() {
-		t.Fatal("a dead QUIC connection must not disable h3 for the process")
+	require.False(t, tr.h3Unsupported.Load(), "a dead QUIC connection must not disable h3 for the process")
+	{
+		_, err := tr.Open(context.Background(), transport.OpenRequest{})
+		require.NoError(t, err, "second Open")
 	}
-	if _, err := tr.Open(context.Background(), transport.OpenRequest{}); err != nil {
-		t.Fatalf("second Open: %v", err)
-	}
-	if secondary.opened.Load() != 2 {
-		t.Fatalf("h3 opened %d times, want 2", secondary.opened.Load())
-	}
+	require.EqualValues(t, 2, secondary.opened.Load(), "h3 opened %d times, want 2", secondary.opened.Load())
 }
 
 // h3 流不带 onDead（连接换代由池重拨）：兄弟流判死让整代作废后，其余流读到的
@@ -715,19 +630,17 @@ func TestH3RetiredReadDoesNotPanic(t *testing.T) {
 	secondary := &fakeTransport{stream: retired}
 	tr := newTestTransport(primary, secondary, nil)
 
-	if _, err := tr.Open(context.Background(), transport.OpenRequest{}); err == nil {
-		t.Fatal("the first request must surface the h2 error")
+	{
+		_, err := tr.Open(context.Background(), transport.OpenRequest{})
+		require.Error(t, err, "the first request must surface the h2 error")
 	}
 	stream, err := tr.Open(context.Background(), transport.OpenRequest{})
-	if err != nil {
-		t.Fatalf("rescue Open: %v", err)
+	require.NoError(t, err, "rescue Open")
+	{
+		_, readErr := stream.Read(make([]byte, 4))
+		require.ErrorIs(t, readErr, transport.ErrConnRetired, "read error = %v, want ErrConnRetired to pass through", readErr)
 	}
-	if _, readErr := stream.Read(make([]byte, 4)); !errors.Is(readErr, transport.ErrConnRetired) {
-		t.Fatalf("read error = %v, want ErrConnRetired to pass through", readErr)
-	}
-	if tr.h3Unsupported.Load() {
-		t.Fatal("a retired QUIC generation must not disable h3")
-	}
+	require.False(t, tr.h3Unsupported.Load(), "a retired QUIC generation must not disable h3")
 }
 
 // 恢复探测必须在 Close 时退出：h2 判死期间关闭客户端，不能让 goroutine 一直对已关闭的
@@ -739,28 +652,17 @@ func TestRecoveryStopsOnClose(t *testing.T) {
 	tr.cfg.ProbeToken = "token"
 
 	stream, err := tr.Open(context.Background(), transport.OpenRequest{})
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	if !proxyInvalidateConn(stream) {
-		t.Fatal("proxy invalidate should succeed")
-	}
+	require.NoError(t, err, "Open")
+	require.True(t, proxyInvalidateConn(stream), "proxy invalidate should succeed")
 
 	// 先确认探测确实在跑，否则"Close 后不再增加"没有意义。
-	deadline := time.Now().Add(2 * time.Second)
-	for primary.opened.Load() < 2 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if primary.opened.Load() < 2 {
-		t.Fatal("recovery probing never started")
-	}
+	require.Eventually(t, func() bool { return primary.opened.Load() >= 2 }, 2*time.Second, 5*time.Millisecond, "recovery probing never started")
 
-	if err := tr.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
+	{
+		err := tr.Close()
+		require.NoError(t, err, "Close")
 	}
 	after := primary.opened.Load()
-	time.Sleep(120 * time.Millisecond)
-	if got := primary.opened.Load(); got != after {
-		t.Fatalf("recovery kept probing after Close: %d -> %d", after, got)
-	}
+	require.Never(t, func() bool { return primary.opened.Load() != after }, 120*time.Millisecond, 5*time.Millisecond,
+		"recovery kept probing after Close: opened changed from %d", after)
 }

@@ -17,6 +17,7 @@ import (
 	"github.com/nange/easyss/v3/stats"
 	"github.com/nange/easyss/v3/transport"
 	"github.com/nange/easyss/v3/transport/internal/probeutil"
+	"github.com/stretchr/testify/require"
 )
 
 const testProbePayloadSize = 64 * 1024
@@ -25,22 +26,16 @@ const testProbePayloadSize = 64 * 1024
 func newProbeServer(t *testing.T, payloadSize int) (*httptest.Server, string) {
 	t.Helper()
 	masterKey, err := crypto.DeriveMasterKey("test-password")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	token, err := crypto.ProbeToken(masterKey)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	payload := make([]byte, payloadSize)
 	for i := range payload {
 		payload[i] = byte(i)
 	}
 	// 这里的探针测试只覆盖成功路径，回退页面由 nil（内置实例）承担。
 	h, err := handler.NewProbeHandler(masterKey, payload, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	ts := httptest.NewUnstartedServer(h)
 	ts.EnableHTTP2 = true
 	ts.StartTLS()
@@ -78,9 +73,7 @@ func TestProbeStreamRejectsNonPayloadContentType(t *testing.T) {
 		Factory:   realFactory{tlsCfg: &tls.Config{InsecureSkipVerify: true}}, //nolint:gosec // 测试服务器证书
 		Timeouts:  config.Timeouts{Base: time.Second},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	t.Cleanup(func() { _ = tr.Close() })
 
 	stream, err := tr.Open(context.Background(), transport.OpenRequest{
@@ -88,15 +81,11 @@ func TestProbeStreamRejectsNonPayloadContentType(t *testing.T) {
 		Salt:     "dGVzdHNhbHR0ZXN0c2FsdA",
 		Probe:    true,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	defer stream.Close() //nolint:errcheck
 
 	err = stream.AwaitResponse(context.Background())
-	if !transport.IsProbeContentTypeMismatch(err) {
-		t.Fatalf("AwaitResponse err = %v, want ProbeContentTypeError", err)
-	}
+	require.True(t, transport.IsProbeContentTypeMismatch(err), "AwaitResponse err = %v, want ProbeContentTypeError", err)
 }
 
 func TestSlotProberFast(t *testing.T) {
@@ -106,16 +95,13 @@ func TestSlotProberFast(t *testing.T) {
 	stats.ResetCounters()
 	speed, verdict := prober.probe(context.Background(), newProbeSlot())
 
-	if verdict != probeFast {
-		t.Fatalf("verdict = %v, want probeFast (speed %v)", verdict, speed)
-	}
-	if speed < float64(config.DegradedThroughputThreshold) {
-		t.Fatalf("speed %v below the degraded threshold", speed)
-	}
+	require.Equal(t, probeFast, verdict, "verdict = %v, want probeFast (speed %v)", verdict, speed)
+	require.GreaterOrEqual(t, speed, float64(config.DegradedThroughputThreshold), "speed %v below the degraded threshold", speed)
 	// 成功的探测必须贡献一个纯路径 RTT 样本（响应头到达 ->
 	// 首个响应体块），与按请求采样的口径一致。
-	if got := stats.Collect().RTTCount; got != 1 {
-		t.Fatalf("RTTCount = %d, want 1 after a fast probe", got)
+	{
+		got := stats.Collect().RTTCount
+		require.Equal(t, int64(1), got, "RTTCount = %d, want 1 after a fast probe", got)
 	}
 }
 
@@ -129,16 +115,11 @@ func TestSlotProberCountsHeadProbes(t *testing.T) {
 	slot := newProbeSlot()
 	for range 2 {
 		alive, ok := prober.alive(context.Background(), slot.generation())
-		if !ok || !alive {
-			t.Fatalf("alive = (%v, %v), want (true, true)", alive, ok)
-		}
+		require.False(t, !ok || !alive, "alive = (%v, %v), want (true, true)", alive, ok)
 	}
 
 	snap := stats.Collect()
-	if snap.SlotProbes != 2 || snap.SlotProbeHead != 2 || snap.SlotProbeGet != 0 {
-		t.Fatalf("slot probes total/get/head = %d/%d/%d, want 2/0/2",
-			snap.SlotProbes, snap.SlotProbeGet, snap.SlotProbeHead)
-	}
+	require.False(t, snap.SlotProbes != 2 || snap.SlotProbeHead != 2 || snap.SlotProbeGet != 0, "slot probes total/get/head = %d/%d/%d, want 2/0/2", snap.SlotProbes, snap.SlotProbeGet, snap.SlotProbeHead)
 }
 
 // 载荷长度是服务端侧的可调参数：客户端接受服务端声明的任意可测长度，否则调整
@@ -148,8 +129,9 @@ func TestSlotProberAcceptsAnyServerPayloadSize(t *testing.T) {
 		ts, token := newProbeServer(t, size)
 		prober := &slotProber{serverURL: ts.URL, token: token}
 
-		if _, verdict := prober.probe(context.Background(), newProbeSlot()); verdict != probeFast {
-			t.Fatalf("payload size %d: verdict = %v, want probeFast", size, verdict)
+		{
+			_, verdict := prober.probe(context.Background(), newProbeSlot())
+			require.Equal(t, probeFast, verdict, "payload size %d: verdict = %v, want probeFast", size, verdict)
 		}
 	}
 }
@@ -182,8 +164,9 @@ func TestSlotProberInconclusiveOnUnmeasurableLength(t *testing.T) {
 			t.Cleanup(ts.Close)
 			prober := &slotProber{serverURL: ts.URL, token: "unused"}
 
-			if _, verdict := prober.probe(context.Background(), newProbeSlot()); verdict != probeInconclusive {
-				t.Fatalf("verdict = %v, want probeInconclusive", verdict)
+			{
+				_, verdict := prober.probe(context.Background(), newProbeSlot())
+				require.Equal(t, probeInconclusive, verdict, "verdict = %v, want probeInconclusive", verdict)
 			}
 		})
 	}
@@ -202,12 +185,8 @@ func TestSlotProberSlowOnEmptyBody(t *testing.T) {
 
 	speed, verdict := prober.probe(context.Background(), newProbeSlot())
 
-	if verdict != probeSlow {
-		t.Fatalf("verdict = %v, want probeSlow (speed %v)", verdict, speed)
-	}
-	if speed != 0 {
-		t.Fatalf("speed = %v, want 0", speed)
-	}
+	require.Equal(t, probeSlow, verdict, "verdict = %v, want probeSlow (speed %v)", verdict, speed)
+	require.InDelta(t, 0, speed, 0, "speed = %v, want 0", speed)
 }
 
 // 服务端提前结束这条流（RST_STREAM）时，按已到达字节算出的吞吐不可比：最快的首块不能
@@ -227,9 +206,7 @@ func TestSlotProberTruncatedPayloadIsSlow(t *testing.T) {
 
 	speed, verdict := prober.probe(context.Background(), newProbeSlot())
 
-	if verdict != probeSlow {
-		t.Fatalf("verdict = %v (speed %v), want probeSlow for a truncated payload", verdict, speed)
-	}
+	require.Equal(t, probeSlow, verdict, "verdict = %v (speed %v), want probeSlow for a truncated payload", verdict, speed)
 }
 
 // 探测自身超时不是"慢"的证据：超时只说明预算用完，不代表服务端截断了载荷。先跑一次完整
@@ -256,8 +233,9 @@ func TestSlotProberTimeoutUsesDeliveredRate(t *testing.T) {
 	prober := &slotProber{serverURL: ts.URL, token: "unused"}
 	slot := newProbeSlot()
 
-	if _, verdict := prober.probe(context.Background(), slot); verdict != probeFast {
-		t.Fatalf("warm-up verdict = %v, want probeFast", verdict)
+	{
+		_, verdict := prober.probe(context.Background(), slot)
+		require.Equal(t, probeFast, verdict, "warm-up verdict = %v, want probeFast", verdict)
 	}
 
 	// 调用方的截止时间比 ProbeTimeout 早：载荷送不完是预算不足，不是服务端截断。
@@ -265,9 +243,7 @@ func TestSlotProberTimeoutUsesDeliveredRate(t *testing.T) {
 	defer cancel()
 	speed, verdict := prober.probe(ctx, slot)
 
-	if verdict != probeFast {
-		t.Fatalf("verdict = %v (speed %v), want probeFast: a deadline is not a slow verdict", verdict, speed)
-	}
+	require.Equal(t, probeFast, verdict, "verdict = %v (speed %v), want probeFast: a deadline is not a slow verdict", verdict, speed)
 }
 
 func TestSlotProberUnsupportedOnHTML(t *testing.T) {
@@ -282,9 +258,7 @@ func TestSlotProberUnsupportedOnHTML(t *testing.T) {
 
 	_, verdict := prober.probe(context.Background(), newProbeSlot())
 
-	if verdict != probeUnsupported {
-		t.Fatalf("verdict = %v, want probeUnsupported", verdict)
-	}
+	require.Equal(t, probeUnsupported, verdict, "verdict = %v, want probeUnsupported", verdict)
 }
 
 func TestSlotProberInconclusiveOnErrorStatus(t *testing.T) {
@@ -296,9 +270,7 @@ func TestSlotProberInconclusiveOnErrorStatus(t *testing.T) {
 
 	_, verdict := prober.probe(context.Background(), newProbeSlot())
 
-	if verdict != probeInconclusive {
-		t.Fatalf("verdict = %v, want probeInconclusive", verdict)
-	}
+	require.Equal(t, probeInconclusive, verdict, "verdict = %v, want probeInconclusive", verdict)
 }
 
 func TestSlotProberInconclusiveOnDialError(t *testing.T) {
@@ -310,9 +282,7 @@ func TestSlotProberInconclusiveOnDialError(t *testing.T) {
 
 	_, verdict := prober.probe(context.Background(), newProbeSlot())
 
-	if verdict != probeInconclusive {
-		t.Fatalf("verdict = %v, want probeInconclusive", verdict)
-	}
+	require.Equal(t, probeInconclusive, verdict, "verdict = %v, want probeInconclusive", verdict)
 }
 
 // TestSlotProberWithoutConnectionCannotJudge 是 alive 那条不变量的另一半：这一代没有连接时
@@ -333,11 +303,13 @@ func TestSlotProberWithoutConnectionCannotJudge(t *testing.T) {
 	})
 	// gen.conn 保持为空：这一代的连接已经不在了。
 
-	if _, verdict := prober.probe(context.Background(), s); verdict != probeInconclusive {
-		t.Fatalf("verdict = %v, want probeInconclusive without a connection", verdict)
+	{
+		_, verdict := prober.probe(context.Background(), s)
+		require.Equal(t, probeInconclusive, verdict, "verdict = %v, want probeInconclusive without a connection", verdict)
 	}
-	if got := dials.Load(); got != 0 {
-		t.Fatalf("dials = %d, want 0: a generation without a connection must not be dialed", got)
+	{
+		got := dials.Load()
+		require.Zero(t, got, "dials = %d, want 0: a generation without a connection must not be dialed", got)
 	}
 }
 
@@ -364,16 +336,16 @@ func TestSlotProberAliveWithoutConnectionCannotJudge(t *testing.T) {
 	// gen.conn 保持为空：这一代的连接已经不在了。
 
 	alive, ok := prober.alive(context.Background(), gen)
-	if ok || alive {
-		t.Fatalf("alive = (%v, %v), want (false, false) without a connection", alive, ok)
-	}
-	if got := dials.Load(); got != 0 {
-		t.Fatalf("dials = %d, want 0: a generation without a connection must not be dialed", got)
+	require.False(t, ok || alive, "alive = (%v, %v), want (false, false) without a connection", alive, ok)
+	{
+		got := dials.Load()
+		require.Zero(t, got, "dials = %d, want 0: a generation without a connection must not be dialed", got)
 	}
 
 	// 连一代都没有时同理，且不得 panic。
-	if alive, ok := prober.alive(context.Background(), nil); ok || alive {
-		t.Fatalf("alive = (%v, %v), want (false, false) without a generation", alive, ok)
+	{
+		alive, ok := prober.alive(context.Background(), nil)
+		require.False(t, ok || alive, "alive = (%v, %v), want (false, false) without a generation", alive, ok)
 	}
 }
 
@@ -393,9 +365,7 @@ func TestSlotProberAliveEndedProbeContextIsUnknown(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	alive, ok := prober.alive(ctx, gen)
-	if ok || alive {
-		t.Fatalf("alive = (%v, %v), want (false, false) after the probe ctx ended", alive, ok)
-	}
+	require.False(t, ok || alive, "alive = (%v, %v), want (false, false) after the probe ctx ended", alive, ok)
 }
 
 // 判活只能相信被探测的那条连接：这一代的连接已不可用时，net/http 会让同一张池再拨一条
@@ -426,10 +396,9 @@ func TestSlotProberAliveCannotJudgeResponseFromAnotherConnection(t *testing.T) {
 	gen.conn.Store(NewConn(&countingConn{}))
 
 	alive, ok := prober.alive(context.Background(), gen)
-	if ok || alive {
-		t.Fatalf("alive = (%v, %v), want (false, false) when another connection answered", alive, ok)
-	}
-	if got := dials.Load(); got != 1 {
-		t.Fatalf("dials = %d, want 1", got)
+	require.False(t, ok || alive, "alive = (%v, %v), want (false, false) when another connection answered", alive, ok)
+	{
+		got := dials.Load()
+		require.Equal(t, int32(1), got, "dials = %d, want 1", got)
 	}
 }

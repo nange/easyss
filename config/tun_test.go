@@ -1,6 +1,11 @@
 package config
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
 
 // TestNormalizeTunMTU 固定 MTU 归一化的唯一入口：非正值表示"未配置"（取默认值），
 // 越界值取最近的边界。客户端配置、client/tun.New 与提权 helper 都依赖它，
@@ -22,8 +27,9 @@ func TestNormalizeTunMTU(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := NormalizeTunMTU(tc.in); got != tc.want {
-				t.Errorf("NormalizeTunMTU(%d) = %d, want %d", tc.in, got, tc.want)
+			{
+				got := NormalizeTunMTU(tc.in)
+				assert.Equal(t, tc.want, got, "NormalizeTunMTU(%d) = %d, want %d", tc.in, got, tc.want)
 			}
 		})
 	}
@@ -35,8 +41,9 @@ func TestNormalizeTunMTU(t *testing.T) {
 func TestNormalizeTunMTUIsIdempotent(t *testing.T) {
 	for _, in := range []int{-1, 0, 576, MinTunMTU, 1500, 8500, MaxTunMTU, 1 << 20} {
 		once := NormalizeTunMTU(in)
-		if twice := NormalizeTunMTU(once); twice != once {
-			t.Errorf("NormalizeTunMTU(NormalizeTunMTU(%d)) = %d, want %d", in, twice, once)
+		{
+			twice := NormalizeTunMTU(once)
+			assert.Equal(t, once, twice, "NormalizeTunMTU(NormalizeTunMTU(%d)) = %d, want %d", in, twice, once)
 		}
 	}
 }
@@ -44,10 +51,6 @@ func TestNormalizeTunMTUIsIdempotent(t *testing.T) {
 // TestTunMTUBoundsAreConsistent 约束默认值落在合法区间内：默认值越界时
 // NormalizeTunMTU(0) 会被钳制，"未配置"与"默认值"将不再等价。
 func TestTunMTUBoundsAreConsistent(t *testing.T) {
-	if DefaultTunMTU < MinTunMTU || DefaultTunMTU > MaxTunMTU {
-		t.Fatalf("DefaultTunMTU = %d, want within [%d, %d]", DefaultTunMTU, MinTunMTU, MaxTunMTU)
-	}
-	if MinTunMTU < 1280 {
-		t.Errorf("MinTunMTU = %d, want >= 1280 (the IPv6 minimum link MTU)", MinTunMTU)
-	}
+	require.False(t, DefaultTunMTU < MinTunMTU || DefaultTunMTU > MaxTunMTU, "DefaultTunMTU = %d, want within [%d, %d]", DefaultTunMTU, MinTunMTU, MaxTunMTU)
+	assert.GreaterOrEqual(t, MinTunMTU, 1280, "MinTunMTU = %d, want >= 1280 (the IPv6 minimum link MTU)", MinTunMTU)
 }

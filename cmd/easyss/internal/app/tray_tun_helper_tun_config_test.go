@@ -7,6 +7,7 @@ import (
 	"time"
 
 	clientconfig "github.com/nange/easyss/v3/client/config"
+	"github.com/stretchr/testify/require"
 )
 
 // TestHelperTunConfigUDPTimeoutFollowsTimeout 固定 fd 路径与本地路径使用同一个 UDPTimeout
@@ -29,12 +30,8 @@ func TestHelperTunConfigUDPTimeoutFollowsTimeout(t *testing.T) {
 			t.Parallel()
 
 			got := helperTunConfig(&clientconfig.ClientConfig{Timeout: tt.timeout}, 7)
-			if got.UDPTimeout != tt.want {
-				t.Fatalf("helperTunConfig().UDPTimeout = %v, want %v", got.UDPTimeout, tt.want)
-			}
-			if got.DeviceFD != 7 {
-				t.Fatalf("helperTunConfig().DeviceFD = %d, want 7", got.DeviceFD)
-			}
+			require.Equal(t, tt.want, got.UDPTimeout, "helperTunConfig().UDPTimeout = %v, want %v", got.UDPTimeout, tt.want)
+			require.Equal(t, 7, got.DeviceFD, "helperTunConfig().DeviceFD = %d, want 7", got.DeviceFD)
 		})
 	}
 }

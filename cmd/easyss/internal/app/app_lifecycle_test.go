@@ -57,7 +57,7 @@ func TestAppStartStopIsRaceFree(t *testing.T) {
 	wg.Wait()
 	select {
 	case err := <-writeErr:
-		t.Fatalf("Start/Stop: %v", err)
+		require.NoError(t, err, "Start/Stop")
 	default:
 	}
 	require.Nil(t, a.currentCore(), "全部 Stop 之后不应还有核心")
@@ -92,7 +92,7 @@ func TestAppStartResetsSessionState(t *testing.T) {
 	require.NoError(t, a.Start())
 	t.Cleanup(a.Stop)
 
-	require.Nil(t, a.currentStartupWarn())
+	require.NoError(t, a.currentStartupWarn())
 	a.sess.mu.Lock()
 	skipped := a.sess.tunSkippedForNetwork
 	a.sess.mu.Unlock()
@@ -131,7 +131,7 @@ func TestAppStartupWarnAccessIsRaceFree(t *testing.T) {
 	})
 
 	wg.Wait()
-	require.Nil(t, a.currentStartupWarn())
+	require.NoError(t, a.currentStartupWarn())
 }
 
 // TestUpdateConfigIsRaceFreeAndLossless 固定配置快照的 copy-on-write 契约：并发读者与发布

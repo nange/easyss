@@ -4,6 +4,8 @@ import (
 	"errors"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 // 发起判定与对外排期必须来自同一个时间门禁：取较晚的退避/排期/冷却截止时间，
@@ -36,12 +38,8 @@ func TestProbeGateAndScheduleShareDeadline(t *testing.T) {
 	gate := tr.probeLaunchGateLocked(base, false)
 	schedule := tr.probeScheduleAtLocked(base)
 	tr.stateMu.Unlock()
-	if gate.ready || !gate.retryAt.Equal(base.Add(20*time.Minute)) {
-		t.Fatalf("periodic gate = %+v, want retryAt at the later backoff", gate)
-	}
-	if !schedule.Equal(gate.retryAt) {
-		t.Fatalf("periodic schedule = %v, want gate retryAt %v", schedule, gate.retryAt)
-	}
+	require.False(t, gate.ready || !gate.retryAt.Equal(base.Add(20*time.Minute)), "periodic gate = %+v, want retryAt at the later backoff", gate)
+	require.True(t, schedule.Equal(gate.retryAt), "periodic schedule = %v, want gate retryAt %v", schedule, gate.retryAt)
 
 	// 待办 urgent 让周期探针让位；排期改看 urgent 短退避，不被很远的周期排期遮住。
 	reset()
@@ -54,15 +52,9 @@ func TestProbeGateAndScheduleShareDeadline(t *testing.T) {
 	urgentGate := tr.probeLaunchGateLocked(base, true)
 	schedule = tr.probeScheduleAtLocked(base)
 	tr.stateMu.Unlock()
-	if periodicGate.ready || !periodicGate.retryAt.IsZero() {
-		t.Fatalf("periodic gate while urgent pending = %+v, want blocked without schedule", periodicGate)
-	}
-	if urgentGate.ready || !urgentGate.retryAt.Equal(base.Add(2*time.Minute)) {
-		t.Fatalf("urgent gate = %+v, want retryAt at urgent backoff", urgentGate)
-	}
-	if !schedule.Equal(urgentGate.retryAt) {
-		t.Fatalf("schedule while urgent pending = %v, want %v", schedule, urgentGate.retryAt)
-	}
+	require.False(t, periodicGate.ready || !periodicGate.retryAt.IsZero(), "periodic gate while urgent pending = %+v, want blocked without schedule", periodicGate)
+	require.False(t, urgentGate.ready || !urgentGate.retryAt.Equal(base.Add(2*time.Minute)), "urgent gate = %+v, want retryAt at urgent backoff", urgentGate)
+	require.True(t, schedule.Equal(urgentGate.retryAt), "schedule while urgent pending = %v, want %v", schedule, urgentGate.retryAt)
 
 	// 冷却截止时间晚于内部排期时，两者都取冷却截止时间。
 	reset()
@@ -72,12 +64,8 @@ func TestProbeGateAndScheduleShareDeadline(t *testing.T) {
 	gate = tr.probeLaunchGateLocked(base, false)
 	schedule = tr.probeScheduleAtLocked(base)
 	tr.stateMu.Unlock()
-	if gate.ready || !gate.retryAt.Equal(base.Add(40*time.Minute)) {
-		t.Fatalf("cooldown gate = %+v, want retryAt at cooldown deadline", gate)
-	}
-	if !schedule.Equal(gate.retryAt) {
-		t.Fatalf("cooldown schedule = %v, want gate retryAt %v", schedule, gate.retryAt)
-	}
+	require.False(t, gate.ready || !gate.retryAt.Equal(base.Add(40*time.Minute)), "cooldown gate = %+v, want retryAt at cooldown deadline", gate)
+	require.True(t, schedule.Equal(gate.retryAt), "cooldown schedule = %v, want gate retryAt %v", schedule, gate.retryAt)
 
 	// healForce 由恢复事件立即发起，nextProbeAt 再远也不能拖住它；排期视图同样不能再报未来时间。
 	reset()
@@ -87,12 +75,8 @@ func TestProbeGateAndScheduleShareDeadline(t *testing.T) {
 	gate = tr.probeLaunchGateLocked(base, false)
 	schedule = tr.probeScheduleAtLocked(base)
 	tr.stateMu.Unlock()
-	if !gate.ready || !gate.healForce || !gate.bypassIdle {
-		t.Fatalf("heal gate = %+v, want an immediate force probe", gate)
-	}
-	if !schedule.IsZero() {
-		t.Fatalf("heal schedule = %v, want no future schedule because the probe is due now", schedule)
-	}
+	require.False(t, !gate.ready || !gate.healForce || !gate.bypassIdle, "heal gate = %+v, want an immediate force probe", gate)
+	require.True(t, schedule.IsZero(), "heal schedule = %v, want no future schedule because the probe is due now", schedule)
 
 	// 事件/永久阻塞没有未来排期。
 	reset()
@@ -104,7 +88,5 @@ func TestProbeGateAndScheduleShareDeadline(t *testing.T) {
 	gate = tr.probeLaunchGateLocked(base, false)
 	schedule = tr.probeScheduleAtLocked(base)
 	tr.stateMu.Unlock()
-	if gate.ready || !gate.retryAt.IsZero() || !schedule.IsZero() {
-		t.Fatalf("h2Down gate = %+v schedule = %v, want blocked with no future schedule", gate, schedule)
-	}
+	require.False(t, gate.ready || !gate.retryAt.IsZero() || !schedule.IsZero(), "h2Down gate = %+v schedule = %v, want blocked with no future schedule", gate, schedule)
 }

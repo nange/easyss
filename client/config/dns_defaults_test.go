@@ -2,8 +2,10 @@ package config
 
 import (
 	"net"
-	"slices"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // TestDirectDNSServersInvariants 钉住内置直连 DNS 池的两条不变量：
@@ -15,20 +17,12 @@ func TestDirectDNSServersInvariants(t *testing.T) {
 
 	for _, addr := range DirectDNSServers {
 		host, port, err := net.SplitHostPort(addr)
-		if err != nil {
-			t.Fatalf("DirectDNSServers entry %q is not host:port: %v", addr, err)
-		}
-		if port != "53" {
-			t.Errorf("DirectDNSServers entry %q uses port %q, want 53", addr, port)
-		}
+		require.NoError(t, err, "DirectDNSServers entry %q is not host:port", addr)
+		assert.Equal(t, "53", port, "DirectDNSServers entry %q uses port %q, want 53", addr, port)
 		ip := net.ParseIP(host)
-		if ip == nil {
-			t.Fatalf("DirectDNSServers entry %q has an unparsable host %q", addr, host)
-		}
+		require.NotNil(t, ip, "DirectDNSServers entry %q has an unparsable host %q", addr, host)
 		if ip.To4() != nil {
-			if seenIPv6 {
-				t.Errorf("IPv4 entry %q must not follow an IPv6 entry", addr)
-			}
+			assert.False(t, seenIPv6, "IPv4 entry %q must not follow an IPv6 entry", addr)
 			if firstIPv4 == "" {
 				firstIPv4 = host
 			}
@@ -38,12 +32,8 @@ func TestDirectDNSServersInvariants(t *testing.T) {
 	}
 
 	for _, want := range []string{"114.114.114.114:53", "123.123.123.123:53"} {
-		if !slices.Contains(DirectDNSServers, want) {
-			t.Errorf("DirectDNSServers is missing %q", want)
-		}
+		assert.Contains(t, DirectDNSServers, want, "DirectDNSServers is missing %q", want)
 	}
 
-	if firstIPv4 != DefaultSystemDNS {
-		t.Errorf("DefaultSystemDNS = %q, want the first IPv4 entry %q", DefaultSystemDNS, firstIPv4)
-	}
+	assert.Equal(t, DefaultSystemDNS, firstIPv4, "DefaultSystemDNS = %q, want the first IPv4 entry %q", DefaultSystemDNS, firstIPv4)
 }

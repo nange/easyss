@@ -13,7 +13,7 @@ func TestNewReaderStartsAtHint(t *testing.T) {
 	r := NewReader(0, 32768)
 	defer r.Release()
 	assert.Equal(t, Hint, r.Cap())
-	assert.Equal(t, Hint, len(r.Buf()))
+	assert.Len(t, r.Buf(), Hint)
 
 	// 显式 hint 生效，且被归一到池内档位。
 	r2 := NewReader(7000, 32768)
@@ -65,7 +65,7 @@ func TestNewReaderClampsMaxToPoolSize(t *testing.T) {
 	}
 	assert.Equal(t, bytespool.MaxSize, r.Cap(), "增长应停在池的上限")
 	assert.NotNil(t, r.Buf(), "Grow 绝不能让缓冲变成 nil")
-	assert.Equal(t, bytespool.MaxSize, len(r.Buf()), "Buf 的 len 与 cap 必须相等")
+	assert.Len(t, r.Buf(), bytespool.MaxSize, "Buf 的 len 与 cap 必须相等")
 }
 
 // TestReleaseReturnsBufferToPool 固定归还语义：Release 之后该缓冲可被同档位

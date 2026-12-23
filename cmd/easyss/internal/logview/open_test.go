@@ -10,12 +10,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/nange/easyss/v3/util"
+	"github.com/stretchr/testify/require"
 )
 
 // fakeBin 是 fakeLookPath 报告的、也是下面所有预期所用的可执行文件路径。
@@ -73,12 +73,10 @@ func TestWindowsLogViewerArgv(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			argv := windowsLogViewerArgv(tc.path)
-			if got := strings.Join(argv[:4], " "); got != "cmd /c start powershell" {
-				t.Fatalf("launcher = %q, want cmd /c start powershell", got)
-			}
-			if got := argv[len(argv)-1]; got != tc.want {
-				t.Fatalf("script = %q, want %q", got, tc.want)
-			}
+			got := strings.Join(argv[:4], " ")
+			require.Equal(t, "cmd /c start powershell", got, "launcher = %q, want cmd /c start powershell", got)
+			got = argv[len(argv)-1]
+			require.Equal(t, tc.want, got, "script = %q, want %q", got, tc.want)
 		})
 	}
 }
@@ -127,15 +125,14 @@ func TestDarwinLogViewerArgv(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			argv := darwinLogViewerArgv(tc.path)
-			if len(argv) != 5 || argv[0] != "osascript" || argv[1] != "-e" || argv[3] != "-e" {
-				t.Fatalf("argv = %q, want osascript with two -e scripts", argv)
-			}
-			if want := strings.ReplaceAll(tc.want, "{lines}", strconv.Itoa(logTailLines)); argv[2] != want {
-				t.Fatalf("script = %q, want %q", argv[2], want)
-			}
-			if want := `tell application "Terminal" to activate`; argv[4] != want {
-				t.Fatalf("activate script = %q, want %q", argv[4], want)
-			}
+			require.Len(t, argv, 5, "argv = %q, want osascript with two -e scripts", argv)
+			require.Equal(t, "osascript", argv[0], "argv = %q, want osascript with two -e scripts", argv)
+			require.Equal(t, "-e", argv[1], "argv = %q, want osascript with two -e scripts", argv)
+			require.Equal(t, "-e", argv[3], "argv = %q, want osascript with two -e scripts", argv)
+			wantScript := strings.ReplaceAll(tc.want, "{lines}", strconv.Itoa(logTailLines))
+			require.Equal(t, wantScript, argv[2], "script = %q, want %q", argv[2], wantScript)
+			wantActivate := `tell application "Terminal" to activate`
+			require.Equal(t, wantActivate, argv[4], "activate script = %q, want %q", argv[4], wantActivate)
 		})
 	}
 }
@@ -163,9 +160,8 @@ func TestDarwinLogViewerArgvCompiles(t *testing.T) {
 		argv := darwinLogViewerArgv(path)
 		out := filepath.Join(t.TempDir(), "viewer.scpt")
 		cmd := exec.Command(osa, "-o", out, "-e", argv[2], "-e", argv[4])
-		if output, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("osacompile rejected the script for %q: %v\n%s", path, err, output)
-		}
+		output, err := cmd.CombinedOutput()
+		require.NoError(t, err, "osacompile rejected the script for %q: %v\n%s", path, err, output)
 	}
 }
 
@@ -181,9 +177,8 @@ func TestBinName(t *testing.T) {
 	}
 
 	for in, want := range cases {
-		if got := binName(in); got != want {
-			t.Fatalf("binName(%q) = %q, want %q", in, got, want)
-		}
+		got := binName(in)
+		require.Equal(t, want, got, "binName(%q) = %q, want %q", in, got, want)
 	}
 }
 
@@ -277,12 +272,8 @@ func TestLogViewerArgv(t *testing.T) {
 			o.lookPath = fakeLookPath(c.installed...)
 
 			got, err := o.logViewerArgv(logPath)
-			if err != nil {
-				t.Fatalf("logViewerArgv returned an error: %v", err)
-			}
-			if !slices.Equal(got, c.want) {
-				t.Fatalf("unexpected argv:\n got: %q\nwant: %q", got, c.want)
-			}
+			require.NoError(t, err, "logViewerArgv returned an error")
+			require.Equal(t, c.want, got, "unexpected argv:\n got: %q\nwant: %q", got, c.want)
 		})
 	}
 }
@@ -294,14 +285,10 @@ func TestLogViewerArgvQuotesPathsInShellStrings(t *testing.T) {
 
 	const logPath = "/home/nange/Easyss dir/it's.log"
 	got, err := o.logViewerArgv(logPath)
-	if err != nil {
-		t.Fatalf("logViewerArgv returned an error: %v", err)
-	}
+	require.NoError(t, err, "logViewerArgv returned an error")
 
 	want := []string{fakeBin("xfce4-terminal"), "--command", fmt.Sprintf(`tail -n %d -f '/home/nange/Easyss dir/it'\''s.log'`, logTailLines)}
-	if !slices.Equal(got, want) {
-		t.Fatalf("unexpected argv:\n got: %q\nwant: %q", got, want)
-	}
+	require.Equal(t, want, got, "unexpected argv:\n got: %q\nwant: %q", got, want)
 }
 
 func TestLogViewerArgvWithoutTerminal(t *testing.T) {
@@ -310,30 +297,24 @@ func TestLogViewerArgvWithoutTerminal(t *testing.T) {
 	o.lookPath = fakeLookPath()
 
 	_, err := o.logViewerArgv("/tmp/easyss.log")
-	if !errors.Is(err, errNoTerminalEmulator) {
-		t.Fatalf("expected errNoTerminalEmulator, got %v", err)
-	}
+	require.ErrorIs(t, err, errNoTerminalEmulator, "expected errNoTerminalEmulator, got %v", err)
 	// 错误消息必须说明探测了哪些程序：旧版本只报告
 	// "no supported terminal emulator found"，完全没有提示日志查看器
 	// 为什么拒绝打开。
 	for _, bin := range []string{"xdg-terminal-exec", "alacritty", "foot", "gnome-terminal"} {
-		if !strings.Contains(err.Error(), bin) {
-			t.Fatalf("error %q should list the probed terminal %q", err, bin)
-		}
+		require.Contains(t, err.Error(), bin, "error %q should list the probed terminal %q", err, bin)
 	}
 }
 
 func TestOpenLogFileErrors(t *testing.T) {
 	for _, filePath := range []string{"", "   "} {
-		if _, err := testLogOpener().Open(filePath); !errors.Is(err, errLogFileNotConfigured) {
-			t.Fatalf("expected errLogFileNotConfigured for %q, got %v", filePath, err)
-		}
+		_, err := testLogOpener().Open(filePath)
+		require.ErrorIs(t, err, errLogFileNotConfigured, "expected errLogFileNotConfigured for %q, got %v", filePath, err)
 	}
 
 	missing := filepath.Join(t.TempDir(), "not-there.log")
-	if _, err := testLogOpener().Open(missing); !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("expected fs.ErrNotExist for a missing log file, got %v", err)
-	}
+	_, err := testLogOpener().Open(missing)
+	require.ErrorIs(t, err, fs.ErrNotExist, "expected fs.ErrNotExist for a missing log file, got %v", err)
 }
 
 // writeTestLog 写入一个包含 "line 1" .. "line N" 各行的日志文件。
@@ -345,9 +326,8 @@ func writeTestLog(t *testing.T, lines int) string {
 	for i := 1; i <= lines; i++ {
 		content = append(content, fmt.Sprintf("line %d", i))
 	}
-	if err := os.WriteFile(filePath, []byte(strings.Join(content, "\n")+"\n"), 0o600); err != nil {
-		t.Fatalf("write test log: %v", err)
-	}
+	err := os.WriteFile(filePath, []byte(strings.Join(content, "\n")+"\n"), 0o600)
+	require.NoError(t, err, "write test log")
 
 	return filePath
 }
@@ -372,37 +352,24 @@ func TestOpenLogSnapshot(t *testing.T) {
 	o := testLogOpener()
 	opened := stubDefaultApp(&o)
 
-	if err := o.openLogSnapshot(logPath); err != nil {
-		t.Fatalf("openLogSnapshot failed: %v", err)
-	}
-	if *opened == "" {
-		t.Fatal("expected the snapshot to be handed to the default application")
-	}
+	err := o.openLogSnapshot(logPath)
+	require.NoError(t, err, "openLogSnapshot failed")
+	require.NotEmpty(t, *opened, "expected the snapshot to be handed to the default application")
 	t.Cleanup(func() { _ = os.Remove(*opened) })
 
 	info, err := os.Stat(*opened)
-	if err != nil {
-		t.Fatalf("snapshot not found: %v", err)
-	}
+	require.NoError(t, err, "snapshot not found")
 	// 托盘可能以 root 身份运行，因此快照必须对打开它的桌面用户可读。
-	if got := info.Mode().Perm(); got != 0o644 {
-		t.Fatalf("snapshot mode = %o, want 644", got)
-	}
+	got := info.Mode().Perm()
+	require.Equal(t, os.FileMode(0o644), got, "snapshot mode = %o, want 644", got)
 
 	data, err := os.ReadFile(*opened)
-	if err != nil {
-		t.Fatalf("read snapshot: %v", err)
-	}
+	require.NoError(t, err, "read snapshot")
 	content := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
-	if len(content) != logSnapshotLines {
-		t.Fatalf("snapshot has %d lines, want %d", len(content), logSnapshotLines)
-	}
-	if content[0] != fmt.Sprintf("line %d", totalLines-logSnapshotLines+1) {
-		t.Fatalf("snapshot starts at %q, want the tail of the log", content[0])
-	}
-	if last := content[len(content)-1]; last != fmt.Sprintf("line %d", totalLines) {
-		t.Fatalf("snapshot ends at %q, want line %d", last, totalLines)
-	}
+	require.Len(t, content, logSnapshotLines, "snapshot has %d lines, want %d", len(content), logSnapshotLines)
+	require.Equal(t, fmt.Sprintf("line %d", totalLines-logSnapshotLines+1), content[0], "snapshot starts at %q, want the tail of the log", content[0])
+	last := content[len(content)-1]
+	require.Equal(t, fmt.Sprintf("line %d", totalLines), last, "snapshot ends at %q, want line %d", last, totalLines)
 }
 
 // TestOpenLogFileFallsBackWithoutTerminal 覆盖在没有安装任何受支持终端模拟器
@@ -419,25 +386,17 @@ func TestOpenLogFileFallsBackWithoutTerminal(t *testing.T) {
 	opened := stubDefaultApp(&o)
 
 	fallback, err := o.Open(logPath)
-	if err != nil {
-		t.Fatalf("Open failed: %v", err)
-	}
-	if !fallback {
-		t.Fatal("expected the snapshot fallback to be reported")
-	}
-	if *opened == "" {
-		t.Fatal("expected the snapshot to be handed to the default application")
-	}
+	require.NoError(t, err, "Open failed")
+	require.True(t, fallback, "expected the snapshot fallback to be reported")
+	require.NotEmpty(t, *opened, "expected the snapshot to be handed to the default application")
 	t.Cleanup(func() { _ = os.Remove(*opened) })
 }
 
 func TestStartDetached(t *testing.T) {
-	if err := util.StartDetached(nil); err == nil {
-		t.Fatal("expected an error for an empty command")
-	}
-	if err := util.StartDetached([]string{filepath.Join(t.TempDir(), "does-not-exist")}); err == nil {
-		t.Fatal("expected an error for a missing executable")
-	}
+	err := util.StartDetached(nil)
+	require.Error(t, err, "expected an error for an empty command")
+	err = util.StartDetached([]string{filepath.Join(t.TempDir(), "does-not-exist")})
+	require.Error(t, err, "expected an error for a missing executable")
 
 	if runtime.GOOS == "windows" {
 		t.Skip("the true(1) helper is not available on windows")
@@ -447,9 +406,8 @@ func TestStartDetached(t *testing.T) {
 		t.Skipf("true not found: %v", err)
 	}
 	// 必须在不等待子进程的情况下返回。
-	if err := util.StartDetached([]string{trueBin}); err != nil {
-		t.Fatalf("util.StartDetached failed: %v", err)
-	}
+	err = util.StartDetached([]string{trueBin})
+	require.NoError(t, err, "util.StartDetached failed")
 }
 
 // TestLogViewerArgvOnHost 针对运行测试的机器的真实 PATH 解析终端表，
@@ -467,18 +425,17 @@ func TestLogViewerArgvOnHost(t *testing.T) {
 	}
 
 	if term := strings.TrimSpace(os.Getenv("TERMINAL")); term != "" {
-		if bin, lookErr := exec.LookPath(strings.Fields(term)[0]); lookErr == nil && argv[0] != bin {
-			t.Fatalf("$TERMINAL=%q should win, got %q", term, argv[0])
+		bin, lookErr := exec.LookPath(strings.Fields(term)[0])
+		if lookErr == nil {
+			require.Equal(t, bin, argv[0], "$TERMINAL=%q should win, got %q", term, argv[0])
 		}
 	}
 
 	joined := strings.Join(argv, " ")
-	if !strings.Contains(joined, fmt.Sprintf("tail -n %d -f", logTailLines)) || !strings.Contains(joined, logPath) {
-		t.Fatalf("argv %q does not tail %s", argv, logPath)
-	}
-	if _, err := os.Stat(argv[0]); err != nil {
-		t.Fatalf("resolved terminal %q is not executable: %v", argv[0], err)
-	}
+	require.Contains(t, joined, fmt.Sprintf("tail -n %d -f", logTailLines), "argv %q does not tail %s", argv, logPath)
+	require.Contains(t, joined, logPath, "argv %q does not tail %s", argv, logPath)
+	_, err = os.Stat(argv[0])
+	require.NoError(t, err, "resolved terminal %q is not executable", argv[0])
 
 	t.Logf("resolved terminal argv: %q (TERMINAL=%q)", argv, os.Getenv("TERMINAL"))
 }
@@ -497,8 +454,7 @@ func TestFriendlyCatLogError(t *testing.T) {
 	}
 
 	for _, c := range cases {
-		if got := FriendlyError(c.err); got != c.want {
-			t.Fatalf("FriendlyError(%v) = %q, want %q", c.err, got, c.want)
-		}
+		got := FriendlyError(c.err)
+		require.Equal(t, c.want, got, "FriendlyError(%v) = %q, want %q", c.err, got, c.want)
 	}
 }

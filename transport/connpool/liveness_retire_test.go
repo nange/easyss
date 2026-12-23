@@ -3,6 +3,9 @@ package connpool
 import (
 	"context"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func newLivenessRetireSlot(t *testing.T) (*transportSlot, *countingConn, *ownerPool) {
@@ -33,36 +36,31 @@ func TestReverifySlotDiscardsVerdictAfterSoftRetire(t *testing.T) {
 	slot, conn, oldPool := newLivenessRetireSlot(t)
 	oldGen := slot.generation()
 	lease := slot.acquireGeneration()
-	if lease != oldGen {
-		t.Fatalf("acquired generation = %p, want %p", lease, oldGen)
-	}
+	require.Same(t, oldGen, lease, "acquired generation = %p, want %p", lease, oldGen)
 	slot.reverify.Store(true)
 
 	tr := &poolTransport{liveness: func(_ context.Context, gen *slotTransport) (bool, bool) {
-		if gen != oldGen {
-			t.Errorf("liveness generation = %p, want %p", gen, oldGen)
-		}
-		if !slot.retireConnForRetry(oldGen) {
-			t.Error("soft retire of the current generation failed")
-		}
+		assert.Same(t, oldGen, gen, "liveness generation = %p, want %p", gen, oldGen)
+		assert.True(t, slot.retireConnForRetry(oldGen), "soft retire of the current generation failed")
 		return false, true
 	}}
 	tr.reverifySlot(context.Background(), slot)
 
-	if got := conn.closes.Load(); got != 0 {
-		t.Fatalf("retired connection closed %d times, want 0 while its lease is active", got)
+	{
+		got := conn.closes.Load()
+		require.Zero(t, got, "retired connection closed %d times, want 0 while its lease is active", got)
 	}
-	if got := oldPool.closes.Load(); got != 0 {
-		t.Fatalf("retired pool closed %d times, want 0 while its lease is active", got)
+	{
+		got := oldPool.closes.Load()
+		require.Zero(t, got, "retired pool closed %d times, want 0 while its lease is active", got)
 	}
-	if slot.reverify.Load() {
-		t.Fatal("the suspicion must be cleared after the discarded verdict")
-	}
+	require.False(t, slot.reverify.Load(), "the suspicion must be cleared after the discarded verdict")
 
 	slot.releaseLease(oldGen)
 	waitFor(t, "soft-retired pool closed after its last lease", func() bool { return oldPool.closes.Load() == 1 })
-	if got := conn.closes.Load(); got != 0 {
-		t.Fatalf("retired connection closed %d times after the pool drained, want 0 hard closes", got)
+	{
+		got := conn.closes.Load()
+		require.Zero(t, got, "retired connection closed %d times after the pool drained, want 0 hard closes", got)
 	}
 }
 
@@ -71,20 +69,14 @@ func TestConnAliveDiscardsVerdictAfterSoftRetire(t *testing.T) {
 	slot, conn, oldPool := newLivenessRetireSlot(t)
 	oldGen := slot.generation()
 	lease := slot.acquireGeneration()
-	if lease != oldGen {
-		t.Fatalf("acquired generation = %p, want %p", lease, oldGen)
-	}
+	require.Same(t, oldGen, lease, "acquired generation = %p, want %p", lease, oldGen)
 	defer slot.releaseLease(oldGen)
 
 	stream := &poolStream{
 		slot: slot,
 		liveness: func(_ context.Context, gen *slotTransport) (bool, bool) {
-			if gen != oldGen {
-				t.Errorf("liveness generation = %p, want %p", gen, oldGen)
-			}
-			if !slot.retireConnForRetry(oldGen) {
-				t.Error("soft retire of the current generation failed")
-			}
+			assert.Same(t, oldGen, gen, "liveness generation = %p, want %p", gen, oldGen)
+			assert.True(t, slot.retireConnForRetry(oldGen), "soft retire of the current generation failed")
 			return false, true
 		},
 	}
@@ -92,14 +84,14 @@ func TestConnAliveDiscardsVerdictAfterSoftRetire(t *testing.T) {
 	stream.conn.Store(oldGen.conn.Load())
 
 	alive, ok := stream.ConnAlive(context.Background())
-	if alive || ok {
-		t.Fatalf("ConnAlive = (%v, %v), want unknown after the generation was retired", alive, ok)
+	require.False(t, alive || ok, "ConnAlive = (%v, %v), want unknown after the generation was retired", alive, ok)
+	{
+		got := conn.closes.Load()
+		require.Zero(t, got, "retired connection closed %d times, want 0", got)
 	}
-	if got := conn.closes.Load(); got != 0 {
-		t.Fatalf("retired connection closed %d times, want 0", got)
-	}
-	if got := oldPool.closes.Load(); got != 0 {
-		t.Fatalf("retired pool closed %d times before its lease ended, want 0", got)
+	{
+		got := oldPool.closes.Load()
+		require.Zero(t, got, "retired pool closed %d times before its lease ended, want 0", got)
 	}
 }
 
@@ -110,9 +102,7 @@ func TestInvalidateConnAfterSoftRetireIsRejected(t *testing.T) {
 	oldGen := slot.generation()
 	token := oldGen.conn.Load()
 	lease := slot.acquireGeneration()
-	if lease != oldGen {
-		t.Fatalf("acquired generation = %p, want %p", lease, oldGen)
-	}
+	require.Same(t, oldGen, lease, "acquired generation = %p, want %p", lease, oldGen)
 	defer slot.releaseLease(oldGen)
 
 	stream := &poolStream{
@@ -121,23 +111,20 @@ func TestInvalidateConnAfterSoftRetireIsRejected(t *testing.T) {
 	}
 	stream.gen.Store(oldGen)
 	stream.conn.Store(token)
-	if alive, ok := stream.ConnAlive(context.Background()); alive || !ok {
-		t.Fatalf("ConnAlive = (%v, %v), want known dead on the current generation", alive, ok)
+	{
+		alive, ok := stream.ConnAlive(context.Background())
+		require.False(t, alive || !ok, "ConnAlive = (%v, %v), want known dead on the current generation", alive, ok)
 	}
 
-	if !slot.retireConnForRetry(oldGen) {
-		t.Fatal("soft retire of the current generation failed")
+	require.True(t, slot.retireConnForRetry(oldGen), "soft retire of the current generation failed")
+	require.False(t, stream.InvalidateConn(), "InvalidateConn = true for a soft-retired generation")
+	require.False(t, slot.invalidateConnIf(oldGen, token, "race test"), "invalidateConnIf = true for a soft-retired generation")
+	{
+		got := conn.closes.Load()
+		require.Zero(t, got, "retired connection closed %d times, want 0", got)
 	}
-	if stream.InvalidateConn() {
-		t.Fatal("InvalidateConn = true for a soft-retired generation")
-	}
-	if slot.invalidateConnIf(oldGen, token, "race test") {
-		t.Fatal("invalidateConnIf = true for a soft-retired generation")
-	}
-	if got := conn.closes.Load(); got != 0 {
-		t.Fatalf("retired connection closed %d times, want 0", got)
-	}
-	if got := oldPool.closes.Load(); got != 0 {
-		t.Fatalf("retired pool closed %d times before its lease ended, want 0", got)
+	{
+		got := oldPool.closes.Load()
+		require.Zero(t, got, "retired pool closed %d times before its lease ended, want 0", got)
 	}
 }

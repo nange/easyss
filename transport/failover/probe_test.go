@@ -11,6 +11,7 @@ import (
 
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/transport"
+	"github.com/stretchr/testify/require"
 )
 
 type probeTestStream struct {
@@ -85,19 +86,11 @@ func TestProbeTransportMeasuresAndMarksProbeStream(t *testing.T) {
 	tr := &probeTestTransport{stream: stream}
 
 	out := probeTransport(context.Background(), tr, config.EndpointProbe, "token")
-	if out.status != probeOK {
-		t.Fatalf("probe status = %v, want OK", out.status)
-	}
-	if out.rtt <= 0 || out.bps <= 0 {
-		t.Fatalf("probe outcome = %+v, want positive RTT and goodput", out)
-	}
+	require.Equal(t, probeOK, out.status, "probe status = %v, want OK", out.status)
+	require.False(t, out.rtt <= 0 || out.bps <= 0, "probe outcome = %+v, want positive RTT and goodput", out)
 	wantEndpoint := config.EndpointProbe + "?" + config.ProbeMultiplierQueryParam + "=" + strconv.Itoa(config.H3UpgradeProbeMultiplier)
-	if !tr.req.Probe || tr.req.Endpoint != wantEndpoint || tr.req.Salt != "token" || !tr.req.HighPriority {
-		t.Fatalf("probe OpenRequest = %+v, want Probe + endpoint %q + salt + priority", tr.req, wantEndpoint)
-	}
-	if !stream.closed {
-		t.Fatal("probe stream must be closed")
-	}
+	require.False(t, !tr.req.Probe || tr.req.Endpoint != wantEndpoint || tr.req.Salt != "token" || !tr.req.HighPriority, "probe OpenRequest = %+v, want Probe + endpoint %q + salt + priority", tr.req, wantEndpoint)
+	require.True(t, stream.closed, "probe stream must be closed")
 }
 
 func TestProbeTransportClassifiesFailures(t *testing.T) {
@@ -146,8 +139,9 @@ func TestProbeTransportClassifiesFailures(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			tr := &probeTestTransport{stream: tc.stream}
-			if got := probeTransport(ctx, tr, config.EndpointProbe, "token"); got.status != tc.want {
-				t.Fatalf("status = %v, want %v", got.status, tc.want)
+			{
+				got := probeTransport(ctx, tr, config.EndpointProbe, "token")
+				require.Equal(t, tc.want, got.status, "status = %v, want %v", got.status, tc.want)
 			}
 		})
 	}
@@ -155,34 +149,23 @@ func TestProbeTransportClassifiesFailures(t *testing.T) {
 
 // 周期探针先以基础载荷预热建立连接，再用与 trial 相同的放大载荷（4×128KB）计时测量。
 func TestProbePeriodicTransportWarmsThenMeasures(t *testing.T) {
-	if config.H3UpgradeProbeMultiplier != 4 || config.H3UpgradeProbeWarmupMultiplier != 1 {
-		t.Fatalf("probe multipliers = measure %d, warmup %d; want 4 / 1",
-			config.H3UpgradeProbeMultiplier, config.H3UpgradeProbeWarmupMultiplier)
-	}
+	require.False(t, config.H3UpgradeProbeMultiplier != 4 || config.H3UpgradeProbeWarmupMultiplier != 1, "probe multipliers = measure %d, warmup %d; want 4 / 1", config.H3UpgradeProbeMultiplier, config.H3UpgradeProbeWarmupMultiplier)
 	first := &probeTestStream{data: make([]byte, config.H3UpgradeProbeMinBody+1024)}
 	second := &probeTestStream{data: make([]byte, config.H3UpgradeProbeMinBody+1024)}
 	tr := &probeSequenceTransport{streams: []transport.Stream{first, second}}
 
 	out := probePeriodicTransport(context.Background(), tr, config.EndpointProbe, "token")
-	if out.status != probeOK {
-		t.Fatalf("probe status = %v, want OK", out.status)
-	}
-	if len(tr.reqs) != 2 {
-		t.Fatalf("probe opens = %d, want warmup + measurement", len(tr.reqs))
-	}
+	require.Equal(t, probeOK, out.status, "probe status = %v, want OK", out.status)
+	require.Len(t, tr.reqs, 2, "probe opens = %d, want warmup + measurement", len(tr.reqs))
 	wantEndpoints := []string{
 		config.EndpointProbe + "?" + config.ProbeMultiplierQueryParam + "=" + strconv.Itoa(config.H3UpgradeProbeWarmupMultiplier),
 		config.EndpointProbe + "?" + config.ProbeMultiplierQueryParam + "=" + strconv.Itoa(config.H3UpgradeProbeMultiplier),
 	}
 	for i, req := range tr.reqs {
 		wantEndpoint := wantEndpoints[i]
-		if !req.Probe || req.Endpoint != wantEndpoint || req.Salt != "token" || !req.HighPriority {
-			t.Fatalf("probe request %d = %+v, want Probe + endpoint %q + salt + priority", i, req, wantEndpoint)
-		}
+		require.False(t, !req.Probe || req.Endpoint != wantEndpoint || req.Salt != "token" || !req.HighPriority, "probe request %d = %+v, want Probe + endpoint %q + salt + priority", i, req, wantEndpoint)
 	}
-	if !first.closed || !second.closed {
-		t.Fatal("both warmup and measured streams must be closed")
-	}
+	require.False(t, !first.closed || !second.closed, "both warmup and measured streams must be closed")
 }
 
 func TestProbePeriodicTransportStopsOnWarmupFailure(t *testing.T) {
@@ -191,12 +174,8 @@ func TestProbePeriodicTransportStopsOnWarmupFailure(t *testing.T) {
 	tr := &probeSequenceTransport{streams: []transport.Stream{first, second}}
 
 	out := probePeriodicTransport(context.Background(), tr, config.EndpointProbe, "token")
-	if out.status != probeUnsupported {
-		t.Fatalf("probe status = %v, want unsupported", out.status)
-	}
-	if len(tr.reqs) != 1 {
-		t.Fatalf("probe opens = %d, want only the failed warmup", len(tr.reqs))
-	}
+	require.Equal(t, probeUnsupported, out.status, "probe status = %v, want unsupported", out.status)
+	require.Len(t, tr.reqs, 1, "probe opens = %d, want only the failed warmup", len(tr.reqs))
 }
 
 // 预热请求（mult=1）承担建连/握手与首 RTT，预算不能按载荷倍率缩到 ProbeTimeout；
@@ -204,22 +183,24 @@ func TestProbePeriodicTransportStopsOnWarmupFailure(t *testing.T) {
 func TestProbeWarmupKeepsFullTimeoutBudget(t *testing.T) {
 	warm := &probeTestTransport{stream: &probeTestStream{data: make([]byte, config.ProbePayloadSize)}}
 	before := time.Now()
-	if out := probeTransportMultiplier(context.Background(), warm, config.EndpointProbe, "token", config.H3UpgradeProbeWarmupMultiplier); out.status != probeOK {
-		t.Fatalf("warmup status = %v, want OK", out.status)
+	{
+		out := probeTransportMultiplier(context.Background(), warm, config.EndpointProbe, "token", config.H3UpgradeProbeWarmupMultiplier)
+		require.Equal(t, probeOK, out.status, "warmup status = %v, want OK", out.status)
 	}
-	if warm.deadline.IsZero() {
-		t.Fatal("warmup Open received no deadline")
-	}
-	if got := warm.deadline.Sub(before); got < config.H3UpgradeProbeTimeout-100*time.Millisecond {
-		t.Fatalf("warmup budget = %v, want at least H3UpgradeProbeTimeout=%v", got, config.H3UpgradeProbeTimeout)
+	require.False(t, warm.deadline.IsZero(), "warmup Open received no deadline")
+	{
+		got := warm.deadline.Sub(before)
+		require.GreaterOrEqual(t, got, config.H3UpgradeProbeTimeout-100*time.Millisecond, "warmup budget = %v, want at least H3UpgradeProbeTimeout=%v", got, config.H3UpgradeProbeTimeout)
 	}
 
 	measure := &probeTestTransport{stream: &probeTestStream{data: make([]byte, config.ProbePayloadSize*config.H3UpgradeProbeMultiplier)}}
 	before = time.Now()
-	if out := probeTransportMultiplier(context.Background(), measure, config.EndpointProbe, "token", config.H3UpgradeProbeMultiplier); out.status != probeOK {
-		t.Fatalf("measure status = %v, want OK", out.status)
+	{
+		out := probeTransportMultiplier(context.Background(), measure, config.EndpointProbe, "token", config.H3UpgradeProbeMultiplier)
+		require.Equal(t, probeOK, out.status, "measure status = %v, want OK", out.status)
 	}
-	if got := measure.deadline.Sub(before); got < config.H3UpgradeProbeTimeout-100*time.Millisecond || got > config.H3UpgradeProbeTimeout+time.Second {
-		t.Fatalf("measure budget = %v, want H3UpgradeProbeTimeout=%v", got, config.H3UpgradeProbeTimeout)
+	{
+		got := measure.deadline.Sub(before)
+		require.False(t, got < config.H3UpgradeProbeTimeout-100*time.Millisecond || got > config.H3UpgradeProbeTimeout+time.Second, "measure budget = %v, want H3UpgradeProbeTimeout=%v", got, config.H3UpgradeProbeTimeout)
 	}
 }

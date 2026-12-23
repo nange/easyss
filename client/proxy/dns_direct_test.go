@@ -8,6 +8,7 @@ import (
 
 	"github.com/miekg/dns"
 	"github.com/nange/easyss/v3/client/router"
+	"github.com/stretchr/testify/require"
 )
 
 // TestExchangeDirectDNSNormalizesEDNS0Answer 固定直连 DNS 拦截路径也会规范化
@@ -16,9 +17,7 @@ import (
 // 写入缓存（TTL 1~4 小时），后续重试全部命中坏缓存。
 func TestExchangeDirectDNSNormalizesEDNS0Answer(t *testing.T) {
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen udp: %v", err)
-	}
+	require.NoError(t, err, "listen udp")
 	t.Cleanup(func() { _ = pc.Close() })
 
 	serverErr := make(chan error, 1)
@@ -68,22 +67,18 @@ func TestExchangeDirectDNSNormalizesEDNS0Answer(t *testing.T) {
 	query.SetQuestion("example.com.", dns.TypeA)
 
 	resp, err := d.exchangeDirectDNS(context.Background(), query, pc.LocalAddr().String())
-	if err != nil {
-		t.Fatalf("exchangeDirectDNS: %v", err)
-	}
-	if err := <-serverErr; err != nil {
-		t.Fatalf("dns server: %v", err)
+	require.NoError(t, err, "exchangeDirectDNS")
+	{
+		err := <-serverErr
+		require.NoError(t, err, "dns server")
 	}
 
-	if opt := resp.IsEdns0(); opt != nil {
-		t.Fatalf("OPT record was not removed: %v", opt)
+	{
+		opt := resp.IsEdns0()
+		require.Nil(t, opt, "OPT record was not removed: %v", opt)
 	}
-	if len(resp.Answer) != 1 || resp.Answer[0].Header().Rrtype != dns.TypeA {
-		t.Fatalf("answer section = %v, want the salvaged A record", resp.Answer)
-	}
-	if len(resp.Extra) != 0 {
-		t.Fatalf("additional section = %v, want empty", resp.Extra)
-	}
+	require.False(t, len(resp.Answer) != 1 || resp.Answer[0].Header().Rrtype != dns.TypeA, "answer section = %v, want the salvaged A record", resp.Answer)
+	require.Empty(t, resp.Extra, "additional section = %v, want empty", resp.Extra)
 }
 
 // TestExchangeDirectDNSFromListSharesNoMsgAcrossUpstreams 固定直连分支的并发上游
@@ -91,9 +86,7 @@ func TestExchangeDirectDNSNormalizesEDNS0Answer(t *testing.T) {
 // msg 时任一 EDNS0 查询都会在上游数 >= 2 时触发数据竞争（-race 必红）。
 func TestExchangeDirectDNSFromListSharesNoMsgAcrossUpstreams(t *testing.T) {
 	rt, err := router.New(router.Config{ProxyRule: router.ProxyRuleAuto, IPV6Rule: router.IPV6RuleDisable})
-	if err != nil {
-		t.Fatalf("router.New: %v", err)
-	}
+	require.NoError(t, err, "router.New")
 	d := &dnsInterceptor{
 		router: rt,
 		dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -111,8 +104,9 @@ func TestExchangeDirectDNSFromListSharesNoMsgAcrossUpstreams(t *testing.T) {
 		msg := new(dns.Msg)
 		msg.SetQuestion("example.com.", dns.TypeA)
 		msg.SetEdns0(1232, false)
-		if _, err := d.exchangeDirectDNSFromList(msg, servers); err != nil {
-			t.Fatalf("exchangeDirectDNSFromList: %v", err)
+		{
+			_, err := d.exchangeDirectDNSFromList(msg, servers)
+			require.NoError(t, err, "exchangeDirectDNSFromList")
 		}
 	}
 }

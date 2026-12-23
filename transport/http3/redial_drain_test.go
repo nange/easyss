@@ -95,6 +95,12 @@ func TestGoAwayRedialCompletesAfterOldConnEnds(t *testing.T) {
 		return append([]*quic.Conn(nil), accepted...)
 	}
 
+	redialEntered := make(chan struct{})
+	redialGate := make(chan struct{})
+	var redialEnterOnce, redialGateOnce sync.Once
+	releaseRedial := func() { redialGateOnce.Do(func() { close(redialGate) }) }
+	t.Cleanup(releaseRedial)
+
 	var resolves atomic.Int32
 	serverAddr := ln.Addr().(*net.UDPAddr)
 	tr, err := New(Config{
@@ -104,10 +110,15 @@ func TestGoAwayRedialCompletesAfterOldConnEnds(t *testing.T) {
 			NextProtos:         []string{"h3"},
 		},
 		Timeouts: config.Timeouts{Base: 2 * time.Second},
-		ResolveAddrs: func(context.Context) ([]*net.UDPAddr, error) {
+		ResolveAddrs: func(ctx context.Context) ([]*net.UDPAddr, error) {
 			if resolves.Add(1) == 2 {
 				// 拖住同代重拨，让旧流 A 在 m2 拨号期间读完、m1 随之关闭。
-				time.Sleep(1500 * time.Millisecond)
+				redialEnterOnce.Do(func() { close(redialEntered) })
+				select {
+				case <-redialGate:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
 			}
 			return []*net.UDPAddr{serverAddr}, nil
 		},
@@ -126,10 +137,13 @@ func TestGoAwayRedialCompletesAfterOldConnEnds(t *testing.T) {
 	require.NoError(t, streamA.AwaitResponse(waitCtx))
 	waitCancel()
 	require.Equal(t, []byte("pong"), readWithinTimeout(t, streamA, 4))
+	require.Equal(t, 1, tr.Stats().H3Conns, "test setup: m1 must be the slot's registered connection")
 
 	// 服务端对 m1 发 GOAWAY：后续请求必须在同一代里重拨 m2。
 	go func() { _ = srvOld.Shutdown(context.Background()) }()
 	useNew.Store(true)
+	// GOAWAY 由服务端在后台 Shutdown 时异步发送，客户端没有可观测的接收信号；B 的请求体
+	// 不可重放，必须等 GOAWAY 生效，否则会撞上服务端拒绝新流的窗口并得到不可重试错误。
 	time.Sleep(500 * time.Millisecond)
 
 	streamB, err := tr.Open(context.Background(), transport.OpenRequest{
@@ -140,10 +154,19 @@ func TestGoAwayRedialCompletesAfterOldConnEnds(t *testing.T) {
 	// 首写会阻塞到 m2 拨通，必须在后台写才能让 A 在重拨途中结束。
 	go func() { _, _ = streamB.Write([]byte("ping")) }()
 
-	time.Sleep(200 * time.Millisecond)
+	select {
+	case <-redialEntered:
+	case <-time.After(3 * time.Second):
+		require.FailNow(t, "same-generation redial never started")
+	}
 	release()
 	require.Equal(t, []byte("tail"), readWithinTimeout(t, streamA, 4))
 	_ = streamA.Close()
+	// 等客户端槽位完成换代后再放行 m2：否则 m2 可能装进尚未退役的旧池，
+	// 覆盖不到“退役池接收同代重拨”的路径。
+	require.Eventually(t, func() bool { return tr.Stats().H3Conns == 0 }, 3*time.Second, 10*time.Millisecond,
+		"old generation did not retire after its last stream ended")
+	releaseRedial()
 
 	waitCtx, waitCancel = context.WithTimeout(context.Background(), 5*time.Second)
 	defer waitCancel()

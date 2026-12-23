@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"github.com/nange/easyss/v3/transport"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestClassifyFirstReadError(t *testing.T) {
@@ -63,25 +65,15 @@ func TestClassifyFirstReadError(t *testing.T) {
 			switch tt.want {
 			case nil:
 				if tt.err == nil {
-					if got != nil {
-						t.Fatalf("classifyFirstReadError(nil) = %v, want nil", got)
-					}
+					require.NoError(t, got, "classifyFirstReadError(nil) = %v, want nil", got)
 					return
 				}
-				if got == nil || errors.Is(got, ErrServerRejectedHandshake) || transport.IsHandshakeRejected(got) {
-					t.Fatalf("classifyFirstReadError(%v) = %v, want the original error unchanged", tt.err, got)
-				}
-				if got.Error() != tt.err.Error() {
-					t.Fatalf("classifyFirstReadError(%v) = %v, want the original error unchanged", tt.err, got)
-				}
+				require.False(t, got == nil || errors.Is(got, ErrServerRejectedHandshake) || transport.IsHandshakeRejected(got), "classifyFirstReadError(%v) = %v, want the original error unchanged", tt.err, got)
+				require.Equal(t, tt.err.Error(), got.Error(), "classifyFirstReadError(%v) = %v, want the original error unchanged", tt.err, got)
 			case ErrServerRejectedHandshake:
-				if !errors.Is(got, ErrServerRejectedHandshake) {
-					t.Fatalf("classifyFirstReadError(%v) = %v, want ErrServerRejectedHandshake", tt.err, got)
-				}
+				require.ErrorIs(t, got, ErrServerRejectedHandshake, "classifyFirstReadError(%v) = %v, want ErrServerRejectedHandshake", tt.err, got)
 			default:
-				if !transport.IsHandshakeRejected(got) {
-					t.Fatalf("classifyFirstReadError(%v) = %v, want HandshakeRejectedError", tt.err, got)
-				}
+				require.True(t, transport.IsHandshakeRejected(got), "classifyFirstReadError(%v) = %v, want HandshakeRejectedError", tt.err, got)
 			}
 		})
 	}
@@ -104,9 +96,7 @@ func TestIsTransientStreamError(t *testing.T) {
 		errors.New("write on closed connection: connection reset by peer"),
 	}
 	for _, err := range transient {
-		if !isTransientStreamError(err) {
-			t.Errorf("isTransientStreamError(%v) = false, want true", err)
-		}
+		assert.True(t, isTransientStreamError(err), "isTransientStreamError(%v) = false, want true", err)
 	}
 
 	permanent := []error{
@@ -114,11 +104,7 @@ func TestIsTransientStreamError(t *testing.T) {
 		fmt.Errorf("server rejected handshake"),
 	}
 	for _, err := range permanent {
-		if isTransientStreamError(err) {
-			t.Errorf("isTransientStreamError(%v) = true, want false", err)
-		}
+		assert.False(t, isTransientStreamError(err), "isTransientStreamError(%v) = true, want false", err)
 	}
-	if isTransientStreamError(nil) {
-		t.Error("isTransientStreamError(nil) = true, want false")
-	}
+	assert.False(t, isTransientStreamError(nil), "isTransientStreamError(nil) = true, want false")
 }

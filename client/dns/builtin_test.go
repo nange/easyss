@@ -13,6 +13,8 @@ import (
 
 	"github.com/miekg/dns"
 	"github.com/nange/easyss/v3/log"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // resetBuiltinDNSCircuit 清除内置 DNS 熔断器状态与可达记录（TUN 系统 DNS
@@ -28,31 +30,23 @@ func resetBuiltinDNSCircuit() {
 
 func TestBuiltinDNSAvailableInitial(t *testing.T) {
 	resetBuiltinDNSCircuit()
-	if !BuiltinDNSAvailable() {
-		t.Fatal("builtin dns should be available initially")
-	}
+	require.True(t, BuiltinDNSAvailable(), "builtin dns should be available initially")
 }
 
 func TestBuiltinDNSUnavailableCoolDown(t *testing.T) {
 	resetBuiltinDNSCircuit()
 	MarkBuiltinDNSUnavailable()
-	if BuiltinDNSAvailable() {
-		t.Fatal("builtin dns should be skipped during cool-down")
-	}
+	require.False(t, BuiltinDNSAvailable(), "builtin dns should be skipped during cool-down")
 
 	// 模拟冷却期结束，此时允许一次重试
 	builtinDNSMu.Lock()
 	builtinDNSDownAt = time.Now().Add(-builtinDNSCoolDown)
 	builtinDNSMu.Unlock()
-	if !BuiltinDNSAvailable() {
-		t.Fatal("builtin dns should be retried after cool-down")
-	}
+	require.True(t, BuiltinDNSAvailable(), "builtin dns should be retried after cool-down")
 
 	// 恢复操作清除不可用状态
 	MarkBuiltinDNSAvailable()
-	if !BuiltinDNSAvailable() {
-		t.Fatal("builtin dns should be available after recovery")
-	}
+	require.True(t, BuiltinDNSAvailable(), "builtin dns should be available after recovery")
 }
 
 func fixedSystem(servers []string) func() []string {
@@ -74,21 +68,13 @@ func TestQueryWithBuiltinFirst(t *testing.T) {
 
 	// 内置服务器查询失败，回退到系统 DNS 并标记熔断器
 	got, err := QueryWithBuiltinFirst([]string{"builtin"}, fixedSystem([]string{"system"}), nil, try)
-	if err != nil || got != reply {
-		t.Fatalf("expected system reply, got %v, %v", got, err)
-	}
-	if builtinCalls != 1 || systemCalls != 1 {
-		t.Fatalf("unexpected call counts: builtin=%d system=%d", builtinCalls, systemCalls)
-	}
+	require.False(t, err != nil || got != reply, "expected system reply, got %v, %v", got, err)
+	require.False(t, builtinCalls != 1 || systemCalls != 1, "unexpected call counts: builtin=%d system=%d", builtinCalls, systemCalls)
 
 	// 冷却期内完全跳过内置服务器
 	got, err = QueryWithBuiltinFirst([]string{"builtin"}, fixedSystem([]string{"system"}), nil, try)
-	if err != nil || got != reply {
-		t.Fatalf("expected system reply, got %v, %v", got, err)
-	}
-	if builtinCalls != 1 || systemCalls != 2 {
-		t.Fatalf("builtin should be skipped during cool-down: builtin=%d system=%d", builtinCalls, systemCalls)
-	}
+	require.False(t, err != nil || got != reply, "expected system reply, got %v, %v", got, err)
+	require.False(t, builtinCalls != 1 || systemCalls != 2, "builtin should be skipped during cool-down: builtin=%d system=%d", builtinCalls, systemCalls)
 }
 
 // TestQueryWithBuiltinFirstInvalidatesOnlyWhenSystemFails 守住失效判据的接线：只有系统分支
@@ -110,22 +96,14 @@ func TestQueryWithBuiltinFirstInvalidatesOnlyWhenSystemFails(t *testing.T) {
 	}
 
 	got, err := QueryWithBuiltinFirst([]string{"builtin"}, fixedSystem([]string{"system"}), invalidate, systemAnswers)
-	if err != nil || got != reply {
-		t.Fatalf("expected the system reply, got %v, %v", got, err)
-	}
-	if invalidated != 0 {
-		t.Fatalf("a successful fallback must not invalidate, got %d", invalidated)
-	}
+	require.False(t, err != nil || got != reply, "expected the system reply, got %v, %v", got, err)
+	require.Equal(t, 0, invalidated, "a successful fallback must not invalidate, got %d", invalidated)
 
 	resetBuiltinDNSCircuit()
 	_, err = QueryWithBuiltinFirst([]string{"builtin"}, fixedSystem([]string{"system"}), invalidate,
 		func([]string) (*dns.Msg, error) { return nil, failure })
-	if err == nil {
-		t.Fatal("expected an error when both lists fail")
-	}
-	if invalidated != 1 {
-		t.Fatalf("a fully failed fallback must invalidate exactly once, got %d", invalidated)
-	}
+	require.Error(t, err, "expected an error when both lists fail")
+	require.Equal(t, 1, invalidated, "a fully failed fallback must invalidate exactly once, got %d", invalidated)
 }
 
 func TestQueryWithBuiltinFirstRecoversAfterCoolDown(t *testing.T) {
@@ -140,12 +118,8 @@ func TestQueryWithBuiltinFirstRecoversAfterCoolDown(t *testing.T) {
 		return reply, nil
 	}
 	got, err := QueryWithBuiltinFirst([]string{"builtin"}, fixedSystem([]string{"system"}), nil, try)
-	if err != nil || got != reply {
-		t.Fatalf("expected reply, got %v, %v", got, err)
-	}
-	if !BuiltinDNSAvailable() {
-		t.Fatal("a successful builtin query should recover the breaker")
-	}
+	require.False(t, err != nil || got != reply, "expected reply, got %v, %v", got, err)
+	require.True(t, BuiltinDNSAvailable(), "a successful builtin query should recover the breaker")
 }
 
 func TestQueryWithBuiltinFirstEmptyBuiltin(t *testing.T) {
@@ -157,12 +131,8 @@ func TestQueryWithBuiltinFirstEmptyBuiltin(t *testing.T) {
 		return reply, nil
 	}
 	got, err := QueryWithBuiltinFirst(nil, fixedSystem([]string{"system"}), nil, try)
-	if err != nil || got != reply {
-		t.Fatalf("expected system reply, got %v, %v", got, err)
-	}
-	if systemCalls != 1 {
-		t.Fatalf("expected 1 system call, got %d", systemCalls)
-	}
+	require.False(t, err != nil || got != reply, "expected system reply, got %v, %v", got, err)
+	require.Equal(t, 1, systemCalls, "expected 1 system call, got %d", systemCalls)
 }
 
 // TestQueryWithBuiltinFirstNoSystemFallback 验证没有系统 DNS 兜底时不会熔断
@@ -178,20 +148,18 @@ func TestQueryWithBuiltinFirstNoSystemFallback(t *testing.T) {
 		return nil, errors.New("all dns servers down")
 	}
 
-	if _, err := QueryWithBuiltinFirst([]string{"builtin"}, fixedSystem(nil), nil, try); err == nil {
-		t.Fatal("expected error when every upstream fails")
+	{
+		_, err := QueryWithBuiltinFirst([]string{"builtin"}, fixedSystem(nil), nil, try)
+		require.Error(t, err, "expected error when every upstream fails")
 	}
-	if !BuiltinDNSAvailable() {
-		t.Fatal("builtin dns must not be tripped when there is no fallback")
-	}
+	require.True(t, BuiltinDNSAvailable(), "builtin dns must not be tripped when there is no fallback")
 
 	// 内置服务器必须继续被尝试，而不是在冷却期内被跳过
-	if _, err := QueryWithBuiltinFirst([]string{"builtin"}, fixedSystem(nil), nil, try); err == nil {
-		t.Fatal("expected error when every upstream fails")
+	{
+		_, err := QueryWithBuiltinFirst([]string{"builtin"}, fixedSystem(nil), nil, try)
+		require.Error(t, err, "expected error when every upstream fails")
 	}
-	if builtinCalls != 2 {
-		t.Fatalf("builtin should be retried without a fallback: builtin=%d", builtinCalls)
-	}
+	require.Equal(t, 2, builtinCalls, "builtin should be retried without a fallback: builtin=%d", builtinCalls)
 }
 
 // TestQueryWithBuiltinFirstArmedBreakerWithoutFallback 覆盖 F3：熔断可能是在
@@ -200,9 +168,7 @@ func TestQueryWithBuiltinFirstNoSystemFallback(t *testing.T) {
 func TestQueryWithBuiltinFirstArmedBreakerWithoutFallback(t *testing.T) {
 	resetBuiltinDNSCircuit()
 	MarkBuiltinDNSUnavailable()
-	if BuiltinDNSAvailable() {
-		t.Fatal("precondition: the breaker must be armed")
-	}
+	require.False(t, BuiltinDNSAvailable(), "precondition: the breaker must be armed")
 
 	reply := new(dns.Msg)
 	var builtinCalls int
@@ -215,15 +181,9 @@ func TestQueryWithBuiltinFirstArmedBreakerWithoutFallback(t *testing.T) {
 	}
 
 	got, err := QueryWithBuiltinFirst([]string{"builtin"}, fixedSystem(nil), nil, try)
-	if err != nil || got != reply {
-		t.Fatalf("expected the builtin reply, got %v, %v", got, err)
-	}
-	if builtinCalls != 1 {
-		t.Fatalf("builtin calls = %d, want 1 (an armed breaker must be ignored without a fallback)", builtinCalls)
-	}
-	if !BuiltinDNSAvailable() {
-		t.Fatal("a successful builtin query must clear the breaker")
-	}
+	require.False(t, err != nil || got != reply, "expected the builtin reply, got %v, %v", got, err)
+	require.Equal(t, 1, builtinCalls, "builtin calls = %d, want 1 (an armed breaker must be ignored without a fallback)", builtinCalls)
+	require.True(t, BuiltinDNSAvailable(), "a successful builtin query must clear the breaker")
 }
 
 // TestBuiltinRouteFor 守住熔断判定必须是三个互斥状态：两个布尔会让"熔断中且没有兜底"
@@ -233,18 +193,20 @@ func TestBuiltinRouteFor(t *testing.T) {
 	t.Cleanup(MarkBuiltinDNSAvailable)
 
 	for _, failover := range []bool{true, false} {
-		if got := BuiltinRouteFor(func() bool { return failover }); got != BuiltinRouteFirst {
-			t.Errorf("BuiltinRouteFor(failover=%v) with a healthy breaker = %v, want %v",
-				failover, got, BuiltinRouteFirst)
+		{
+			got := BuiltinRouteFor(func() bool { return failover })
+			assert.Equal(t, BuiltinRouteFirst, got, "BuiltinRouteFor(failover=%v) with a healthy breaker = %v, want %v", failover, got, BuiltinRouteFirst)
 		}
 	}
 
 	MarkBuiltinDNSUnavailable()
-	if got := BuiltinRouteFor(func() bool { return true }); got != BuiltinRouteSkip {
-		t.Errorf("armed breaker with a system failover = %v, want %v", got, BuiltinRouteSkip)
+	{
+		got := BuiltinRouteFor(func() bool { return true })
+		assert.Equal(t, BuiltinRouteSkip, got, "armed breaker with a system failover = %v, want %v", got, BuiltinRouteSkip)
 	}
-	if got := BuiltinRouteFor(func() bool { return false }); got != BuiltinRouteRetry {
-		t.Errorf("armed breaker without any failover = %v, want %v", got, BuiltinRouteRetry)
+	{
+		got := BuiltinRouteFor(func() bool { return false })
+		assert.Equal(t, BuiltinRouteRetry, got, "armed breaker without any failover = %v, want %v", got, BuiltinRouteRetry)
 	}
 
 	// 熔断器健康时不得求值 hasFailover：那是系统 DNS 发现（darwin 上走
@@ -252,9 +214,7 @@ func TestBuiltinRouteFor(t *testing.T) {
 	MarkBuiltinDNSAvailable()
 	called := false
 	BuiltinRouteFor(func() bool { called = true; return true })
-	if called {
-		t.Error("BuiltinRouteFor must not probe the system fallback while the breaker is healthy")
-	}
+	assert.False(t, called, "BuiltinRouteFor must not probe the system fallback while the breaker is healthy")
 }
 
 // recordingHandler 记录所有日志记录，供"这条路径不得刷屏"这类断言使用。
@@ -302,13 +262,12 @@ func TestQueryWithBuiltinFirstRetryDoesNotWarn(t *testing.T) {
 			nil,
 			func([]string) (*dns.Msg, error) { return nil, failure },
 		)
-		if !errors.Is(err, failure) {
-			t.Fatalf("QueryWithBuiltinFirst error = %v, want the builtin failure", err)
-		}
+		require.ErrorIs(t, err, failure, "QueryWithBuiltinFirst error = %v, want the builtin failure", err)
 	}
 
-	if warns := rec.at(slog.LevelWarn); len(warns) != 0 {
-		t.Fatalf("retry state produced %d Warn records over 3 queries, want 0: %v", len(warns), warns)
+	{
+		warns := rec.at(slog.LevelWarn)
+		require.Empty(t, warns, "retry state produced %d Warn records over 3 queries, want 0: %v", len(warns), warns)
 	}
 	var retryDebugs int
 	for _, r := range rec.at(slog.LevelDebug) {
@@ -316,9 +275,7 @@ func TestQueryWithBuiltinFirstRetryDoesNotWarn(t *testing.T) {
 			retryDebugs++
 		}
 	}
-	if retryDebugs != 3 {
-		t.Fatalf("retry state produced %d retry-Debug records over 3 queries, want 3", retryDebugs)
-	}
+	require.Equal(t, 3, retryDebugs, "retry state produced %d retry-Debug records over 3 queries, want 3", retryDebugs)
 }
 
 // 健康路径不能求值系统 DNS：ForwardServer 的兜底函数会枚举网卡过滤自环地址，
@@ -333,17 +290,11 @@ func TestQueryWithBuiltinFirstLazySystem(t *testing.T) {
 	}
 
 	got, err := QueryWithBuiltinFirst([]string{"builtin"}, system, nil, func(servers []string) (*dns.Msg, error) {
-		if len(servers) != 1 || servers[0] != "builtin" {
-			t.Fatalf("unexpected upstream list %v", servers)
-		}
+		require.False(t, len(servers) != 1 || servers[0] != "builtin", "unexpected upstream list %v", servers)
 		return reply, nil
 	})
-	if err != nil || got != reply {
-		t.Fatalf("builtin success: got %v, %v", got, err)
-	}
-	if systemCalls != 0 {
-		t.Fatalf("system fallback evaluated %d times on the healthy path, want 0", systemCalls)
-	}
+	require.False(t, err != nil || got != reply, "builtin success: got %v, %v", got, err)
+	require.Equal(t, 0, systemCalls, "system fallback evaluated %d times on the healthy path, want 0", systemCalls)
 
 	// 内置失败后只求值一次，判定有兜底与真正回退复用同一份列表。
 	systemCalls = 0
@@ -354,13 +305,9 @@ func TestQueryWithBuiltinFirstLazySystem(t *testing.T) {
 		if len(servers) == 1 && servers[0] == "system" {
 			return reply, nil
 		}
-		t.Fatalf("unexpected upstream list %v", servers)
+		require.FailNowf(t, "unexpected upstream list", "%v", servers)
 		return nil, nil
 	})
-	if err != nil || got != reply {
-		t.Fatalf("system fallback: got %v, %v", got, err)
-	}
-	if systemCalls != 1 {
-		t.Fatalf("system fallback evaluated %d times, want 1", systemCalls)
-	}
+	require.False(t, err != nil || got != reply, "system fallback: got %v, %v", got, err)
+	require.Equal(t, 1, systemCalls, "system fallback evaluated %d times, want 1", systemCalls)
 }

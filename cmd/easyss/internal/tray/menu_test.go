@@ -8,6 +8,7 @@ import (
 
 	"github.com/gogpu/systray"
 	clientconfig "github.com/nange/easyss/v3/client/config"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -63,7 +64,7 @@ func TestApplyCheckAppliesTheClickedState(t *testing.T) {
 				got = on
 				return nil
 			}, func(bool, error) {
-				t.Error("apply must succeed")
+				assert.Fail(t, "apply must succeed")
 			})
 			close(done)
 		}()

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nange/easyss/v3/transport"
+	"github.com/stretchr/testify/require"
 )
 
 func TestClassifyHandshakeReject(t *testing.T) {
@@ -88,10 +89,7 @@ func TestClassifyHandshakeReject(t *testing.T) {
 			t.Parallel()
 
 			got, ok := classifyHandshakeReject(tt.err)
-			if ok != tt.ok || got != tt.want {
-				t.Fatalf("classifyHandshakeReject(%v) = (%q, %v), want (%q, %v)",
-					tt.err, got, ok, tt.want, tt.ok)
-			}
+			require.False(t, ok != tt.ok || got != tt.want, "classifyHandshakeReject(%v) = (%q, %v), want (%q, %v)", tt.err, got, ok, tt.want, tt.ok)
 		})
 	}
 }
@@ -109,24 +107,29 @@ func TestHandshakeRejectorWarnsOncePerWindow(t *testing.T) {
 		r.report("example.com:443", "https://1.2.3.4:443", pageErr)
 	}
 
-	if got := logs.count(slog.LevelWarn, "[STREAM] handshake rejected"); got != 1 {
-		t.Fatalf("got %d Warn records in the window, want 1", got)
+	{
+		got := logs.count(slog.LevelWarn, "[STREAM] handshake rejected")
+		require.Equal(t, 1, got, "got %d Warn records in the window, want 1", got)
 	}
-	if got := logs.attr(slog.LevelWarn, "[STREAM] handshake rejected", "kind"); got != string(RejectNotTunnel) {
-		t.Fatalf("kind = %q, want %q", got, RejectNotTunnel)
+	{
+		got := logs.attr(slog.LevelWarn, "[STREAM] handshake rejected", "kind")
+		require.Equal(t, string(RejectNotTunnel), got, "kind = %q, want %q", got, RejectNotTunnel)
 	}
-	if got := logs.attr(slog.LevelWarn, "[STREAM] handshake rejected", "server"); got != "https://1.2.3.4:443" {
-		t.Fatalf("server = %q, want the configured server address", got)
+	{
+		got := logs.attr(slog.LevelWarn, "[STREAM] handshake rejected", "server")
+		require.Equal(t, "https://1.2.3.4:443", got, "server = %q, want the configured server address", got)
 	}
 
 	// 窗口过后的第一条必须重新留痕，并把窗口内折叠的次数带出来。
 	now = now.Add(rejectLogWindow)
 	r.report("example.com:443", "https://1.2.3.4:443", pageErr)
-	if got := logs.count(slog.LevelWarn, "[STREAM] handshake rejected"); got != 2 {
-		t.Fatalf("got %d Warn records after the window, want 2", got)
+	{
+		got := logs.count(slog.LevelWarn, "[STREAM] handshake rejected")
+		require.Equal(t, 2, got, "got %d Warn records after the window, want 2", got)
 	}
-	if got := lastLogAttr(logs, slog.LevelWarn, "[STREAM] handshake rejected", "suppressed"); got != "2" {
-		t.Fatalf("suppressed = %q, want 2", got)
+	{
+		got := lastLogAttr(logs, slog.LevelWarn, "[STREAM] handshake rejected", "suppressed")
+		require.Equal(t, "2", got, "suppressed = %q, want 2", got)
 	}
 }
 
@@ -170,32 +173,22 @@ func TestHandshakeRejectorNotifiesOnlyOnTransitions(t *testing.T) {
 	pageErr := &transport.ServerAnsweredWithPageError{ContentType: "text/html"}
 	r.report("example.com:443", "https://1.2.3.4:443", pageErr)
 	r.report("example.com:443", "https://1.2.3.4:443", pageErr)
-	if len(rejected) != 1 {
-		t.Fatalf("observer called %d times for one failure episode, want 1", len(rejected))
-	}
-	if rejected[0].Kind != RejectNotTunnel {
-		t.Fatalf("kind = %q, want %q", rejected[0].Kind, RejectNotTunnel)
-	}
+	require.Len(t, rejected, 1, "observer called %d times for one failure episode, want 1", len(rejected))
+	require.Equal(t, RejectNotTunnel, rejected[0].Kind, "kind = %q, want %q", rejected[0].Kind, RejectNotTunnel)
 
 	// 窗口到期只影响日志：同一次失败 episode 内不得重新弹通知。
 	now = now.Add(rejectLogWindow)
 	r.report("example.com:443", "https://1.2.3.4:443", pageErr)
-	if len(rejected) != 1 {
-		t.Fatalf("window expiry re-notified the observer (%d calls), want 1", len(rejected))
-	}
+	require.Len(t, rejected, 1, "window expiry re-notified the observer (%d calls), want 1", len(rejected))
 
 	r.recovered()
 	r.recovered()
-	if recovered != 1 {
-		t.Fatalf("recovered observer called %d times, want 1", recovered)
-	}
+	require.Equal(t, 1, recovered, "recovered observer called %d times, want 1", recovered)
 
 	// 恢复后再次失败是一次新事件，必须重新通知。
 	r.report("example.com:443", "https://1.2.3.4:443",
 		&transport.HandshakeRejectedError{StatusCode: http.StatusTooManyRequests})
-	if len(rejected) != 2 || rejected[1].Kind != RejectRateLimited {
-		t.Fatalf("rejected = %+v, want a second notification for %q", rejected, RejectRateLimited)
-	}
+	require.False(t, len(rejected) != 2 || rejected[1].Kind != RejectRateLimited, "rejected = %+v, want a second notification for %q", rejected, RejectRateLimited)
 }
 
 // 全局 logger 是进程级状态，本用例不能并行。
@@ -210,10 +203,9 @@ func TestHandshakeRejectorClassifyRecoversOnSuccess(t *testing.T) {
 
 	r.report("example.com:443", "https://1.2.3.4:443",
 		&transport.HandshakeRejectedError{StatusCode: http.StatusNotFound})
-	if err := r.classify("example.com:443", "https://1.2.3.4:443", nil); err != nil {
-		t.Fatalf("classify(nil) = %v, want nil", err)
+	{
+		err := r.classify("example.com:443", "https://1.2.3.4:443", nil)
+		require.NoError(t, err, "classify(nil) = %v, want nil", err)
 	}
-	if recovered != 1 {
-		t.Fatalf("a successful first read must clear the alert, recovered = %d", recovered)
-	}
+	require.Equal(t, 1, recovered, "a successful first read must clear the alert, recovered = %d", recovered)
 }

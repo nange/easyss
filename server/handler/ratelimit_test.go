@@ -13,6 +13,7 @@ import (
 	"github.com/nange/easyss/v3/log"
 	"github.com/nange/easyss/v3/protocol"
 	"github.com/nange/easyss/v3/shaper"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -20,9 +21,7 @@ import (
 // （Allow 在硬上限处 fail open 的 IP 根本没有条目，见 Penalize）。
 func primeTracked(t *testing.T, l *ipRateLimiter, now *time.Time, ip string) {
 	t.Helper()
-	if !l.Allow(ip) {
-		t.Fatalf("priming allow for %s was rejected", ip)
-	}
+	require.True(t, l.Allow(ip), "priming allow for %s was rejected", ip)
 	*now = now.Add(time.Second)
 }
 
@@ -44,19 +43,13 @@ func TestIPRateLimiter_PenaltyThrottles(t *testing.T) {
 			allowed++
 		}
 	}
-	if allowed != penaltyBurst {
-		t.Fatalf("allowed = %d, want %d (penalty burst)", allowed, penaltyBurst)
-	}
+	require.Equal(t, penaltyBurst, allowed, "allowed = %d, want %d (penalty burst)", allowed, penaltyBurst)
 
 	now = now.Add(time.Second)
 	for i := range int(penaltyRate) {
-		if !l.Allow("1.2.3.4") {
-			t.Fatalf("token %d should refill at penaltyRate", i)
-		}
+		require.True(t, l.Allow("1.2.3.4"), "token %d should refill at penaltyRate", i)
 	}
-	if l.Allow("1.2.3.4") {
-		t.Fatal("penalty bucket must refill at penaltyRate, not at handshakeRate")
-	}
+	require.False(t, l.Allow("1.2.3.4"), "penalty bucket must refill at penaltyRate, not at handshakeRate")
 }
 
 // TestIPRateLimiter_BelowThresholdKeepsNormalRate 固定"单次瞬断不降速"：少于阈值次
@@ -71,9 +64,7 @@ func TestIPRateLimiter_BelowThresholdKeepsNormalRate(t *testing.T) {
 		l.Penalize("1.2.3.4")
 	}
 	for i := range handshakeBurst {
-		if !l.Allow("1.2.3.4") {
-			t.Fatalf("request %d within the normal burst should be allowed", i)
-		}
+		require.True(t, l.Allow("1.2.3.4"), "request %d within the normal burst should be allowed", i)
 	}
 }
 
@@ -91,9 +82,7 @@ func TestIPRateLimiter_SuccessClearsPenalty(t *testing.T) {
 	l.RecordSuccess("1.2.3.4")
 
 	for i := range handshakeBurst {
-		if !l.Allow("1.2.3.4") {
-			t.Fatalf("request %d after a successful handshake should be allowed", i)
-		}
+		require.True(t, l.Allow("1.2.3.4"), "request %d after a successful handshake should be allowed", i)
 	}
 }
 
@@ -111,9 +100,7 @@ func TestIPRateLimiter_PenaltyExpires(t *testing.T) {
 	now = now.Add(penaltyWindow)
 
 	for i := range handshakeBurst {
-		if !l.Allow("1.2.3.4") {
-			t.Fatalf("request %d after the penalty window should be allowed", i)
-		}
+		require.True(t, l.Allow("1.2.3.4"), "request %d after the penalty window should be allowed", i)
 	}
 }
 
@@ -139,9 +126,7 @@ func TestIPRateLimiter_PenaltyExtendsOnFailure(t *testing.T) {
 			allowed++
 		}
 	}
-	if allowed != penaltyBurst {
-		t.Fatalf("allowed = %d, want %d: the penalty must be extended by later failures", allowed, penaltyBurst)
-	}
+	require.Equal(t, penaltyBurst, allowed, "allowed = %d, want %d: the penalty must be extended by later failures", allowed, penaltyBurst)
 }
 
 // TestIPRateLimiter_PenaltyIsPerIP 固定惩罚只作用于出问题的那个源 IP。
@@ -155,9 +140,7 @@ func TestIPRateLimiter_PenaltyIsPerIP(t *testing.T) {
 		l.Penalize("1.2.3.4")
 	}
 	for i := range handshakeBurst {
-		if !l.Allow("5.6.7.8") {
-			t.Fatalf("request %d from another ip should be allowed", i)
-		}
+		require.True(t, l.Allow("5.6.7.8"), "request %d from another ip should be allowed", i)
 	}
 }
 
@@ -181,10 +164,7 @@ func TestIPRateLimiter_SuccessResetsFailures(t *testing.T) {
 			allowed++
 		}
 	}
-	if allowed != handshakeBurst {
-		t.Fatalf("allowed = %d, want %d: failures before a successful handshake must not accumulate",
-			allowed, handshakeBurst)
-	}
+	require.Equal(t, handshakeBurst, allowed, "allowed = %d, want %d: failures before a successful handshake must not accumulate", allowed, handshakeBurst)
 }
 
 // TestIPRateLimiter_PenalizeRespectsHardCap 固定惩罚不能绕过 ipHardCap：Allow 在硬
@@ -199,12 +179,11 @@ func TestIPRateLimiter_PenalizeRespectsHardCap(t *testing.T) {
 	}
 	l.lastCapWarn = now
 
-	if !l.Allow("203.0.113.9") {
-		t.Fatal("an untracked ip at the hard cap must be admitted (fail open)")
-	}
+	require.True(t, l.Allow("203.0.113.9"), "an untracked ip at the hard cap must be admitted (fail open)")
 	l.Penalize("203.0.113.9")
-	if got := len(l.entries); got != ipHardCap {
-		t.Fatalf("entries = %d, want %d: the penalty must not bypass the hard cap", got, ipHardCap)
+	{
+		got := len(l.entries)
+		require.Equal(t, ipHardCap, got, "entries = %d, want %d: the penalty must not bypass the hard cap", got, ipHardCap)
 	}
 }
 
@@ -229,8 +208,9 @@ func TestDefaultPenaltyEligible(t *testing.T) {
 		{"not-an-ip", false},
 	}
 	for _, tt := range tests {
-		if got := defaultPenaltyEligible(tt.ip); got != tt.want {
-			t.Errorf("defaultPenaltyEligible(%q) = %v, want %v", tt.ip, got, tt.want)
+		{
+			got := defaultPenaltyEligible(tt.ip)
+			assert.Equal(t, tt.want, got, "defaultPenaltyEligible(%q) = %v, want %v", tt.ip, got, tt.want)
 		}
 	}
 }
@@ -358,25 +338,17 @@ func TestIPRateLimiter_PenalizeReportsEntry(t *testing.T) {
 	primeTracked(t, l, &now, "1.2.3.4")
 
 	for i := 1; i < failureThreshold; i++ {
-		if l.Penalize("1.2.3.4") {
-			t.Fatalf("failure %d reported entry before the threshold", i)
-		}
+		require.False(t, l.Penalize("1.2.3.4"), "failure %d reported entry before the threshold", i)
 	}
-	if !l.Penalize("1.2.3.4") {
-		t.Fatal("the threshold failure must report entry")
-	}
-	if l.Penalize("1.2.3.4") {
-		t.Fatal("another failure inside the penalty window must only renew it")
-	}
+	require.True(t, l.Penalize("1.2.3.4"), "the threshold failure must report entry")
+	require.False(t, l.Penalize("1.2.3.4"), "another failure inside the penalty window must only renew it")
 
 	// 成功握手清零失败计数后，下一次跨阈值是一次新的进入。
 	l.RecordSuccess("1.2.3.4")
 	for range failureThreshold - 1 {
 		l.Penalize("1.2.3.4")
 	}
-	if !l.Penalize("1.2.3.4") {
-		t.Fatal("crossing the threshold again after a success must report entry")
-	}
+	require.True(t, l.Penalize("1.2.3.4"), "crossing the threshold again after a success must report entry")
 }
 
 // 全局 logger 是进程级状态，本用例不能并行。
@@ -390,12 +362,11 @@ func TestLogPenaltyEnteredRateLimitsByWindow(t *testing.T) {
 	for range 3 {
 		h.logPenaltyEntered("1.2.3.4", config.EndpointTCP)
 	}
-	if got := len(rec.at(slog.LevelWarn)); got != 1 {
-		t.Fatalf("got %d Warn records in the window, want 1", got)
+	{
+		got := len(rec.at(slog.LevelWarn))
+		require.Equal(t, 1, got, "got %d Warn records in the window, want 1", got)
 	}
-	if h.suppressedPenalties != 2 {
-		t.Fatalf("suppressedPenalties = %d, want 2", h.suppressedPenalties)
-	}
+	require.Equal(t, 2, h.suppressedPenalties, "suppressedPenalties = %d, want 2", h.suppressedPenalties)
 
 	// 把上次告警时间推到窗口之前：下一条必须带出被折叠的源数量。
 	h.penaltyWarnMu.Lock()
@@ -405,7 +376,8 @@ func TestLogPenaltyEnteredRateLimitsByWindow(t *testing.T) {
 
 	warns := rec.at(slog.LevelWarn)
 	require.Len(t, warns, 2)
-	if got := attrsOf(warns[1])["suppressed"]; got != "2" {
-		t.Fatalf("suppressed = %q, want 2", got)
+	{
+		got := attrsOf(warns[1])["suppressed"]
+		require.Equal(t, "2", got, "suppressed = %q, want 2", got)
 	}
 }
