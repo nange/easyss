@@ -39,7 +39,7 @@ type poolTransport struct {
 	// onResponse 观察每个响应头，调用方据此发现服务端能力（如 Alt-Svc 宣告 h3）。
 	onResponse func(*http.Response)
 
-	// liveness 在指定那一代连接上做存活探测（HEAD /v3/probe），供代理层区分连接已死与
+	// liveness 在指定那一代连接上做存活探测（HEAD /v3/probe），供会话层区分连接已死与
 	// 服务端仍在解析目标域名。必须探测流自己那一代；未配置探测令牌时为 nil。
 	liveness func(ctx context.Context, gen *slotTransport) (alive, ok bool)
 
@@ -243,7 +243,7 @@ func newSlot(factory Factory, timeouts config.Timeouts) *transportSlot {
 	return slot
 }
 
-func (t *poolTransport) Open(ctx context.Context, req transport.OpenRequest) (transport.Stream, error) {
+func (t *poolTransport) Open(ctx context.Context, req transport.OpenRequest) (transport.Attempt, error) {
 	if err := t.stopErr(); err != nil {
 		return nil, err
 	}

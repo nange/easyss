@@ -2,7 +2,6 @@ package proxy
 
 import (
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nange/easyss/v3/client/session"
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/crypto"
 	"github.com/nange/easyss/v3/log"
@@ -36,25 +36,22 @@ var errLocalConnClosed = errors.New("local connection closed")
 // 没有 Close：transport 由 client.Client 持有并拆除，单条流/交换的资源由各自所有者释放。
 type StreamHandler struct {
 	transport         transport.Transport
-	masterKey         []byte
 	shaperCfg         shaper.Config
 	streamIdleTimeout time.Duration
 	// drainIdle 限制一条流在即将被驱逐的 slot 上可保持空闲的时长，0 用默认值。
 	drainIdle time.Duration
 	// rejector 把配置类握手失败折叠成限频日志，并在首次失败/恢复时通知观察者。
 	rejector handshakeRejector
-	// sendFault 让本机发送资源瞬断的流共用一次退避。跨 h2/h3 共享是有意的：资源枯竭与协议
-	// 无关，h2 的新拨也该让路。nil 表示不启用（测试里裸构造的 handler）。
-	sendFault *sendFaultBreaker
+	// opener 建立逻辑会话（bootstrap、重试与连接治理）；本类型只负责接入与中继。
+	opener *session.Opener
 }
 
 func NewStreamHandler(tr transport.Transport, masterKey []byte, shaperCfg shaper.Config, timeouts config.Timeouts) *StreamHandler {
 	return &StreamHandler{
 		transport:         tr,
-		masterKey:         masterKey,
 		shaperCfg:         shaperCfg,
 		streamIdleTimeout: timeouts.Normalize().StreamIdle,
-		sendFault:         newSendFaultBreaker(),
+		opener:            session.NewOpener(tr, masterKey),
 	}
 }
 
@@ -62,341 +59,14 @@ func (h *StreamHandler) Transport() transport.Transport {
 	return h.transport
 }
 
-// streamRequest 是一条流的不可变请求。endpoint 由 proto 唯一派生（见 newStreamRequest），
-// 调用方无法传入不匹配的组合；frames 是合并进引导记录的首批帧（TCP 首批数据 /
-// ICMP echo / UDP 首个数据报）。
-type streamRequest struct {
-	endpoint      string
-	proto         protocol.Proto
-	target        string
-	method        protocol.Method
-	frames        []protocol.Frame
-	batchWindowMS int
-}
-
-func tcpStreamRequest(target string, method protocol.Method) streamRequest {
-	return newStreamRequest(protocol.ProtoTCP, target, method)
-}
-
-func udpStreamRequest(target string, method protocol.Method) streamRequest {
-	return newStreamRequest(protocol.ProtoUDP, target, method)
-}
-
-func icmpStreamRequest(target string, method protocol.Method) streamRequest {
-	return newStreamRequest(protocol.ProtoICMP, target, method)
-}
-
-// endpoint 由 proto 唯一派生：配对只在这里存在，调用方无法再传入不匹配的组合。
-func newStreamRequest(proto protocol.Proto, target string, method protocol.Method) streamRequest {
-	req := streamRequest{proto: proto, target: target, method: method}
-	switch proto {
-	case protocol.ProtoTCP:
-		req.endpoint = config.EndpointTCP
-	case protocol.ProtoUDP:
-		req.endpoint = config.EndpointUDP
-	case protocol.ProtoICMP:
-		req.endpoint = config.EndpointICMP
-	}
-	return req
-}
-
-func (r streamRequest) withFrames(frames ...protocol.Frame) streamRequest {
-	r.frames = frames
-	return r
-}
-
-func (r streamRequest) withBatchWindow(ms int) streamRequest {
-	r.batchWindowMS = ms
-	return r
-}
-
-func (r streamRequest) firstPayloadBytes() int {
-	if len(r.frames) == 0 {
-		return 0
-	}
-	return len(r.frames[0].Payload)
-}
-
 func (h *StreamHandler) OpenTCPStream(ctx context.Context, target string, method protocol.Method, localConn net.Conn) error {
 	stats.RecordTCPConnection()
-	return h.openStream(ctx, tcpStreamRequest(target, method), localConn)
+	return h.openStream(ctx, session.NewRequest(protocol.ProtoTCP, target, method), localConn)
 }
 
 func (h *StreamHandler) OpenICMPStream(ctx context.Context, target string, echoPayload []byte, method protocol.Method) ([]byte, error) {
-	req := icmpStreamRequest(target, method).withFrames(protocol.NewFrameDATA(echoPayload))
+	req := session.NewRequest(protocol.ProtoICMP, target, method).WithFrames(protocol.NewFrameDATA(echoPayload))
 	return h.icmpStream(ctx, req)
-}
-
-type bootstrapSession struct {
-	stream transport.Stream
-	sk     *crypto.StreamKeys
-	salt   []byte
-}
-
-// 自愈参数：超时窗口刻意是变量而非常量，测试能缩到毫秒级；liveness 探测区分"连接已死"与"服务端还在解析域名"。
-const bootstrapMaxAttempts = 3
-
-var (
-	bootstrapResponseTimeout = 4 * time.Second
-	bootstrapLivenessTimeout = 2 * time.Second
-	bootstrapSettleTimeout   = 100 * time.Millisecond
-)
-
-// 手工拼装不经过整形器的预冲刷边界，必须自己校验额外帧的线上总长，保证明文能被 WriteRecord 接受。
-func buildBootstrapPlaintext(req streamRequest) ([]byte, error) {
-	hsFrame := protocol.NewFrameHANDSHAKE(protocol.Handshake{
-		Version: protocol.Version3,
-		Proto:   req.proto,
-		Method:  req.method,
-		Target:  req.target,
-	})
-	frames := append([]protocol.Frame{hsFrame}, req.frames...)
-
-	// 先校验填充之前的长度：额外帧放不进一条记录时填充退避也救不回来。
-	if size := encodedLen(frames); size > protocol.MaxWriteRecordPlaintext {
-		return nil, fmt.Errorf("bootstrap record plaintext %d exceeds max %d bytes (target %q, %d extra frames)",
-			size, protocol.MaxWriteRecordPlaintext, req.target, len(req.frames))
-	}
-
-	// 随机填充掩盖目标主机名长度：否则首条记录的密文长度会直接与 len(target) 相关。
-	if padFrame, ok := shaper.BuildPaddingFrame(encodedLen(frames), protocol.MaxWriteRecordPlaintext); ok {
-		frames = append(frames, padFrame)
-	}
-
-	return protocol.EncodeFrames(frames), nil
-}
-
-func (h *StreamHandler) openAndBootstrap(ctx context.Context, req streamRequest) (*bootstrapSession, error) {
-	plaintext, err := buildBootstrapPlaintext(req)
-	if err != nil {
-		return nil, err
-	}
-
-	var lastErr error
-	faultRetries := 0
-	for attempt := 1; attempt <= bootstrapMaxAttempts; attempt++ {
-		// 上一次撞上的是本机发送资源枯竭：先等熔断窗结束再拨。同一次抖动里几十条流各自立刻
-		// 重拨，只会把系统恢复前的这段时间全部换成新 socket。
-		if err := h.sendFault.wait(ctx); err != nil {
-			return nil, err
-		}
-		salt, err := crypto.GenerateSalt()
-		if err != nil {
-			return nil, fmt.Errorf("generate salt: %w", err)
-		}
-		saltB64 := base64.RawURLEncoding.EncodeToString(salt)
-
-		stream, err := h.transport.Open(ctx, transport.OpenRequest{
-			Endpoint:     req.endpoint,
-			Salt:         saltB64,
-			HighPriority: isInteractivePort(req.target),
-			Target:       req.target,
-		})
-		if err != nil {
-			return nil, fmt.Errorf("transport open: %w", err)
-		}
-
-		sk, err := crypto.NewStreamKeys(h.masterKey, salt, req.endpoint)
-		if err != nil {
-			stream.Close() //nolint:errcheck
-			return nil, fmt.Errorf("stream keys: %w", err)
-		}
-
-		bootstrapWriter, err := sk.BootstrapWriter(stream)
-		if err != nil {
-			stream.Close() //nolint:errcheck
-			return nil, fmt.Errorf("bootstrap writer: %w", err)
-		}
-
-		if err := bootstrapWriter.WriteRecord(plaintext); err != nil {
-			stream.Close() //nolint:errcheck
-			lastErr = fmt.Errorf("write handshake: %w", err)
-			outcome := transport.ClassifyDelivery(err, false)
-			switch outcome {
-			case transport.DeliveryRejected:
-				// 服务端在请求体写完前就明确拒绝（非 200，或 200 但回落网页）：错误里可能同时
-				// 带 io.ErrClosedPipe，但这是配置类拒绝，连接可达，既不是路径故障也不该换连接
-				// 重试；直接返回，保留给首读/上层分类。
-				return nil, lastErr
-			case transport.DeliveryNotSent:
-				// 传输层在请求进入服务端之前就退役了池/拨号入口：写失败由这次退役造成，请求
-				// 没有被送达，可以直接换新流重试；这不是路径故障，不得退役或判死连接。
-				if attempt < bootstrapMaxAttempts {
-					log.Debug("[STREAM] bootstrap write failed because the pool was retired, retrying on a new connection",
-						"attempt", attempt, "target", req.target, "err", err)
-					continue
-				}
-				return nil, lastErr
-			}
-			// 写失败没有同连接判活结论，其余情况都是 DeliverySentUnknown；记录尚未写成功，
-			// 下面沿用既有本机发送错误的重试策略，只软退役本代，不硬关仍承载其他在飞流的旧连接。
-
-			// 本机发不出去（10055/ENOBUFS）只是流级写失败，不是连接已死的证据：只退役本流
-			// 所在的连接代让重试换新连接，旧连接上其他在飞流继续；整池 CloseIdle 会把同一
-			// 次抖动里其他还活着的空闲槽位一起换掉，而每次重拨都要再造一个 UDP socket。
-			if isLocalSendResourceError(err) {
-				// 不支持按代退役的传输只能退回全局回收，否则这次重拨会拿回同一条死连接。
-				if !retireStreamForRetry(stream) {
-					settleDeadStream(stream)
-					h.transport.CloseIdle()
-				}
-				if ctx.Err() != nil {
-					return nil, lastErr
-				}
-				if h.sendFault.arm() {
-					log.Warn("[STREAM] local send buffer exhausted, holding new opens",
-						"target", req.target, "err", err)
-				}
-				faultRetries++
-				if faultRetries > sendFaultRetries {
-					return nil, lastErr
-				}
-				continue
-			}
-			// 管道被关闭说明连接在写入阶段就坏了，只有这一种写入错误值得换连接重试。上层已取消
-			// 时同样不重试：取消不是判死，也不该顺手丢弃连接池。
-			if attempt < bootstrapMaxAttempts && errors.Is(err, io.ErrClosedPipe) && ctx.Err() == nil {
-				log.Debug("[STREAM] bootstrap write failed, retrying on a new connection",
-					"attempt", attempt, "target", req.target, "err", err)
-				// 写失败不能断言连接坏了（也可能是流级 RST）：优先只退役本流所在的连接代，
-				// 让重试落到新连接，旧连接上其他在飞流不受影响。没有该能力时才在 RoundTrip
-				// 收敛后靠全局回收丢掉这条旧连接，否则重试会再拿到它。
-				if !retireStreamForRetry(stream) {
-					settleDeadStream(stream)
-					h.transport.CloseIdle()
-				}
-				continue
-			}
-			return nil, lastErr
-		}
-		bootstrapWriter.Flush()
-		// 写成功说明本机又能发了：复位退避并放行还在等窗口的流。
-		h.sendFault.clear()
-
-		// 服务端在拨号源站之前就应答，传输层据此记录纯 client<->server 路径的 RTT。
-		stream.MarkBootstrapSent()
-
-		err, connDead := h.awaitBootstrapResponse(ctx, stream)
-		if err == nil {
-			if attempt > 1 {
-				log.Info("[STREAM] bootstrap recovered on a new connection",
-					"target", req.target, "attempts", attempt)
-			}
-			return &bootstrapSession{stream: stream, sk: sk, salt: salt}, nil
-		}
-		lastErr = err
-		outcome := transport.ClassifyDelivery(err, connDead)
-
-		// 服务端以 200 返回网页而非隧道流（非 200 已在 AwaitResponse 就绪、留给首读分类）：
-		// 换连接与重试都不会改变结论，还会把健康连接判死；直接返回，不退役连接。
-		if outcome == transport.DeliveryRejected {
-			_ = stream.Close()
-			return nil, err
-		}
-
-		// 上层取消：只关闭本流，不得失效连接——取消不是判死，这条连接可能健康且被同槽位
-		// 的其他在飞流共享。
-		if ctx.Err() != nil {
-			_ = stream.Close()
-			return nil, ctx.Err()
-		}
-
-		// 传输层在请求进入服务端之前就退役了连接池/拨号入口：请求没有送达，可以换新流
-		// 重试；这不是路径故障，failover 已被告知忽略，池的退役流程也已换好新一代。
-		if outcome == transport.DeliveryNotSent {
-			_ = stream.Close()
-			if attempt < bootstrapMaxAttempts {
-				log.Debug("[STREAM] bootstrap was not delivered, retrying on a new connection",
-					"attempt", attempt, "target", req.target, "err", lastErr)
-				continue
-			}
-			return nil, lastErr
-		}
-
-		// bootstrap 记录已写成功，请求可能已被服务端接收并处理（首个用户载荷与握手合并
-		// 在同一条记录里）。其余失败一律只结束本流，不自动重放载荷；连接仍按送达结论
-		// 治理：确证死才硬关，其余软退役让后续新流换连接，不关闭仍承载其他在飞流的旧连接。
-		var handled bool
-		if outcome == transport.DeliveryConfirmedDead {
-			handled = invalidateDeadStream(stream)
-		} else {
-			handled = retireStreamForRetry(stream)
-		}
-		_ = stream.Close()
-		// 能力方法返回 false 表示没有实际治理连接：按 StreamCapabilities 契约等 RoundTrip
-		// 收敛后全局 CloseIdle，否则可疑连接会被后续流复用。
-		if !handled {
-			settleDeadStream(stream)
-			h.transport.CloseIdle()
-		}
-		if attempt < bootstrapMaxAttempts {
-			log.Debug("[STREAM] bootstrap failed after its record was written, not retrying to avoid replay",
-				"attempt", attempt, "target", req.target, "err", lastErr)
-		}
-		return nil, lastErr
-	}
-
-	return nil, lastErr
-}
-
-// 窗口到点时用一次同连接探测区分"连接已死"与"服务端还没答复"。confirmedDead 只有在
-// 同连接判活明确给出 alive=false 且 known=true 时才为真：超时、判活无结论或探测预算
-// 到期都只是没有证据，调用方只能软退役本代，不能硬关连接。
-func (h *StreamHandler) awaitBootstrapResponse(ctx context.Context, stream transport.Stream) (err error, confirmedDead bool) {
-	waitCtx, cancel := context.WithTimeout(ctx, bootstrapResponseTimeout)
-	err = stream.AwaitResponse(waitCtx)
-	cancel()
-
-	if err == nil {
-		// 响应已就绪：成功，或非 200 拒绝（由后续首读给出 HandshakeRejectedError）。
-		return nil, false
-	}
-	if ctx.Err() != nil {
-		return ctx.Err(), false
-	}
-	if !errors.Is(err, context.DeadlineExceeded) {
-		return err, false
-	}
-
-	// 先问这条连接还能不能往返：服务端在解析目标域名之后才提交响应头，迟到不等于已死。
-	liveCtx, cancelLive := context.WithTimeout(ctx, bootstrapLivenessTimeout)
-	alive, known := stream.ConnAlive(liveCtx)
-	cancelLive()
-	if known && alive {
-		log.Debug("[STREAM] bootstrap response late but connection is alive, keep waiting",
-			"response_timeout", bootstrapResponseTimeout)
-		return nil, false
-	}
-	return err, known && !alive
-}
-
-// 判死重试必须换连接，而 CloseIdleConnections 关不掉承载活跃流的连接。底层失效成功后才
-// 显式上报 PathDead；返回 false 表示传输层不支持按代失效，调用方只能退回全局 CloseIdle。
-func invalidateDeadStream(stream transport.Stream) bool {
-	if !stream.InvalidateConn() {
-		return false
-	}
-	stream.ReportPathEvent(transport.PathDead)
-	return true
-}
-
-// 无法确证连接已死时只软退役本流所在的连接代：新流会换连接，旧连接仍承载其他在飞流。
-// 底层退役成功后才显式上报 PathUnresponsive；返回 false 表示不支持按代退役，调用方只能
-// 退回全局 CloseIdle。
-func retireStreamForRetry(stream transport.Stream) bool {
-	if !stream.RetireConn() {
-		return false
-	}
-	stream.ReportPathEvent(transport.PathUnresponsive)
-	return true
-}
-
-// 等已关闭的流的 RoundTrip 收敛：没有按代退役/失效能力时，只有这时 CloseIdle 才能丢掉
-// 这条旧连接。
-func settleDeadStream(stream transport.Stream) {
-	ctx, cancel := context.WithTimeout(context.Background(), bootstrapSettleTimeout)
-	defer cancel()
-	_ = stream.AwaitResponse(ctx)
 }
 
 // 只分类第一次读取：流中途的失败意味着真正的流损坏，不是握手被拒。
@@ -416,21 +86,21 @@ func classifyFirstReadError(err error) error {
 	return err
 }
 
-func (h *StreamHandler) icmpStream(ctx context.Context, req streamRequest) ([]byte, error) {
-	log.Debug("[STREAM] icmp open", "endpoint", req.endpoint, "target", req.target)
+func (h *StreamHandler) icmpStream(ctx context.Context, req session.Request) ([]byte, error) {
+	log.Debug("[STREAM] icmp open", "endpoint", req.Endpoint(), "target", req.Target)
 
 	s, err := h.newSession(ctx, req)
 	if err != nil {
 		return nil, fmt.Errorf("icmp bootstrap: %w", err)
 	}
-	log.Debug("[STREAM] merged ICMP echo payload into bootstrap record", "bytes", req.firstPayloadBytes())
+	log.Debug("[STREAM] merged ICMP echo payload into bootstrap record", "bytes", req.FirstPayloadBytes())
 	defer s.stream.Close() //nolint:errcheck
 	// 此路径只接收，但 tx 仍持有池化的记录缓冲区与 cover 注入器，必须关闭。声明在 stream 的
 	// defer 之后，因此先执行（LIFO），避免向已关闭的流做冲刷。
 	defer s.tx.Close() //nolint:errcheck
 
 	frame, err := s.rx.ReadFrame()
-	err = h.rejector.classify(req.target, h.serverAddr(), err)
+	err = h.rejector.classify(req.Target, h.serverAddr(), err)
 	if err != nil {
 		return nil, fmt.Errorf("read first reply frame: %w", err)
 	}
@@ -446,46 +116,49 @@ func (h *StreamHandler) icmpStream(ctx context.Context, req streamRequest) ([]by
 	return frame.Payload, nil
 }
 
-type session struct {
-	stream transport.Stream
-	tx     shaper.Shaper
-	rx     *crypto.DecryptedReader
+// streamSession 是代理侧的一次逻辑会话：数据面流、本会话的整形器/解密器，以及交给中继
+// 的排空信号。连接身份只留在 session 层。
+type streamSession struct {
+	stream   transport.Stream
+	tx       shaper.Shaper
+	rx       *crypto.DecryptedReader
+	draining func() bool
 }
 
-func (h *StreamHandler) newSession(ctx context.Context, req streamRequest) (*session, error) {
-	bs, err := h.openAndBootstrap(ctx, req)
+func (h *StreamHandler) newSession(ctx context.Context, req session.Request) (*streamSession, error) {
+	bs, err := h.opener.Open(ctx, req)
 	if err != nil {
 		// 引导阶段就能确定的配置类拒绝（200 返回网页）在这里留痕；非 200 拒绝在
 		// 首读分类时上报。网络错误不会被归类，也就不会误报。
-		h.rejector.report(req.target, h.serverAddr(), err)
+		h.rejector.report(req.Target, h.serverAddr(), err)
 		return nil, err
 	}
-	stream := bs.stream
+	stream := bs.Stream
 
-	txWriter, err := bs.sk.NewWriter(stream, crypto.DirC2S, req.method)
+	txWriter, err := bs.Keys.NewWriter(stream, crypto.DirC2S, req.Method)
 	if err != nil {
 		stream.Close() //nolint:errcheck
 		return nil, fmt.Errorf("c2s session writer: %w", err)
 	}
 
 	shaperCfg := h.shaperCfg
-	if req.batchWindowMS > 0 {
-		shaperCfg.BatchWindowMS = req.batchWindowMS
+	if req.BatchWindowMS > 0 {
+		shaperCfg.BatchWindowMS = req.BatchWindowMS
 	}
 	tx := shaper.New(txWriter, shaperCfg)
 
-	rx, err := bs.sk.NewReader(stream, crypto.DirS2C, req.method)
+	rx, err := bs.Keys.NewReader(stream, crypto.DirS2C, req.Method)
 	if err != nil {
 		_ = tx.Close()
 		stream.Close() //nolint:errcheck
 		return nil, fmt.Errorf("s2c session reader: %w", err)
 	}
 
-	return &session{stream: stream, tx: tx, rx: rx}, nil
+	return &streamSession{stream: stream, tx: tx, rx: rx, draining: bs.Draining}, nil
 }
 
-func (h *StreamHandler) openStream(ctx context.Context, req streamRequest, localConn net.Conn) error {
-	log.Debug("[STREAM] opening", "endpoint", req.endpoint, "target", req.target)
+func (h *StreamHandler) openStream(ctx context.Context, req session.Request, localConn net.Conn) error {
+	log.Debug("[STREAM] opening", "endpoint", req.Endpoint(), "target", req.Target)
 
 	if localConn != nil {
 		_ = localConn.SetReadDeadline(time.Now().Add(8 * time.Millisecond))
@@ -495,7 +168,7 @@ func (h *StreamHandler) openStream(ctx context.Context, req streamRequest, local
 		n, rErr := localConn.Read(buf)
 		_ = localConn.SetReadDeadline(time.Time{})
 		if n > 0 {
-			req = req.withFrames(protocol.NewFrameDATA(buf[:n]))
+			req = req.WithFrames(protocol.NewFrameDATA(buf[:n]))
 			log.Debug("[STREAM] merged first DATA into bootstrap record", "bytes", n, "read_err", rErr)
 		}
 		bytespool.MustPut(buf)
@@ -506,14 +179,14 @@ func (h *StreamHandler) openStream(ctx context.Context, req streamRequest, local
 		return fmt.Errorf("tcp bootstrap: %w", err)
 	}
 	defer s.tx.Close() //nolint:errcheck
-	log.Debug("[STREAM] handshake sent", "target", req.target)
+	log.Debug("[STREAM] handshake sent", "target", req.Target)
 
-	err = h.relay(req.target, localConn, s.tx, s.rx, s.stream)
-	log.Debug("[STREAM] relay finished", "endpoint", req.endpoint, "target", req.target, "err", err)
+	err = h.relay(req.Target, localConn, s.tx, s.rx, s.stream, s.draining)
+	log.Debug("[STREAM] relay finished", "endpoint", req.Endpoint(), "target", req.Target, "err", err)
 	return err
 }
 
-func (h *StreamHandler) relay(target string, localConn net.Conn, tx shaper.Shaper, rx *crypto.DecryptedReader, stream transport.Stream) error {
+func (h *StreamHandler) relay(target string, localConn net.Conn, tx shaper.Shaper, rx *crypto.DecryptedReader, stream transport.Stream, drainWhen func() bool) error {
 	m := stats.NewStreamMeter("client", target)
 	defer m.Close()
 
@@ -521,7 +194,6 @@ func (h *StreamHandler) relay(target string, localConn net.Conn, tx shaper.Shape
 
 	// 提前关闭即将被驱逐的 slot 上的空闲流：它们就是残留的 keep-alive 或半关闭连接，关掉能
 	// 让 slot 的轮换不必等完整的空闲超时。
-	drainWhen := stream.SlotDraining
 	drainIdle := h.drainIdle
 	if drainIdle <= 0 {
 		drainIdle = config.ExpiringStreamDrainIdle
@@ -701,7 +373,7 @@ func isTransientStreamError(err error) bool {
 	}
 	if errors.Is(err, transport.ErrConnRetired) ||
 		transport.ClassifyDelivery(err, false) == transport.DeliveryNotSent ||
-		isLocalSendResourceError(err) {
+		session.IsLocalSendResourceError(err) {
 		return true
 	}
 	if err == nil {
@@ -732,14 +404,6 @@ func isLocalConnClosedError(err error) bool {
 		strings.Contains(msg, "broken pipe")
 }
 
-func encodedLen(frames []protocol.Frame) int {
-	total := 0
-	for _, f := range frames {
-		total += f.EncodedLen()
-	}
-	return total
-}
-
 type UDPExchange struct {
 	stream transport.Stream
 	tx     shaper.Shaper
@@ -762,24 +426,18 @@ type UDPExchange struct {
 // 只是尽力而为，服务端在客户端关流时同样会立即回收关联。
 const udpCloseGrace = time.Second
 
-// 手工拼装不经过整形器的预冲刷边界，可用载荷必须自己算：明文上限减去 target 与帧头
-// 9 字节（3+3+3）。
-func bootstrapMaxPayload(target string) int {
-	return protocol.MaxWriteRecordPlaintext - len(target) - 9
-}
-
 func (h *StreamHandler) OpenUDPExchange(ctx context.Context, target string, method protocol.Method, firstPayload []byte) (*UDPExchange, error) {
 	stats.RecordUDPAssociation()
 	log.Debug("[UDP_EXCHANGE] opening", "target", target)
 
-	// 只有合并后的明文保证能被加密层接受时才合并首个数据报（见 bootstrapMaxPayload）。过大
-	// 的首个数据报改为在握手之后立即发送，而不是让整个交换失败。
-	req := udpStreamRequest(target, method)
+	// 只有合并后的明文保证能被加密层接受时才合并首个数据报（见 session.BootstrapMaxPayload）。
+	// 过大的首个数据报改为在握手之后立即发送，而不是让整个交换失败。
+	req := session.NewRequest(protocol.ProtoUDP, target, method)
 	mergeFirst := false
 	if len(firstPayload) > 0 {
-		if len(firstPayload) <= bootstrapMaxPayload(target) {
+		if len(firstPayload) <= session.BootstrapMaxPayload(target) {
 			mergeFirst = true
-			req = req.withFrames(protocol.NewFrameDATAGRAM(firstPayload))
+			req = req.WithFrames(protocol.NewFrameDATAGRAM(firstPayload))
 			// 合并进引导记录的数据报不走 Send，上行记账只能在这里补，放在创建点而不是各调用方。
 			stats.RecordRawBytesSent(len(firstPayload))
 			log.Debug("[UDP_EXCHANGE] merged first DATAGRAM into bootstrap record", "bytes", len(firstPayload))
@@ -790,7 +448,7 @@ func (h *StreamHandler) OpenUDPExchange(ctx context.Context, target string, meth
 
 	// UDP 用较短的 1ms 批处理窗口而非每个数据报强制冲刷：突发合并进单条记录，空闲触发的
 	// 定时器把稀疏流量的延迟限制在约 1ms。
-	s, err := h.newSession(ctx, req.withBatchWindow(1))
+	s, err := h.newSession(ctx, req.WithBatchWindow(1))
 	if err != nil {
 		return nil, fmt.Errorf("udp bootstrap: %w", err)
 	}
@@ -894,16 +552,4 @@ func (ue *UDPExchange) Close() error {
 
 func (ue *UDPExchange) LastSeen() time.Time {
 	return time.Unix(0, ue.lastSeen.Load())
-}
-
-func isInteractivePort(target string) bool {
-	_, port, err := net.SplitHostPort(target)
-	if err != nil {
-		return false
-	}
-	switch port {
-	case "22", "80", "443", "8080", "8443":
-		return true
-	}
-	return false
 }

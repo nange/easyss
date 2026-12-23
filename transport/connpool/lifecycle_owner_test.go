@@ -109,7 +109,7 @@ func newOwnerTransport(t *testing.T, f *ownerFactory) transport.Transport {
 	return tr
 }
 
-func openOwnerStream(t *testing.T, tr transport.Transport) (transport.Stream, *poolStream) {
+func openOwnerStream(t *testing.T, tr transport.Transport) (transport.Attempt, *poolStream) {
 	t.Helper()
 	stream, err := tr.Open(context.Background(), transport.OpenRequest{
 		Endpoint:     config.EndpointTCP,
@@ -281,7 +281,7 @@ func TestRetireConnRetiresGenerationWithoutClosingLeasedPool(t *testing.T) {
 	stream, ps := openOwnerStream(t, tr)
 	oldGen := ps.gen.Load()
 
-	require.True(t, stream.RetireConn(), "RetireConn = false, want true")
+	require.True(t, stream.Abort(transport.AbortUnresponsive), "RetireConn = false, want true")
 	require.NotSame(t, oldGen, ps.slot.generation(), "soft retire must advance the slot to a new generation")
 	{
 		got := oldPool.retireDials.Load()
@@ -300,7 +300,7 @@ func TestRetireConnRetiresGenerationWithoutClosingLeasedPool(t *testing.T) {
 		require.Zero(t, got, "replacement pool closed %d times before its stream finished, want 0", got)
 	}
 	// 旧流再次退役自己已经退役的代：仍报告 true，但不触碰当前代。
-	require.True(t, stream.RetireConn(), "retiring an already retired generation must still report true")
+	require.True(t, stream.Abort(transport.AbortUnresponsive), "retiring an already retired generation must still report true")
 	require.Same(t, newGen, ps.slot.generation(), "retiring an old generation replaced the current generation")
 	{
 		got := oldPool.retireDials.Load()
@@ -336,9 +336,9 @@ func TestRetireConnRetiresGenerationWithoutClosingLeasedPool(t *testing.T) {
 
 // 流尚未提交或没有可退役代时 RetireConn 必须返回 false，不能凭空换代。
 func TestPoolStreamRetireConnWithoutSubmissionIsNoop(t *testing.T) {
-	require.False(t, (&poolStream{}).RetireConn(), "a bare stream has nothing to retire")
+	require.False(t, (&poolStream{}).Abort(transport.AbortUnresponsive), "a bare stream has nothing to retire")
 	slot := &transportSlot{}
 	s := &poolStream{slot: slot}
-	require.False(t, s.RetireConn(), "a stream that was never submitted must not retire the slot")
+	require.False(t, s.Abort(transport.AbortUnresponsive), "a stream that was never submitted must not retire the slot")
 	require.Nil(t, slot.generation(), "the slot must stay untouched")
 }

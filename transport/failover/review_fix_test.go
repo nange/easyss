@@ -143,7 +143,7 @@ func TestConnAliveReportsRescueResult(t *testing.T) {
 	// 第二次失败由代理在 InvalidateConn 成功后显式上报 PathDead 补报，合计达到阈值后进入救援冷却。
 	stream, err := tr.Open(context.Background(), transport.OpenRequest{})
 	require.NoError(t, err, "rescue Open")
-	require.True(t, proxyInvalidateConn(stream), "fake inner invalidator should succeed")
+	require.True(t, abortDead(stream), "fake inner invalidator should succeed")
 	require.True(t, tr.h3CoolingDown(), "two reported h3 failures must arm the rescue cooldown")
 	{
 		got := tr.Stats().H3State
@@ -227,12 +227,12 @@ func TestConnAliveAndInvalidateFeedUpgradeStreamState(t *testing.T) {
 		got := h.tr.upgradeFailStreak
 		require.Equal(t, 0, got, "unknown ConnAlive must not report, got streak %d", got)
 	}
-	require.True(t, proxyInvalidateConn(unknown), "fake inner invalidator should succeed")
+	require.True(t, abortDead(unknown), "fake inner invalidator should succeed")
 	{
 		got := h.tr.upgradeFailStreak
 		require.Equal(t, 1, got, "PathDead after InvalidateConn success must report failure once, streak = %d", got)
 	}
-	require.True(t, proxyInvalidateConn(unknown), "second invalidate should still be delegated")
+	require.True(t, abortDead(unknown), "second invalidate should still be delegated")
 	{
 		got := h.tr.upgradeFailStreak
 		require.Equal(t, 1, got, "path events must stay one-shot, streak = %d", got)
@@ -248,7 +248,7 @@ func TestInvalidateConnFailuresRequestUrgentProbe(t *testing.T) {
 		h.secondary.stream = &fakeStream{}
 		stream, err := h.tr.Open(context.Background(), transport.OpenRequest{})
 		require.NoError(t, err, "Open")
-		require.True(t, proxyInvalidateConn(stream), "fake inner invalidator should succeed")
+		require.True(t, abortDead(stream), "fake inner invalidator should succeed")
 	}
 	h.tr.stateMu.Lock()
 	pending, streak := h.tr.probeUrgentPending, h.tr.upgradeFailStreak
@@ -321,7 +321,7 @@ func TestBootstrapAwaitDeadlineDependsOnWaitContext(t *testing.T) {
 	})
 }
 
-// h2 恢复后，恢复前打开的旧 watchStream 迟到的 PathDead 事件 / ErrConnRetired 不能再把
+// h2 恢复后，恢复前打开的旧 watchAttempt 迟到的 PathDead 事件 / ErrConnRetired 不能再把
 // 新代 h2 判死；新代流自己的失效信号仍然有效。
 func TestStaleH2StreamSignalsIgnoredAfterRecovery(t *testing.T) {
 	primary := &fakeTransport{}
@@ -333,21 +333,21 @@ func TestStaleH2StreamSignalsIgnoredAfterRecovery(t *testing.T) {
 	require.NoError(t, err, "Open s1")
 	s2, err := tr.Open(context.Background(), transport.OpenRequest{})
 	require.NoError(t, err, "Open s2")
-	require.True(t, proxyInvalidateConn(s1), "current-generation invalidation must succeed")
+	require.True(t, abortDead(s1), "current-generation invalidation must succeed")
 	require.True(t, tr.h2Down.Load(), "current-generation PathDead must mark h2 down")
 	gen := tr.h2DownGen.Load()
 	require.True(t, tr.finishH2Recovery(gen), "finishH2Recovery failed")
 	require.False(t, tr.h2Down.Load(), "h2 should be recovered")
 
 	// 旧代流 S2 的迟到失效：PathDead 与 ErrConnRetired 都不能重新判死。
-	proxyInvalidateConn(s2)
-	require.False(t, tr.h2Down.Load(), "a pre-recovery watchStream must not re-mark recovered h2 down via PathDead")
+	abortDead(s2)
+	require.False(t, tr.h2Down.Load(), "a pre-recovery watchAttempt must not re-mark recovered h2 down via PathDead")
 	primary.stream.readErr = transport.ErrConnRetired
 	{
 		_, err := s2.Read(make([]byte, 4))
 		require.ErrorIs(t, err, transport.ErrConnRetired, "old stream Read = %v, want ErrConnRetired", err)
 	}
-	require.False(t, tr.h2Down.Load(), "a pre-recovery watchStream must not re-mark recovered h2 down via ErrConnRetired")
+	require.False(t, tr.h2Down.Load(), "a pre-recovery watchAttempt must not re-mark recovered h2 down via ErrConnRetired")
 
 	// 新代流（恢复后 Open）仍能触发判死。
 	s3, err := tr.Open(context.Background(), transport.OpenRequest{})
@@ -610,19 +610,26 @@ func TestUrgentProbeUpdatesProbeStats(t *testing.T) {
 	require.False(t, after.LastProbeAt.Before(start), "LastProbeAt = %v, before urgent probe launch %v", after.LastProbeAt, start)
 }
 
-// inner 只有默认失效实现时 InvalidateConn 没有真正失效任何连接，代理不会上报 PathDead，不能判死传输。
-type plainOnlyStream struct {
-	transport.StreamBase
-}
+// plainOnlyStream 的治理动作报告未处理：底层没有真正失效任何连接，包装层不得据此判死传输。
+type plainOnlyStream struct{}
 
 func (s *plainOnlyStream) Read([]byte) (int, error)    { return 0, io.EOF }
 func (s *plainOnlyStream) Write(p []byte) (int, error) { return len(p), nil }
 func (s *plainOnlyStream) CloseWrite() error           { return nil }
 func (s *plainOnlyStream) Close() error                { return nil }
+func (s *plainOnlyStream) AwaitResponse(context.Context) error {
+	return nil
+}
+func (s *plainOnlyStream) ConnAlive(context.Context) (bool, bool) {
+	return false, false
+}
+func (s *plainOnlyStream) MarkBootstrapSent()                    {}
+func (s *plainOnlyStream) Draining() bool                        { return false }
+func (s *plainOnlyStream) Abort(transport.AbortDisposition) bool { return false }
 
 type plainOnlyTransport struct{ stream *plainOnlyStream }
 
-func (p *plainOnlyTransport) Open(context.Context, transport.OpenRequest) (transport.Stream, error) {
+func (p *plainOnlyTransport) Open(context.Context, transport.OpenRequest) (transport.Attempt, error) {
 	return p.stream, nil
 }
 func (p *plainOnlyTransport) CloseIdle()                      {}
@@ -637,7 +644,7 @@ func TestInvalidateConnWithoutInnerSupportDoesNotMarkH2Down(t *testing.T) {
 	t.Cleanup(func() { _ = tr.Close() })
 	stream, err := tr.Open(context.Background(), transport.OpenRequest{})
 	require.NoError(t, err, "Open")
-	require.False(t, proxyInvalidateConn(stream), "proxy invalidate without inner support = true, want false")
+	require.False(t, abortDead(stream), "proxy invalidate without inner support = true, want false")
 	require.False(t, tr.h2Down.Load(), "InvalidateConn without inner support must not mark h2 down")
 }
 
@@ -648,12 +655,12 @@ func TestPathUnresponsiveFeedsUpgradeStreamState(t *testing.T) {
 	h.secondary.stream = &fakeStream{}
 	stream, err := h.tr.Open(context.Background(), transport.OpenRequest{})
 	require.NoError(t, err, "Open")
-	require.True(t, proxyRetireConn(stream), "fake inner retire should succeed")
+	require.True(t, abortUnresponsive(stream), "fake inner retire should succeed")
 	{
 		got := h.tr.upgradeFailStreak
 		require.Equal(t, 1, got, "PathUnresponsive after RetireConn success must report failure once, streak = %d", got)
 	}
-	require.True(t, proxyInvalidateConn(stream), "second lifecycle action should still be delegated")
+	require.True(t, abortDead(stream), "second lifecycle action should still be delegated")
 	{
 		got := h.tr.upgradeFailStreak
 		require.Equal(t, 1, got, "upgrade path events must stay one-shot, streak = %d", got)

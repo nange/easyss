@@ -22,8 +22,6 @@ type roundTripResult struct {
 }
 
 type poolStream struct {
-	transport.StreamBase
-
 	w      *io.PipeWriter
 	cancel context.CancelFunc
 	done   func()
@@ -284,7 +282,7 @@ func (s *poolStream) deliver(res roundTripResult) {
 
 	s.setRoundTripErr(res.err)
 	if res.err == nil && res.resp != nil && !s.probe {
-		// 在结果落定的时刻采样，避免把代理层的等待与调度算进路径 RTT。
+		// 在结果落定的时刻采样，避免把会话层的等待与调度算进路径 RTT。
 		if t0 := s.bootstrapSentAt.Load(); t0 > 0 {
 			d := time.Since(time.Unix(0, t0))
 			stats.RecordRTT(d)
@@ -341,7 +339,7 @@ func (s *poolStream) ConnAlive(ctx context.Context) (alive, ok bool) {
 	if conn == nil || gen.conn.Load() != conn {
 		// 同代重拨已经换了当前连接：对池当前连接的 HEAD 成功能证明另一条连接可用，
 		// 不能证明本流所在的旧连接可用；反过来也是一样。此时把结论交给调用方的
-		// InvalidateConn 兜底，它按本流身份精确失效。
+		// Abort(AbortDead) 兜底，它按本流身份精确失效。
 		return false, false
 	}
 	alive, ok = s.liveness(ctx, gen)
@@ -417,10 +415,23 @@ func (s *poolStream) finish() {
 	}
 }
 
-// RetireConn 只退役本流提交时的那一代，不关闭任何连接：旧代不再接收新流或新拨号，
+// Abort 按 disposition 治理本流所用的连接；两种动作分别只退役一代或失效一条连接，
+// 不关闭仍承载其他在飞流的旧连接。返回 false 表示没有实际治理到连接，调用方需走兜底。
+func (s *poolStream) Abort(disposition transport.AbortDisposition) bool {
+	switch disposition {
+	case transport.AbortDead:
+		return s.invalidateConn()
+	case transport.AbortUnresponsive:
+		return s.retireConn()
+	default:
+		return false
+	}
+}
+
+// retireConn 只退役本流提交时的那一代，不关闭任何连接：旧代不再接收新流或新拨号，
 // 本流的下一次 Open 落在新一代，旧连接上的其他在飞流继续运行。返回 false 表示流还没
 // 提交、槽位已封存或没有可换的新代，调用方需走兜底。
-func (s *poolStream) RetireConn() bool {
+func (s *poolStream) retireConn() bool {
 	gen := s.gen.Load()
 	if s.slot == nil || gen == nil {
 		return false
@@ -428,10 +439,10 @@ func (s *poolStream) RetireConn() bool {
 	return s.slot.retireConnForRetry(gen)
 }
 
-// 身份来自 GotConn，是本流最后一次尝试落到的连接：本流自己重试换到的连接会被关（那正是
-// 实际承载它的那条），其他流拨出的替代者不受影响。尚未拿到连接或适配器无法解析身份时，
-// 才退回按代失效。
-func (s *poolStream) InvalidateConn() bool {
+// invalidateConn 的身份来自 GotConn，是本流最后一次尝试落到的连接：本流自己重试换到的
+// 连接会被关（那正是实际承载它的那条），其他流拨出的替代者不受影响。尚未拿到连接或适配器
+// 无法解析身份时，才退回按代失效。
+func (s *poolStream) invalidateConn() bool {
 	gen := s.gen.Load()
 	if s.slot == nil || gen == nil {
 		return false
@@ -476,11 +487,11 @@ func (s *poolStream) Close() error {
 }
 
 var (
-	_ transport.Stream = (*poolStream)(nil)
+	_ transport.Attempt = (*poolStream)(nil)
 )
 
-// 代理层据此用 relay.BidirectionalWithDrain 提前关闭空闲流，使 keep-alive 与半关闭连接
-// 无法推迟轮换。
-func (s *poolStream) SlotDraining() bool {
+// Draining 让中继用 relay.BidirectionalWithDrain 提前关闭空闲流，使 keep-alive 与半关闭
+// 连接无法推迟轮换。
+func (s *poolStream) Draining() bool {
 	return s.slot != nil && (s.slot.expiring.Load() || s.slot.degraded.Load())
 }

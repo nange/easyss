@@ -15,8 +15,6 @@ import (
 )
 
 type probeTestStream struct {
-	transport.StreamBase
-
 	data     []byte
 	awaitErr error
 	readErr  error
@@ -41,16 +39,22 @@ func (s *probeTestStream) CloseWrite() error           { return nil }
 func (s *probeTestStream) Close() error                { s.closed = true; return nil }
 
 func (s *probeTestStream) AwaitResponse(context.Context) error { return s.awaitErr }
+func (s *probeTestStream) ConnAlive(context.Context) (bool, bool) {
+	return false, false
+}
+func (s *probeTestStream) MarkBootstrapSent()                    {}
+func (s *probeTestStream) Draining() bool                        { return false }
+func (s *probeTestStream) Abort(transport.AbortDisposition) bool { return false }
 
 type probeTestTransport struct {
-	stream transport.Stream
+	stream transport.Attempt
 	req    transport.OpenRequest
 	opens  int
 	// deadline 是最近一次 Open 收到的 ctx 截止时间，用来断言单次探测的预算。
 	deadline time.Time
 }
 
-func (t *probeTestTransport) Open(ctx context.Context, req transport.OpenRequest) (transport.Stream, error) {
+func (t *probeTestTransport) Open(ctx context.Context, req transport.OpenRequest) (transport.Attempt, error) {
 	t.opens++
 	t.req = req
 	t.deadline, _ = ctx.Deadline()
@@ -64,11 +68,11 @@ func (t *probeTestTransport) Close() error                    { return nil }
 func (t *probeTestTransport) Stats() transport.TransportStats { return transport.TransportStats{} }
 
 type probeSequenceTransport struct {
-	streams []transport.Stream
+	streams []transport.Attempt
 	reqs    []transport.OpenRequest
 }
 
-func (t *probeSequenceTransport) Open(_ context.Context, req transport.OpenRequest) (transport.Stream, error) {
+func (t *probeSequenceTransport) Open(_ context.Context, req transport.OpenRequest) (transport.Attempt, error) {
 	t.reqs = append(t.reqs, req)
 	if len(t.streams) == 0 {
 		return nil, errors.New("no stream")
@@ -152,7 +156,7 @@ func TestProbePeriodicTransportWarmsThenMeasures(t *testing.T) {
 	require.False(t, config.H3UpgradeProbeMultiplier != 4 || config.H3UpgradeProbeWarmupMultiplier != 1, "probe multipliers = measure %d, warmup %d; want 4 / 1", config.H3UpgradeProbeMultiplier, config.H3UpgradeProbeWarmupMultiplier)
 	first := &probeTestStream{data: make([]byte, config.H3UpgradeProbeMinBody+1024)}
 	second := &probeTestStream{data: make([]byte, config.H3UpgradeProbeMinBody+1024)}
-	tr := &probeSequenceTransport{streams: []transport.Stream{first, second}}
+	tr := &probeSequenceTransport{streams: []transport.Attempt{first, second}}
 
 	out := probePeriodicTransport(context.Background(), tr, config.EndpointProbe, "token")
 	require.Equal(t, probeOK, out.status, "probe status = %v, want OK", out.status)
@@ -171,7 +175,7 @@ func TestProbePeriodicTransportWarmsThenMeasures(t *testing.T) {
 func TestProbePeriodicTransportStopsOnWarmupFailure(t *testing.T) {
 	first := &probeTestStream{awaitErr: &transport.ServerAnsweredWithPageError{ContentType: "text/html"}}
 	second := &probeTestStream{data: make([]byte, config.H3UpgradeProbeMinBody+1024)}
-	tr := &probeSequenceTransport{streams: []transport.Stream{first, second}}
+	tr := &probeSequenceTransport{streams: []transport.Attempt{first, second}}
 
 	out := probePeriodicTransport(context.Background(), tr, config.EndpointProbe, "token")
 	require.Equal(t, probeUnsupported, out.status, "probe status = %v, want unsupported", out.status)

@@ -83,8 +83,6 @@ func serveTCPDNSHandler(t *testing.T, srv *Socks5Server, target string) (net.Con
 // fakeEncryptedUpstream 让 mockTransport 的流"会应答"，代理 DNS 的成功路径因此
 // 能在没有真实传输层时被端到端验证（否则只能测到上游沉默的失败路径）。
 type fakeEncryptedUpstream struct {
-	transport.StreamBase
-
 	mu      sync.Mutex
 	written []byte // c2s：客户端写入的字节
 	// firstPayload 是引导记录里第一条 DATAGRAM 的原始载荷，即**服务端实际会收到的
@@ -432,7 +430,7 @@ type upstreamTransport struct {
 	saltOnce  sync.Once
 }
 
-func (u *upstreamTransport) Open(ctx context.Context, req transport.OpenRequest) (transport.Stream, error) {
+func (u *upstreamTransport) Open(ctx context.Context, req transport.OpenRequest) (transport.Attempt, error) {
 	raw, err := base64.RawURLEncoding.DecodeString(req.Salt)
 	if err != nil {
 		return nil, err

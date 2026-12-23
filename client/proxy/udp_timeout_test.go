@@ -19,8 +19,6 @@ import (
 // 模拟一个从不应答的服务器（例如静默丢弃查询的上游 DNS 服务器）。
 // Write 总是成功，因此 bootstrap 握手可以完成。
 type blockingStream struct {
-	transport.StreamBase
-
 	mu     sync.Mutex
 	closed bool
 	wake   chan struct{}

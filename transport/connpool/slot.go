@@ -628,7 +628,7 @@ func (s *transportSlot) invalidateConnIf(gen *slotTransport, expect *Conn, reaso
 	}
 	s.genMu.Lock()
 	// 软退役已经是旧代唯一的关闭路径：对退役代判死只能丢弃结论。身份认领与活动代校验
-	// 必须在同一临界区完成，否则 RetireConn 可以在这两步之间把旧代换走。
+	// 必须在同一临界区完成，否则软退役可以在这两步之间把旧代换走。
 	if s.gen.Load() != gen || gen.state != genActive || !expect.claimInvalidation() {
 		s.genMu.Unlock()
 		return false

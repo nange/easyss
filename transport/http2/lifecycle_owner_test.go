@@ -178,7 +178,7 @@ func newH2OwnerTransport(t *testing.T, serverURL string) (transport.Transport, *
 	return tr, f
 }
 
-func openOwnerH2Stream(t *testing.T, tr transport.Transport) transport.Stream {
+func openOwnerH2Stream(t *testing.T, tr transport.Transport) transport.Attempt {
 	t.Helper()
 	for range 5 {
 		stream, err := tr.Open(context.Background(), transport.OpenRequest{
@@ -202,7 +202,7 @@ func openOwnerH2Stream(t *testing.T, tr transport.Transport) transport.Stream {
 	return nil
 }
 
-func openBlockedH2Stream(t *testing.T, tr transport.Transport, srv *h2OwnerServer) (transport.Stream, net.Conn) {
+func openBlockedH2Stream(t *testing.T, tr transport.Transport, srv *h2OwnerServer) (transport.Attempt, net.Conn) {
 	t.Helper()
 	stream := openOwnerH2Stream(t, tr)
 	select {
@@ -226,7 +226,7 @@ func waitH2Owner(t *testing.T, what string, cond func() bool) {
 	require.Eventuallyf(t, cond, 3*time.Second, 5*time.Millisecond, "timed out waiting for %s", what)
 }
 
-func awaitH2OwnerError(t *testing.T, stream transport.Stream) {
+func awaitH2OwnerError(t *testing.T, stream transport.Attempt) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
@@ -240,8 +240,8 @@ type h2OwnerPair struct {
 	srv     *h2OwnerServer
 	tr      transport.Transport
 	cf      *captureH2Factory
-	first   transport.Stream
-	second  transport.Stream
+	first   transport.Attempt
+	second  transport.Attempt
 	conn1   net.Conn
 	conn2   net.Conn
 	oldPool *capturePool
@@ -403,7 +403,7 @@ func TestH2RetireConnKeepsInflightStreamAndMovesNewStream(t *testing.T) {
 	first, conn1 := openBlockedH2Stream(t, tr, srv)
 	oldPool := cf.poolWithConns(1)
 	require.NotNil(t, oldPool, "blocked stream did not register a connection")
-	require.True(t, first.RetireConn(), "RetireConn = false, want true")
+	require.True(t, first.Abort(transport.AbortUnresponsive), "RetireConn = false, want true")
 	{
 		got := oldPool.closes.Load()
 		require.EqualValues(t, 0, got, "old pool closed %d times while the in-flight stream was still active, want 0", got)

@@ -203,18 +203,18 @@ func TestHTTP2Stream_SlotDraining(t *testing.T) {
 	slot := &transportSlot{}
 	s.slot = slot
 
-	require.False(t, s.SlotDraining(), "fresh slot must not report draining")
+	require.False(t, s.Draining(), "fresh slot must not report draining")
 	slot.expiring.Store(true)
-	require.True(t, s.SlotDraining(), "expected draining when the slot is expiring")
+	require.True(t, s.Draining(), "expected draining when the slot is expiring")
 	slot.expiring.Store(false)
 	slot.degraded.Store(true)
-	require.True(t, s.SlotDraining(), "expected draining when the slot is degraded")
+	require.True(t, s.Draining(), "expected draining when the slot is degraded")
 	slot.expiring.Store(true)
-	require.True(t, s.SlotDraining(), "expected draining when the slot is expiring+degraded")
+	require.True(t, s.Draining(), "expected draining when the slot is expiring+degraded")
 
 	// 没有槽位的流不得 panic，也永不排空。
 	ns := &poolStream{}
-	require.False(t, ns.SlotDraining(), "nil slot must not report draining")
+	require.False(t, ns.Draining(), "nil slot must not report draining")
 }
 
 // TestHTTP2StreamWrapRetired 固定"连接代作废"的 typed 标记：同一代里的错误

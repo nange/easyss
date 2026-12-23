@@ -1,4 +1,4 @@
-package proxy
+package session
 
 import (
 	"context"
@@ -24,10 +24,10 @@ const (
 	sendFaultRetries = 1
 )
 
-// isLocalSendResourceError 报告 err 是否表示"本机 UDP 发不出去"：Windows 的 WSASendTo
+// IsLocalSendResourceError 报告 err 是否表示"本机 UDP 发不出去"：Windows 的 WSASendTo
 // 返回 WSAENOBUFS(10055)，Linux 返回 ENOBUFS。quic-go 把这类错误压成 INTERNAL_ERROR 的
 // 文本，错误链上不再有 errno 可匹配，只能认文本。
-func isLocalSendResourceError(err error) bool {
+func IsLocalSendResourceError(err error) bool {
 	if err == nil {
 		return false
 	}
@@ -43,7 +43,7 @@ func isLocalSendResourceError(err error) bool {
 
 // sendFaultBreaker 把"本机发送资源瞬断"折叠成一次短暂停。同一条连接上的流会在同一毫秒
 // 一起失败，各自立刻重拨只会把 0.8s 的抖动放大成几十个新 socket（实测 55 个），而这些
-// socket 起手仍然发不出去。nil 接收者表示不启用：测试里裸构造的 StreamHandler 走这条。
+// socket 起手仍然发不出去。nil 接收者表示不启用。
 type sendFaultBreaker struct {
 	mu    sync.Mutex
 	base  time.Duration
@@ -61,7 +61,6 @@ func newSendFaultBreaker() *sendFaultBreaker {
 
 // arm 记一次本地发送失败，返回它是否开启了新窗口（调用方据此只留一条日志）。升档有两种
 // 输入：新窗口比上一轮高一档（故障在持续），以及窗口内已经堆了多少条并发失败（严重度）。
-// 后者是实测抖动能被覆盖的唯一原因——单条流的重试预算只有一次，重试等多久完全由窗口决定。
 func (b *sendFaultBreaker) arm() (fresh bool) {
 	if b == nil {
 		return false

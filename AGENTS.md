@@ -31,7 +31,8 @@ client/assets/                      嵌入的 GeoIP 数据库、直连/屏蔽列
 client/config/                      客户端配置（JSON 解析、简化模式/旧版配置转换）
 client/router/                      GeoIP + 域名列表路由引擎
 client/dns/                         DNS 转发服务器（仅路由器透明代理 + TUN）+ freecache 双缓存（DNS 契约见 docs/architecture.md）
-client/proxy/                       SOCKS5/HTTP 代理服务器 + StreamHandler
+client/proxy/                       SOCKS5/HTTP 代理服务器 + StreamHandler（加密读写/整形/中继）
+client/session/                     客户端会话层：salt/密钥、bootstrap 建立、送达分类重试与连接治理
 client/tun/                         TUN2socks 虚拟网卡 + ICMP 代理（teardown/脚本约束见 docs/platform.md）
 client/tun/scripts/                 TUN 创建/关闭脚本（//go:embed，按 GOOS 自动选择）
 server/                             服务端核心：Server 结构体（TLS/certmagic）
@@ -39,7 +40,7 @@ server/config/                      服务端配置类型
 server/handler/                     TCP/UDP/ICMP 请求处理 + fallback 伪装页面
 server/handler/assets/fallback/     fallback 模板/CSS/内容（//go:embed：template.html + themes.json + content.json）
 server/nextproxy/                   上游 SOCKS5 代理（动态 IP/域名学习）
-transport/                          传输层抽象：Transport/Stream 接口
+transport/                          传输层抽象：Transport/Stream/Attempt 接口
 transport/connpool/                连接池引擎 + Scheduler 接口：h2 分层调度/懒加载/heavy 隔离/降级/轮换，h3 单池双槽/继任槽位轮换；两者共用代理流桥接、判死与挂起检测
 transport/http2/                    HTTP/2 适配器（uTLS Chrome 指纹；代/连接不变量见 docs/architecture.md）
 transport/http3/                    HTTP/3 适配器（apernet/quic-go，ChromeParrot，实验性）

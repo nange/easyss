@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/nange/easyss/v3/transport"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -117,7 +118,7 @@ func TestInvalidateConnAfterSoftRetireIsRejected(t *testing.T) {
 	}
 
 	require.True(t, slot.retireConnForRetry(oldGen), "soft retire of the current generation failed")
-	require.False(t, stream.InvalidateConn(), "InvalidateConn = true for a soft-retired generation")
+	require.False(t, stream.Abort(transport.AbortDead), "InvalidateConn = true for a soft-retired generation")
 	require.False(t, slot.invalidateConnIf(oldGen, token, "race test"), "invalidateConnIf = true for a soft-retired generation")
 	{
 		got := conn.closes.Load()
