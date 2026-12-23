@@ -498,21 +498,36 @@ func (s *h2Scheduler) removeLocked(sl *transportSlot) bool {
 	return false
 }
 
-// retireSlot 在同一个写锁临界区内移除空闲槽位并换掉这一代，返回需要在锁外收尾的旧代。
-// 移除与换代之间若释放锁，并发的 Acquire 会把同一个槽位重新激活，新流就会落到随后
-// 被淘汰的旧代上。
-func (s *h2Scheduler) retireSlot(sl *transportSlot) *slotTransport {
-	s.mu.Lock()
-	if sl.inUse() || !s.removeLocked(sl) {
-		s.mu.Unlock()
+// retireSlot 在同一个写锁临界区内移除空闲槽位并换掉决策时捕获的那一代，返回需要在
+// 锁外收尾的旧代。若目标代已并发换代（会话退役/空闲收缩），返回 nil，不能把决定作用
+// 到新的代上。
+func (s *h2Scheduler) retireSlot(sl *transportSlot, expected *slotTransport, connSeq uint64) *slotTransport {
+	if expected == nil {
 		return nil
 	}
-	var old *slotTransport
-	if cur := sl.generation(); cur != nil {
-		old = sl.swapGeneration(cur, true)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if sl.inUse() || sl.generation() != expected || !s.hasSlotLocked(sl) {
+		return nil
 	}
-	s.mu.Unlock()
+	old := sl.retireDegradedGeneration(expected, connSeq)
+	if old == nil {
+		return nil
+	}
+	s.removeLocked(sl)
 	return old
+}
+
+func (s *h2Scheduler) hasSlotLocked(sl *transportSlot) bool {
+	for _, pool := range []*slotPool{s.priority, s.bulk} {
+		live := int(pool.liveCount.Load())
+		for i := range live {
+			if pool.slots[i] == sl {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Acquire 实现 scheduler：业务流先按现有压力规则决定是否扩容，再在同一读锁临界区内
@@ -578,7 +593,7 @@ func h2CloseIdleEvents(idle []idleSlot, retired []*slotTransport) []schedEvent {
 		if _, ok := retiredSet[entry.gen]; ok {
 			continue
 		}
-		events = append(events, closeIdleEvent(entry))
+		events = append(events, closeIdleEvent{slot: entry.slot, gen: entry.gen})
 	}
 	return events
 }

@@ -65,6 +65,32 @@ func TestOpen_LocalSendFaultRetiresAndBacksOff(t *testing.T) {
 	assertAborts(t, first, 1, 0)
 }
 
+// 调用方已取消时，即使写错误是本机发送资源错误，也只能关闭本流：不 Abort、不 CloseIdle、
+// 不重试，也不 arm 发送故障退避。
+func TestOpen_LocalSendFaultWithCanceledContextDoesNotGovern(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	first := &mockAttempt{writeErr: errLocalSendFault, writeHook: cancel}
+	tr := &mockTransport{attempts: []transport.Attempt{first, &mockAttempt{}}}
+	o := newSendFaultTestOpener(tr, 5*time.Millisecond)
+
+	_, err := o.Open(ctx, testTCPRequest("example.com:443"))
+	require.ErrorIs(t, err, errLocalSendFault, "error = %v, want the local send failure", err)
+	assert.Equal(t, 1, tr.openCalls(), "Open calls = %d, want 1 (a canceled caller must not retry)", tr.openCalls())
+	assert.Equal(t, 0, tr.closeIdleCalls(), "CloseIdle calls = %d, want 0 after cancellation", tr.closeIdleCalls())
+	{
+		got := first.abortTotal()
+		assert.Equal(t, 0, got, "Abort calls = %d, want 0 after cancellation", got)
+	}
+	{
+		_, _, invalidates, closes := first.counters()
+		assert.False(t, invalidates != 0 || closes != 1, "first attempt: invalidates=%d closes=%d, want 0/1", invalidates, closes)
+	}
+	o.sendFault.mu.Lock()
+	armed := !o.sendFault.until.IsZero() || o.sendFault.tier != 0 || o.sendFault.burst != 0
+	o.sendFault.mu.Unlock()
+	assert.False(t, armed, "local send fault breaker must not be armed after caller cancellation")
+}
+
 // 没有实际治理到连接时退回全局回收：否则这次重拨会拿回同一条死连接。
 func TestOpen_LocalSendFaultFallsBackToCloseIdle(t *testing.T) {
 	first := &mockAttempt{writeErr: errLocalSendFault, retireFails: true}

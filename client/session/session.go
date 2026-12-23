@@ -166,6 +166,10 @@ func (o *Opener) Open(ctx context.Context, req Request) (*Session, error) {
 		if err := bootstrapWriter.WriteRecord(plaintext); err != nil {
 			_ = att.Close()
 			lastErr = fmt.Errorf("write handshake: %w", err)
+			// 调用方已结束：任意阶段的取消/超时都只关闭本流，不治理连接，也不换 attempt 重试。
+			if ctx.Err() != nil {
+				return nil, lastErr
+			}
 			outcome := transport.ClassifyDelivery(err, false)
 			switch outcome {
 			case transport.DeliveryRejected:
@@ -190,6 +194,9 @@ func (o *Opener) Open(ctx context.Context, req Request) (*Session, error) {
 			// 所在的连接代让重试换新连接，旧连接上其他在飞流继续；整池 CloseIdle 会把同一
 			// 次抖动里其他还活着的空闲槽位一起换掉，而每次重拨都要再造一个 UDP socket。
 			if IsLocalSendResourceError(err) {
+				if ctx.Err() != nil {
+					return nil, lastErr
+				}
 				// 没有实际治理到连接时只能退回全局回收，否则这次重拨会拿回同一条死连接。
 				if !att.Abort(transport.AbortUnresponsive) {
 					settleDeadStream(att, o.settleTimeout)

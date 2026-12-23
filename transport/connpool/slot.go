@@ -75,6 +75,11 @@ type transportSlot struct {
 	// 所有流累计下载字节数，健康循环采样它估算近期吞吐量。
 	bytesRecv atomic.Int64
 	degraded  atomic.Bool
+	// 每次业务流或探针获取槽位时递增，用于判断轮换清理期间是否又有流复用了旧连接。
+	acqSeq atomic.Uint64
+	// 当前连接身份每次登记或摘除时递增；健康退役决策必须绑定同一代内的连接版本，
+	// 否则同代重拨出的新连接会被按旧连接的降级结论退役。
+	connSeq atomic.Uint64
 
 	expireAt  atomic.Int64 // 当前连接的 unix 纳秒截止时间
 	connBytes atomic.Int64 // 当前连接在任一方向承载的字节数
@@ -174,11 +179,13 @@ func (s *transportSlot) resetConn(connLifetime time.Duration) {
 	s.resetRotation()
 	s.expireAt.Store(time.Now().Add(rotationLifetime(connLifetime)).UnixNano())
 	s.markConnRegistered()
+	s.connSeq.Add(1)
 }
 
 func (s *transportSlot) acquireStream() {
 	s.idleMu.Lock()
 	s.active.Add(1)
+	s.acqSeq.Add(1)
 	s.idleSince.Store(0)
 	s.idleMu.Unlock()
 }
@@ -195,6 +202,7 @@ func (s *transportSlot) releaseStream() {
 func (s *transportSlot) acquireProbe() {
 	s.idleMu.Lock()
 	s.probeActive.Add(1)
+	s.acqSeq.Add(1)
 	s.idleSince.Store(0)
 	s.idleMu.Unlock()
 }
@@ -341,13 +349,18 @@ func (s *transportSlot) closeIdleConnections() {
 }
 
 // closeIdleGen 对事件携带的精确代领取临时租约执行空闲回收：迟到的事件不会落到后继代，
-// 已经开始关闭或已封存的代直接跳过。调用方不得持有调度锁或 genMu。
-func (s *transportSlot) closeIdleGen(gen *slotTransport) {
+// 已经开始关闭或已封存的代直接跳过；connSeq 非零时还要求同代内没有重拨。调用方不得
+// 持有调度锁或 genMu。
+func (s *transportSlot) closeIdleGen(gen *slotTransport, connSeq uint64) {
 	if gen == nil || gen.pool == nil {
 		return
 	}
 	s.genMu.Lock()
 	if gen.slot != s || gen.state == genClosing || gen.state == genClosed || s.sealed {
+		s.genMu.Unlock()
+		return
+	}
+	if connSeq != 0 && (s.gen.Load() != gen || s.connSeq.Load() != connSeq) {
 		s.genMu.Unlock()
 		return
 	}
@@ -358,16 +371,30 @@ func (s *transportSlot) closeIdleGen(gen *slotTransport) {
 	gen.pool.CloseIdleConnections()
 }
 
+// rotationSnapshot 在同一临界区读取获取序号与是否空闲：事后任何一次新的流/探针获取都
+// 会改变序号，调度器据此判定轮换清理是否仍然可以完成。
+func (s *transportSlot) rotationSnapshot() (seq uint64, idle bool) {
+	s.idleMu.Lock()
+	defer s.idleMu.Unlock()
+	return s.acqSeq.Load(), s.active.Load() == 0 && s.probeActive.Load() == 0
+}
+
 // finishRotation 在精确代的空闲回收完成后清除轮换标记与预算。检查与清零必须在同一个
-// genMu 临界区：换代与同代重拨都在 genMu 下安装新连接并重设期限，中间解锁会让旧事件
-// 抹掉新连接的期限。
-func (s *transportSlot) finishRotation(gen *slotTransport) {
+// genMu 临界区，并在 idleMu 下确认清理期间没有新流复用该槽位：换代与同代重拨都在
+// genMu 下安装新连接并重设期限，中间解锁会让旧事件抹掉新连接的期限。
+func (s *transportSlot) finishRotation(gen *slotTransport, connSeq, seq uint64) {
 	if gen == nil {
 		return
 	}
 	s.genMu.Lock()
 	defer s.genMu.Unlock()
-	if s.gen.Load() != gen || s.sealed || gen.state == genClosed || !s.expiring.Load() {
+	if s.gen.Load() != gen || s.sealed || gen.state == genClosed || s.connSeq.Load() != connSeq || !s.expiring.Load() {
+		return
+	}
+	s.idleMu.Lock()
+	idle := s.active.Load() == 0 && s.probeActive.Load() == 0 && s.acqSeq.Load() == seq
+	s.idleMu.Unlock()
+	if !idle {
 		return
 	}
 	s.expiring.Store(false)
@@ -443,7 +470,7 @@ func (s *transportSlot) finalizeRetiredGen(gen *slotTransport, closeIdle bool) {
 	}
 	s.retireDials(gen)
 	if closeIdle {
-		s.closeIdleGen(gen)
+		s.closeIdleGen(gen, 0)
 	}
 	if state == genRetiring {
 		s.finishRetireFinalize(gen)
@@ -617,7 +644,20 @@ func (s *transportSlot) takeConnLocked(gen *slotTransport, expect *Conn) *Conn {
 		return nil
 	}
 	gen.poolAlive.Store(false)
+	s.connSeq.Add(1)
 	return expect
+}
+
+// retireDegradedGeneration 在 genMu 下同时校验目标代、连接版本与降级结论仍成立后，
+// 换下这一代。同代重拨、连接摘除或 degradation 恢复都会让旧决策失效并返回 nil。
+func (s *transportSlot) retireDegradedGeneration(gen *slotTransport, connSeq uint64) *slotTransport {
+	s.genMu.Lock()
+	defer s.genMu.Unlock()
+	if s.sealed || gen == nil || s.gen.Load() != gen || gen.state != genActive ||
+		!s.degraded.Load() || s.connSeq.Load() != connSeq {
+		return nil
+	}
+	return s.replaceCurrentLocked(gen, true)
 }
 
 // retireGeneration 让一代作废：它的连接正在关闭（适配器回收时经 Gen.Retire 调用，换代先于

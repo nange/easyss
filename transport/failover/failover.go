@@ -452,6 +452,9 @@ func (s *watchAttempt) ConnAlive(ctx context.Context) (alive, ok bool) {
 // reportRescue 的 one-shot 保证只上报一次。
 func (s *watchAttempt) Abort(disposition transport.AbortDisposition) bool {
 	if !s.Attempt.Abort(disposition) {
+		// 治理没有生效时，这次尝试不再拥有可上报的路径结论：后续 settle 等 AwaitResponse
+		// 只用于等待收尾，不能借迟到的响应影响升级/救援反馈。
+		s.reported.Store(true)
 		return false
 	}
 	switch disposition {
