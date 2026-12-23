@@ -364,8 +364,13 @@ func TestRetiredPoolRejectsLateInstall(t *testing.T) {
 	require.Eventually(t, func() bool {
 		p.mu.Lock()
 		defer p.mu.Unlock()
-		return p.retired && len(p.conns) == 0
+		return len(p.conns) == 0
 	}, 2*time.Second, 10*time.Millisecond)
+	p.mu.Lock()
+	require.False(t, p.retired, "adapter must not retire the pool without the slot owner")
+	p.mu.Unlock()
+	// 生产由槽位 owner 在 Gen.Retire 换代后同步调用 RetireNewDials。
+	p.RetireNewDials()
 
 	qt, pc, conn := dialLifecycleQUIC(t, addr)
 

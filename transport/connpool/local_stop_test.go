@@ -7,7 +7,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/nange/easyss/v3/transport"
 	"github.com/stretchr/testify/require"
@@ -39,8 +38,6 @@ func newTerminalStream(t *testing.T) (*poolStream, *Conn) {
 	t.Helper()
 	s, pr := newTestStream()
 	s.respReady = nil
-	s.failureCh = make(chan struct{})
-	s.watchDone = make(chan struct{})
 	tok := NewConn(io.NopCloser(strings.NewReader("")))
 	s.conn.Store(tok)
 	t.Cleanup(func() {
@@ -134,78 +131,39 @@ func TestEOFDrivenCancelDoesNotReportConnectionFailure(t *testing.T) {
 	require.False(t, transport.IsConnectionFailure(err))
 }
 
-func TestClosedConnectionReadErrorIsConnectionFailure(t *testing.T) {
+type failureClassifyingPool struct {
+	stubPool
+	fail bool
+}
+
+func (p *failureClassifyingPool) IsConnectionFailure(error) bool { return p.fail }
+
+func TestConnectionFailureComesFromPoolClassifier(t *testing.T) {
 	t.Parallel()
-	s, tok := newTerminalStream(t)
+	s, _ := newTerminalStream(t)
+	s.gen.Store(&slotTransport{pool: &failureClassifyingPool{fail: true}})
 	body := &localStopBody{started: make(chan struct{}), release: make(chan struct{}), err: io.ErrUnexpectedEOF}
 	body.unblock()
 	s.r = body
-	require.NoError(t, tok.Close())
 
 	_, err := s.Read(make([]byte, 8))
 	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
 	require.True(t, transport.IsConnectionFailure(err))
 }
 
-// h2 在 lost ping / 协议错误后会先唤醒流、再关闭连接；流先返回普通错误时，连接失效
-// 通知仍必须在随后到达并触发一次显式连接故障事件。
-func TestLateConnectionCloseSignalsFailure(t *testing.T) {
+// 流级错误不会被后续正常关闭提升：连接令牌关闭不改变已返回错误的归因。
+func TestStreamErrorIsNotPromotedByLaterConnClose(t *testing.T) {
 	t.Parallel()
 	s, tok := newTerminalStream(t)
-	go s.watchConnClosed(tok)
+	s.gen.Store(&slotTransport{pool: &failureClassifyingPool{}})
 	body := &localStopBody{started: make(chan struct{}), release: make(chan struct{}), err: io.ErrUnexpectedEOF}
 	body.unblock()
 	s.r = body
 
 	_, err := s.Read(make([]byte, 8))
+	require.NoError(t, tok.Close())
 	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
-	require.False(t, transport.IsConnectionFailure(err), "connection is not marked closed yet")
-
-	require.NoError(t, tok.Close())
-	select {
-	case <-s.ConnectionFailure():
-	case <-time.After(2 * time.Second):
-		require.FailNow(t, "late connection close did not signal a connection failure")
-	}
-}
-
-func TestLocalCloseSuppressesLateConnectionSignal(t *testing.T) {
-	t.Parallel()
-	s, tok := newTerminalStream(t)
-	go s.watchConnClosed(tok)
-	body := &localStopBody{started: make(chan struct{}), release: make(chan struct{}), err: io.ErrUnexpectedEOF}
-	body.unblock()
-	s.r = body
-
-	_, err := s.Read(make([]byte, 8))
 	require.False(t, transport.IsConnectionFailure(err))
-	require.NoError(t, s.Close())
-	require.NoError(t, tok.Close())
-	select {
-	case <-s.ConnectionFailure():
-		require.FailNow(t, "a locally closed stream must not report a later connection close")
-	case <-time.After(20 * time.Millisecond):
-	}
-}
-
-// 服务端发完 END_STREAM 后关闭连接时，响应体 EOF 可能仍在缓冲 pipe 中；连接关闭本身
-// 不能把尚未读完的流提前提升为连接故障。
-func TestNormalEOFWithClosedConnectionDoesNotSignal(t *testing.T) {
-	t.Parallel()
-	s, tok := newTerminalStream(t)
-	go s.watchConnClosed(tok)
-	s.r = io.NopCloser(strings.NewReader(""))
-	require.NoError(t, tok.Close())
-	// 给订阅协程一个调度窗口，确保它先于 EOF 读取观察到“活跃流 + 连接关闭”。
-	time.Sleep(20 * time.Millisecond)
-
-	_, err := s.Read(make([]byte, 8))
-	require.ErrorIs(t, err, io.EOF)
-	select {
-	case <-s.ConnectionFailure():
-		require.FailNow(t, "a normal buffered EOF must not become a connection failure")
-	default:
-	}
 }
 
 // 代际变化本身不再产生连接故障证据：连接令牌仍存活时，普通 I/O 错误保持原样。

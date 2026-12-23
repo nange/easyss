@@ -152,9 +152,6 @@ const (
 
 // Close 是 Gen 持有的连接身份：按身份关闭只影响这一条连接，同代更新的连接不会被连带关闭。
 func (m *managedQuicConn) Close() error {
-	if m.tok != nil {
-		m.tok.MarkClosed()
-	}
 	if m.pool != nil {
 		p := m.pool
 		p.mu.Lock()
@@ -183,9 +180,6 @@ func (m *managedQuicConn) closeResources() {
 
 func (m *managedQuicConn) watch() {
 	<-m.conn.Context().Done()
-	if m.tok != nil {
-		m.tok.MarkClosed()
-	}
 	m.pool.connEnded(m)
 }
 
@@ -269,6 +263,9 @@ type quicPool struct {
 	// unbound 是已通过准入、但当前没有绑定到某条连接的请求数，由 p.mu 保护。
 	// 这类请求仍可能被 http3.Transport 选中任意连接，存在时 closeDrained 不回收连接。
 	unbound int
+	// selecting 是已收到上游 GetConn、尚未收到 GotConn 的选择次数，由 p.mu 保护。
+	// 重试请求仍把引用记在旧连接上，这段窗口必须单独保护它即将绑定的新连接。
+	selecting int
 	// dialWait 是此刻仍在 rt.RoundTrip 里等待连接/响应的请求数。已退役池只接收还有请求
 	// 在等的拨号（同代重拨），其余迟到拨号仍须拒绝，否则没有在飞请求会再触发排空。
 	dialWait atomic.Int64
@@ -345,12 +342,21 @@ type requestConnTracker struct {
 	conn     *managedQuicConn
 	bindings int
 	attempts int
+	pending  int
 	released bool
 }
 
 func (t *requestConnTracker) getConn(string) {
 	t.mu.Lock()
+	if t.released {
+		t.mu.Unlock()
+		return
+	}
 	t.attempts++
+	t.pending++
+	t.pool.mu.Lock()
+	t.pool.selecting++
+	t.pool.mu.Unlock()
 	t.mu.Unlock()
 }
 
@@ -360,14 +366,18 @@ func (t *requestConnTracker) gotConn(info httptrace.GotConnInfo) {
 		t.mu.Unlock()
 		return
 	}
+	selecting := t.pending > 0
+	if selecting {
+		t.pending--
+	}
 	old := t.conn
-	m := t.pool.bindManagedConn(info.Conn, old)
+	m := t.pool.bindManagedConn(info.Conn, old, selecting)
 	t.conn = m
 	if m != old && m != nil {
 		t.bindings++
 	}
 	t.mu.Unlock()
-	if m != old {
+	if selecting || m != old {
 		t.pool.closeDrained()
 	}
 }
@@ -380,9 +390,10 @@ func (t *requestConnTracker) release() {
 	}
 	t.released = true
 	m := t.conn
-	t.conn = nil
+	pending := t.pending
+	t.pending = 0
 	t.mu.Unlock()
-	t.pool.releaseRequestRef(m)
+	t.pool.releaseRequestRef(m, pending)
 	t.pool.closeDrained()
 }
 
@@ -390,7 +401,7 @@ func (t *requestConnTracker) release() {
 // 说明发生过内部重试；纯取消错误不能说明上游已移除连接。
 func (t *requestConnTracker) evictIfSingleAttempt(err error) {
 	t.mu.Lock()
-	if t.released || t.bindings != 1 || t.conn == nil {
+	if t.bindings != 1 || t.conn == nil {
 		t.mu.Unlock()
 		return
 	}
@@ -603,9 +614,6 @@ func (p *quicPool) finishConn(m *managedQuicConn) {
 	p.mu.Lock()
 	delete(p.conns, m)
 	p.transitionConnLocked(m, connClosed, true)
-	if p.connMgr == nil && !p.closed {
-		p.retired = true
-	}
 	p.mu.Unlock()
 	p.identityMu.Unlock()
 	p.closeDrained()
@@ -615,7 +623,7 @@ func (p *quicPool) finishConn(m *managedQuicConn) {
 // unbound 未归零时可能仍有请求已选中某条连接但尚未触发 GotConn，不能关闭任何连接。
 func (p *quicPool) closeDrained() {
 	p.mu.Lock()
-	if p.closed || p.unbound > 0 {
+	if p.closed || p.unbound > 0 || p.selecting > 0 {
 		p.mu.Unlock()
 		return
 	}
@@ -759,7 +767,7 @@ func (p *quicPool) evictConn(m *managedQuicConn) {
 	var closeNow bool
 	p.mu.Lock()
 	if m != nil && m.state == connActive {
-		if m.inflight.Load() > 0 || p.unbound > 0 {
+		if m.inflight.Load() > 0 || p.unbound > 0 || p.selecting > 0 {
 			p.transitionConnLocked(m, connDraining, false)
 		} else {
 			closeNow = p.transitionConnLocked(m, connClosing, false)
@@ -774,9 +782,12 @@ func (p *quicPool) evictConn(m *managedQuicConn) {
 
 // bindManagedConn 在 p.mu 下把请求引用从旧连接或池级 unbound 转到新连接，转移中途不会
 // 出现连接与池两边都不计数的窗口；closeDrained 也在此锁下先置 closing 再回收。
-func (p *quicPool) bindManagedConn(c net.Conn, old *managedQuicConn) *managedQuicConn {
+func (p *quicPool) bindManagedConn(c net.Conn, old *managedQuicConn, selecting bool) *managedQuicConn {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if selecting && p.selecting > 0 {
+		p.selecting--
+	}
 	m := p.resolveManagedConnLocked(c)
 	if m != nil {
 		if m.state != connActive && m.state != connDraining {
@@ -803,8 +814,11 @@ func (p *quicPool) bindManagedConn(c net.Conn, old *managedQuicConn) *managedQui
 	return m
 }
 
-func (p *quicPool) releaseRequestRef(m *managedQuicConn) {
+func (p *quicPool) releaseRequestRef(m *managedQuicConn, selecting int) {
 	p.mu.Lock()
+	if selecting > 0 {
+		p.selecting -= selecting
+	}
 	if m != nil {
 		m.inflight.Add(-1)
 	} else {
@@ -863,7 +877,7 @@ func (p *quicPool) install(qt *quic.Transport, pc net.PacketConn, conn *quic.Con
 	}
 	var closers []*managedQuicConn
 	if old := p.connMgr; old != nil && old != m {
-		if old.inflight.Load() > 0 || p.unbound > 0 {
+		if old.inflight.Load() > 0 || p.unbound > 0 || p.selecting > 0 {
 			p.transitionConnLocked(old, connDraining, false)
 		} else if p.transitionConnLocked(old, connClosing, false) {
 			closers = append(closers, old)

@@ -315,8 +315,6 @@ func (t *poolTransport) Open(ctx context.Context, req transport.OpenRequest) (tr
 		cancel:     cancel,
 		done:       doneOnce,
 		slot:       slot,
-		failureCh:  make(chan struct{}),
-		watchDone:  make(chan struct{}),
 		probe:      req.Probe,
 		liveness:   t.liveness,
 		onResponse: t.onResponse,

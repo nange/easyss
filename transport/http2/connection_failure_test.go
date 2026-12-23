@@ -2,6 +2,8 @@ package http2
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -18,8 +20,8 @@ import (
 
 type failureConnContextKey struct{}
 
-// 真实 h2 读循环在断开时先唤醒流、后执行 trackedConn.Close；故障证据必须在连接级
-// Read/Write 首次看到错误时就登记，否则流会把这次断连永久当成普通 I/O 错误。
+// 真实 h2 读循环在断开时先唤醒流、后执行 trackedConn.Close；故障归因由适配器按
+// 返回的错误类型判定，不能等连接后来关闭。
 func TestHTTP2ConnectionFailureIsReportedBeforeStreamError(t *testing.T) {
 	serverConn := make(chan net.Conn, 1)
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -81,4 +83,29 @@ func TestHTTP2ConnectionFailureIsReportedBeforeStreamError(t *testing.T) {
 	_, err = stream.Read(make([]byte, 1))
 	require.Error(t, err)
 	require.True(t, transport.IsConnectionFailure(err), "abrupt h2 connection loss = %T %v, want explicit connection failure", err, err)
+}
+
+func TestH2ConnectionFailureClassifier(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"client connection lost", errors.New("http2: client connection lost"), true},
+		{"wrapped connection error", fmt.Errorf("read: %w", errors.New("connection error: PROTOCOL_ERROR")), true},
+		{"reset by peer", errors.New("read tcp 127.0.0.1:1234: connection reset by peer"), true},
+		{"unexpected eof", fmt.Errorf("read: %w", io.ErrUnexpectedEOF), true},
+		{"stream reset", errors.New("stream error: stream ID 3; CANCEL"), false},
+		{"stream closed", errors.New("http2: stream closed"), false},
+		{"handshake rejected", &transport.HandshakeRejectedError{StatusCode: http.StatusForbidden}, false},
+		{"page fallback", &transport.ServerAnsweredWithPageError{ContentType: "text/html"}, false},
+		{"caller canceled", context.Canceled, false},
+		{"deadline exceeded", context.DeadlineExceeded, false},
+		{"eof", io.EOF, false},
+		{"pool retired", fmt.Errorf("%w: %w", transport.ErrPoolRetired, io.ErrClosedPipe), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, isH2ConnectionFailure(tc.err), "isH2ConnectionFailure(%v)", tc.err)
+		})
+	}
 }

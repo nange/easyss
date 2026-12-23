@@ -152,9 +152,7 @@ func (t *Transport) openPrimary(ctx context.Context, req transport.OpenRequest, 
 		return nil, err
 	}
 	dead := func(err error) { t.ctl.reportH2Failure(stamp, err) }
-	attempt := &watchAttempt{Attempt: stream, callerCtx: ctx, onDead: dead, onWriteError: dead}
-	attempt.startConnectionWatch()
-	return attempt, nil
+	return &watchAttempt{Attempt: stream, callerCtx: ctx, onDead: dead, onWriteError: dead}, nil
 }
 
 // openSecondary 在升级相位或 h2 判死的救援相位打开 h3 流。h3 不可用或开流失败时
@@ -373,52 +371,11 @@ type watchAttempt struct {
 	// reported 让一条尝试只上报首个结果：会话层会对同一条流等两次响应（引导窗口与
 	// 判死前的收尾），第二次的结论属于同一条尝试。
 	reported atomic.Bool
-	// watchDone 停止连接失效订阅；Close 或正常收尾后不再把迟到的连接关闭归因给本尝试。
-	watchDone chan struct{}
-	watchOnce sync.Once
-}
-
-// startConnectionWatch 让连接失效通知独立于流 I/O 的返回时机：h2 在内部判定 lost ping /
-// 协议错误后会先唤醒流、再关闭底层连接，单看读错误到达时连接是否已关闭会漏报。
-func (s *watchAttempt) startConnectionWatch() {
-	if s.onDead == nil {
-		return
-	}
-	notifier, ok := s.Attempt.(interface{ ConnectionFailure() <-chan struct{} })
-	if !ok {
-		return
-	}
-	failed := notifier.ConnectionFailure()
-	if failed == nil {
-		return
-	}
-	s.watchDone = make(chan struct{})
-	go func() {
-		select {
-		case <-failed:
-			s.onDead(&transport.ConnectionFailureError{Cause: errors.New("connection closed")})
-		case <-s.watchDone:
-		}
-	}()
-}
-
-func (s *watchAttempt) Close() error {
-	s.stopWatch()
-	return s.Attempt.Close()
-}
-
-func (s *watchAttempt) stopWatch() {
-	if s.watchDone != nil {
-		s.watchOnce.Do(func() { close(s.watchDone) })
-	}
 }
 
 func (s *watchAttempt) Read(p []byte) (int, error) {
 	n, err := s.Attempt.Read(p)
 	s.observe(err)
-	if errors.Is(err, io.EOF) {
-		s.stopWatch()
-	}
 	return n, err
 }
 

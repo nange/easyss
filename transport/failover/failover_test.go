@@ -152,42 +152,6 @@ func TestCloseWaitsForAdmittedOpen(t *testing.T) {
 	require.EqualValues(t, 1, primary.opened.Load(), "an Open after Close must not call the underlying transport")
 }
 
-type signalAttempt struct {
-	transport.Attempt
-	failed chan struct{}
-}
-
-func (a *signalAttempt) ConnectionFailure() <-chan struct{} { return a.failed }
-
-type signalTransport struct {
-	*fakeTransport
-	attempt transport.Attempt
-}
-
-func (t *signalTransport) Open(context.Context, transport.OpenRequest) (transport.Attempt, error) {
-	t.opened.Add(1)
-	return t.attempt, nil
-}
-
-// 连接失效通知独立于流 I/O 返回：h2 内部判定 lost ping 后先唤醒流、后关连接，
-// 流即使已经返回普通错误，迟到的连接关闭仍要触发 h2 判死。
-func TestWatchAttemptReportsLateConnectionFailureSignal(t *testing.T) {
-	failed := make(chan struct{})
-	primary := &signalTransport{
-		fakeTransport: &fakeTransport{},
-		attempt:       &signalAttempt{Attempt: &fakeStream{}, failed: failed},
-	}
-	tr := New(Config{Primary: primary})
-	t.Cleanup(func() { _ = tr.Close() })
-
-	stream, err := tr.Open(context.Background(), transport.OpenRequest{})
-	require.NoError(t, err)
-	require.False(t, tr.ctl.stateSnapshot().h2Down)
-	close(failed)
-	require.Eventually(t, func() bool { return tr.ctl.stateSnapshot().h2Down }, time.Second, time.Millisecond)
-	require.NoError(t, stream.Close())
-}
-
 func newTestTransport(primary, secondary *fakeTransport, backoff []time.Duration) *Transport {
 	return New(Config{
 		Primary:       primary,

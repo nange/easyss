@@ -5,8 +5,10 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -229,6 +231,45 @@ func (p *netHTTPPool) ResolveConn(c net.Conn) *connpool.Conn {
 	return tc.tok
 }
 
+// IsConnectionFailure 由 h2 适配器把连接级错误与流级/应用层错误区分开。连接后来正常
+// 关闭、代际变化或任意流错误都不能作为判死证据。
+func (p *netHTTPPool) IsConnectionFailure(err error) bool {
+	return isH2ConnectionFailure(err)
+}
+
+func isH2ConnectionFailure(err error) bool {
+	if err == nil || errors.Is(err, io.EOF) || errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) || errors.Is(err, transport.ErrPoolRetired) ||
+		errors.Is(err, transport.ErrDialRetired) || errors.Is(err, transport.ErrInternalDialTimeout) ||
+		transport.IsHandshakeRejected(err) || transport.IsServerAnsweredWithPage(err) ||
+		transport.IsProbeContentTypeMismatch(err) || transport.IsConnectionFailure(err) {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "stream error") || strings.Contains(msg, "stream closed") ||
+		strings.Contains(msg, "rst_stream") || strings.Contains(msg, "response body closed") {
+		return false
+	}
+	for _, marker := range []string{
+		"client connection lost",
+		"force closed via clientconn.close",
+		"connection error:",
+		"http2: server sent goaway",
+		"http2: frame too large",
+		"connection reset by peer",
+		"broken pipe",
+		"connection was aborted",
+		"software caused connection abort",
+		"use of closed network connection",
+		"unexpected eof",
+	} {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return false
+}
+
 // buildTransport 构建一代连接池（MaxConnsPerHost=1）及其拨号路径，并把连接身份登记到
 // 这一代上，使身份与池同源。判死会重建一代，因此这里必须是纯配置。
 func buildTransport(g connpool.Gen, utlsCfg *utls.Config, timeouts config.Timeouts, dialContext func(context.Context, string, string) (net.Conn, error)) *http.Transport {
@@ -325,24 +366,6 @@ type trackedConn struct {
 
 	closeOnce sync.Once
 	closeErr  error
-}
-
-// Read/Write 是 h2 读循环最先观察到连接失效的位置；先登记故障证据，避免流被唤醒时
-// trackedConn.Close 尚未执行而把这次断连当成普通 I/O 错误。
-func (c *trackedConn) Read(p []byte) (int, error) {
-	n, err := c.Conn.Read(p)
-	if err != nil {
-		c.tok.MarkClosed()
-	}
-	return n, err
-}
-
-func (c *trackedConn) Write(p []byte) (int, error) {
-	n, err := c.Conn.Write(p)
-	if err != nil {
-		c.tok.MarkClosed()
-	}
-	return n, err
 }
 
 func (c *trackedConn) Close() error {

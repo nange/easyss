@@ -28,11 +28,6 @@ type poolStream struct {
 	slot   *transportSlot
 	// terminal 由首次结束尝试的路径决定：本地收尾与连接故障互斥，后续错误不改写归因。
 	terminal atomic.Uint32
-	// failureCh 在已绑定的连接被确认失效时关闭；Close 会停止订阅，避免正常收尾后误报。
-	failureCh   chan struct{}
-	failureOnce sync.Once
-	watchDone   chan struct{}
-	watchOnce   sync.Once
 
 	// respReady 在 RoundTrip 结果落定后关闭：Read 与 AwaitResponse 都等它，但只有 Read 消费响应体。
 	respReady chan struct{}
@@ -98,9 +93,7 @@ const (
 
 const (
 	streamActive uint32 = iota
-	streamEndedLocally
-	streamEndedByError
-	streamFailed
+	streamEnded
 )
 
 // 累计下载字节数：计入槽位（健康与轮换信号）和 heavy 检测器；探针流不参与这些统计。
@@ -186,97 +179,38 @@ func (s *poolStream) MarkBootstrapSent() {
 	s.bootstrapSentAt.Store(time.Now().UnixNano())
 }
 
-// ConnectionFailure 返回连接失效通知通道；未初始化订阅的裸测试流返回 nil。
-func (s *poolStream) ConnectionFailure() <-chan struct{} {
-	return s.failureCh
-}
-
-func (s *poolStream) signalConnectionFailure() {
-	if s.failureCh != nil {
-		s.failureOnce.Do(func() { close(s.failureCh) })
-	}
-}
-
-func (s *poolStream) stopWatching() {
-	if s.watchDone != nil {
-		s.watchOnce.Do(func() { close(s.watchDone) })
-	}
-}
-
 // endLocally 在取消请求前登记本地收尾，后续由取消触发的 I/O 错误不能成为连接故障证据。
 func (s *poolStream) endLocally() {
-	for {
-		state := s.terminal.Load()
-		if state == streamEndedLocally || state == streamFailed {
-			s.stopWatching()
-			return
-		}
-		if s.terminal.CompareAndSwap(state, streamEndedLocally) {
-			s.stopWatching()
-			return
-		}
-	}
+	s.terminal.CompareAndSwap(streamActive, streamEnded)
 }
 
-// failIfNotLocal 把活跃或普通 I/O 错误中的尝试提升为连接故障；本地收尾的流不会被提升。
-func (s *poolStream) failIfNotLocal() bool {
-	for {
-		state := s.terminal.Load()
-		if state == streamEndedLocally {
-			return false
-		}
-		if state == streamFailed {
-			s.signalConnectionFailure()
-			return true
-		}
-		if s.terminal.CompareAndSwap(state, streamFailed) {
-			s.signalConnectionFailure()
-			return true
-		}
+func (s *poolStream) poolReportsConnectionFailure(err error) bool {
+	gen := s.gen.Load()
+	if gen == nil || gen.pool == nil {
+		return false
 	}
+	classifier, ok := gen.pool.(interface{ IsConnectionFailure(error) bool })
+	if !ok {
+		return false
+	}
+	return classifier.IsConnectionFailure(err)
 }
 
-// failEndedError 只提升已经以非本地 I/O 错误结束的尝试；仍活跃的流可能只是服务端发完
-// END_STREAM 后关闭连接，数据仍在缓冲 pipe 中，不能仅凭连接关闭就判为故障。
-func (s *poolStream) failEndedError() {
-	if s.terminal.CompareAndSwap(streamEndedByError, streamFailed) {
-		s.signalConnectionFailure()
-		return
-	}
-	if s.terminal.Load() == streamFailed {
-		s.signalConnectionFailure()
-	}
-}
-
-// finishError 只在尝试仍活跃且实际连接已关闭时产生连接故障结果；首次结束者决定归因。
+// finishError 由首个结束尝试的路径决定归因；连接级失败由适配器按实际错误显式判定。
 func (s *poolStream) finishError(err error) error {
 	if err == nil {
 		return nil
 	}
-	if errors.Is(err, io.EOF) || errors.Is(err, transport.ErrPoolRetired) ||
-		errors.Is(err, transport.ErrDialRetired) || transport.IsConnectionFailure(err) {
-		s.endLocally()
+	if !s.terminal.CompareAndSwap(streamActive, streamEnded) {
 		return err
 	}
-	conn := s.conn.Load()
-	if conn != nil && conn.closed.Load() && s.failIfNotLocal() {
+	if transport.IsConnectionFailure(err) {
+		return err
+	}
+	if s.poolReportsConnectionFailure(err) {
 		return &transport.ConnectionFailureError{Cause: err}
 	}
-	s.terminal.CompareAndSwap(streamActive, streamEndedByError)
 	return err
-}
-
-func (s *poolStream) watchConnClosed(tok *Conn) {
-	if tok == nil || s.watchDone == nil {
-		return
-	}
-	select {
-	case <-tok.ClosedChan():
-		if s.conn.Load() == tok {
-			s.failEndedError()
-		}
-	case <-s.watchDone:
-	}
 }
 
 func (s *poolStream) Read(p []byte) (int, error) {
@@ -466,10 +400,7 @@ func (s *poolStream) noteConn(info httptrace.GotConnInfo) {
 		return
 	}
 	if tok := gen.pool.ResolveConn(info.Conn); tok != nil {
-		if old := s.conn.Swap(tok); old != tok && s.failureCh != nil && s.watchDone != nil &&
-			!gen.pool.SameGenerationRedial() {
-			go s.watchConnClosed(tok)
-		}
+		s.conn.Store(tok)
 	}
 }
 
@@ -570,7 +501,6 @@ func (s *poolStream) CloseWrite() error {
 
 func (s *poolStream) Close() error {
 	s.endLocally()
-	s.stopWatching()
 	defer s.done()
 	s.cancel()
 	_ = s.w.Close()

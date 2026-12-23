@@ -40,8 +40,10 @@ func TestUpstreamErrorEvictsSingleAttemptConn(t *testing.T) {
 	require.Eventually(t, func() bool {
 		p.mu.Lock()
 		defer p.mu.Unlock()
-		return p.connMgr == nil && len(p.conns) == 0 && p.retired
+		return p.connMgr == nil && len(p.conns) == 0
 	}, 2*time.Second, 10*time.Millisecond)
+	_, _, _, advances := g.snapshot()
+	require.Positive(t, advances, "current connection close must retire its generation token")
 	require.Positive(t, pc.closed.Load())
 	require.Eventually(t, func() bool { return conn.Context().Err() != nil }, 2*time.Second, 10*time.Millisecond)
 }
@@ -113,6 +115,102 @@ func TestRetryThenCancelStillEvictsRemovedConn(t *testing.T) {
 	require.Positive(t, pc.closed.Load())
 }
 
+// 旧连接结束不能因为 connMgr 暂时为空就把整个池置为 retired：当前连接可能只是被
+// 驱逐成 draining、仍有长流，槽位代际也仍指向这个池。
+func TestOldConnFinishDoesNotRetirePoolWhileCurrentDraining(t *testing.T) {
+	addr := startLifecycleQUICServer(t)
+	g := &lifecycleRecordingGen{}
+	p := &quicPool{g: g, tr: &qhttp3.Transport{}}
+	t.Cleanup(func() { _ = p.Close() })
+
+	qt1, pc1, conn1 := dialLifecycleQUIC(t, addr)
+	require.True(t, p.install(qt1, pc1, conn1, nil))
+	p.mu.Lock()
+	m1 := p.connMgr
+	m1.inflight.Store(1)
+	p.mu.Unlock()
+	qt2, pc2, conn2 := dialLifecycleQUIC(t, addr)
+	require.True(t, p.install(qt2, pc2, conn2, nil))
+	p.mu.Lock()
+	m2 := p.connMgr
+	m2.inflight.Store(1)
+	p.mu.Unlock()
+
+	p.evictConn(m2)
+	p.mu.Lock()
+	require.Nil(t, p.connMgr)
+	require.Equal(t, connDraining, m2.state)
+	p.mu.Unlock()
+
+	p.finishConn(m1)
+	p.mu.Lock()
+	require.False(t, p.retired, "finishing an old conn must not retire a pool whose current conn is draining")
+	require.Equal(t, connDraining, m2.state)
+	p.mu.Unlock()
+
+	p.rt = &stubRoundTripper{err: errors.New("stub")}
+	_, err := p.RoundTrip(httptest.NewRequest(http.MethodPost, "https://example.com/v3/tcp", nil))
+	require.NotErrorIs(t, err, errH3PoolRetired, "new request must not hit ErrPoolRetired on the still-current generation")
+	require.Positive(t, pc1.closed.Load())
+}
+
+// 重试请求从上游 GetConn 选中当前连接后、GotConn 前尚未绑定任何 m.inflight；另一个
+// 请求触发驱逐时，selecting 引用必须保护这条连接，直到重试请求完成绑定。
+func TestRetrySelectionProtectsChosenConn(t *testing.T) {
+	addr := startLifecycleQUICServer(t)
+	p := &quicPool{g: &lifecycleRecordingGen{}, tr: &qhttp3.Transport{}}
+	t.Cleanup(func() { _ = p.Close() })
+	qt, pc, conn := dialLifecycleQUIC(t, addr)
+	require.True(t, p.install(qt, pc, conn, nil))
+	p.mu.Lock()
+	m := p.connMgr
+	p.mu.Unlock()
+
+	tracker := &requestConnTracker{pool: p}
+	tracker.getConn("example.com:443")
+	p.mu.Lock()
+	require.Equal(t, 1, p.selecting)
+	p.mu.Unlock()
+
+	p.evictConn(m)
+	p.mu.Lock()
+	require.Equal(t, connDraining, m.state)
+	p.mu.Unlock()
+	require.Zero(t, pc.closed.Load(), "a selected retry connection was closed before GotConn")
+
+	tracker.gotConn(httptrace.GotConnInfo{Conn: &lifecycleAddrConn{local: conn.LocalAddr()}})
+	p.mu.Lock()
+	require.Zero(t, p.selecting)
+	require.Equal(t, int64(1), m.inflight.Load())
+	p.mu.Unlock()
+	require.Zero(t, pc.closed.Load())
+
+	tracker.release()
+	require.Eventually(t, func() bool { return pc.closed.Load() > 0 }, 2*time.Second, 10*time.Millisecond)
+}
+
+// AfterFunc 的 release 可能先于 RoundTrip 主路径清空引用；主路径随后仍要能驱逐上游
+// 已经 removeClient 的连接，否则会留下 active 的孤儿连接。
+func TestEvictAfterCancelReleaseStillEvicts(t *testing.T) {
+	addr := startLifecycleQUICServer(t)
+	p := &quicPool{g: &lifecycleRecordingGen{}, tr: &qhttp3.Transport{}}
+	t.Cleanup(func() { _ = p.Close() })
+	qt, pc, conn := dialLifecycleQUIC(t, addr)
+	require.True(t, p.install(qt, pc, conn, nil))
+
+	tracker := &requestConnTracker{pool: p}
+	tracker.getConn("example.com:443")
+	tracker.gotConn(httptrace.GotConnInfo{Conn: &lifecycleAddrConn{local: conn.LocalAddr()}})
+	tracker.release()
+	require.True(t, tracker.released)
+
+	tracker.evictIfSingleAttempt(errors.New("stream reset before response"))
+	require.Eventually(t, func() bool { return pc.closed.Load() > 0 }, 2*time.Second, 10*time.Millisecond)
+	p.mu.Lock()
+	require.Nil(t, p.connMgr)
+	p.mu.Unlock()
+}
+
 type blockingRetireGen struct {
 	lifecycleRecordingGen
 	entered chan struct{}
@@ -156,7 +254,14 @@ func TestConnEndedDoesNotRetirePoolBeforeGenRetire(t *testing.T) {
 	require.Eventually(t, func() bool {
 		p.mu.Lock()
 		defer p.mu.Unlock()
-		return p.retired && len(p.conns) == 0
+		return len(p.conns) == 0
 	}, 2*time.Second, 10*time.Millisecond)
+	p.mu.Lock()
+	require.False(t, p.retired, "adapter must leave retirement to the slot owner")
+	p.mu.Unlock()
+	p.RetireNewDials()
+	p.mu.Lock()
+	require.True(t, p.retired)
+	p.mu.Unlock()
 	require.Positive(t, pc.closed.Load())
 }
