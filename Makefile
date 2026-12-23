@@ -92,7 +92,8 @@ easyss-android-aar:
 		echo "Install them with: go install golang.org/x/mobile/cmd/gomobile golang.org/x/mobile/cmd/gobind"; \
 		exit 1; \
 	fi
-	$(GOMOBILE_BIND) -javapkg io.github.nange.easyss -o bin/libeasyss.aar ./mobile/ ./config/
+	@mkdir -p $(BIN)
+	$(GOMOBILE_BIND) -javapkg io.github.nange.easyss -o $(BIN)/libeasyss.aar ./mobile/ ./config/
 
 # ---------------------------------------------------------------------------
 # CI / 发布构建：产物写在 bin/<os>-<arch>/ 子目录
