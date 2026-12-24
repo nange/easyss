@@ -94,11 +94,10 @@ func IsConnectionFailure(err error) bool {
 	return errors.As(err, &target)
 }
 
-// ConnectionFailureSource 由连接所有者已经能独立确认故障的 Attempt 实现。通道最多携带
-// 一个非 nil 故障值，并在流收尾或连接所有者给出终态后关闭；不带错误值的关闭表示没有
-// 故障，不替换数据面的原错误。调用 Close 时若错误仍待归因，实现必须保留通道直到终态。
-type ConnectionFailureSource interface {
-	ConnectionFailure() <-chan error
+// ConnectionFailureNotifier 是 failover 消费连接故障的首选事件接口。确认故障时同步调用
+// fn；流或连接正常结束、或订阅被停止时不调用。fn 必须快速返回，不能等待网络或关闭操作。
+type ConnectionFailureNotifier interface {
+	OnConnectionFailure(fn func(error)) (stop func())
 }
 
 // ErrPoolRetired 表示连接池这一代已退役，请求在池入口即被拒绝：请求体尚未被读取，引擎

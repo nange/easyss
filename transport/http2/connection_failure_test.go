@@ -193,7 +193,13 @@ func TestHTTP2GracefulGOAWAYIsNotConnectionFailure(t *testing.T) {
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = stream.Close() })
-	failures := stream.(transport.ConnectionFailureSource).ConnectionFailure()
+	failures := make(chan error, 1)
+	stream.(transport.ConnectionFailureNotifier).OnConnectionFailure(func(err error) {
+		select {
+		case failures <- err:
+		default:
+		}
+	})
 
 	_, err = stream.Write([]byte("boot"))
 	require.NoError(t, err)
@@ -212,10 +218,9 @@ func TestHTTP2GracefulGOAWAYIsNotConnectionFailure(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "complete-body", string(body))
 	select {
-	case cause, ok := <-failures:
-		require.False(t, ok && cause != nil, "graceful GOAWAY produced a connection failure: %v", cause)
+	case cause := <-failures:
+		require.FailNowf(t, "graceful GOAWAY produced a connection failure", "cause = %v", cause)
 	case <-time.After(50 * time.Millisecond):
-		require.FailNow(t, "graceful GOAWAY did not finish the connection evidence")
 	}
 }
 
@@ -255,7 +260,13 @@ func TestHTTP2StreamResetDoesNotProduceConnectionFailure(t *testing.T) {
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = stream.Close() })
-	failures := stream.(transport.ConnectionFailureSource).ConnectionFailure()
+	failures := make(chan error, 1)
+	stream.(transport.ConnectionFailureNotifier).OnConnectionFailure(func(err error) {
+		select {
+		case failures <- err:
+		default:
+		}
+	})
 
 	_, err = stream.Write([]byte("boot"))
 	require.NoError(t, err)
@@ -268,9 +279,8 @@ func TestHTTP2StreamResetDoesNotProduceConnectionFailure(t *testing.T) {
 
 	srv.Close()
 	select {
-	case cause, ok := <-failures:
-		require.False(t, ok && cause != nil, "stream reset followed by close produced a connection failure: %v", cause)
+	case cause := <-failures:
+		require.FailNowf(t, "stream reset followed by close produced a connection failure", "cause = %v", cause)
 	case <-time.After(50 * time.Millisecond):
-		require.FailNow(t, "normal close did not finish the connection evidence")
 	}
 }

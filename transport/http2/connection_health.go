@@ -17,6 +17,7 @@ const (
 	h2FlagEndStream          = 0x1
 	h2ClientPrefaceSize      = 24
 	h2FrameHeaderSize        = 9
+	h2MaxEarlyEnded          = 512
 )
 
 // h2ConnHealth 只观察 HTTP/2 的流边界和连接控制帧，不读取或改写任何载荷。它属于连接
@@ -146,11 +147,13 @@ func (h *h2ConnHealth) inHeader(f h2FrameHeader) {
 	case h2FrameRSTStream:
 		h.inboundEnded(f.stream)
 	}
+	h.tok.SetActiveStreams(len(h.active))
 }
 
 func (h *h2ConnHealth) inboundEnded(id uint32) {
 	delete(h.active, id)
-	if id != 0 && id%2 == 1 && id > h.outboundID {
+	if id != 0 && id%2 == 1 && id > h.outboundID && id-h.outboundID <= 2*h2MaxEarlyEnded &&
+		len(h.endedFirst) < h2MaxEarlyEnded {
 		if h.endedFirst == nil {
 			h.endedFirst = make(map[uint32]struct{})
 		}
@@ -176,6 +179,7 @@ func (h *h2ConnHealth) outHeader(f h2FrameHeader) {
 	case h2FrameRSTStream:
 		delete(h.active, f.stream)
 	}
+	h.tok.SetActiveStreams(len(h.active))
 }
 
 func (h *h2ConnHealth) inGoAway(lastStream, code uint32) {
@@ -192,6 +196,7 @@ func (h *h2ConnHealth) inGoAway(lastStream, code uint32) {
 			delete(h.active, id)
 		}
 	}
+	h.tok.SetActiveStreams(len(h.active))
 }
 
 func (h *h2ConnHealth) outGoAway(_ uint32, code uint32) {

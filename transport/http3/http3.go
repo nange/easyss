@@ -513,6 +513,7 @@ func (p *quicPool) Close() error {
 	cancelDials()
 	p.dials.Wait()
 	err := p.tr.Close()
+	tokens := make([]*connpool.Conn, 0, len(conns))
 	for _, m := range conns {
 		m.closeResources()
 		p.identityMu.Lock()
@@ -521,6 +522,12 @@ func (p *quicPool) Close() error {
 		p.transitionConnLocked(m, connClosed, true)
 		p.mu.Unlock()
 		p.identityMu.Unlock()
+		if m.tok != nil {
+			tokens = append(tokens, m.tok)
+		}
+	}
+	for _, tok := range tokens {
+		tok.Finish()
 	}
 	p.mu.Lock()
 	p.closeErr = err
@@ -604,6 +611,9 @@ func (p *quicPool) finishConn(m *managedQuicConn) {
 	if m.state == connClosed {
 		p.mu.Unlock()
 		p.identityMu.Unlock()
+		if m.tok != nil {
+			m.tok.Finish()
+		}
 		return
 	}
 	p.transitionConnLocked(m, connClosing, true)

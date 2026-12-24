@@ -98,7 +98,10 @@ func TestHTTP2LostPingReportedAfterStreamClose(t *testing.T) {
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = stream.Close() })
-	failures := stream.(transport.ConnectionFailureSource).ConnectionFailure()
+	failures := make(chan error, 1)
+	stream.(transport.ConnectionFailureNotifier).OnConnectionFailure(func(err error) {
+		failures <- err
+	})
 	_, err = stream.Write([]byte("boot"))
 	require.NoError(t, err)
 
@@ -116,8 +119,7 @@ func TestHTTP2LostPingReportedAfterStreamClose(t *testing.T) {
 	require.NoError(t, stream.Close(), "caller closes immediately after the stream error")
 
 	select {
-	case cause, ok := <-failures:
-		require.True(t, ok, "lost ping closed the failure source without evidence")
+	case cause := <-failures:
 		require.True(t, transport.IsConnectionFailure(cause), "cause = %v, want connection failure", cause)
 	case <-time.After(5 * time.Second):
 		require.FailNow(t, "lost ping did not produce connection failure evidence")

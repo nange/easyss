@@ -87,14 +87,57 @@ func (s *fakeStream) Draining() bool     { return s.draining }
 
 type notifyingFakeStream struct {
 	*fakeStream
-	failures chan error
-	closed   sync.Once
+	mu            sync.Mutex
+	observers     map[*fakeFailureObserver]struct{}
+	closed        bool
+	retainOnClose bool
 }
 
-func (s *notifyingFakeStream) ConnectionFailure() <-chan error { return s.failures }
+type fakeFailureObserver struct {
+	fn func(error)
+}
+
+func (s *notifyingFakeStream) OnConnectionFailure(fn func(error)) (stop func()) {
+	if fn == nil {
+		return func() {}
+	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return func() {}
+	}
+	observer := &fakeFailureObserver{fn: fn}
+	if s.observers == nil {
+		s.observers = make(map[*fakeFailureObserver]struct{})
+	}
+	s.observers[observer] = struct{}{}
+	s.mu.Unlock()
+	return func() {
+		s.mu.Lock()
+		delete(s.observers, observer)
+		s.mu.Unlock()
+	}
+}
+
+func (s *notifyingFakeStream) fail(err error) {
+	s.mu.Lock()
+	observers := make([]*fakeFailureObserver, 0, len(s.observers))
+	for observer := range s.observers {
+		observers = append(observers, observer)
+	}
+	s.mu.Unlock()
+	for _, observer := range observers {
+		observer.fn(err)
+	}
+}
 
 func (s *notifyingFakeStream) Close() error {
-	s.closed.Do(func() { close(s.failures) })
+	s.mu.Lock()
+	s.closed = true
+	if !s.retainOnClose {
+		s.observers = nil
+	}
+	s.mu.Unlock()
 	return nil
 }
 
@@ -107,13 +150,6 @@ func (t *notifyingPrimaryTransport) Open(context.Context, transport.OpenRequest)
 	t.opened.Add(1)
 	return t.stream, nil
 }
-
-type retainedFakeStream struct {
-	*fakeStream
-	failures chan error
-}
-
-func (s *retainedFakeStream) ConnectionFailure() <-chan error { return s.failures }
 
 type fakeTransport struct {
 	openErr     error
@@ -793,8 +829,7 @@ func TestRecoveryStopsOnClose(t *testing.T) {
 // 连接所有者可以在流没有返回新错误的情况下通知故障；Close 之后不得再消费该通知。
 func TestWatchAttemptReceivesConnectionFailureWithoutDataError(t *testing.T) {
 	dead := make(chan error, 2)
-	failures := make(chan error, 2)
-	inner := &notifyingFakeStream{fakeStream: &fakeStream{}, failures: failures}
+	inner := &notifyingFakeStream{fakeStream: &fakeStream{}}
 	attempt := &watchAttempt{
 		Attempt: inner,
 		onDead:  func(err error) { dead <- err },
@@ -802,7 +837,7 @@ func TestWatchAttemptReceivesConnectionFailureWithoutDataError(t *testing.T) {
 	attempt.startConnectionFailureWatch()
 
 	cause := &transport.ConnectionFailureError{Cause: errors.New("connection lost")}
-	failures <- cause
+	inner.fail(cause)
 	select {
 	case got := <-dead:
 		require.ErrorIs(t, got, cause)
@@ -811,13 +846,16 @@ func TestWatchAttemptReceivesConnectionFailureWithoutDataError(t *testing.T) {
 	}
 
 	require.NoError(t, attempt.Close())
-	_, ok := <-failures
-	require.False(t, ok, "Close must end the failure source")
+	inner.fail(&transport.ConnectionFailureError{Cause: errors.New("late failure")})
+	select {
+	case got := <-dead:
+		require.FailNowf(t, "reported after Close", "got %v", got)
+	case <-time.After(20 * time.Millisecond):
+	}
 }
 
 func TestTransportOpenWiresConnectionFailureEvents(t *testing.T) {
-	failures := make(chan error, 1)
-	notify := &notifyingFakeStream{fakeStream: &fakeStream{}, failures: failures}
+	notify := &notifyingFakeStream{fakeStream: &fakeStream{}}
 	primary := &notifyingPrimaryTransport{fakeTransport: &fakeTransport{}, stream: notify}
 	tr := newTransport(Config{
 		Primary: primary,
@@ -830,7 +868,7 @@ func TestTransportOpenWiresConnectionFailureEvents(t *testing.T) {
 	stream, err := tr.Open(context.Background(), transport.OpenRequest{})
 	require.NoError(t, err, "Open")
 	t.Cleanup(func() { _ = stream.Close() })
-	failures <- &transport.ConnectionFailureError{Cause: errors.New("connection lost")}
+	notify.fail(&transport.ConnectionFailureError{Cause: errors.New("connection lost")})
 	require.Eventually(t, func() bool { return tr.ctl.stateSnapshot().h2Down }, 500*time.Millisecond, time.Millisecond,
 		"a connection-owner failure must reach the h2 controller")
 }
@@ -839,15 +877,13 @@ func TestTransportOpenWiresConnectionFailureEvents(t *testing.T) {
 // watchAttempt 不能在 Close 时提前卸载监听。
 func TestWatchAttemptKeepsRetainedFailureSourceAfterClose(t *testing.T) {
 	dead := make(chan error, 1)
-	failures := make(chan error, 1)
-	inner := &retainedFakeStream{fakeStream: &fakeStream{}, failures: failures}
+	inner := &notifyingFakeStream{fakeStream: &fakeStream{}, retainOnClose: true}
 	attempt := &watchAttempt{Attempt: inner, onDead: func(err error) { dead <- err }}
 	attempt.startConnectionFailureWatch()
 	require.NoError(t, attempt.Close(), "caller Close after an ambiguous stream error")
 
 	cause := &transport.ConnectionFailureError{Cause: errors.New("late protocol failure")}
-	failures <- cause
-	close(failures)
+	inner.fail(cause)
 	select {
 	case got := <-dead:
 		require.ErrorIs(t, got, cause)

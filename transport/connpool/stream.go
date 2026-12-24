@@ -11,8 +11,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	xhttp2 "golang.org/x/net/http2"
-
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/stats"
 	"github.com/nange/easyss/v3/transport"
@@ -34,14 +32,17 @@ type poolStream struct {
 	// 它与 terminal 不同：首个普通错误只结束数据面，不能关闭连接级证据。
 	localEnded atomic.Bool
 
-	failureChOnce     sync.Once
-	failureSignalOnce sync.Once
-	failureCh         chan error
-	retainFailure     atomic.Bool
-	watchMu           sync.Mutex
-	watchClosed       bool
-	watchedToken      *Conn
-	watchStop         func()
+	failureObsMu     sync.Mutex
+	failureObservers map[*poolFailureObserver]struct{}
+	failureDone      bool
+	failureResult    error
+	retainFailure    atomic.Bool
+	watchMu          sync.Mutex
+	watchClosed      bool
+	watchedToken     *Conn
+	watchStop        func()
+	retainTimer      *time.Timer
+	retentionWindow  time.Duration
 
 	// respReady 在 RoundTrip 结果落定后关闭：Read 与 AwaitResponse 都等它，但只有 Read 消费响应体。
 	respReady chan struct{}
@@ -109,6 +110,12 @@ const (
 	streamActive uint32 = iota
 	streamEnded
 )
+
+const connectionFailureRetention = 5 * time.Second
+
+type poolFailureObserver struct {
+	fn func(error)
+}
 
 // 累计下载字节数：计入槽位（健康与轮换信号）和 heavy 检测器；探针流不参与这些统计。
 func (s *poolStream) trackRead(n int) {
@@ -202,40 +209,61 @@ func (s *poolStream) endLocally() {
 	s.stopConnectionWatch()
 }
 
-func (s *poolStream) failureSignal() chan error {
-	s.failureChOnce.Do(func() { s.failureCh = make(chan error, 1) })
-	return s.failureCh
-}
-
-// ConnectionFailure 返回连接所有者确认故障时写入的通知。它独立于流 I/O 的首次错误：
-// 写端先被管道关闭、读端后报错时，后者仍能观察同一条连接结论。
-func (s *poolStream) ConnectionFailure() <-chan error {
-	return s.failureSignal()
-}
-
-// finishFailureSignal 写入已确认的连接故障并关闭通知通道；流自身正常收尾时传 nil。
+// finishFailureSignal 通知已确认的连接故障；流自身正常收尾时传 nil，只结束订阅。
 func (s *poolStream) finishFailureSignal(cause error) {
-	s.failureSignalOnce.Do(func() {
-		ch := s.failureSignal()
-		if cause != nil {
-			if !transport.IsConnectionFailure(cause) {
-				cause = &transport.ConnectionFailureError{Cause: cause}
-			}
-			select {
-			case ch <- cause:
-			default:
-			}
+	if cause != nil && !transport.IsConnectionFailure(cause) {
+		cause = &transport.ConnectionFailureError{Cause: cause}
+	}
+	s.failureObsMu.Lock()
+	if s.failureDone {
+		s.failureObsMu.Unlock()
+		return
+	}
+	s.failureDone = true
+	s.failureResult = cause
+	observers := s.failureObservers
+	s.failureObservers = nil
+	s.failureObsMu.Unlock()
+	if cause != nil {
+		for observer := range observers {
+			observer.fn(cause)
 		}
-		close(ch)
-	})
+	}
+}
+
+// OnConnectionFailure 供 failover 注册故障回调；确认故障时同步调用，正常收尾只释放订阅。
+func (s *poolStream) OnConnectionFailure(fn func(error)) (stop func()) {
+	if fn == nil {
+		return func() {}
+	}
+	observer := &poolFailureObserver{fn: fn}
+	s.failureObsMu.Lock()
+	if s.failureDone {
+		cause := s.failureResult
+		s.failureObsMu.Unlock()
+		if cause != nil {
+			fn(cause)
+		}
+		return func() {}
+	}
+	if s.failureObservers == nil {
+		s.failureObservers = make(map[*poolFailureObserver]struct{})
+	}
+	s.failureObservers[observer] = struct{}{}
+	s.failureObsMu.Unlock()
+	return func() {
+		s.failureObsMu.Lock()
+		delete(s.failureObservers, observer)
+		s.failureObsMu.Unlock()
+	}
 }
 
 func (s *poolStream) retainFailureForError(err error) {
 	if err == nil || transport.IsConnectionFailure(err) || s.localEnded.Load() ||
-		streamResultEndsEvidence(err) {
+		s.streamResultEndsEvidence(err) {
 		return
 	}
-	if tok := s.conn.Load(); tok != nil && tok.Failure() == nil && !tok.Ended() {
+	if tok := s.conn.Load(); tok != nil && tok.Failure() == nil && !tok.Ended() && tok.ActiveStreams() > 0 {
 		s.retainFailure.Store(true)
 	}
 }
@@ -283,11 +311,30 @@ func (s *poolStream) stopConnectionWatch() {
 	stop := s.watchStop
 	s.watchStop = nil
 	s.watchedToken = nil
+	timer := s.retainTimer
+	s.retainTimer = nil
 	s.watchMu.Unlock()
+	if timer != nil {
+		timer.Stop()
+	}
 	if stop != nil {
 		stop()
 	}
 	s.finishFailureSignal(nil)
+}
+
+func (s *poolStream) armRetentionTimeout() {
+	s.watchMu.Lock()
+	if s.watchClosed || s.watchStop == nil || s.retainTimer != nil {
+		s.watchMu.Unlock()
+		return
+	}
+	delay := s.retentionWindow
+	if delay <= 0 {
+		delay = connectionFailureRetention
+	}
+	s.retainTimer = time.AfterFunc(delay, func() { s.stopConnectionWatch() })
+	s.watchMu.Unlock()
 }
 
 func (s *poolStream) watchedTokenEnded() bool {
@@ -296,7 +343,7 @@ func (s *poolStream) watchedTokenEnded() bool {
 	return s.watchedToken != nil && s.watchedToken.Ended()
 }
 
-func streamResultEndsEvidence(err error) bool {
+func (s *poolStream) streamResultEndsEvidence(err error) bool {
 	if errors.Is(err, io.EOF) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
 		errors.Is(err, transport.ErrPoolRetired) || errors.Is(err, transport.ErrDialRetired) ||
 		errors.Is(err, transport.ErrInternalDialTimeout) ||
@@ -304,8 +351,12 @@ func streamResultEndsEvidence(err error) bool {
 		transport.IsProbeContentTypeMismatch(err) {
 		return true
 	}
-	var streamErr xhttp2.StreamError
-	return errors.As(err, &streamErr)
+	gen := s.gen.Load()
+	if gen == nil || gen.pool == nil {
+		return false
+	}
+	classifier, ok := gen.pool.(interface{ IsStreamResult(error) bool })
+	return ok && classifier.IsStreamResult(err)
 }
 
 // finishError 只结束数据面，不再用首个错误决定连接归因。连接故障是连接所有者的独立事实：
@@ -320,7 +371,7 @@ func (s *poolStream) finishError(err error) error {
 	if s.localEnded.Load() {
 		return err
 	}
-	if streamResultEndsEvidence(err) {
+	if s.streamResultEndsEvidence(err) {
 		s.endLocally()
 		return err
 	}
@@ -629,6 +680,8 @@ func (s *poolStream) Close() error {
 	s.localEnded.Store(true)
 	if !s.retainFailure.Load() || s.watchedTokenEnded() {
 		s.stopConnectionWatch()
+	} else {
+		s.armRetentionTimeout()
 	}
 	defer s.done()
 	s.cancel()

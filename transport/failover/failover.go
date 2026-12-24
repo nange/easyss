@@ -377,25 +377,17 @@ type watchAttempt struct {
 	connDeadReported atomic.Bool
 }
 
-// startConnectionFailureWatch 消费连接所有者独立确认的故障。它不经过 Read/Write 的
-// 返回路径，因此写端先被管道关闭、或流错误先占用终态时，h2 仍能收到连接结论。
+// startConnectionFailureWatch 注册连接所有者独立确认的故障回调。它不经过 Read/Write
+// 的返回路径，也不为每条流启动等待协程；流正常收尾时由 transport 丢弃订阅。
 func (s *watchAttempt) startConnectionFailureWatch() {
 	if s.onDead == nil {
 		return
 	}
-	source, ok := s.Attempt.(transport.ConnectionFailureSource)
+	source, ok := s.Attempt.(transport.ConnectionFailureNotifier)
 	if !ok {
 		return
 	}
-	ch := source.ConnectionFailure()
-	go func() {
-		for err := range ch {
-			if err != nil {
-				s.reportConnectionFailure(err)
-				return
-			}
-		}
-	}()
+	source.OnConnectionFailure(s.reportConnectionFailure)
 }
 
 func (s *watchAttempt) Read(p []byte) (int, error) {

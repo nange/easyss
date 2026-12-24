@@ -52,8 +52,10 @@ func TestConnHealthIgnoresIdleAndCompletedClose(t *testing.T) {
 	t.Parallel()
 	h, tok := newHealthForTest()
 	openStreamForTest(h, 1)
+	require.Equal(t, 1, tok.ActiveStreams())
 	h.observeRead(makeFrame(h2FrameHeaders, h2FlagEndStream, 1, nil))
 	h.observeRead(makeFrame(h2FrameHeaders, h2FlagEndStream, 3, nil)) // server trailers/extra END_STREAM on unknown stream
+	require.Zero(t, tok.ActiveStreams())
 
 	h.closing()
 	h.readError(io.EOF)
@@ -93,6 +95,16 @@ func TestConnHealthInboundEndBeforeOutboundHeaderStaysCompleted(t *testing.T) {
 	openStreamForTest(h, 1)
 	h.closing()
 	require.NoError(t, tok.Failure(), "completed response raced ahead of outbound header observation")
+}
+
+func TestConnHealthEarlyTerminalSetIsBounded(t *testing.T) {
+	t.Parallel()
+	h, _ := newHealthForTest()
+	for i := range 20_000 {
+		id := uint32(1 + 2*i)
+		h.observeRead(makeFrame(h2FrameHeaders, h2FlagEndStream, id, nil))
+	}
+	require.LessOrEqual(t, len(h.endedFirst), h2MaxEarlyEnded, "early terminal IDs from the peer must stay bounded")
 }
 
 type retryPartialWriteConn struct {

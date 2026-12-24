@@ -12,6 +12,7 @@ import (
 	"time"
 
 	utls "github.com/refraction-networking/utls"
+	xhttp2 "golang.org/x/net/http2"
 
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/transport"
@@ -229,6 +230,13 @@ func (p *netHTTPPool) ResolveConn(c net.Conn) *connpool.Conn {
 		return nil
 	}
 	return tc.tok
+}
+
+// IsStreamResult 由 h2 适配器识别标准库暴露的流级错误，供 poolStream 将其视为
+// 正常流结果而不是连接故障症状；该类型判断不读取错误文本。
+func (p *netHTTPPool) IsStreamResult(err error) bool {
+	var streamErr xhttp2.StreamError
+	return errors.As(err, &streamErr)
 }
 
 // buildTransport 构建一代连接池（MaxConnsPerHost=1）及其拨号路径，并把连接身份登记到

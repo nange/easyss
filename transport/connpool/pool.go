@@ -51,6 +51,9 @@ type Conn struct {
 	closeErr  error
 	// invalidated 认领按连接身份的失效，保证同一令牌只触发一次关闭/换代。
 	invalidated atomic.Bool
+	// activeStreams 由连接所有者同步已从协议层看到的未完成请求流数，用于判断是否还值得
+	// 在调用方 Close 后继续等待连接结论。
+	activeStreams atomic.Int64
 
 	doneMu     sync.Mutex
 	done       bool
@@ -129,6 +132,21 @@ func (c *Conn) Ended() bool {
 	return c.done
 }
 
+// SetActiveStreams 由连接所有者记录协议层尚未结束的请求流数。
+func (c *Conn) SetActiveStreams(n int) {
+	if c != nil && n >= 0 {
+		c.activeStreams.Store(int64(n))
+	}
+}
+
+// ActiveStreams 返回连接所有者最近一次观察到的未完成请求流数。
+func (c *Conn) ActiveStreams() int {
+	if c == nil {
+		return 0
+	}
+	return int(c.activeStreams.Load())
+}
+
 // Failure 返回连接所有者已经确认的故障；nil 表示尚未确认。
 func (c *Conn) Failure() error {
 	if c == nil {
@@ -163,8 +181,13 @@ func (c *Conn) OnEnded(fn func(error)) (stop func()) {
 		once.Do(func() {
 			c.doneMu.Lock()
 			delete(c.failureSub, sub)
+			done, cause := c.done, c.failureErr
 			c.doneMu.Unlock()
-			sub.once.Do(func() {})
+			sub.once.Do(func() {
+				if done && cause != nil {
+					fn(cause)
+				}
+			})
 		})
 	}
 }

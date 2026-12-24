@@ -49,6 +49,26 @@ func newTerminalStream(t *testing.T) (*poolStream, *Conn) {
 	return s, tok
 }
 
+func watchStreamFailure(s *poolStream) <-chan error {
+	ch := make(chan error, 1)
+	s.OnConnectionFailure(func(err error) {
+		select {
+		case ch <- err:
+		default:
+		}
+	})
+	return ch
+}
+
+func requireWatchDone(t *testing.T, s *poolStream) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		s.failureObsMu.Lock()
+		defer s.failureObsMu.Unlock()
+		return s.failureDone
+	}, time.Second, time.Millisecond, "connection failure watch was not finished")
+}
+
 func TestLocalCloseReadErrorIsNotConnectionFailure(t *testing.T) {
 	t.Parallel()
 	s, tok := newTerminalStream(t)
@@ -220,7 +240,7 @@ func TestLocallyEndedStreamIgnoresLaterConnectionEvidence(t *testing.T) {
 func TestConnectionEvidenceNotifiesSubscriberAfterFirstError(t *testing.T) {
 	t.Parallel()
 	s, tok := newTerminalStream(t)
-	ch := s.ConnectionFailure()
+	ch := watchStreamFailure(s)
 	s.watchConn(tok)
 	first := s.finishError(io.ErrClosedPipe)
 	require.False(t, transport.IsConnectionFailure(first))
@@ -252,7 +272,8 @@ func TestStreamCloseAfterAmbiguousErrorKeepsConnectionWatch(t *testing.T) {
 	t.Parallel()
 	s, tok := newTerminalStream(t)
 	s.watchConn(tok)
-	failures := s.ConnectionFailure()
+	tok.SetActiveStreams(1)
+	failures := watchStreamFailure(s)
 
 	first := s.finishError(io.ErrClosedPipe)
 	require.False(t, transport.IsConnectionFailure(first))
@@ -271,14 +292,16 @@ func TestNormalStreamEndClosesFailureWatch(t *testing.T) {
 	t.Parallel()
 	s, tok := newTerminalStream(t)
 	s.watchConn(tok)
-	failures := s.ConnectionFailure()
+	failures := watchStreamFailure(s)
 
 	s.endLocally()
-	_, ok := <-failures
-	require.False(t, ok, "normal end must close the failure source")
+	requireWatchDone(t, s)
 	tok.ReportFailure(errors.New("late failure"))
-	_, ok = <-failures
-	require.False(t, ok, "no notification may follow normal completion")
+	select {
+	case cause := <-failures:
+		require.FailNowf(t, "no notification may follow normal completion", "cause = %v", cause)
+	default:
+	}
 }
 
 // RoundTrip 的错误先通过 AwaitResponse 暴露时也不能丢掉后续连接结论：调用方可能
@@ -288,9 +311,10 @@ func TestRoundTripErrorSeenByAwaitResponseKeepsFailureWatch(t *testing.T) {
 	s, pr := newTestStream()
 	t.Cleanup(func() { _ = pr.Close() })
 	tok := NewConn(io.NopCloser(strings.NewReader("")))
+	tok.SetActiveStreams(1)
 	s.conn.Store(tok)
 	s.watchConn(tok)
-	failures := s.ConnectionFailure()
+	failures := watchStreamFailure(s)
 
 	s.deliver(roundTripResult{err: io.ErrUnexpectedEOF})
 	require.ErrorIs(t, s.AwaitResponse(context.Background()), io.ErrUnexpectedEOF)
@@ -298,8 +322,7 @@ func TestRoundTripErrorSeenByAwaitResponseKeepsFailureWatch(t *testing.T) {
 
 	tok.ReportFailure(errors.New("protocol error"))
 	select {
-	case cause, ok := <-failures:
-		require.True(t, ok, "failure signal channel was closed")
+	case cause := <-failures:
 		require.True(t, transport.IsConnectionFailure(cause), "cause = %v, want explicit connection failure", cause)
 	case <-time.After(time.Second):
 		require.FailNow(t, "connection-owner verdict was lost after AwaitResponse")
@@ -312,13 +335,13 @@ func TestFailureSourceSurvivesNormalTokenSwitch(t *testing.T) {
 	t.Parallel()
 	s, tok1 := newTerminalStream(t)
 	s.watchConn(tok1)
-	failures := s.ConnectionFailure()
+	failures := watchStreamFailure(s)
 
 	s.retainFailure.Store(true)
 	tok1.Finish()
 	select {
-	case _, ok := <-failures:
-		require.FailNowf(t, "normal token end closed the stream failure source", "ok = %v", ok)
+	case cause := <-failures:
+		require.FailNowf(t, "normal token end notified a failure", "cause = %v", cause)
 	default:
 	}
 
@@ -329,8 +352,7 @@ func TestFailureSourceSurvivesNormalTokenSwitch(t *testing.T) {
 	tok2.ReportFailure(errors.New("replacement connection lost"))
 
 	select {
-	case cause, ok := <-failures:
-		require.True(t, ok, "failure source was closed before replacement token failed")
+	case cause := <-failures:
 		require.True(t, transport.IsConnectionFailure(cause), "cause = %v, want explicit connection failure", cause)
 	case <-time.After(time.Second):
 		require.FailNow(t, "failure on replacement token was not reported")
@@ -341,32 +363,78 @@ func TestRetainedFailureSourceClosesWhenCurrentTokenFinishes(t *testing.T) {
 	t.Parallel()
 	s, tok := newTerminalStream(t)
 	s.watchConn(tok)
-	failures := s.ConnectionFailure()
+	tok.SetActiveStreams(1)
+	failures := watchStreamFailure(s)
 	require.False(t, transport.IsConnectionFailure(s.finishError(io.ErrClosedPipe)))
 	require.NoError(t, s.Close())
 
 	tok.Finish()
 	select {
-	case _, ok := <-failures:
-		require.False(t, ok, "current token Finish after stream Close must close the failure source")
-	case <-time.After(time.Second):
-		require.FailNow(t, "retained failure source never closed after normal token finish")
+	case cause := <-failures:
+		require.FailNowf(t, "current token normal Finish notified a failure", "cause = %v", cause)
+	default:
 	}
+	requireWatchDone(t, s)
 }
 
 func TestRetainedFailureSourceClosesIfTokenFinishedBeforeClose(t *testing.T) {
 	t.Parallel()
 	s, tok := newTerminalStream(t)
 	s.watchConn(tok)
-	failures := s.ConnectionFailure()
+	tok.SetActiveStreams(1)
+	failures := watchStreamFailure(s)
 	require.False(t, transport.IsConnectionFailure(s.finishError(io.ErrClosedPipe)))
 	tok.Finish()
 	require.NoError(t, s.Close())
 
 	select {
-	case _, ok := <-failures:
-		require.False(t, ok, "already-ended current token must not keep the failure source open")
-	case <-time.After(time.Second):
-		require.FailNow(t, "retained failure source never closed")
+	case cause := <-failures:
+		require.FailNowf(t, "already-ended current token notified a failure", "cause = %v", cause)
+	default:
+	}
+	requireWatchDone(t, s)
+}
+
+// 服务端已经 END_STREAM、连接上没有其他未完成流时，写请求体看到的 io.ErrClosedPipe
+// 是正常半关闭。Close 必须立刻结束监听，不能把 watcher 留到连接轮换。
+func TestPipeErrorWithoutActiveStreamsDoesNotRetainWatch(t *testing.T) {
+	t.Parallel()
+	s, tok := newTerminalStream(t)
+	s.watchConn(tok)
+	failures := watchStreamFailure(s)
+
+	require.False(t, transport.IsConnectionFailure(s.finishError(io.ErrClosedPipe)))
+	require.False(t, s.retainFailure.Load(), "normal response half-close must not retain the watcher")
+	require.NoError(t, s.Close())
+	requireWatchDone(t, s)
+	tok.ReportFailure(errors.New("late failure"))
+	select {
+	case cause := <-failures:
+		require.FailNowf(t, "watcher still alive after normal pipe close", "cause = %v", cause)
+	default:
+	}
+}
+
+func TestRetainedFailureWatchHasUpperBound(t *testing.T) {
+	t.Parallel()
+	s, tok := newTerminalStream(t)
+	s.watchConn(tok)
+	tok.SetActiveStreams(1)
+	s.retentionWindow = 20 * time.Millisecond
+	failures := watchStreamFailure(s)
+
+	require.False(t, transport.IsConnectionFailure(s.finishError(io.ErrClosedPipe)))
+	require.NoError(t, s.Close())
+	require.Eventually(t, func() bool {
+		s.failureObsMu.Lock()
+		defer s.failureObsMu.Unlock()
+		return s.failureDone
+	}, time.Second, 2*time.Millisecond, "retained watch did not expire")
+	require.NoError(t, tok.Failure())
+	tok.ReportFailure(errors.New("late failure after bound"))
+	select {
+	case cause := <-failures:
+		require.FailNowf(t, "expired watch still delivered a notification", "cause = %v", cause)
+	default:
 	}
 }

@@ -48,6 +48,23 @@ func TestUpstreamErrorEvictsSingleAttemptConn(t *testing.T) {
 	require.Eventually(t, func() bool { return conn.Context().Err() != nil }, 2*time.Second, 10*time.Millisecond)
 }
 
+// Pool.Close 自己会把连接置为 connClosed；随后 watcher 的 finishConn 早退也必须结束令牌，
+// 否则订阅者永远等不到终态。
+func TestPoolCloseFinishesConnectionTokens(t *testing.T) {
+	addr := startLifecycleQUICServer(t)
+	g := &lifecycleRecordingGen{}
+	p := &quicPool{g: g, tr: &qhttp3.Transport{}}
+	qt, pc, conn := dialLifecycleQUIC(t, addr)
+	require.True(t, p.install(qt, pc, conn, nil))
+	p.mu.Lock()
+	tok := p.connMgr.tok
+	p.mu.Unlock()
+	require.NotNil(t, tok)
+
+	require.NoError(t, p.Close())
+	require.True(t, tok.Ended(), "pool Close must finish every connection token")
+}
+
 type tracedErrorRoundTripper struct {
 	conn     net.Conn
 	attempts int
