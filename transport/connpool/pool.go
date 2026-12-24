@@ -51,6 +51,19 @@ type Conn struct {
 	closeErr  error
 	// invalidated 认领按连接身份的失效，保证同一令牌只触发一次关闭/换代。
 	invalidated atomic.Bool
+	// activeStreams 由连接所有者同步已从协议层看到的未完成请求流数，用于判断是否还值得
+	// 在调用方 Close 后继续等待连接结论。
+	activeStreams atomic.Int64
+
+	doneMu     sync.Mutex
+	done       bool
+	failureErr error
+	failureSub map[*connFailureSub]struct{}
+}
+
+type connFailureSub struct {
+	once sync.Once
+	fn   func(error)
 }
 
 // NewConn 把一条底层连接包装成身份令牌。
@@ -71,6 +84,112 @@ func (c *Conn) claimInvalidation() bool {
 
 func (c *Conn) invalidationClaimed() bool {
 	return c != nil && c.invalidated.Load()
+}
+
+// ReportFailure 由连接所有者登记一条已确认的连接级故障，且只接受首个结论。
+// 故障与具体流错误解耦：流可以继续以原错误收尾，watcher 仍会收到这次连接失效。
+func (c *Conn) ReportFailure(cause error) {
+	if c == nil || cause == nil {
+		return
+	}
+	c.finish(cause)
+}
+
+// Finish 表示连接所有者已经结束观察且没有确认故障：清空订阅者，不产生故障结论。
+func (c *Conn) Finish() {
+	if c == nil {
+		return
+	}
+	c.finish(nil)
+}
+
+func (c *Conn) finish(cause error) {
+	c.doneMu.Lock()
+	if c.done {
+		c.doneMu.Unlock()
+		return
+	}
+	c.done = true
+	c.failureErr = cause
+	subs := make([]*connFailureSub, 0, len(c.failureSub))
+	for sub := range c.failureSub {
+		subs = append(subs, sub)
+	}
+	c.failureSub = nil
+	c.doneMu.Unlock()
+	for _, sub := range subs {
+		sub.once.Do(func() { sub.fn(cause) })
+	}
+}
+
+// Ended 报告连接所有者已经给出终态（故障或正常结束）。
+func (c *Conn) Ended() bool {
+	if c == nil {
+		return true
+	}
+	c.doneMu.Lock()
+	defer c.doneMu.Unlock()
+	return c.done
+}
+
+// SetActiveStreams 由连接所有者记录协议层尚未结束的请求流数。
+func (c *Conn) SetActiveStreams(n int) {
+	if c != nil && n >= 0 {
+		c.activeStreams.Store(int64(n))
+	}
+}
+
+// ActiveStreams 返回连接所有者最近一次观察到的未完成请求流数。
+func (c *Conn) ActiveStreams() int {
+	if c == nil {
+		return 0
+	}
+	return int(c.activeStreams.Load())
+}
+
+// Failure 返回连接所有者已经确认的故障；nil 表示尚未确认。
+func (c *Conn) Failure() error {
+	if c == nil {
+		return nil
+	}
+	c.doneMu.Lock()
+	defer c.doneMu.Unlock()
+	return c.failureErr
+}
+
+// OnEnded 订阅连接所有者的终态：非 nil 表示确认故障，nil 表示正常结束。连接已有终态时
+// 立即调用。停止订阅后可安全丢弃返回函数。
+func (c *Conn) OnEnded(fn func(error)) (stop func()) {
+	if c == nil || fn == nil {
+		return func() {}
+	}
+	sub := &connFailureSub{fn: fn}
+	c.doneMu.Lock()
+	if c.done {
+		cause := c.failureErr
+		c.doneMu.Unlock()
+		sub.once.Do(func() { fn(cause) })
+		return func() {}
+	}
+	if c.failureSub == nil {
+		c.failureSub = make(map[*connFailureSub]struct{})
+	}
+	c.failureSub[sub] = struct{}{}
+	c.doneMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			c.doneMu.Lock()
+			delete(c.failureSub, sub)
+			done, cause := c.done, c.failureErr
+			c.doneMu.Unlock()
+			sub.once.Do(func() {
+				if done && cause != nil {
+					fn(cause)
+				}
+			})
+		})
+	}
 }
 
 // AddBytes 把 n 字节记到这条连接的身份令牌上；未绑定令牌前的字节由槽位计数兜底。

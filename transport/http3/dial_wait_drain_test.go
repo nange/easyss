@@ -31,16 +31,22 @@ func TestRetiredPoolDoesNotDrainConnAwaitedByDialingRequest(t *testing.T) {
 
 	// 模拟另一条旧流释放时直接调用 closeDrained：等待中的替代连接必须保持存活。
 	p.closeDrained()
-	require.False(t, m.closing.Load(), "closeDrained closed a conn still awaited by a dialing request")
+	p.mu.Lock()
+	state := m.state
+	p.mu.Unlock()
+	require.Equal(t, connActive, state, "closeDrained closed a conn still awaited by a dialing request")
 	require.NoError(t, conn.Context().Err())
 	// 再次调用 RetireNewDials 同样不能关掉它。
 	p.RetireNewDials()
 	require.NoError(t, conn.Context().Err())
-	require.False(t, m.closing.Load())
+	p.mu.Lock()
+	state = m.state
+	p.mu.Unlock()
+	require.Equal(t, connActive, state)
 
 	// 请求不再等待且自身在飞归零后，才按退役池排空回收。
 	p.dialWait.Store(0)
-	p.maybeDrain()
+	p.closeDrained()
 	require.Eventually(t, func() bool { return conn.Context().Err() != nil },
 		2*time.Second, 10*time.Millisecond, "conn awaited by the retired pool must be reclaimed once no request waits")
 	require.Eventually(t, func() bool { return pc.closed.Load() > 0 },

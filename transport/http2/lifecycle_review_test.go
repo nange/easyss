@@ -112,21 +112,21 @@ func TestRetiredHTTP2PoolRejectsNewRoundTripsAndDials(t *testing.T) {
 
 	req := httptest.NewRequest(http.MethodPost, "https://example.com/v3/tcp", nil)
 	// 引擎靠 ErrPoolRetired 识别"入口即被退役代拒绝、请求体未读"，据此改投新一代重试；
-	// 它不是连接判死（ErrConnRetired），不会让 failover 把 h2 判死。
+	// 它不是显式连接故障，不会让 failover 把 h2 判死。
 	{
 		_, err := pool.RoundTrip(req)
-		require.ErrorIs(t, err, transport.ErrPoolRetired, "RoundTrip after retire = %v, want ErrPoolRetired + net.ErrClosed without ErrConnRetired", err)
-		require.ErrorIs(t, err, net.ErrClosed, "RoundTrip after retire = %v, want ErrPoolRetired + net.ErrClosed without ErrConnRetired", err)
-		require.NotErrorIs(t, err, transport.ErrConnRetired, "RoundTrip after retire = %v, want ErrPoolRetired + net.ErrClosed without ErrConnRetired", err)
+		require.ErrorIs(t, err, transport.ErrPoolRetired, "RoundTrip after retire = %v, want ErrPoolRetired + net.ErrClosed", err)
+		require.ErrorIs(t, err, net.ErrClosed, "RoundTrip after retire = %v, want ErrPoolRetired + net.ErrClosed", err)
+		require.False(t, transport.IsConnectionFailure(err), "RoundTrip after retire = %v, must not be a connection failure", err)
 	}
 	// 拨号阶段被拒时 net/http 已可能关闭请求体：标记为 ErrDialRetired（换新流重试、非路径
-	// 故障），既不是可复用原请求重试的 ErrPoolRetired，也不是连接判死的 ErrConnRetired。
+	// 故障），既不是可复用原请求重试的 ErrPoolRetired，也不是连接故障。
 	{
 		_, err := tr.DialTLSContext(context.Background(), "tcp", "example.com:443")
 		require.ErrorIs(t, err, transport.ErrDialRetired, "late dial after retire = %v, want ErrDialRetired + net.ErrClosed only", err)
 		require.ErrorIs(t, err, net.ErrClosed, "late dial after retire = %v, want ErrDialRetired + net.ErrClosed only", err)
 		require.NotErrorIs(t, err, transport.ErrPoolRetired, "late dial after retire = %v, want ErrDialRetired + net.ErrClosed only", err)
-		require.NotErrorIs(t, err, transport.ErrConnRetired, "late dial after retire = %v, want ErrDialRetired + net.ErrClosed only", err)
+		require.False(t, transport.IsConnectionFailure(err), "late dial after retire = %v, must not be a connection failure", err)
 	}
 	{
 		_, ok := gate.registerIfActive(gen, nil)
@@ -191,7 +191,7 @@ func TestDialPhaseRetirementReturnsErrDialRetiredAndClosesBody(t *testing.T) {
 	require.ErrorIs(t, err, transport.ErrDialRetired, "RoundTrip error = %v, want ErrDialRetired + net.ErrClosed", err)
 	require.ErrorIs(t, err, net.ErrClosed, "RoundTrip error = %v, want ErrDialRetired + net.ErrClosed", err)
 	require.NotErrorIs(t, err, transport.ErrPoolRetired, "dial-phase rejection must not be entry-retryable or connection death: %v", err)
-	require.NotErrorIs(t, err, transport.ErrConnRetired, "dial-phase rejection must not be entry-retryable or connection death: %v", err)
+	require.False(t, transport.IsConnectionFailure(err), "dial-phase rejection must not be entry-retryable or connection death: %v", err)
 	// net/http 已关闭请求体：原 io.PipeReader 不能重放。
 	{
 		werr := <-writeErr

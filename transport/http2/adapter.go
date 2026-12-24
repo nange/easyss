@@ -7,10 +7,12 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"sync"
 	"time"
 
 	utls "github.com/refraction-networking/utls"
+	xhttp2 "golang.org/x/net/http2"
 
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/transport"
@@ -127,7 +129,8 @@ func (g *dialGate) registerIfActive(gen connpool.Gen, conn *utls.UConn) (*tracke
 	if g.retired || gen == nil {
 		return nil, false
 	}
-	tc := &trackedConn{Conn: conn, g: gen, tok: gen.RegisterConn(conn), gate: g}
+	tok := gen.RegisterConn(conn)
+	tc := &trackedConn{Conn: conn, g: gen, tok: tok, gate: g, health: newH2ConnHealth(tok)}
 	if g.conns == nil {
 		g.conns = make(map[*trackedConn]struct{})
 	}
@@ -229,6 +232,13 @@ func (p *netHTTPPool) ResolveConn(c net.Conn) *connpool.Conn {
 	return tc.tok
 }
 
+// IsStreamResult 由 h2 适配器识别标准库暴露的流级错误，供 poolStream 将其视为
+// 正常流结果而不是连接故障症状；该类型判断不读取错误文本。
+func (p *netHTTPPool) IsStreamResult(err error) bool {
+	var streamErr xhttp2.StreamError
+	return errors.As(err, &streamErr)
+}
+
 // buildTransport 构建一代连接池（MaxConnsPerHost=1）及其拨号路径，并把连接身份登记到
 // 这一代上，使身份与池同源。判死会重建一代，因此这里必须是纯配置。
 func buildTransport(g connpool.Gen, utlsCfg *utls.Config, timeouts config.Timeouts, dialContext func(context.Context, string, string) (net.Conn, error)) *http.Transport {
@@ -325,12 +335,41 @@ type trackedConn struct {
 
 	closeOnce sync.Once
 	closeErr  error
+	// health 观察本连接的 h2 流边界并产生连接故障结论；它不解释流错误文本。
+	health *h2ConnHealth
+}
+
+func (c *trackedConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 && c.health != nil {
+		c.health.observeRead(p[:n])
+	}
+	if err != nil && c.health != nil {
+		c.health.readError(err)
+	}
+	return n, err
+}
+
+func (c *trackedConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if n > 0 && c.health != nil {
+		c.health.observeWrite(p[:n])
+	}
+	// writeWithByteTimeout 会在已写出部分字节后延长 deadline 并重试同一帧的剩余部分；
+	// 这种中间错误不是连接结论，剩余字节会在下一次 Write 中按实际成功量继续观察。
+	if err != nil && c.health != nil && (n == 0 || !errors.Is(err, os.ErrDeadlineExceeded)) {
+		c.health.writeError(err)
+	}
+	return n, err
 }
 
 func (c *trackedConn) Close() error {
 	// 先换届再关：uTLS 的 Close 会先发 close_notify，对端不响应时最坏要等到写截止时间
 	// （5s）。这期间旧身份若还在，迟到的拨号会在同一代里再拨一条。
 	c.closeOnce.Do(func() {
+		if c.health != nil {
+			c.health.closing()
+		}
 		c.g.Retire(c.tok)
 		c.closeErr = c.Conn.Close()
 		if c.gate != nil {
@@ -342,6 +381,9 @@ func (c *trackedConn) Close() error {
 
 func (c *trackedConn) forceClose() error {
 	// 池已决定回收这条连接，不能让 close_notify 等对端配合到写截止时间。
+	if c.health != nil {
+		c.health.localCloseRequested()
+	}
 	_ = c.SetWriteDeadline(time.Now())
 	return c.Close()
 }

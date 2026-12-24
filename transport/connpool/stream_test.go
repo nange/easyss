@@ -2,7 +2,6 @@ package connpool
 
 import (
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -11,7 +10,6 @@ import (
 	"time"
 
 	"github.com/nange/easyss/v3/stats"
-	"github.com/nange/easyss/v3/transport"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -215,53 +213,4 @@ func TestHTTP2Stream_SlotDraining(t *testing.T) {
 	// 没有槽位的流不得 panic，也永不排空。
 	ns := &poolStream{}
 	require.False(t, ns.Draining(), "nil slot must not report draining")
-}
-
-// TestHTTP2StreamWrapRetired 固定"连接代作废"的 typed 标记：同一代里的错误
-// 原样返回，换代之后才包 transport.ErrConnRetired；io.EOF 与已经包装过的错误
-// 不重复包装。
-func TestHTTP2StreamWrapRetired(t *testing.T) {
-	slot := slotWithGenFactory()
-	gen := slot.generation()
-	s := &poolStream{slot: slot}
-	s.gen.Store(gen)
-
-	raw := errors.New("read: client connection lost")
-	{
-		got := s.wrapRetired(raw)
-		require.Same(t, raw, got, "same-generation error = %v, want the original", got)
-	}
-
-	require.True(t, slot.advanceGeneration(gen), "advanceGeneration must replace the generation")
-	waitFor(t, "old generation pool closed", func() bool {
-		slot.genMu.Lock()
-		defer slot.genMu.Unlock()
-		return gen.state == genClosed
-	})
-	got := s.wrapRetired(raw)
-	require.ErrorIs(t, got, transport.ErrConnRetired, "retired-generation error = %v, want ErrConnRetired", got)
-	require.ErrorIs(t, got, raw, "retired-generation error = %v, want the original cause preserved", got)
-	{
-		again := s.wrapRetired(got)
-		require.Same(t, got, again, "already wrapped error = %v, want no double wrap", again)
-	}
-	// 连接池换代把未发出的请求拒之门外不是连接判死：不得再包 ErrConnRetired 让 failover 判死 h2。
-	for _, poolErr := range []error{
-		fmt.Errorf("%w: %w", transport.ErrPoolRetired, io.ErrClosedPipe),
-		fmt.Errorf("%w: %w", transport.ErrDialRetired, io.ErrClosedPipe),
-	} {
-		{
-			wrapped := s.wrapRetired(poolErr)
-			require.Same(t, poolErr, wrapped, "pool-retired error = %v, want original %v unchanged", wrapped, poolErr)
-		}
-		require.NotErrorIs(t, s.wrapRetired(poolErr), transport.ErrConnRetired, "pool-retired error = %v, must not gain ErrConnRetired", poolErr)
-	}
-	{
-		got := s.wrapRetired(io.EOF)
-		require.Same(t, io.EOF, got, "io.EOF = %v, want io.EOF unchanged", got)
-	}
-	{
-		got := s.wrapRetired(nil)
-		require.NoError(t, got, "nil = %v, want nil", got)
-	}
 }

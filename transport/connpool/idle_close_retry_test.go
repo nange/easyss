@@ -150,7 +150,7 @@ func (f *dialRetiredFactory) pool(i int) *dialRetiredPool {
 }
 
 // 拨号阶段被退役拒绝（ErrDialRetired）时请求体可能已被 HTTP 栈关闭：引擎不得拿同一个
-// 请求换新代重试，也不得把它包成 ErrConnRetired 交给 failover 判死 h2。
+// 请求换新代重试，也不得把它包成连接故障交给 failover 判死 h2。
 func TestOpenDoesNotRetryDialRetiredError(t *testing.T) {
 	f := &dialRetiredFactory{}
 	tr, err := NewH2(H2Config{
@@ -175,7 +175,7 @@ func TestOpenDoesNotRetryDialRetiredError(t *testing.T) {
 	defer cancel()
 	awErr := stream.AwaitResponse(waitCtx)
 	require.ErrorIs(t, awErr, transport.ErrDialRetired, "AwaitResponse err = %v, want ErrDialRetired", awErr)
-	require.NotErrorIs(t, awErr, transport.ErrConnRetired, "dial-retired error must not be wrapped as ErrConnRetired: %v", awErr)
+	require.False(t, transport.IsConnectionFailure(awErr), "dial-retired error must not be a connection failure: %v", awErr)
 	{
 		got := p0.calls.Load()
 		require.Equal(t, int32(1), got, "old-generation RoundTrip calls = %d, want 1 (no retry with the same request)", got)

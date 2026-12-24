@@ -64,6 +64,10 @@ type Transport struct {
 	// done 在 Close 时关闭：Open 与惰性构造据此拒绝新工作，避免关闭后再建出 h3。
 	done      chan struct{}
 	closeOnce sync.Once
+	// openGate 串行化 Open 准入与 Close 封口；Close 等待已进入的 Open 返回后再关闭底层传输。
+	openGate        sync.Mutex
+	openWG          sync.WaitGroup
+	admissionClosed bool
 
 	warnedH3 atomic.Bool
 }
@@ -116,6 +120,10 @@ func (t *Transport) closing() bool {
 func (t *Transport) Open(ctx context.Context, req transport.OpenRequest) (transport.Attempt, error) {
 	// 关闭后不再开流：并发的 Open 会惰性建出 h3 传输，而 Close 已经跑完，那个传输
 	// 与它的 UDP socket 永远不会被关闭。
+	if !t.beginOpen() {
+		return nil, errClosed
+	}
+	defer t.openWG.Done()
 	if t.closing() {
 		return nil, errClosed
 	}
@@ -132,6 +140,9 @@ func (t *Transport) Open(ctx context.Context, req transport.OpenRequest) (transp
 // openPrimary 在 h2 上开流：开流阶段失败就是 h2 不可用，本次把错误如实返回，会话层按自己的
 // 重试预算重来时会直接走 h3。
 func (t *Transport) openPrimary(ctx context.Context, req transport.OpenRequest, stamp routeStamp) (transport.Attempt, error) {
+	if t.closing() {
+		return nil, errClosed
+	}
 	stream, err := t.cfg.Primary.Open(ctx, req)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -141,7 +152,9 @@ func (t *Transport) openPrimary(ctx context.Context, req transport.OpenRequest, 
 		return nil, err
 	}
 	dead := func(err error) { t.ctl.reportH2Failure(stamp, err) }
-	return &watchAttempt{Attempt: stream, callerCtx: ctx, onDead: dead, onWriteError: dead}, nil
+	attempt := &watchAttempt{Attempt: stream, callerCtx: ctx, onDead: dead, onWriteError: dead}
+	attempt.startConnectionFailureWatch()
+	return attempt, nil
 }
 
 // openSecondary 在升级相位或 h2 判死的救援相位打开 h3 流。h3 不可用或开流失败时
@@ -157,11 +170,17 @@ func (t *Transport) openSecondary(ctx context.Context, req transport.OpenRequest
 		}
 		secondary, err := t.secondaryTransport()
 		if err != nil {
+			if errors.Is(err, errClosed) {
+				return nil, errClosed
+			}
 			t.ctl.reportH3Unavailable(err)
 			return nil, errH2Unavailable
 		}
 		stats.RecordH3Rescue()
 		t.warnH3Once()
+		if t.closing() {
+			return nil, errClosed
+		}
 		stream, err := secondary.Open(ctx, req)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -170,19 +189,26 @@ func (t *Transport) openSecondary(ctx context.Context, req transport.OpenRequest
 			t.ctl.reportH3Unavailable(err)
 			return nil, errH2Unavailable
 		}
-		return &watchAttempt{
+		attempt := &watchAttempt{
 			Attempt:   stream,
 			callerCtx: ctx,
 			onRescue:  func(ok bool) { t.ctl.reportRescue(stamp, ok) },
-		}, nil
+		}
+		return attempt, nil
 	}
 	secondary, err := t.secondaryTransport()
 	if err != nil {
+		if errors.Is(err, errClosed) {
+			return nil, errClosed
+		}
 		t.ctl.reportH3Unavailable(err)
 		t.ctl.abandonUpgrade(stamp.upgradeEpoch, "h3 transport unavailable")
 		return t.openPrimary(ctx, req, stamp)
 	}
 	t.warnH3Once()
+	if t.closing() {
+		return nil, errClosed
+	}
 	stream, err := secondary.Open(ctx, req)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -191,11 +217,12 @@ func (t *Transport) openSecondary(ctx context.Context, req transport.OpenRequest
 		t.ctl.reportUpgradeResult(stamp, false)
 		return t.openPrimary(ctx, req, stamp)
 	}
-	return &watchAttempt{
+	attempt := &watchAttempt{
 		Attempt:   stream,
 		callerCtx: ctx,
 		onRescue:  func(ok bool) { t.ctl.reportUpgradeResult(stamp, ok) },
-	}, nil
+	}
+	return attempt, nil
 }
 
 func (t *Transport) secondaryTransport() (transport.Transport, error) {
@@ -238,9 +265,11 @@ func (t *Transport) CloseIdle() {
 }
 
 func (t *Transport) Close() error {
-	t.closeOnce.Do(func() {
-		close(t.done)
-	})
+	t.openGate.Lock()
+	t.closeOnce.Do(func() { close(t.done) })
+	t.admissionClosed = true
+	t.openGate.Unlock()
+	t.openWG.Wait()
 	// 先停止接收新路由并等待管理循环与在途任务退出，再关闭两条传输：否则任务可能
 	// 在关闭后惰性建出 h3，或向已关闭的传输写探针。
 	t.ctl.close()
@@ -254,6 +283,16 @@ func (t *Transport) Close() error {
 		}
 	}
 	return err
+}
+
+func (t *Transport) beginOpen() bool {
+	t.openGate.Lock()
+	defer t.openGate.Unlock()
+	if t.admissionClosed {
+		return false
+	}
+	t.openWG.Add(1)
+	return true
 }
 
 func (t *Transport) loadSecondary() transport.Transport {
@@ -313,14 +352,14 @@ func (t *Transport) ServerAddr() string {
 }
 
 // watchAttempt 把底层尝试的错误信号与 Abort 结论转成观测：Abort 已处理时按 disposition
-// 投递该尝试的首结果，读写错误里带 transport.ErrConnRetired 说明这一代连接已作废。
-// 每条尝试的首结果只上报一次，h2 的代迁移由控制器按路由戳去重。
+// 投递该尝试的首结果，显式的连接故障结果说明这条流所在的连接已失效。每条尝试的首结果
+// 只上报一次，h2 的代迁移由控制器按路由戳去重。
 type watchAttempt struct {
 	transport.Attempt
 	// callerCtx 是 Open 时的调用方上下文：只有它已结束时，写错误里的 context 取消/超时
 	// 才是调用方收尾；否则是传输内部超时（如 http2 dialCtx），必须按路径故障处理。
 	callerCtx context.Context
-	// onDead 由 Abort（AbortUnresponsive / AbortDead）或 ErrConnRetired 读错误触发；nil
+	// onDead 由 Abort（AbortUnresponsive / AbortDead）或显式连接故障结果触发；nil
 	// 表示这一侧没有降级动作。
 	onDead func(error)
 	// onWriteError 只在 h2 侧设置，且只在 bootstrap 记录写出去之前生效：那时还写不进去，
@@ -334,6 +373,21 @@ type watchAttempt struct {
 	// reported 让一条尝试只上报首个结果：会话层会对同一条流等两次响应（引导窗口与
 	// 判死前的收尾），第二次的结论属于同一条尝试。
 	reported atomic.Bool
+	// connDeadReported 让同步返回的错误与连接所有者的异步通知只上报一次连接故障。
+	connDeadReported atomic.Bool
+}
+
+// startConnectionFailureWatch 注册连接所有者独立确认的故障回调。它不经过 Read/Write
+// 的返回路径，也不为每条流启动等待协程；流正常收尾时由 transport 丢弃订阅。
+func (s *watchAttempt) startConnectionFailureWatch() {
+	if s.onDead == nil {
+		return
+	}
+	source, ok := s.Attempt.(transport.ConnectionFailureNotifier)
+	if !ok {
+		return
+	}
+	source.OnConnectionFailure(s.reportConnectionFailure)
 }
 
 func (s *watchAttempt) Read(p []byte) (int, error) {
@@ -396,13 +450,25 @@ func (s *watchAttempt) reportRescue(ok bool) {
 }
 
 func (s *watchAttempt) observe(err error) {
-	if err == nil || errors.Is(err, io.EOF) {
+	if err == nil {
+		return
+	}
+	if errors.Is(err, io.EOF) {
 		return
 	}
 	// onDead 为 nil 表示这一侧没有降级动作（h3 救援路径）：连接换代由连接池自己重拨，
 	// 这里什么都不做，绝不能对 nil 求值。
-	if s.onDead != nil && errors.Is(err, transport.ErrConnRetired) &&
+	if s.onDead != nil && transport.IsConnectionFailure(err) &&
 		!errors.Is(err, transport.ErrPoolRetired) && !errors.Is(err, transport.ErrDialRetired) {
+		s.reportConnectionFailure(err)
+	}
+}
+
+func (s *watchAttempt) reportConnectionFailure(err error) {
+	if err == nil || s.onDead == nil {
+		return
+	}
+	if s.connDeadReported.CompareAndSwap(false, true) {
 		s.onDead(err)
 	}
 }

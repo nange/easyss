@@ -24,5 +24,8 @@ func TestInstallAfterCloseIsRejected(t *testing.T) {
 	qt := &quic.Transport{Conn: pc}
 
 	require.False(t, p.install(qt, pc, nil, nil), "a closed pool must not adopt a new socket")
-	require.False(t, p.udp != nil || p.pc != nil, "a closed pool must not keep the socket")
+	p.mu.Lock()
+	require.Empty(t, p.conns, "a closed pool must not keep the socket")
+	require.Nil(t, p.connMgr)
+	p.mu.Unlock()
 }
