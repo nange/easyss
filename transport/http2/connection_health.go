@@ -78,7 +78,7 @@ func (h *h2ConnHealth) readError(err error) {
 	h.mu.Lock()
 	if !h.localClose && !h.failed {
 		switch {
-		case h.in.partial():
+		case h.in.partial() || h.out.partial():
 			h.failed = true
 			h.failure = fmt.Errorf("http2: connection ended inside a frame: %w", err)
 		case len(h.active) > 0:
@@ -98,9 +98,14 @@ func (h *h2ConnHealth) writeError(err error) {
 		return
 	}
 	h.mu.Lock()
-	if !h.localClose && !h.failed && len(h.active) > 0 {
+	if !h.localClose && !h.failed && (h.in.partial() || h.out.partial() || len(h.active) > 0) {
 		h.failed = true
-		h.failure = fmt.Errorf("http2: connection write lost with %d active streams: %w", len(h.active), err)
+		switch {
+		case h.in.partial() || h.out.partial():
+			h.failure = fmt.Errorf("http2: connection lost inside a frame: %w", err)
+		case len(h.active) > 0:
+			h.failure = fmt.Errorf("http2: connection write lost with %d active streams: %w", len(h.active), err)
+		}
 	}
 	cause := h.failure
 	h.mu.Unlock()
@@ -116,12 +121,12 @@ func (h *h2ConnHealth) localCloseRequested() {
 }
 
 // closing 由 trackedConn.Close 调用。h2 在协议错误、PING 超时和空闲清理时都会走到这里；
-// 只有仍有未完成或半截入站帧的连接才把关闭当作故障。
+// 只有仍有未完成流或半截帧的连接才把关闭当作故障。
 func (h *h2ConnHealth) closing() {
 	h.mu.Lock()
 	if !h.localClose && !h.failed {
 		switch {
-		case h.in.partial():
+		case h.in.partial() || h.out.partial():
 			h.failed = true
 			h.failure = errors.New("http2: connection closed inside a frame")
 		case len(h.active) > 0:
