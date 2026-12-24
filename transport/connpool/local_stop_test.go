@@ -415,6 +415,27 @@ func TestPipeErrorWithoutActiveStreamsDoesNotRetainWatch(t *testing.T) {
 	}
 }
 
+// RST_STREAM 或其他事件可能先清掉协议飞流计数；非管道类普通错误仍应等待连接所有者终态，
+// 否则 lost-ping 先唤醒流时仍可能漏报。
+func TestNonPipeErrorRetainsWatchEvenWithoutActiveCount(t *testing.T) {
+	t.Parallel()
+	s, tok := newTerminalStream(t)
+	s.watchConn(tok)
+	failures := watchStreamFailure(s)
+
+	require.False(t, transport.IsConnectionFailure(s.finishError(io.ErrUnexpectedEOF)))
+	require.True(t, s.retainFailure.Load(), "non-pipe error must wait for the connection verdict")
+	require.NoError(t, s.Close())
+	tok.ReportFailure(errors.New("lost ping"))
+
+	select {
+	case cause := <-failures:
+		require.True(t, transport.IsConnectionFailure(cause), "cause = %v, want explicit connection failure", cause)
+	case <-time.After(time.Second):
+		require.FailNow(t, "late connection failure was lost")
+	}
+}
+
 func TestRetainedFailureWatchHasUpperBound(t *testing.T) {
 	t.Parallel()
 	s, tok := newTerminalStream(t)

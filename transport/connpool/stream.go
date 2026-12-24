@@ -41,7 +41,7 @@ type poolStream struct {
 	watchClosed      bool
 	watchedToken     *Conn
 	watchStop        func()
-	retainTimer      *time.Timer
+	retainTimer      atomic.Pointer[time.Timer]
 	retentionWindow  time.Duration
 
 	// respReady 在 RoundTrip 结果落定后关闭：Read 与 AwaitResponse 都等它，但只有 Read 消费响应体。
@@ -111,7 +111,7 @@ const (
 	streamEnded
 )
 
-const connectionFailureRetention = 5 * time.Second
+const connectionFailureRetention = 30 * time.Second
 
 type poolFailureObserver struct {
 	fn func(error)
@@ -214,6 +214,9 @@ func (s *poolStream) finishFailureSignal(cause error) {
 	if cause != nil && !transport.IsConnectionFailure(cause) {
 		cause = &transport.ConnectionFailureError{Cause: cause}
 	}
+	if timer := s.retainTimer.Swap(nil); timer != nil {
+		timer.Stop()
+	}
 	s.failureObsMu.Lock()
 	if s.failureDone {
 		s.failureObsMu.Unlock()
@@ -263,7 +266,12 @@ func (s *poolStream) retainFailureForError(err error) {
 		s.streamResultEndsEvidence(err) {
 		return
 	}
-	if tok := s.conn.Load(); tok != nil && tok.Failure() == nil && !tok.Ended() && tok.ActiveStreams() > 0 {
+	if tok := s.conn.Load(); tok != nil && tok.Failure() == nil && !tok.Ended() {
+		// 裸管道关闭且协议层已无未完成流，是服务端先 END_STREAM 后的正常半关闭。
+		// 其余尚未归因的错误不能因连接飞流计数已被 RST 等事件清零而放弃等待。
+		if err == io.ErrClosedPipe && tok.ActiveStreams() == 0 {
+			return
+		}
 		s.retainFailure.Store(true)
 	}
 }
@@ -311,8 +319,7 @@ func (s *poolStream) stopConnectionWatch() {
 	stop := s.watchStop
 	s.watchStop = nil
 	s.watchedToken = nil
-	timer := s.retainTimer
-	s.retainTimer = nil
+	timer := s.retainTimer.Swap(nil)
 	s.watchMu.Unlock()
 	if timer != nil {
 		timer.Stop()
@@ -325,7 +332,7 @@ func (s *poolStream) stopConnectionWatch() {
 
 func (s *poolStream) armRetentionTimeout() {
 	s.watchMu.Lock()
-	if s.watchClosed || s.watchStop == nil || s.retainTimer != nil {
+	if s.watchClosed || s.watchStop == nil || s.retainTimer.Load() != nil {
 		s.watchMu.Unlock()
 		return
 	}
@@ -333,7 +340,7 @@ func (s *poolStream) armRetentionTimeout() {
 	if delay <= 0 {
 		delay = connectionFailureRetention
 	}
-	s.retainTimer = time.AfterFunc(delay, func() { s.stopConnectionWatch() })
+	s.retainTimer.Store(time.AfterFunc(delay, func() { s.stopConnectionWatch() }))
 	s.watchMu.Unlock()
 }
 

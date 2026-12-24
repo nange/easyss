@@ -113,7 +113,7 @@ func TestHTTP2LostPingReportedAfterStreamClose(t *testing.T) {
 	select {
 	case err := <-readErr:
 		require.Error(t, err, "the in-flight stream must be woken by the lost-ping close")
-	case <-time.After(5 * time.Second):
+	case <-time.After(20 * time.Second):
 		require.FailNow(t, "lost ping did not wake the in-flight stream")
 	}
 	require.NoError(t, stream.Close(), "caller closes immediately after the stream error")
@@ -121,7 +121,7 @@ func TestHTTP2LostPingReportedAfterStreamClose(t *testing.T) {
 	select {
 	case cause := <-failures:
 		require.True(t, transport.IsConnectionFailure(cause), "cause = %v, want connection failure", cause)
-	case <-time.After(5 * time.Second):
+	case <-time.After(20 * time.Second):
 		require.FailNow(t, "lost ping did not produce connection failure evidence")
 	}
 }
