@@ -34,6 +34,10 @@ type poolStream struct {
 	// cancelSource 记录首次取消请求上下文的来源。context.Canceled 本身不能区分调用方取消、
 	// 流内 I/O 收尾与正常结果，需与 localEnded/retainFailure 一起判定。
 	cancelSource atomic.Uint32
+	// evidence 是适配器判定出站 RST 是否只是本地收尾流量的流级状态。
+	evidence *streamEvidence
+	// external 停止父上下文与传输关闭的 AfterFunc；等待所有者结论的流延后到收尾。
+	external *externalWatches
 
 	failureObsMu     sync.Mutex
 	failureObservers map[*poolFailureObserver]struct{}
@@ -222,7 +226,6 @@ func (s *poolStream) endLocally() {
 	s.markCancelSource(cancelSourceLocalResult)
 	s.retainFailure.Store(false)
 	s.terminal.CompareAndSwap(streamActive, streamEnded)
-	s.markLocalEndIfNoFailure()
 	s.stopConnectionWatch()
 }
 
@@ -240,10 +243,24 @@ func (s *poolStream) cancelForTeardown() {
 	s.cancelWithSource(cancelSourceInternal)
 }
 
-func (s *poolStream) markLocalEndIfNoFailure() {
-	tok := s.conn.Load()
-	if tok == nil || tok.Failure() == nil {
-		s.localEnded.Store(true)
+// connectionFailureDelivered 报告连接所有者的故障结论是否已送达本流。调用方必须在
+// 退订返回后读取：令牌已终结时退订会同步补送故障，未终结时退订已保证不会再有故障。
+func (s *poolStream) connectionFailureDelivered() bool {
+	s.failureObsMu.Lock()
+	defer s.failureObsMu.Unlock()
+	return s.failureDone && s.failureResult != nil
+}
+
+func (s *poolStream) markLocalEnded() {
+	if s.evidence != nil {
+		s.evidence.markLocalEnded()
+	}
+	s.localEnded.Store(true)
+}
+
+func (s *poolStream) stopExternalWatches() {
+	if s.external != nil {
+		s.external.stopAll()
 	}
 }
 
@@ -256,13 +273,11 @@ func (s *poolStream) awaitingVerdict() bool {
 	return s.retainFailure.Load() && tok != nil && !tok.Ended()
 }
 
-// cancelFromExternal 登记一次调用方/父上下文（或传输关闭）的取消。流已在等待连接
-// 结论时，这次取消若把本地结论置前，会抹掉尚待到达的所有者结论。
+// cancelFromExternal 登记一次调用方/父上下文（或传输关闭）的取消：这是明确的本地结束，
+// 即使流还在等待所有者终态，后续到达的故障证据也不得再改判本流。
 func (s *poolStream) cancelFromExternal() {
 	s.markCancelSource(cancelSourceExternal)
-	if !s.awaitingVerdict() {
-		s.endLocally()
-	}
+	s.endLocally()
 	s.cancel()
 }
 
@@ -361,16 +376,20 @@ func (s *poolStream) watchConn(tok *Conn) {
 	oldStop := s.watchStop
 	s.watchStop = tok.OnEnded(func(cause error) {
 		if cause != nil {
+			s.retainFailure.Store(false)
 			s.finishFailureSignal(cause)
+			s.stopExternalWatches()
 			return
 		}
 		if s.localEnded.Load() {
 			// 流已收尾且当前连接正常结束：不会再重试到替代连接，可以结束等待。
 			s.finishFailureSignal(nil)
+			s.stopExternalWatches()
 		} else if s.terminal.Load() == streamEnded && s.retainFailure.Swap(false) {
 			// 等待结论的流得到正常终态：结论已定，不再改判为本地取消或故障。
-			s.markLocalEndIfNoFailure()
+			s.markLocalEnded()
 			s.finishFailureSignal(nil)
+			s.stopExternalWatches()
 		}
 		// 旧 token 正常结束不代表仍在飞、可能重试到替代连接的流可以结束等待。
 	})
@@ -399,9 +418,21 @@ func (s *poolStream) stopConnectionWatch() {
 	if stop != nil {
 		stop()
 	}
-	// 保留窗口到期或所有者正常结束：此后才到达的结论不再归因给本流。
-	s.markLocalEndIfNoFailure()
+	if !s.connectionFailureDelivered() {
+		if stop != nil {
+			// 退订是线性化点：退订成功且未补送故障，说明本地结论先于后续故障。
+			s.markLocalEnded()
+		} else if tok := s.conn.Load(); tok != nil && tok.Failure() != nil {
+			// 尚无订阅（例如 noteConn 写入令牌与注册之间被 Close 抢先）：令牌既有
+			// 故障必须补送，不能因没有 watcher 可退订就当成没有故障。
+			s.finishFailureSignal(tok.Failure())
+		} else {
+			// 无订阅且令牌尚未确认故障：以本次检查为线性化点，本地结论先到。
+			s.markLocalEnded()
+		}
+	}
 	s.finishFailureSignal(nil)
+	s.stopExternalWatches()
 }
 
 func (s *poolStream) armRetentionTimeout() {
@@ -785,9 +816,9 @@ func (s *poolStream) Close() error {
 	// 所有者已确认故障或流正在等待终态时，Close 只是调用方停止数据面；不能标成本地结论，
 	// 否则后续错误会吞掉已确认或即将到达的故障。
 	if !confirmed && !awaiting {
-		s.localEnded.Store(true)
-	}
-	if !s.retainFailure.Load() || s.watchedTokenEnded() {
+		// 先停止订阅再发布本地结论，避免本地已结束的可见状态与迟到故障通知并存。
+		s.stopConnectionWatch()
+	} else if !s.retainFailure.Load() || s.watchedTokenEnded() {
 		s.stopConnectionWatch()
 	} else {
 		s.armRetentionTimeout()

@@ -26,6 +26,7 @@ type h2ConnHealth struct {
 	mu         sync.Mutex
 	tok        *connpool.Conn
 	active     map[uint32]struct{}
+	streams    map[uint32]connpool.StreamEvidence
 	in         h2FrameScanner
 	out        h2FrameScanner
 	localClose bool
@@ -38,7 +39,11 @@ type h2ConnHealth struct {
 }
 
 func newH2ConnHealth(tok *connpool.Conn) *h2ConnHealth {
-	h := &h2ConnHealth{tok: tok, active: make(map[uint32]struct{})}
+	h := &h2ConnHealth{
+		tok:     tok,
+		active:  make(map[uint32]struct{}),
+		streams: make(map[uint32]connpool.StreamEvidence),
+	}
 	h.in = h2FrameScanner{
 		onHeader: h.inHeader,
 		onGoAway: h.inGoAway,
@@ -71,6 +76,61 @@ func (h *h2ConnHealth) observeWrite(p []byte) {
 	}
 }
 
+// bindStreamEvidence 由适配器在 WroteHeaders 回调里调用；outHeader 已登记对应的活跃流。
+func (h *h2ConnHealth) bindStreamEvidence(ev connpool.StreamEvidence) {
+	if h == nil || ev == nil {
+		return
+	}
+	observer, _ := ev.(interface{ OnLocalEnded(func()) })
+	h.mu.Lock()
+	id := h.outboundID
+	bound := false
+	if _, active := h.active[id]; active {
+		if ev.LocalEnded() {
+			delete(h.active, id)
+			delete(h.streams, id)
+			h.tok.SetActiveStreams(h.activeEvidenceLocked())
+		} else {
+			h.streams[id] = ev
+			bound = true
+		}
+	}
+	h.mu.Unlock()
+	if bound && observer != nil {
+		observer.OnLocalEnded(func() { h.refreshLocalEndedEvidence(id, ev) })
+	}
+}
+
+// refreshLocalEndedEvidence 在流形成本地结论时同步刷新活跃证据缓存；否则无新帧的
+// 本地收尾会让 tok.ActiveStreams 长期停留在旧值。
+func (h *h2ConnHealth) refreshLocalEndedEvidence(id uint32, ev connpool.StreamEvidence) {
+	if h == nil || ev == nil || !ev.LocalEnded() {
+		return
+	}
+	h.mu.Lock()
+	if _, ok := h.streams[id]; ok {
+		delete(h.streams, id)
+		delete(h.active, id)
+		h.tok.SetActiveStreams(h.activeEvidenceLocked())
+	} else if _, ok := h.active[id]; ok {
+		delete(h.active, id)
+		h.tok.SetActiveStreams(h.activeEvidenceLocked())
+	}
+	h.mu.Unlock()
+}
+
+// activeEvidenceLocked 只统计仍可能构成连接故障证据的流；本地结论已定但收尾 RST 尚未
+// 被观察到的流不算。ev 为 nil 表示尚未绑定，按协议活跃证据处理。
+func (h *h2ConnHealth) activeEvidenceLocked() int {
+	n := 0
+	for id := range h.active {
+		if ev := h.streams[id]; ev == nil || !ev.LocalEnded() {
+			n++
+		}
+	}
+	return n
+}
+
 func (h *h2ConnHealth) readError(err error) {
 	if err == nil {
 		return
@@ -81,9 +141,9 @@ func (h *h2ConnHealth) readError(err error) {
 		case h.in.partial() || h.unregisteredOutboundHeaders():
 			h.failed = true
 			h.failure = fmt.Errorf("http2: connection ended inside a frame: %w", err)
-		case len(h.active) > 0:
+		case h.activeEvidenceLocked() > 0:
 			h.failed = true
-			h.failure = fmt.Errorf("http2: connection lost with %d active streams: %w", len(h.active), err)
+			h.failure = fmt.Errorf("http2: connection lost with %d active streams: %w", h.activeEvidenceLocked(), err)
 		}
 	}
 	cause := h.failure
@@ -98,13 +158,13 @@ func (h *h2ConnHealth) writeError(err error) {
 		return
 	}
 	h.mu.Lock()
-	if !h.localClose && !h.failed && (h.unregisteredOutboundHeaders() || len(h.active) > 0) {
+	if !h.localClose && !h.failed && (h.unregisteredOutboundHeaders() || h.activeEvidenceLocked() > 0) {
 		h.failed = true
 		switch {
 		case h.unregisteredOutboundHeaders():
 			h.failure = fmt.Errorf("http2: connection write lost inside outbound HEADERS: %w", err)
-		case len(h.active) > 0:
-			h.failure = fmt.Errorf("http2: connection write lost with %d active streams: %w", len(h.active), err)
+		case h.activeEvidenceLocked() > 0:
+			h.failure = fmt.Errorf("http2: connection write lost with %d active streams: %w", h.activeEvidenceLocked(), err)
 		}
 	}
 	cause := h.failure
@@ -129,9 +189,9 @@ func (h *h2ConnHealth) closing() {
 		case h.in.partial():
 			h.failed = true
 			h.failure = errors.New("http2: connection closed inside a frame")
-		case len(h.active) > 0:
+		case h.activeEvidenceLocked() > 0:
 			h.failed = true
-			h.failure = fmt.Errorf("http2: connection closed with %d active streams", len(h.active))
+			h.failure = fmt.Errorf("http2: connection closed with %d active streams", h.activeEvidenceLocked())
 		}
 	}
 	cause := h.failure
@@ -165,11 +225,12 @@ func (h *h2ConnHealth) inHeader(f h2FrameHeader) {
 	case h2FrameRSTStream:
 		h.inboundEnded(f.stream)
 	}
-	h.tok.SetActiveStreams(len(h.active))
+	h.tok.SetActiveStreams(h.activeEvidenceLocked())
 }
 
 func (h *h2ConnHealth) inboundEnded(id uint32) {
 	delete(h.active, id)
+	delete(h.streams, id)
 	if id != 0 && id%2 == 1 && id > h.outboundID && id-h.outboundID <= 2*h2MaxEarlyEnded &&
 		len(h.endedFirst) < h2MaxEarlyEnded {
 		if h.endedFirst == nil {
@@ -195,9 +256,12 @@ func (h *h2ConnHealth) outHeader(f h2FrameHeader) {
 		}
 		h.active[f.stream] = struct{}{}
 	case h2FrameRSTStream:
-		delete(h.active, f.stream)
+		if ev := h.streams[f.stream]; ev != nil && ev.LocalEnded() {
+			delete(h.active, f.stream)
+			delete(h.streams, f.stream)
+		}
 	}
-	h.tok.SetActiveStreams(len(h.active))
+	h.tok.SetActiveStreams(h.activeEvidenceLocked())
 }
 
 func (h *h2ConnHealth) inGoAway(lastStream, code uint32) {
@@ -212,9 +276,10 @@ func (h *h2ConnHealth) inGoAway(lastStream, code uint32) {
 	for id := range h.active {
 		if id > lastStream {
 			delete(h.active, id)
+			delete(h.streams, id)
 		}
 	}
-	h.tok.SetActiveStreams(len(h.active))
+	h.tok.SetActiveStreams(h.activeEvidenceLocked())
 }
 
 func (h *h2ConnHealth) outGoAway(_ uint32, code uint32) {
