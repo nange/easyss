@@ -152,7 +152,9 @@ func (t *Transport) openPrimary(ctx context.Context, req transport.OpenRequest, 
 		return nil, err
 	}
 	dead := func(err error) { t.ctl.reportH2Failure(stamp, err) }
-	return &watchAttempt{Attempt: stream, callerCtx: ctx, onDead: dead, onWriteError: dead}, nil
+	attempt := &watchAttempt{Attempt: stream, callerCtx: ctx, onDead: dead, onWriteError: dead}
+	attempt.startConnectionFailureWatch()
+	return attempt, nil
 }
 
 // openSecondary 在升级相位或 h2 判死的救援相位打开 h3 流。h3 不可用或开流失败时
@@ -371,6 +373,29 @@ type watchAttempt struct {
 	// reported 让一条尝试只上报首个结果：会话层会对同一条流等两次响应（引导窗口与
 	// 判死前的收尾），第二次的结论属于同一条尝试。
 	reported atomic.Bool
+	// connDeadReported 让同步返回的错误与连接所有者的异步通知只上报一次连接故障。
+	connDeadReported atomic.Bool
+}
+
+// startConnectionFailureWatch 消费连接所有者独立确认的故障。它不经过 Read/Write 的
+// 返回路径，因此写端先被管道关闭、或流错误先占用终态时，h2 仍能收到连接结论。
+func (s *watchAttempt) startConnectionFailureWatch() {
+	if s.onDead == nil {
+		return
+	}
+	source, ok := s.Attempt.(transport.ConnectionFailureSource)
+	if !ok {
+		return
+	}
+	ch := source.ConnectionFailure()
+	go func() {
+		for err := range ch {
+			if err != nil {
+				s.reportConnectionFailure(err)
+				return
+			}
+		}
+	}()
 }
 
 func (s *watchAttempt) Read(p []byte) (int, error) {
@@ -433,13 +458,25 @@ func (s *watchAttempt) reportRescue(ok bool) {
 }
 
 func (s *watchAttempt) observe(err error) {
-	if err == nil || errors.Is(err, io.EOF) {
+	if err == nil {
+		return
+	}
+	if errors.Is(err, io.EOF) {
 		return
 	}
 	// onDead 为 nil 表示这一侧没有降级动作（h3 救援路径）：连接换代由连接池自己重拨，
 	// 这里什么都不做，绝不能对 nil 求值。
 	if s.onDead != nil && transport.IsConnectionFailure(err) &&
 		!errors.Is(err, transport.ErrPoolRetired) && !errors.Is(err, transport.ErrDialRetired) {
+		s.reportConnectionFailure(err)
+	}
+}
+
+func (s *watchAttempt) reportConnectionFailure(err error) {
+	if err == nil || s.onDead == nil {
+		return
+	}
+	if s.connDeadReported.CompareAndSwap(false, true) {
 		s.onDead(err)
 	}
 }

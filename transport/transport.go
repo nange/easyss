@@ -68,8 +68,8 @@ type ServerAddrDescriber interface {
 	ServerAddr() string
 }
 
-// ConnectionFailureError 由实际观察到连接失效的生产者返回。流收尾、调用方取消和代际变化
-// 本身都不构成这个错误；消费者据此把连接故障与普通 I/O 错误区分开。
+// ConnectionFailureError 表示当前流操作发生在连接所有者已确认失效的连接上，Cause 保留
+// 流操作原错误。流收尾、调用方取消和代际变化本身都不构成这个错误。
 type ConnectionFailureError struct {
 	Cause error
 }
@@ -88,10 +88,17 @@ func (e *ConnectionFailureError) Unwrap() error {
 	return e.Cause
 }
 
-// IsConnectionFailure 报告错误是否由实际观察到的连接失效产生。
+// IsConnectionFailure 报告错误是否携带连接所有者已经确认的故障结论。
 func IsConnectionFailure(err error) bool {
 	var target *ConnectionFailureError
 	return errors.As(err, &target)
+}
+
+// ConnectionFailureSource 由连接所有者已经能独立确认故障的 Attempt 实现。通道最多携带
+// 一个非 nil 故障值，并在流收尾或连接所有者给出终态后关闭；不带错误值的关闭表示没有
+// 故障，不替换数据面的原错误。调用 Close 时若错误仍待归因，实现必须保留通道直到终态。
+type ConnectionFailureSource interface {
+	ConnectionFailure() <-chan error
 }
 
 // ErrPoolRetired 表示连接池这一代已退役，请求在池入口即被拒绝：请求体尚未被读取，引擎

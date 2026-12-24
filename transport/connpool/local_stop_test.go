@@ -2,11 +2,13 @@ package connpool
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/nange/easyss/v3/transport"
 	"github.com/stretchr/testify/require"
@@ -131,17 +133,10 @@ func TestEOFDrivenCancelDoesNotReportConnectionFailure(t *testing.T) {
 	require.False(t, transport.IsConnectionFailure(err))
 }
 
-type failureClassifyingPool struct {
-	stubPool
-	fail bool
-}
-
-func (p *failureClassifyingPool) IsConnectionFailure(error) bool { return p.fail }
-
-func TestConnectionFailureComesFromPoolClassifier(t *testing.T) {
+func TestConnectionFailureComesFromConnectionEvidence(t *testing.T) {
 	t.Parallel()
-	s, _ := newTerminalStream(t)
-	s.gen.Store(&slotTransport{pool: &failureClassifyingPool{fail: true}})
+	s, tok := newTerminalStream(t)
+	tok.ReportFailure(io.ErrUnexpectedEOF)
 	body := &localStopBody{started: make(chan struct{}), release: make(chan struct{}), err: io.ErrUnexpectedEOF}
 	body.unblock()
 	s.r = body
@@ -155,7 +150,6 @@ func TestConnectionFailureComesFromPoolClassifier(t *testing.T) {
 func TestStreamErrorIsNotPromotedByLaterConnClose(t *testing.T) {
 	t.Parallel()
 	s, tok := newTerminalStream(t)
-	s.gen.Store(&slotTransport{pool: &failureClassifyingPool{}})
 	body := &localStopBody{started: make(chan struct{}), release: make(chan struct{}), err: io.ErrUnexpectedEOF}
 	body.unblock()
 	s.r = body
@@ -193,4 +187,186 @@ func TestPoolRetiredErrorIsNotConnectionFailure(t *testing.T) {
 	_, err := s.Read(make([]byte, 8))
 	require.ErrorIs(t, err, transport.ErrPoolRetired)
 	require.False(t, transport.IsConnectionFailure(err))
+}
+
+// 首个普通错误只结束数据面。连接所有者之后确认故障时，后续读错误仍携带结论；
+// 这保证 uplink 先收到 io.ErrClosedPipe、随后读端看到真实断连时不会丢失判死。
+func TestLaterErrorCarriesConnectionFailureAfterFirstErrorEndedStream(t *testing.T) {
+	t.Parallel()
+	s, tok := newTerminalStream(t)
+
+	first := s.finishError(io.ErrClosedPipe)
+	require.ErrorIs(t, first, io.ErrClosedPipe)
+	require.False(t, transport.IsConnectionFailure(first))
+
+	tok.ReportFailure(io.ErrUnexpectedEOF)
+	second := s.finishError(io.ErrUnexpectedEOF)
+	require.ErrorIs(t, second, io.ErrUnexpectedEOF)
+	require.True(t, transport.IsConnectionFailure(second), "second error = %v, want connection failure", second)
+}
+
+// 本地 EOF/Close/取消一旦收尾，连接后来发生什么都不能把这笔尝试改判为故障。
+func TestLocallyEndedStreamIgnoresLaterConnectionEvidence(t *testing.T) {
+	t.Parallel()
+	s, tok := newTerminalStream(t)
+	s.endLocally()
+	tok.ReportFailure(io.ErrUnexpectedEOF)
+
+	err := s.finishError(io.ErrClosedPipe)
+	require.ErrorIs(t, err, io.ErrClosedPipe)
+	require.False(t, transport.IsConnectionFailure(err))
+}
+
+func TestConnectionEvidenceNotifiesSubscriberAfterFirstError(t *testing.T) {
+	t.Parallel()
+	s, tok := newTerminalStream(t)
+	ch := s.ConnectionFailure()
+	s.watchConn(tok)
+	first := s.finishError(io.ErrClosedPipe)
+	require.False(t, transport.IsConnectionFailure(first))
+
+	tok.ReportFailure(io.ErrUnexpectedEOF)
+	select {
+	case cause := <-ch:
+		require.ErrorIs(t, cause, io.ErrUnexpectedEOF)
+	case <-time.After(time.Second):
+		require.FailNow(t, "connection failure notification was not delivered")
+	}
+}
+
+// 连接所有者正常结束（含 graceful GOAWAY、空闲回收）后，后续普通错误不能反向取证。
+func TestNormallyEndedConnectionDoesNotTurnLaterErrorIntoFailure(t *testing.T) {
+	t.Parallel()
+	s, tok := newTerminalStream(t)
+	tok.Finish()
+
+	readErr := s.finishError(io.ErrUnexpectedEOF)
+	require.ErrorIs(t, readErr, io.ErrUnexpectedEOF)
+	require.False(t, transport.IsConnectionFailure(readErr), "read error = %v, want ordinary stream error", readErr)
+	require.NoError(t, tok.Failure())
+}
+
+// 调用方在看到一个尚未归因的错误后可以立刻 Close；若连接所有者随后才完成取证
+// （lost ping、协议错误都是先唤醒流、再 Close 底层连接），通知仍必须送达。
+func TestStreamCloseAfterAmbiguousErrorKeepsConnectionWatch(t *testing.T) {
+	t.Parallel()
+	s, tok := newTerminalStream(t)
+	s.watchConn(tok)
+	failures := s.ConnectionFailure()
+
+	first := s.finishError(io.ErrClosedPipe)
+	require.False(t, transport.IsConnectionFailure(first))
+	require.NoError(t, s.Close())
+
+	tok.ReportFailure(errors.New("lost ping"))
+	select {
+	case cause := <-failures:
+		require.True(t, transport.IsConnectionFailure(cause), "cause = %v, want explicit connection failure", cause)
+	case <-time.After(time.Second):
+		require.FailNow(t, "late connection-owner verdict was lost after stream Close")
+	}
+}
+
+func TestNormalStreamEndClosesFailureWatch(t *testing.T) {
+	t.Parallel()
+	s, tok := newTerminalStream(t)
+	s.watchConn(tok)
+	failures := s.ConnectionFailure()
+
+	s.endLocally()
+	_, ok := <-failures
+	require.False(t, ok, "normal end must close the failure source")
+	tok.ReportFailure(errors.New("late failure"))
+	_, ok = <-failures
+	require.False(t, ok, "no notification may follow normal completion")
+}
+
+// RoundTrip 的错误先通过 AwaitResponse 暴露时也不能丢掉后续连接结论：调用方可能
+// 在读到响应体之前直接 Close。
+func TestRoundTripErrorSeenByAwaitResponseKeepsFailureWatch(t *testing.T) {
+	t.Parallel()
+	s, pr := newTestStream()
+	t.Cleanup(func() { _ = pr.Close() })
+	tok := NewConn(io.NopCloser(strings.NewReader("")))
+	s.conn.Store(tok)
+	s.watchConn(tok)
+	failures := s.ConnectionFailure()
+
+	s.deliver(roundTripResult{err: io.ErrUnexpectedEOF})
+	require.ErrorIs(t, s.AwaitResponse(context.Background()), io.ErrUnexpectedEOF)
+	require.NoError(t, s.Close())
+
+	tok.ReportFailure(errors.New("protocol error"))
+	select {
+	case cause, ok := <-failures:
+		require.True(t, ok, "failure signal channel was closed")
+		require.True(t, transport.IsConnectionFailure(cause), "cause = %v, want explicit connection failure", cause)
+	case <-time.After(time.Second):
+		require.FailNow(t, "connection-owner verdict was lost after AwaitResponse")
+	}
+}
+
+// 流可能在同一逻辑尝试里从正常结束的 token1 重试到 token2。token1 的 Finish 不能关闭
+// 共享的故障通道，否则 token2 随后的真实故障永远到不了 failover。
+func TestFailureSourceSurvivesNormalTokenSwitch(t *testing.T) {
+	t.Parallel()
+	s, tok1 := newTerminalStream(t)
+	s.watchConn(tok1)
+	failures := s.ConnectionFailure()
+
+	s.retainFailure.Store(true)
+	tok1.Finish()
+	select {
+	case _, ok := <-failures:
+		require.FailNowf(t, "normal token end closed the stream failure source", "ok = %v", ok)
+	default:
+	}
+
+	tok2 := NewConn(io.NopCloser(strings.NewReader("")))
+	t.Cleanup(func() { _ = tok2.Close() })
+	s.conn.Store(tok2)
+	s.watchConn(tok2)
+	tok2.ReportFailure(errors.New("replacement connection lost"))
+
+	select {
+	case cause, ok := <-failures:
+		require.True(t, ok, "failure source was closed before replacement token failed")
+		require.True(t, transport.IsConnectionFailure(cause), "cause = %v, want explicit connection failure", cause)
+	case <-time.After(time.Second):
+		require.FailNow(t, "failure on replacement token was not reported")
+	}
+}
+
+func TestRetainedFailureSourceClosesWhenCurrentTokenFinishes(t *testing.T) {
+	t.Parallel()
+	s, tok := newTerminalStream(t)
+	s.watchConn(tok)
+	failures := s.ConnectionFailure()
+	require.False(t, transport.IsConnectionFailure(s.finishError(io.ErrClosedPipe)))
+	require.NoError(t, s.Close())
+
+	tok.Finish()
+	select {
+	case _, ok := <-failures:
+		require.False(t, ok, "current token Finish after stream Close must close the failure source")
+	case <-time.After(time.Second):
+		require.FailNow(t, "retained failure source never closed after normal token finish")
+	}
+}
+
+func TestRetainedFailureSourceClosesIfTokenFinishedBeforeClose(t *testing.T) {
+	t.Parallel()
+	s, tok := newTerminalStream(t)
+	s.watchConn(tok)
+	failures := s.ConnectionFailure()
+	require.False(t, transport.IsConnectionFailure(s.finishError(io.ErrClosedPipe)))
+	tok.Finish()
+	require.NoError(t, s.Close())
+
+	select {
+	case _, ok := <-failures:
+		require.False(t, ok, "already-ended current token must not keep the failure source open")
+	case <-time.After(time.Second):
+		require.FailNow(t, "retained failure source never closed")
+	}
 }

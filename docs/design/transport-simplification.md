@@ -231,7 +231,7 @@ type controller struct {
 
 ### 5.4 与数据面的关系
 
-`failover.Transport.Open` 只做三件事：向控制器取得 `RouteDecision`，在目标为 h3 时通过现有的同步保护惰性创建 secondary，然后把底层 attempt 交给 `watchAttempt` 包装。`watchAttempt` 只做观测和错误标注：记录打开时的路由戳、捕获 h3 首响应急需信号、在 `Abort` 返回已处理时向控制器投递该尝试的首结果。它不把 `Abort` 的布尔值当“本调用首次治理”的凭据；h2 状态迁移是否生效由控制器按打开时的路由代判定，h3 的每条尝试首结果仍由尝试级 one-shot 保证只计一次。首响应成功后流继续存活期间，适配器按实际连接级错误判定后由流返回 `ConnectionFailureError` 显式上报，不再根据代际变化、普通 I/O 错误或连接后来关闭推断，不受首响应 one-shot 限制。`watchAttempt` 不做“是否换协议”“是否升级”的判断，也不直接修改救援计数。
+`failover.Transport.Open` 只做三件事：向控制器取得 `RouteDecision`，在目标为 h3 时通过现有的同步保护惰性创建 secondary，然后把底层 attempt 交给 `watchAttempt` 包装。`watchAttempt` 只做观测和错误标注：记录打开时的路由戳、捕获 h3 首响应急需信号、在 `Abort` 返回已处理时向控制器投递该尝试的首结果。它不把 `Abort` 的布尔值当“本调用首次治理”的凭据；h2 状态迁移是否生效由控制器按打开时的路由代判定，h3 的每条尝试首结果仍由尝试级 one-shot 保证只计一次。首响应成功后流继续存活期间，连接所有者（h2 观察 HTTP/2 流边界与控制帧，h3 的显式状态机）把连接级故障登记到连接身份令牌；该结论独立于首个流错误，并通过 `ConnectionFailureSource` 通知 `watchAttempt`，流错误只携带已确认结论，不受首响应 one-shot 限制。`watchAttempt` 不做“是否换协议”“是否升级”的判断，也不直接修改救援计数。
 
 原有的“服务端拒绝不判死”“调用方取消不算故障”“内部拨号超时归因”“h2 写前失败触发救援”等规则继续复用 `transport` 中的错误类型和分类函数，在控制器内由事件类型表达。这样 `failover` 不再通过读取错误文本或操作一堆标志位来决定路由。
 

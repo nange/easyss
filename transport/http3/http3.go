@@ -616,6 +616,9 @@ func (p *quicPool) finishConn(m *managedQuicConn) {
 	p.transitionConnLocked(m, connClosed, true)
 	p.mu.Unlock()
 	p.identityMu.Unlock()
+	if m.tok != nil {
+		m.tok.Finish()
+	}
 	p.closeDrained()
 }
 

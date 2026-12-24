@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -83,6 +84,36 @@ func (s *fakeStream) ConnAlive(context.Context) (bool, bool) {
 }
 func (s *fakeStream) MarkBootstrapSent() { s.bootstrapped.Add(1) }
 func (s *fakeStream) Draining() bool     { return s.draining }
+
+type notifyingFakeStream struct {
+	*fakeStream
+	failures chan error
+	closed   sync.Once
+}
+
+func (s *notifyingFakeStream) ConnectionFailure() <-chan error { return s.failures }
+
+func (s *notifyingFakeStream) Close() error {
+	s.closed.Do(func() { close(s.failures) })
+	return nil
+}
+
+type notifyingPrimaryTransport struct {
+	*fakeTransport
+	stream *notifyingFakeStream
+}
+
+func (t *notifyingPrimaryTransport) Open(context.Context, transport.OpenRequest) (transport.Attempt, error) {
+	t.opened.Add(1)
+	return t.stream, nil
+}
+
+type retainedFakeStream struct {
+	*fakeStream
+	failures chan error
+}
+
+func (s *retainedFakeStream) ConnectionFailure() <-chan error { return s.failures }
 
 type fakeTransport struct {
 	openErr     error
@@ -757,4 +788,70 @@ func TestRecoveryStopsOnClose(t *testing.T) {
 	after := primary.opened.Load()
 	require.Never(t, func() bool { return primary.opened.Load() != after }, 120*time.Millisecond, 5*time.Millisecond,
 		"recovery kept probing after Close: opened changed from %d", after)
+}
+
+// 连接所有者可以在流没有返回新错误的情况下通知故障；Close 之后不得再消费该通知。
+func TestWatchAttemptReceivesConnectionFailureWithoutDataError(t *testing.T) {
+	dead := make(chan error, 2)
+	failures := make(chan error, 2)
+	inner := &notifyingFakeStream{fakeStream: &fakeStream{}, failures: failures}
+	attempt := &watchAttempt{
+		Attempt: inner,
+		onDead:  func(err error) { dead <- err },
+	}
+	attempt.startConnectionFailureWatch()
+
+	cause := &transport.ConnectionFailureError{Cause: errors.New("connection lost")}
+	failures <- cause
+	select {
+	case got := <-dead:
+		require.ErrorIs(t, got, cause)
+	case <-time.After(time.Second):
+		require.FailNow(t, "connection-owner failure was not reported")
+	}
+
+	require.NoError(t, attempt.Close())
+	_, ok := <-failures
+	require.False(t, ok, "Close must end the failure source")
+}
+
+func TestTransportOpenWiresConnectionFailureEvents(t *testing.T) {
+	failures := make(chan error, 1)
+	notify := &notifyingFakeStream{fakeStream: &fakeStream{}, failures: failures}
+	primary := &notifyingPrimaryTransport{fakeTransport: &fakeTransport{}, stream: notify}
+	tr := newTransport(Config{
+		Primary: primary,
+		BuildSecondary: func() (transport.Transport, error) {
+			return nil, errors.New("no h3")
+		},
+	}, time.Hour)
+	t.Cleanup(func() { _ = tr.Close() })
+
+	stream, err := tr.Open(context.Background(), transport.OpenRequest{})
+	require.NoError(t, err, "Open")
+	t.Cleanup(func() { _ = stream.Close() })
+	failures <- &transport.ConnectionFailureError{Cause: errors.New("connection lost")}
+	require.Eventually(t, func() bool { return tr.ctl.stateSnapshot().h2Down }, 500*time.Millisecond, time.Millisecond,
+		"a connection-owner failure must reach the h2 controller")
+}
+
+// 流可以因普通错误先被调用方关闭；连接所有者随后才完成取证时，失败源仍会给出终态，
+// watchAttempt 不能在 Close 时提前卸载监听。
+func TestWatchAttemptKeepsRetainedFailureSourceAfterClose(t *testing.T) {
+	dead := make(chan error, 1)
+	failures := make(chan error, 1)
+	inner := &retainedFakeStream{fakeStream: &fakeStream{}, failures: failures}
+	attempt := &watchAttempt{Attempt: inner, onDead: func(err error) { dead <- err }}
+	attempt.startConnectionFailureWatch()
+	require.NoError(t, attempt.Close(), "caller Close after an ambiguous stream error")
+
+	cause := &transport.ConnectionFailureError{Cause: errors.New("late protocol failure")}
+	failures <- cause
+	close(failures)
+	select {
+	case got := <-dead:
+		require.ErrorIs(t, got, cause)
+	case <-time.After(time.Second):
+		require.FailNow(t, "retained connection failure was not reported after Close")
+	}
 }

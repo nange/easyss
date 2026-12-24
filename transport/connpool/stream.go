@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	xhttp2 "golang.org/x/net/http2"
+
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/stats"
 	"github.com/nange/easyss/v3/transport"
@@ -26,8 +28,20 @@ type poolStream struct {
 	cancel context.CancelFunc
 	done   func()
 	slot   *transportSlot
-	// terminal 由首次结束尝试的路径决定：本地收尾与连接故障互斥，后续错误不改写归因。
+	// terminal 只表示数据面尝试已经结束；连接故障证据独立于它，不随后续错误次数变化。
 	terminal atomic.Uint32
+	// localEnded 表示本流已确定不会再产生连接故障证据（正常 EOF、取消、拒绝或流级结果）。
+	// 它与 terminal 不同：首个普通错误只结束数据面，不能关闭连接级证据。
+	localEnded atomic.Bool
+
+	failureChOnce     sync.Once
+	failureSignalOnce sync.Once
+	failureCh         chan error
+	retainFailure     atomic.Bool
+	watchMu           sync.Mutex
+	watchClosed       bool
+	watchedToken      *Conn
+	watchStop         func()
 
 	// respReady 在 RoundTrip 结果落定后关闭：Read 与 AwaitResponse 都等它，但只有 Read 消费响应体。
 	respReady chan struct{}
@@ -179,36 +193,145 @@ func (s *poolStream) MarkBootstrapSent() {
 	s.bootstrapSentAt.Store(time.Now().UnixNano())
 }
 
-// endLocally 在取消请求前登记本地收尾，后续由取消触发的 I/O 错误不能成为连接故障证据。
+// endLocally 登记确定性的本地收尾（正常 EOF、调用方取消、流级结果）；这些结果不需要
+// 再等待连接所有者结论，已经收到的普通错误也不会被提升。
 func (s *poolStream) endLocally() {
+	s.retainFailure.Store(false)
 	s.terminal.CompareAndSwap(streamActive, streamEnded)
+	s.localEnded.Store(true)
+	s.stopConnectionWatch()
 }
 
-func (s *poolStream) poolReportsConnectionFailure(err error) bool {
-	gen := s.gen.Load()
-	if gen == nil || gen.pool == nil {
-		return false
-	}
-	classifier, ok := gen.pool.(interface{ IsConnectionFailure(error) bool })
-	if !ok {
-		return false
-	}
-	return classifier.IsConnectionFailure(err)
+func (s *poolStream) failureSignal() chan error {
+	s.failureChOnce.Do(func() { s.failureCh = make(chan error, 1) })
+	return s.failureCh
 }
 
-// finishError 由首个结束尝试的路径决定归因；连接级失败由适配器按实际错误显式判定。
+// ConnectionFailure 返回连接所有者确认故障时写入的通知。它独立于流 I/O 的首次错误：
+// 写端先被管道关闭、读端后报错时，后者仍能观察同一条连接结论。
+func (s *poolStream) ConnectionFailure() <-chan error {
+	return s.failureSignal()
+}
+
+// finishFailureSignal 写入已确认的连接故障并关闭通知通道；流自身正常收尾时传 nil。
+func (s *poolStream) finishFailureSignal(cause error) {
+	s.failureSignalOnce.Do(func() {
+		ch := s.failureSignal()
+		if cause != nil {
+			if !transport.IsConnectionFailure(cause) {
+				cause = &transport.ConnectionFailureError{Cause: cause}
+			}
+			select {
+			case ch <- cause:
+			default:
+			}
+		}
+		close(ch)
+	})
+}
+
+func (s *poolStream) retainFailureForError(err error) {
+	if err == nil || transport.IsConnectionFailure(err) || s.localEnded.Load() ||
+		streamResultEndsEvidence(err) {
+		return
+	}
+	if tok := s.conn.Load(); tok != nil && tok.Failure() == nil && !tok.Ended() {
+		s.retainFailure.Store(true)
+	}
+}
+
+func (s *poolStream) watchConn(tok *Conn) {
+	if tok == nil {
+		return
+	}
+	s.watchMu.Lock()
+	if s.watchClosed {
+		s.watchMu.Unlock()
+		return
+	}
+	if s.watchedToken == tok {
+		s.watchMu.Unlock()
+		return
+	}
+	oldStop := s.watchStop
+	s.watchStop = tok.OnEnded(func(cause error) {
+		if cause != nil {
+			s.finishFailureSignal(cause)
+			return
+		}
+		if s.localEnded.Load() {
+			// 流已收尾且当前连接正常结束：不会再重试到替代连接，可以结束等待。
+			s.finishFailureSignal(nil)
+		}
+		// 旧 token 正常结束不代表这个流不会在替代连接上重试；通道由流自己的
+		// endLocally/Close 或已确认故障关闭。
+	})
+	s.watchedToken = tok
+	s.watchMu.Unlock()
+	if oldStop != nil {
+		oldStop()
+	}
+}
+
+func (s *poolStream) stopConnectionWatch() {
+	s.watchMu.Lock()
+	if s.watchClosed {
+		s.watchMu.Unlock()
+		return
+	}
+	s.watchClosed = true
+	stop := s.watchStop
+	s.watchStop = nil
+	s.watchedToken = nil
+	s.watchMu.Unlock()
+	if stop != nil {
+		stop()
+	}
+	s.finishFailureSignal(nil)
+}
+
+func (s *poolStream) watchedTokenEnded() bool {
+	s.watchMu.Lock()
+	defer s.watchMu.Unlock()
+	return s.watchedToken != nil && s.watchedToken.Ended()
+}
+
+func streamResultEndsEvidence(err error) bool {
+	if errors.Is(err, io.EOF) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, transport.ErrPoolRetired) || errors.Is(err, transport.ErrDialRetired) ||
+		errors.Is(err, transport.ErrInternalDialTimeout) ||
+		transport.IsHandshakeRejected(err) || transport.IsServerAnsweredWithPage(err) ||
+		transport.IsProbeContentTypeMismatch(err) {
+		return true
+	}
+	var streamErr xhttp2.StreamError
+	return errors.As(err, &streamErr)
+}
+
+// finishError 只结束数据面，不再用首个错误决定连接归因。连接故障是连接所有者的独立事实：
+// 一旦登记，后续任何非收尾错误都携带它；已由本地收尾或流级结果结束的流不会再改判。
 func (s *poolStream) finishError(err error) error {
 	if err == nil {
 		return nil
 	}
-	if !s.terminal.CompareAndSwap(streamActive, streamEnded) {
-		return err
-	}
 	if transport.IsConnectionFailure(err) {
 		return err
 	}
-	if s.poolReportsConnectionFailure(err) {
-		return &transport.ConnectionFailureError{Cause: err}
+	if s.localEnded.Load() {
+		return err
+	}
+	if streamResultEndsEvidence(err) {
+		s.endLocally()
+		return err
+	}
+	s.terminal.CompareAndSwap(streamActive, streamEnded)
+	if tok := s.conn.Load(); tok != nil {
+		if tok.Failure() != nil {
+			return &transport.ConnectionFailureError{Cause: err}
+		}
+		// 这是尚未归因的普通错误。保留到连接所有者给出终态，避免调用方立刻 Close
+		// 时错过紧随其后的故障证据。
+		s.retainFailureForError(err)
 	}
 	return err
 }
@@ -318,6 +441,7 @@ func (s *poolStream) deliver(res roundTripResult) {
 	s.mu.Unlock()
 
 	s.setRoundTripErr(res.err)
+	s.retainFailureForError(res.err)
 	if res.err == nil && res.resp != nil && !s.probe {
 		// 在结果落定的时刻采样，避免把会话层的等待与调度算进路径 RTT。
 		if t0 := s.bootstrapSentAt.Load(); t0 > 0 {
@@ -401,6 +525,7 @@ func (s *poolStream) noteConn(info httptrace.GotConnInfo) {
 	}
 	if tok := gen.pool.ResolveConn(info.Conn); tok != nil {
 		s.conn.Store(tok)
+		s.watchConn(tok)
 	}
 }
 
@@ -500,7 +625,11 @@ func (s *poolStream) CloseWrite() error {
 }
 
 func (s *poolStream) Close() error {
-	s.endLocally()
+	s.terminal.CompareAndSwap(streamActive, streamEnded)
+	s.localEnded.Store(true)
+	if !s.retainFailure.Load() || s.watchedTokenEnded() {
+		s.stopConnectionWatch()
+	}
 	defer s.done()
 	s.cancel()
 	_ = s.w.Close()

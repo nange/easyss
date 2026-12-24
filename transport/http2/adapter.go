@@ -5,10 +5,9 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
-	"strings"
+	"os"
 	"sync"
 	"time"
 
@@ -129,7 +128,8 @@ func (g *dialGate) registerIfActive(gen connpool.Gen, conn *utls.UConn) (*tracke
 	if g.retired || gen == nil {
 		return nil, false
 	}
-	tc := &trackedConn{Conn: conn, g: gen, tok: gen.RegisterConn(conn), gate: g}
+	tok := gen.RegisterConn(conn)
+	tc := &trackedConn{Conn: conn, g: gen, tok: tok, gate: g, health: newH2ConnHealth(tok)}
 	if g.conns == nil {
 		g.conns = make(map[*trackedConn]struct{})
 	}
@@ -231,45 +231,6 @@ func (p *netHTTPPool) ResolveConn(c net.Conn) *connpool.Conn {
 	return tc.tok
 }
 
-// IsConnectionFailure 由 h2 适配器把连接级错误与流级/应用层错误区分开。连接后来正常
-// 关闭、代际变化或任意流错误都不能作为判死证据。
-func (p *netHTTPPool) IsConnectionFailure(err error) bool {
-	return isH2ConnectionFailure(err)
-}
-
-func isH2ConnectionFailure(err error) bool {
-	if err == nil || errors.Is(err, io.EOF) || errors.Is(err, context.Canceled) ||
-		errors.Is(err, context.DeadlineExceeded) || errors.Is(err, transport.ErrPoolRetired) ||
-		errors.Is(err, transport.ErrDialRetired) || errors.Is(err, transport.ErrInternalDialTimeout) ||
-		transport.IsHandshakeRejected(err) || transport.IsServerAnsweredWithPage(err) ||
-		transport.IsProbeContentTypeMismatch(err) || transport.IsConnectionFailure(err) {
-		return false
-	}
-	msg := strings.ToLower(err.Error())
-	if strings.Contains(msg, "stream error") || strings.Contains(msg, "stream closed") ||
-		strings.Contains(msg, "rst_stream") || strings.Contains(msg, "response body closed") {
-		return false
-	}
-	for _, marker := range []string{
-		"client connection lost",
-		"force closed via clientconn.close",
-		"connection error:",
-		"http2: server sent goaway",
-		"http2: frame too large",
-		"connection reset by peer",
-		"broken pipe",
-		"connection was aborted",
-		"software caused connection abort",
-		"use of closed network connection",
-		"unexpected eof",
-	} {
-		if strings.Contains(msg, marker) {
-			return true
-		}
-	}
-	return false
-}
-
 // buildTransport 构建一代连接池（MaxConnsPerHost=1）及其拨号路径，并把连接身份登记到
 // 这一代上，使身份与池同源。判死会重建一代，因此这里必须是纯配置。
 func buildTransport(g connpool.Gen, utlsCfg *utls.Config, timeouts config.Timeouts, dialContext func(context.Context, string, string) (net.Conn, error)) *http.Transport {
@@ -366,12 +327,41 @@ type trackedConn struct {
 
 	closeOnce sync.Once
 	closeErr  error
+	// health 观察本连接的 h2 流边界并产生连接故障结论；它不解释流错误文本。
+	health *h2ConnHealth
+}
+
+func (c *trackedConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 && c.health != nil {
+		c.health.observeRead(p[:n])
+	}
+	if err != nil && c.health != nil {
+		c.health.readError(err)
+	}
+	return n, err
+}
+
+func (c *trackedConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if n > 0 && c.health != nil {
+		c.health.observeWrite(p[:n])
+	}
+	// writeWithByteTimeout 会在已写出部分字节后延长 deadline 并重试同一帧的剩余部分；
+	// 这种中间错误不是连接结论，剩余字节会在下一次 Write 中按实际成功量继续观察。
+	if err != nil && c.health != nil && (n == 0 || !errors.Is(err, os.ErrDeadlineExceeded)) {
+		c.health.writeError(err)
+	}
+	return n, err
 }
 
 func (c *trackedConn) Close() error {
 	// 先换届再关：uTLS 的 Close 会先发 close_notify，对端不响应时最坏要等到写截止时间
 	// （5s）。这期间旧身份若还在，迟到的拨号会在同一代里再拨一条。
 	c.closeOnce.Do(func() {
+		if c.health != nil {
+			c.health.closing()
+		}
 		c.g.Retire(c.tok)
 		c.closeErr = c.Conn.Close()
 		if c.gate != nil {
@@ -383,6 +373,9 @@ func (c *trackedConn) Close() error {
 
 func (c *trackedConn) forceClose() error {
 	// 池已决定回收这条连接，不能让 close_notify 等对端配合到写截止时间。
+	if c.health != nil {
+		c.health.localCloseRequested()
+	}
 	_ = c.SetWriteDeadline(time.Now())
 	return c.Close()
 }
