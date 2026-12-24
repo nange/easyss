@@ -31,6 +31,9 @@ type poolStream struct {
 	// localEnded 表示本流已确定不会再产生连接故障证据（正常 EOF、取消、拒绝或流级结果）。
 	// 它与 terminal 不同：首个普通错误只结束数据面，不能关闭连接级证据。
 	localEnded atomic.Bool
+	// cancelSource 记录首次取消请求上下文的来源。context.Canceled 本身不能区分调用方取消、
+	// 流内 I/O 收尾与正常结果，需与 localEnded/retainFailure 一起判定。
+	cancelSource atomic.Uint32
 
 	failureObsMu     sync.Mutex
 	failureObservers map[*poolFailureObserver]struct{}
@@ -109,6 +112,18 @@ const (
 const (
 	streamActive uint32 = iota
 	streamEnded
+)
+
+type cancelSource uint32
+
+const (
+	cancelSourceNone cancelSource = iota
+	// cancelSourceInternal 是流内 I/O 收尾为唤醒阻塞调用而取消请求上下文。
+	cancelSourceInternal
+	// cancelSourceExternal 是调用方 Close、父上下文或传输关闭引起的取消。
+	cancelSourceExternal
+	// cancelSourceLocalResult 是正常 EOF、流级结果或所有者正常终态引起的收尾。
+	cancelSourceLocalResult
 )
 
 const connectionFailureRetention = 30 * time.Second
@@ -201,12 +216,54 @@ func (s *poolStream) MarkBootstrapSent() {
 }
 
 // endLocally 登记确定性的本地收尾（正常 EOF、调用方取消、流级结果）；这些结果不需要
-// 再等待连接所有者结论，已经收到的普通错误也不会被提升。
+// 再等待连接所有者结论。所有者已确认故障后的本地结果不能反过来压制已确认结论，
+// 因此 localEnded 只在故障尚未确认时置位。
 func (s *poolStream) endLocally() {
+	s.markCancelSource(cancelSourceLocalResult)
 	s.retainFailure.Store(false)
 	s.terminal.CompareAndSwap(streamActive, streamEnded)
-	s.localEnded.Store(true)
+	s.markLocalEndIfNoFailure()
 	s.stopConnectionWatch()
+}
+
+func (s *poolStream) markCancelSource(src cancelSource) {
+	s.cancelSource.CompareAndSwap(uint32(cancelSourceNone), uint32(src))
+}
+
+func (s *poolStream) cancelWithSource(src cancelSource) {
+	s.markCancelSource(src)
+	s.cancel()
+}
+
+// cancelForTeardown 由 done 的收尾路径调用；显式 Close/外部取消已登记来源时不会覆盖。
+func (s *poolStream) cancelForTeardown() {
+	s.cancelWithSource(cancelSourceInternal)
+}
+
+func (s *poolStream) markLocalEndIfNoFailure() {
+	tok := s.conn.Load()
+	if tok == nil || tok.Failure() == nil {
+		s.localEnded.Store(true)
+	}
+}
+
+// awaitingVerdict 报告数据面已结束、仍在等待连接所有者终态以保留证据。
+func (s *poolStream) awaitingVerdict() bool {
+	if s.localEnded.Load() {
+		return false
+	}
+	tok := s.conn.Load()
+	return s.retainFailure.Load() && tok != nil && !tok.Ended()
+}
+
+// cancelFromExternal 登记一次调用方/父上下文（或传输关闭）的取消。流已在等待连接
+// 结论时，这次取消若把本地结论置前，会抹掉尚待到达的所有者结论。
+func (s *poolStream) cancelFromExternal() {
+	s.markCancelSource(cancelSourceExternal)
+	if !s.awaitingVerdict() {
+		s.endLocally()
+	}
+	s.cancel()
 }
 
 // finishFailureSignal 通知已确认的连接故障；流自身正常收尾时传 nil，只结束订阅。
@@ -310,9 +367,12 @@ func (s *poolStream) watchConn(tok *Conn) {
 		if s.localEnded.Load() {
 			// 流已收尾且当前连接正常结束：不会再重试到替代连接，可以结束等待。
 			s.finishFailureSignal(nil)
+		} else if s.terminal.Load() == streamEnded && s.retainFailure.Swap(false) {
+			// 等待结论的流得到正常终态：结论已定，不再改判为本地取消或故障。
+			s.markLocalEndIfNoFailure()
+			s.finishFailureSignal(nil)
 		}
-		// 旧 token 正常结束不代表这个流不会在替代连接上重试；通道由流自己的
-		// endLocally/Close 或已确认故障关闭。
+		// 旧 token 正常结束不代表仍在飞、可能重试到替代连接的流可以结束等待。
 	})
 	s.watchedToken = tok
 	s.watchMu.Unlock()
@@ -339,6 +399,8 @@ func (s *poolStream) stopConnectionWatch() {
 	if stop != nil {
 		stop()
 	}
+	// 保留窗口到期或所有者正常结束：此后才到达的结论不再归因给本流。
+	s.markLocalEndIfNoFailure()
 	s.finishFailureSignal(nil)
 }
 
@@ -379,7 +441,7 @@ func (s *poolStream) streamResultEndsEvidence(err error) bool {
 }
 
 // finishError 只结束数据面，不再用首个错误决定连接归因。连接故障是连接所有者的独立事实：
-// 一旦登记，后续任何非收尾错误都携带它；已由本地收尾或流级结果结束的流不会再改判。
+// 已确认的故障优先于流级分类和调用方取消；故障确认前已发生的本地收尾不会被后续证据改判。
 func (s *poolStream) finishError(err error) error {
 	if err == nil {
 		return nil
@@ -390,20 +452,40 @@ func (s *poolStream) finishError(err error) error {
 	if s.localEnded.Load() {
 		return err
 	}
+	if tok := s.conn.Load(); tok != nil && tok.Failure() != nil {
+		return &transport.ConnectionFailureError{Cause: err}
+	}
 	if s.streamResultEndsEvidence(err) {
+		if s.retainFailure.Load() && isContextCancel(err) && s.cancellationIsTeardown() {
+			// 内部 I/O 收尾或等待结论期间的收尾会把错误变成 context.Canceled；
+			// 取消不是新的流级结果，保留监听等待连接所有者终态。
+			s.terminal.CompareAndSwap(streamActive, streamEnded)
+			return err
+		}
 		s.endLocally()
 		return err
 	}
 	s.terminal.CompareAndSwap(streamActive, streamEnded)
-	if tok := s.conn.Load(); tok != nil {
-		if tok.Failure() != nil {
-			return &transport.ConnectionFailureError{Cause: err}
-		}
-		// 这是尚未归因的普通错误。保留到连接所有者给出终态，避免调用方立刻 Close
-		// 时错过紧随其后的故障证据。
-		s.retainFailureForError(err)
-	}
+	// 这是尚未归因的普通错误。保留到连接所有者给出终态，避免调用方立刻 Close
+	// 时错过紧随其后的故障证据。
+	s.retainFailureForError(err)
 	return err
+}
+
+func isContextCancel(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
+func (s *poolStream) cancellationIsTeardown() bool {
+	switch cancelSource(s.cancelSource.Load()) {
+	case cancelSourceInternal, cancelSourceExternal:
+		return true
+	case cancelSourceNone:
+		// 未登记的取消只可能是尚未进入收尾登记的外部取消，保留状态决定是否继续等待。
+		return s.retainFailure.Load()
+	default:
+		return false
+	}
 }
 
 func (s *poolStream) Read(p []byte) (int, error) {
@@ -415,7 +497,7 @@ func (s *poolStream) Read(p []byte) (int, error) {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		return 0, io.ErrClosedPipe
+		return 0, s.finishError(io.ErrClosedPipe)
 	}
 	r := s.r
 	respErr := s.respErr
@@ -696,7 +778,15 @@ func (s *poolStream) CloseWrite() error {
 
 func (s *poolStream) Close() error {
 	s.terminal.CompareAndSwap(streamActive, streamEnded)
-	s.localEnded.Store(true)
+	tok := s.conn.Load()
+	confirmed := tok != nil && tok.Failure() != nil
+	awaiting := s.awaitingVerdict()
+	s.markCancelSource(cancelSourceExternal)
+	// 所有者已确认故障或流正在等待终态时，Close 只是调用方停止数据面；不能标成本地结论，
+	// 否则后续错误会吞掉已确认或即将到达的故障。
+	if !confirmed && !awaiting {
+		s.localEnded.Store(true)
+	}
 	if !s.retainFailure.Load() || s.watchedTokenEnded() {
 		s.stopConnectionWatch()
 	} else {

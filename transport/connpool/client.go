@@ -305,7 +305,7 @@ func (t *poolTransport) Open(ctx context.Context, req transport.OpenRequest) (tr
 		if !req.Probe {
 			stats.RecordStreamClosed()
 		}
-		cancel()
+		stream.cancelForTeardown()
 		stream.finish()
 	})
 
@@ -329,11 +329,8 @@ func (t *poolTransport) Open(ctx context.Context, req transport.OpenRequest) (tr
 	stream.trace.GotConn = stream.noteConn
 
 	// AfterFunc 只注册回调，不像每流一个 goroutine 那样常驻；流的 done 会 stop 它们。
-	stopTransportCancel = context.AfterFunc(t.ctx, cancel)
-	stopParentCancel = context.AfterFunc(parentCtx, func() {
-		stream.endLocally()
-		cancel()
-	})
+	stopTransportCancel = context.AfterFunc(t.ctx, stream.cancelFromExternal)
+	stopParentCancel = context.AfterFunc(parentCtx, stream.cancelFromExternal)
 
 	url := t.serverURL + req.Endpoint
 	httpReq, err := http.NewRequestWithContext(
