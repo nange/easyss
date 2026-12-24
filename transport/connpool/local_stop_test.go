@@ -401,6 +401,8 @@ func TestPipeErrorWithoutActiveStreamsDoesNotRetainWatch(t *testing.T) {
 	t.Parallel()
 	s, tok := newTerminalStream(t)
 	s.watchConn(tok)
+	s.respReady = make(chan struct{})
+	close(s.respReady)
 	failures := watchStreamFailure(s)
 
 	require.False(t, transport.IsConnectionFailure(s.finishError(io.ErrClosedPipe)))
@@ -412,6 +414,27 @@ func TestPipeErrorWithoutActiveStreamsDoesNotRetainWatch(t *testing.T) {
 	case cause := <-failures:
 		require.FailNowf(t, "watcher still alive after normal pipe close", "cause = %v", cause)
 	default:
+	}
+}
+
+// 计数为 0 也可能是出站 HEADERS 尚未被 health 观察；此时还没有成功响应头，
+// 裸管道关闭仍要等待连接所有者结论。
+func TestPipeErrorBeforeResponseStillWaitsForConnectionVerdict(t *testing.T) {
+	t.Parallel()
+	s, tok := newTerminalStream(t)
+	s.watchConn(tok)
+	failures := watchStreamFailure(s)
+
+	require.False(t, transport.IsConnectionFailure(s.finishError(io.ErrClosedPipe)))
+	require.True(t, s.retainFailure.Load(), "an unobserved in-flight stream must keep waiting")
+	require.NoError(t, s.Close())
+	tok.ReportFailure(errors.New("lost ping"))
+
+	select {
+	case cause := <-failures:
+		require.True(t, transport.IsConnectionFailure(cause), "cause = %v, want explicit connection failure", cause)
+	case <-time.After(time.Second):
+		require.FailNow(t, "late connection failure was lost before response headers")
 	}
 }
 

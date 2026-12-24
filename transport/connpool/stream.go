@@ -267,13 +267,25 @@ func (s *poolStream) retainFailureForError(err error) {
 		return
 	}
 	if tok := s.conn.Load(); tok != nil && tok.Failure() == nil && !tok.Ended() {
-		// 裸管道关闭且协议层已无未完成流，是服务端先 END_STREAM 后的正常半关闭。
-		// 其余尚未归因的错误不能因连接飞流计数已被 RST 等事件清零而放弃等待。
-		if err == io.ErrClosedPipe && tok.ActiveStreams() == 0 {
+		// 正常半关闭必须同时满足：已拿到成功响应头、协议层无未完成流、写端只看到裸
+		// 管道关闭。缺少任一条件都可能只是观测滞后，仍需等待连接所有者终态。
+		if err == io.ErrClosedPipe && tok.ActiveStreams() == 0 && s.responseDeliveredOK() {
 			return
 		}
 		s.retainFailure.Store(true)
 	}
+}
+
+func (s *poolStream) responseDeliveredOK() bool {
+	if s.respReady == nil {
+		return false
+	}
+	select {
+	case <-s.respReady:
+	default:
+		return false
+	}
+	return s.roundTripErr() == nil
 }
 
 func (s *poolStream) watchConn(tok *Conn) {
