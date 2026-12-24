@@ -144,6 +144,127 @@ func TestConnHealthPartialDeadlineWriteRetryIsNotFailure(t *testing.T) {
 	require.NoError(t, tok.Failure(), "both streams completed normally after the retried write")
 }
 
+func TestConnHealthPartialOutboundHeadersFailOnIOError(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name      string
+		terminate func(*h2ConnHealth)
+	}{
+		{"write error", func(h *h2ConnHealth) { h.writeError(io.ErrUnexpectedEOF) }},
+		{"read error", func(h *h2ConnHealth) { h.readError(io.ErrUnexpectedEOF) }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h, tok := newHealthForTest()
+			h.observeWrite(testH2Preface)
+			frame := makeFrame(h2FrameHeaders, 0, 1, []byte("headers"))
+			h.observeWrite(frame[:h2FrameHeaderSize-1])
+			require.True(t, h.out.partial(), "test must stop inside the outbound frame header")
+			require.Zero(t, tok.ActiveStreams(), "an incomplete outbound header is not an active stream yet")
+			require.NoError(t, tok.Failure(), "an unfinished frame alone is not failure evidence")
+
+			tc.terminate(h)
+			require.Error(t, tok.Failure(), "losing the connection inside a started outbound frame is a failure")
+		})
+	}
+}
+
+func TestConnHealthGracefulGoAwayWithPartialOutboundDataIsNotFailure(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name      string
+		terminate func(*h2ConnHealth)
+	}{
+		{"write error", func(h *h2ConnHealth) { h.writeError(io.ErrUnexpectedEOF) }},
+		{"read error", func(h *h2ConnHealth) { h.readError(io.EOF) }},
+		{"close", func(h *h2ConnHealth) { h.closing() }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h, tok := newHealthForTest()
+			openStreamForTest(h, 1)
+			data := makeFrame(h2FrameData, 0, 1, []byte("payload"))
+			h.observeWrite(data[:h2FrameHeaderSize-1])
+			h.observeRead(makeFrame(h2FrameGoAway, 0, 0, goAwayPayload(0, 0)))
+			require.Zero(t, tok.ActiveStreams(), "graceful GOAWAY drained the only stream")
+			require.True(t, h.out.partial(), "test must leave an outbound DATA frame unfinished")
+
+			tc.terminate(h)
+			require.NoError(t, tok.Failure(), "graceful drain with a partially written outbound frame is not a failure")
+		})
+	}
+}
+
+func TestConnHealthGracefulGoAwayIgnoresLatePartialHeaders(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name      string
+		terminate func(*h2ConnHealth)
+	}{
+		{"write error", func(h *h2ConnHealth) { h.writeError(io.ErrUnexpectedEOF) }},
+		{"read error", func(h *h2ConnHealth) { h.readError(io.EOF) }},
+		{"close", func(h *h2ConnHealth) { h.closing() }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h, tok := newHealthForTest()
+			h.observeRead(makeFrame(h2FrameGoAway, 0, 0, goAwayPayload(0, 0)))
+			h.observeWrite(testH2Preface)
+			frame := makeFrame(h2FrameHeaders, 0, 1, []byte("headers"))
+			h.observeWrite(frame[:h2FrameHeaderSize-1])
+			require.Zero(t, tok.ActiveStreams(), "the late HEADERS was never accepted as an active stream")
+			require.True(t, h.out.partial(), "test must leave a late outbound HEADERS unfinished")
+
+			tc.terminate(h)
+			require.NoError(t, tok.Failure(), "a request rejected by graceful GOAWAY is not an in-flight stream")
+		})
+	}
+}
+
+func TestConnHealthRetryablePartialWriteThenCloseIsNotFailure(t *testing.T) {
+	t.Parallel()
+	h, tok := newHealthForTest()
+	h.observeWrite(testH2Preface)
+	tracked := &trackedConn{
+		Conn:   &retryPartialWriteConn{split: h2FrameHeaderSize - 1},
+		health: h,
+	}
+
+	n, err := tracked.Write(makeFrame(h2FrameHeaders, 0, 1, []byte("headers")))
+	require.Equal(t, h2FrameHeaderSize-1, n)
+	require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+	require.True(t, h.out.partial(), "test must leave the retryable write inside a frame")
+	require.NoError(t, tok.Failure())
+
+	h.closing()
+	require.NoError(t, tok.Failure(), "a retryable partial write must not become a failure on a later close")
+}
+
+type partialWriteErrorConn struct {
+	net.Conn
+	split int
+}
+
+func (c *partialWriteErrorConn) Write([]byte) (int, error) {
+	return c.split, io.ErrUnexpectedEOF
+}
+
+func TestTrackedWritePartialOutboundHeaderFails(t *testing.T) {
+	t.Parallel()
+	h, tok := newHealthForTest()
+	h.observeWrite(testH2Preface)
+	tracked := &trackedConn{
+		Conn:   &partialWriteErrorConn{split: h2FrameHeaderSize - 1},
+		health: h,
+	}
+
+	n, err := tracked.Write(makeFrame(h2FrameHeaders, 0, 1, []byte("headers")))
+	require.Equal(t, h2FrameHeaderSize-1, n)
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	require.Zero(t, tok.ActiveStreams(), "the stream is not registered before its HEADERS header is complete")
+	require.Error(t, tok.Failure(), "a non-retryable partial write inside HEADERS must fail the connection")
+}
+
 func TestConnHealthGoAwayErrorCodeFailsConnection(t *testing.T) {
 	t.Parallel()
 	h, tok := newHealthForTest()

@@ -78,7 +78,7 @@ func (h *h2ConnHealth) readError(err error) {
 	h.mu.Lock()
 	if !h.localClose && !h.failed {
 		switch {
-		case h.in.partial():
+		case h.in.partial() || h.unregisteredOutboundHeaders():
 			h.failed = true
 			h.failure = fmt.Errorf("http2: connection ended inside a frame: %w", err)
 		case len(h.active) > 0:
@@ -98,9 +98,14 @@ func (h *h2ConnHealth) writeError(err error) {
 		return
 	}
 	h.mu.Lock()
-	if !h.localClose && !h.failed && len(h.active) > 0 {
+	if !h.localClose && !h.failed && (h.unregisteredOutboundHeaders() || len(h.active) > 0) {
 		h.failed = true
-		h.failure = fmt.Errorf("http2: connection write lost with %d active streams: %w", len(h.active), err)
+		switch {
+		case h.unregisteredOutboundHeaders():
+			h.failure = fmt.Errorf("http2: connection write lost inside outbound HEADERS: %w", err)
+		case len(h.active) > 0:
+			h.failure = fmt.Errorf("http2: connection write lost with %d active streams: %w", len(h.active), err)
+		}
 	}
 	cause := h.failure
 	h.mu.Unlock()
@@ -136,6 +141,19 @@ func (h *h2ConnHealth) closing() {
 	} else {
 		h.tok.Finish()
 	}
+}
+
+// unregisteredOutboundHeaders 只补充尚未登记为活跃流的 HEADERS；其他出站半帧只是写循环的
+// 瞬时状态。优雅 GOAWAY 已拒绝的迟到流不能算作被中断的在飞流。
+func (h *h2ConnHealth) unregisteredOutboundHeaders() bool {
+	if !h.out.partialHeaders() {
+		return false
+	}
+	next := uint32(1)
+	if h.outboundID != 0 {
+		next = h.outboundID + 2
+	}
+	return !h.draining || next <= h.lastStream
 }
 
 func (h *h2ConnHealth) inHeader(f h2FrameHeader) {
@@ -286,4 +304,9 @@ func (s *h2FrameScanner) feed(p []byte) {
 
 func (s *h2FrameScanner) partial() bool {
 	return s.hdrN > 0 || s.remaining > 0
+}
+
+// partialHeaders 报告一个 HEADERS 帧头已经开始写出但尚未写完整。
+func (s *h2FrameScanner) partialHeaders() bool {
+	return s.remaining == 0 && s.hdrN >= 4 && s.hdr[3] == h2FrameHeaders
 }
