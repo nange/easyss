@@ -356,6 +356,13 @@ func TestHTTP2RoundTripBindsStreamEvidenceAndLocalEndClearsIt(t *testing.T) {
 	}
 	gate.mu.Unlock()
 	require.NotNil(t, conn)
+	require.Eventually(t, func() bool {
+		conn.health.mu.Lock()
+		defer conn.health.mu.Unlock()
+		_, bound := conn.health.streams[conn.health.outboundID]
+		return bound
+	}, time.Second, time.Millisecond,
+		"WroteHeaders must bind this request's stream ID to the pool evidence state")
 	conn.health.mu.Lock()
 	bound := conn.health.streams[conn.health.outboundID]
 	conn.health.mu.Unlock()
