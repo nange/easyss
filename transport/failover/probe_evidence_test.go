@@ -22,7 +22,7 @@ func TestTrajectoryProbeCannotCrossH2FailureRecovery(t *testing.T) {
 		before, _, _ := tr.snapshot()
 		require.Equal(t, before.probeEvidence, oldProbe.task.launch.evidence)
 
-		tr.ctl.reportH2Failure(routeStamp{h2Gen: before.h2DownGen}, errors.New("real stream failed h2"))
+		tr.ctl.reportH2Failure(tr.ctl.currentRouteStamp(), errors.New("real stream failed h2"))
 		synctest.Wait()
 		down, _, _ := tr.snapshot()
 		require.True(t, down.h2Down)

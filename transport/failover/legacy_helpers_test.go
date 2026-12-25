@@ -16,6 +16,12 @@ func (c *controller) stateSnapshot() state {
 	return c.st
 }
 
+func (c *controller) currentRouteStamp() routeStamp {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.st.stamp()
+}
+
 func (c *controller) updateState(fn func(*state)) {
 	c.mu.Lock()
 	fn(&c.st)
@@ -153,11 +159,15 @@ func newProbeTestTransport(primary, secondary *fakeTransport, backoff []time.Dur
 }
 
 func (c *controller) observeUpgradeResult(epoch uint64, ok bool) {
-	c.reportUpgradeResult(routeStamp{upgradeEpoch: epoch}, ok)
+	stamp := c.currentRouteStamp()
+	stamp.upgradeEpoch = epoch
+	c.reportUpgradeResult(stamp, ok)
 }
 
 func (c *controller) observeRescue(gen uint64, ok bool) {
-	c.reportRescue(routeStamp{h2Gen: gen}, ok)
+	stamp := c.currentRouteStamp()
+	stamp.h2Gen = gen
+	c.reportRescue(stamp, ok)
 }
 
 func (c *controller) markH2Down(cause error) {
@@ -168,9 +178,8 @@ func (c *controller) markH2Down(cause error) {
 		c.mu.Unlock()
 		return
 	}
-	gen := c.st.h2DownGen
 	r := &reducer{c: c, s: &c.st, env: en}
-	r.attemptOutcome(attemptOutcome{kind: outcomeH2Failed, stamp: routeStamp{h2Gen: gen}, cause: cause})
+	r.attemptOutcome(attemptOutcome{kind: outcomeH2Failed, stamp: c.st.stamp(), cause: cause})
 	c.pending = append(c.pending, r.effects...)
 	c.mu.Unlock()
 	if len(r.effects) > 0 {

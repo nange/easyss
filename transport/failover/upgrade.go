@@ -340,9 +340,9 @@ func (r *reducer) onH2Failed(stamp routeStamp, cause error) {
 func (r *reducer) observeRescue(stamp routeStamp, ok bool) {
 	s := r.s
 	now := r.env.now
-	// 相位、h2Down 与代次检查必须和计数在同一把锁内完成：否则旧 h2Down 阶段的救援结果
-	// 会插进新 trial 计数，或在 h2 恢复后累加失败并触发救援冷却。
-	if s.upgrade != upgradeOff || !s.h2Down || s.h2DownGen != stamp.h2Gen {
+	// 相位、h2Down 与代次检查必须和计数在同一把锁内完成：否则旧 h2Down 阶段或旧救援冷却
+	// 代次的救援结果会插进新 trial 计数、污染新失败计数，或清掉新冷却。
+	if s.upgrade != upgradeOff || !s.h2Down || s.h2DownGen != stamp.h2Gen || s.h3RescueEpoch != stamp.h3RescueEpoch {
 		return
 	}
 	if ok {
@@ -377,6 +377,9 @@ func nextH3RescueCooldown(prev time.Duration) time.Duration {
 	return min(prev*2, config.HTTP3RescueCooldown)
 }
 
+// armH3RescueCooldown 与 clearH3RescueState 必须无条件推进 h3RescueEpoch：路由戳在开流时
+// 捕获，只有代次变化才能把旧冷却期的迟到回调挡在所有状态修改之前。清理/存活任务以发起时
+// 的代次发布结果，因此清理期间与 recoveringH3 等待发布期间不得提前推进。
 func (r *reducer) armH3RescueCooldown(now time.Time) time.Duration {
 	s := r.s
 	s.h3RescueEpoch++

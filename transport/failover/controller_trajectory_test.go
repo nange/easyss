@@ -407,7 +407,7 @@ func TestTrajectoryH2RecoveryWaitsForCleanupBeforePublishing(t *testing.T) {
 		tr.advertise()
 		tr.runner.setIdle("client busy: upload above 64 KiB/s")
 
-		tr.ctl.reportH2Failure(routeStamp{h2Gen: 0}, errors.New("h2 failed"))
+		tr.ctl.reportH2Failure(tr.ctl.currentRouteStamp(), errors.New("h2 failed"))
 		synctest.Wait()
 		require.Equal(t, routeSecondary, tr.ctl.Route().target, "h2 down routes to h3 rescue")
 		require.True(t, tr.ctl.Route().rescue)
@@ -460,7 +460,7 @@ func TestTrajectoryStaleH2CleanupDoesNotClearNewFailure(t *testing.T) {
 		defer tr.ctl.close()
 		tr.advertise()
 
-		tr.ctl.reportH2Failure(routeStamp{h2Gen: 0}, errors.New("first outage"))
+		tr.ctl.reportH2Failure(tr.ctl.currentRouteStamp(), errors.New("first outage"))
 		synctest.Wait()
 		tr.advance(10 * time.Second)
 		call := tr.expectLiveness()
@@ -473,7 +473,7 @@ func TestTrajectoryStaleH2CleanupDoesNotClearNewFailure(t *testing.T) {
 			s.h2Down = false
 			s.h3RescueBackoff = time.Hour
 		})
-		tr.ctl.reportH2Failure(routeStamp{h2Gen: 1}, errors.New("second outage"))
+		tr.ctl.reportH2Failure(tr.ctl.currentRouteStamp(), errors.New("second outage"))
 		synctest.Wait()
 		snap, _, _ := tr.snapshot()
 		gen := snap.h2DownGen
@@ -513,7 +513,7 @@ func TestTrajectoryH3RecoveryPublishesAfterCleanup(t *testing.T) {
 			c.cfg.probeBackoff = []time.Duration{time.Hour}
 		})
 		defer tr.ctl.close()
-		tr.ctl.reportH2Failure(routeStamp{h2Gen: 0}, errors.New("h2 failed"))
+		tr.ctl.reportH2Failure(tr.ctl.currentRouteStamp(), errors.New("h2 failed"))
 		synctest.Wait()
 		snap, _, _ := tr.snapshot()
 		gen := snap.h2DownGen
@@ -578,7 +578,7 @@ func TestTrajectoryH3RecoveryBlocksRoutingAndSuccessKeepsCleanup(t *testing.T) {
 			c.cfg.probeBackoff = []time.Duration{time.Hour}
 		})
 		defer tr.ctl.close()
-		tr.ctl.reportH2Failure(routeStamp{h2Gen: 0}, errors.New("h2 failed"))
+		tr.ctl.reportH2Failure(tr.ctl.currentRouteStamp(), errors.New("h2 failed"))
 		synctest.Wait()
 		snap, _, _ := tr.snapshot()
 		gen := snap.h2DownGen
@@ -636,7 +636,7 @@ func TestTrajectoryH3RescueSuccessDuringLivenessStartsCleanup(t *testing.T) {
 			c.cfg.probeBackoff = []time.Duration{time.Hour}
 		})
 		defer tr.ctl.close()
-		tr.ctl.reportH2Failure(routeStamp{h2Gen: 0}, errors.New("h2 failed"))
+		tr.ctl.reportH2Failure(tr.ctl.currentRouteStamp(), errors.New("h2 failed"))
 		synctest.Wait()
 		snap, _, _ := tr.snapshot()
 		gen := snap.h2DownGen
@@ -800,7 +800,7 @@ func TestTrajectoryH2FailureKeepsPathCleanupRunning(t *testing.T) {
 
 		during, _, _ := tr.snapshot()
 		require.NotNil(t, during.cleaning[recoveryPath])
-		tr.ctl.reportH2Failure(routeStamp{h2Gen: during.h2DownGen}, errors.New("h2 failed"))
+		tr.ctl.reportH2Failure(tr.ctl.currentRouteStamp(), errors.New("h2 failed"))
 		synctest.Wait()
 		st, _, _ := tr.snapshot()
 		require.True(t, st.h2Down, "h2 failure must switch routing to h3 rescue")
@@ -913,7 +913,7 @@ func TestTrajectoryH2RecoveryBackoffAnchorsOnCompletion(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		tr := newTrajectory(t, nil)
 		defer tr.ctl.close()
-		tr.ctl.reportH2Failure(routeStamp{h2Gen: 0}, errors.New("h2 failed"))
+		tr.ctl.reportH2Failure(tr.ctl.currentRouteStamp(), errors.New("h2 failed"))
 		synctest.Wait()
 
 		tr.advance(10 * time.Second)
@@ -1018,7 +1018,7 @@ func TestTrajectoryCloseCancelsAndWaitsForInflightTasks(t *testing.T) {
 		require.GreaterOrEqual(t, tr.runner.canceledTasks.Load(), int32(1), "in-flight probe must be canceled by controller ctx")
 		require.Equal(t, int32(0), tr.runner.activeProbes.Load(), "no task may outlive controller close")
 		require.ErrorIs(t, tr.ctl.Route().err, errClosed, "closed controller must reject new routes")
-		tr.ctl.reportH2Failure(routeStamp{h2Gen: 0}, errors.New("after close"))
+		tr.ctl.reportH2Failure(tr.ctl.currentRouteStamp(), errors.New("after close"))
 		synctest.Wait()
 		st, _, _ := tr.snapshot()
 		require.False(t, st.h2Down, "events after close must be ignored")
@@ -1035,7 +1035,7 @@ func TestTrajectoryCloseDuringCleanupDoesNotPublish(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		tr := newTrajectory(t, nil)
 		tr.advertise()
-		tr.ctl.reportH2Failure(routeStamp{h2Gen: 0}, errors.New("h2 failed"))
+		tr.ctl.reportH2Failure(tr.ctl.currentRouteStamp(), errors.New("h2 failed"))
 		synctest.Wait()
 		tr.advance(10 * time.Second)
 		call := tr.expectLiveness()

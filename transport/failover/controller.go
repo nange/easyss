@@ -119,12 +119,14 @@ const (
 	routeSecondary
 )
 
-// routeStamp 是新流打开时捕获的路由戳：h2 失效按 h2Gen 去重，升级流结果按 upgradeEpoch 去重。
+// routeStamp 是新流打开时捕获的路由戳：h2 失效按 h2Gen 去重，升级流结果按 upgradeEpoch 去重，
+// 救援流结果按 h2Gen 与 h3RescueEpoch 去重。
 type routeStamp struct {
-	h2Gen        uint64
-	upgradeEpoch uint64
-	phase        upgradePhase
-	reason       upgradeReason
+	h2Gen         uint64
+	upgradeEpoch  uint64
+	h3RescueEpoch uint64
+	phase         upgradePhase
+	reason        upgradeReason
 }
 
 type routeDecision struct {
@@ -732,12 +734,7 @@ func (c *controller) Route() routeDecision {
 	if s.closed {
 		return routeDecision{err: errClosed}
 	}
-	stamp := routeStamp{
-		h2Gen:        s.h2DownGen,
-		upgradeEpoch: s.upgradeEpoch,
-		phase:        s.upgrade,
-		reason:       s.upgradeReason,
-	}
+	stamp := s.stamp()
 	r := &reducer{c: c, s: s, env: en}
 	switch {
 	case s.h2Down:
@@ -755,18 +752,24 @@ func (c *controller) Route() routeDecision {
 		if h3RescueUnavailableAt(s, now) {
 			r.revertUpgrade(now, "h3 unavailable during the upgrade", config.H3UpgradeCooldown)
 			c.pending = append(c.pending, r.effects...)
-			stamp = routeStamp{
-				h2Gen:        s.h2DownGen,
-				upgradeEpoch: s.upgradeEpoch,
-				phase:        s.upgrade,
-				reason:       s.upgradeReason,
-			}
+			stamp = s.stamp()
 			c.signal()
 			return routeDecision{target: routePrimary, stamp: stamp}
 		}
 		return routeDecision{target: routeSecondary, stamp: stamp}
 	default:
 		return routeDecision{target: routePrimary, stamp: stamp}
+	}
+}
+
+// stamp 把当前状态快照进 routeStamp；调用方必须持 c.mu，回调结果按这些代次校验。
+func (s *state) stamp() routeStamp {
+	return routeStamp{
+		h2Gen:         s.h2DownGen,
+		upgradeEpoch:  s.upgradeEpoch,
+		h3RescueEpoch: s.h3RescueEpoch,
+		phase:         s.upgrade,
+		reason:        s.upgradeReason,
 	}
 }
 

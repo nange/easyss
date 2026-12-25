@@ -2244,8 +2244,10 @@ func TestStaleEpochAbandonDoesNotAffectCurrentPhase(t *testing.T) {
 		require.Equal(t, upgradeTrial, phase, "phase = %v, want trial after stale abandon", phase)
 	}
 	h.secondary.openErr = errors.New("old open failure")
+	snap := h.tr.ctl.stateSnapshot()
 	stale := routeDecision{target: routeSecondary, stamp: routeStamp{
-		h2Gen: h.tr.ctl.stateSnapshot().h2DownGen, upgradeEpoch: current - 1, phase: upgradeTrial, reason: reasonRepair,
+		h2Gen: snap.h2DownGen, upgradeEpoch: current - 1, h3RescueEpoch: snap.h3RescueEpoch,
+		phase: upgradeTrial, reason: reasonRepair,
 	}}
 	stream, err := h.tr.openSecondary(context.Background(), transport.OpenRequest{}, stale)
 	require.NoError(t, err, "openUpgraded with stale epoch must fall back to h2")
