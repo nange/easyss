@@ -401,6 +401,21 @@ func (s *watchAttempt) Read(p []byte) (int, error) {
 
 func (s *watchAttempt) Write(p []byte) (int, error) {
 	n, err := s.Attempt.Write(p)
+	// Writer 违约（n 越界、err==nil 的短写、错误链含 io.ErrShortWrite）必须变成失败：
+	// n 夹回 [0,len(p)]，错误链归一为 io.ErrShortWrite，上层据此把进度视为不可信而非重试。
+	invalidCount := n < 0 || n > len(p)
+	shortWithNil := err == nil && n != len(p) && !invalidCount
+	shortContract := invalidCount || shortWithNil || errors.Is(err, io.ErrShortWrite)
+	if invalidCount {
+		n = min(max(n, 0), len(p))
+	}
+	if invalidCount || shortWithNil {
+		if err == nil {
+			err = io.ErrShortWrite
+		} else if !errors.Is(err, io.ErrShortWrite) {
+			err = fmt.Errorf("%w: %w", io.ErrShortWrite, err)
+		}
+	}
 	if err == nil {
 		return n, nil
 	}
@@ -419,10 +434,11 @@ func (s *watchAttempt) Write(p []byte) (int, error) {
 		// 请求未发出或调用方已收尾：原样返回，不判死也不给路径负反馈。
 		return n, err
 	}
-	// 首记录未冲刷完成即失败：在返回前上报路径证据，EOF 同样按首写失败处理。
+	// 首记录未冲刷完成即失败：在返回前上报路径证据，EOF 与短写同样按首写失败处理。
 	s.reportFirstWriteFailure(err, source)
-	if n == 0 {
-		// 仅当本次一个字节都没写出时才标记可重试；n>0 的送达边界留给会话层按未知处理。
+	if n == 0 && !shortContract {
+		// 仅当底层 writer 明确报告 n==0 且带非短写错误、来源可重试时才标记；短写归一失败
+		// 与越界计数不合成该标记，n>0 的送达边界留给上层按未知处理。
 		return n, fmt.Errorf("%w: %w", io.ErrClosedPipe, err)
 	}
 	return n, err

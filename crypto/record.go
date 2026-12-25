@@ -20,6 +20,75 @@ const (
 // 服务端据此把"解密失败"与超时/帧格式错误区分开，只有前者能证明有人在猜口令。
 var ErrRecordAuthFailed = errors.New("crypto: record authentication failed")
 
+// RecordWriteStatus 描述一次 WriteRecord 对底层 writer 的写入进度分类。
+type RecordWriteStatus uint8
+
+const (
+	// RecordWriteNotAttempted 表示校验或加密在调用底层 Write 前失败：确定 0 字节写出，
+	// 但这是本地写前失败，不是可重试的传输写失败。
+	RecordWriteNotAttempted RecordWriteStatus = iota
+	// RecordWriteNone 表示底层 writer 明确返回 n==0 与非 nil 错误：确定没有记录字节写出。
+	RecordWriteNone
+	// RecordWritePartial 表示底层 writer 已接收 0<n<Total 字节并返回错误：记录可能已部分送达。
+	RecordWritePartial
+	// RecordWriteFull 表示底层 writer 声称接收全部 Total 字节但返回错误：结果仍失败。
+	RecordWriteFull
+	// RecordWriteInvalid 表示写入结果违反 io.Writer 契约或是短写归一失败（n<0、n>Total、
+	// err==nil 的短写，或错误链含 io.ErrShortWrite），其字节数不可作为可信进度。
+	RecordWriteInvalid
+)
+
+func (s RecordWriteStatus) String() string {
+	switch s {
+	case RecordWriteNotAttempted:
+		return "not-attempted"
+	case RecordWriteNone:
+		return "none"
+	case RecordWritePartial:
+		return "partial"
+	case RecordWriteFull:
+		return "full"
+	case RecordWriteInvalid:
+		return "invalid"
+	default:
+		return fmt.Sprintf("RecordWriteStatus(%d)", uint8(s))
+	}
+}
+
+// RecordWriteError 表示一条记录没有完整写出。Written 是底层 writer 报告已接收的记录字节数，
+// Total 是整条记录长度（写前失败为 0）；Status 是进度分类，Cause 是原始或归一化原因。
+// Status 为 RecordWriteInvalid 时 Written 已被截到 [0,Total]，仅供诊断，不能证明送达进度。
+type RecordWriteError struct {
+	Written int
+	Total   int
+	Status  RecordWriteStatus
+	Cause   error
+}
+
+func (e *RecordWriteError) Error() string {
+	if e == nil {
+		return "<nil>"
+	}
+	if e.Status == RecordWriteNotAttempted {
+		return fmt.Sprintf("crypto: write record failed before write: %v", e.Cause)
+	}
+	return fmt.Sprintf("crypto: write record failed: %d of %d bytes accepted (status %s): %v",
+		e.Written, e.Total, e.Status, e.Cause)
+}
+
+func (e *RecordWriteError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Cause
+}
+
+// ConfirmedZero 报告错误是否证明本次没有记录字节被底层 writer 接收。只有底层 writer 明确
+// 返回 n==0 且带非 nil 错误时为真；写前失败（即使也是 0 字节）、短写、非法计数和部分写都不算。
+func (e *RecordWriteError) ConfirmedZero() bool {
+	return e != nil && e.Status == RecordWriteNone
+}
+
 type RecordWriter struct {
 	w        io.Writer
 	enc      Encryptor
@@ -46,14 +115,14 @@ func NewRecordWriter(w io.Writer, enc Encryptor, counter *CounterNonce, aad []by
 // 拆成两次写会多出 DATA 帧与 TLS 记录，也扰动 shaper 按 64KB 档位对齐的尺寸。
 func (rw *RecordWriter) WriteRecord(plaintext []byte) error {
 	if len(plaintext) > rw.maxPlain {
-		return fmt.Errorf("crypto: plaintext exceeds max %d bytes", rw.maxPlain)
+		return &RecordWriteError{Cause: fmt.Errorf("crypto: plaintext exceeds max %d bytes", rw.maxPlain)}
 	}
 
 	nonce := rw.counter.Next()
 
 	cipherLen := len(plaintext) + rw.enc.Overhead()
 	if cipherLen > 0xFFFFFF {
-		return fmt.Errorf("crypto: ciphertext too large: %d bytes", cipherLen)
+		return &RecordWriteError{Cause: fmt.Errorf("crypto: ciphertext too large: %d bytes", cipherLen)}
 	}
 
 	buf := bytespool.Get(protocol.MaxCipherLenSize + cipherLen)
@@ -63,7 +132,7 @@ func (rw *RecordWriter) WriteRecord(plaintext []byte) error {
 		buf[protocol.MaxCipherLenSize:protocol.MaxCipherLenSize], plaintext, rw.aad, nonce[:])
 	if err != nil {
 		bytespool.MustPut(buf)
-		return fmt.Errorf("crypto: encrypt record: %w", err)
+		return &RecordWriteError{Cause: fmt.Errorf("crypto: encrypt record: %w", err)}
 	}
 
 	record := buf[:protocol.MaxCipherLenSize+len(ciphertext)]
@@ -71,10 +140,10 @@ func (rw *RecordWriter) WriteRecord(plaintext []byte) error {
 	record[1] = byte(cipherLen >> 8)
 	record[2] = byte(cipherLen)
 
-	err = writeFully(rw.w, record)
+	writeErr := writeFully(rw.w, record)
 	bytespool.MustPut(buf)
-	if err != nil {
-		return fmt.Errorf("crypto: write record: %w", err)
+	if writeErr != nil {
+		return writeErr
 	}
 
 	stats.RecordBytesSent(len(record))
@@ -83,14 +152,35 @@ func (rw *RecordWriter) WriteRecord(plaintext []byte) error {
 	return nil
 }
 
-// writeFully 写出全部字节，短写归一为 io.ErrShortWrite：部分写出后该流已不可信，只能整体报错。
-func writeFully(w io.Writer, p []byte) error {
+// writeFully 单次写出 p 并返回带进度的写入结果（nil 表示完整写出）。底层返回 err==nil 的短写
+// 归一为 io.ErrShortWrite；n 越界、短写未带错误或错误链含 io.ErrShortWrite 时状态为
+// RecordWriteInvalid，Written 截到 [0,len(p)] 仅作诊断，不能作为进度证明。
+func writeFully(w io.Writer, p []byte) *RecordWriteError {
 	n, err := w.Write(p)
-	if err != nil {
-		return err
+	total := len(p)
+	if n < 0 || n > total {
+		written := min(max(n, 0), total)
+		cause := err
+		if cause == nil {
+			cause = io.ErrShortWrite
+		} else if !errors.Is(cause, io.ErrShortWrite) {
+			cause = fmt.Errorf("%w: %w", io.ErrShortWrite, cause)
+		}
+		return &RecordWriteError{Written: written, Total: total, Status: RecordWriteInvalid, Cause: cause}
 	}
-	if n != len(p) {
-		return io.ErrShortWrite
+	if err != nil {
+		status := RecordWritePartial
+		if errors.Is(err, io.ErrShortWrite) {
+			status = RecordWriteInvalid
+		} else if n == total {
+			status = RecordWriteFull
+		} else if n == 0 {
+			status = RecordWriteNone
+		}
+		return &RecordWriteError{Written: n, Total: total, Status: status, Cause: err}
+	}
+	if n != total {
+		return &RecordWriteError{Written: n, Total: total, Status: RecordWriteInvalid, Cause: io.ErrShortWrite}
 	}
 	return nil
 }

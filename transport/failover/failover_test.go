@@ -18,6 +18,7 @@ import (
 type fakeStream struct {
 	writeErr      error
 	writeN        int
+	writeShort    bool
 	readErr       error
 	awaitErr      error
 	blockAwait    chan struct{}
@@ -43,6 +44,9 @@ func (s *fakeStream) Read([]byte) (int, error) {
 func (s *fakeStream) Write(p []byte) (int, error) {
 	if s.writeErr != nil {
 		return s.writeN, s.writeErr
+	}
+	if s.writeShort {
+		return s.writeN, nil
 	}
 	return len(p), nil
 }

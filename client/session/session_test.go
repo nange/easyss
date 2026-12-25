@@ -19,11 +19,12 @@ import (
 
 // mockAttempt 是会话层测试的假尝试：数据面写、响应等待、判活与治理结果都可注入。
 type mockAttempt struct {
-	writeErr  error
-	writeN    int
-	writeHook func()
-	written   []byte
-	draining  bool
+	writeErr   error
+	writeN     int
+	writeShort bool
+	writeHook  func()
+	written    []byte
+	draining   bool
 
 	await      func(ctx context.Context) error
 	alive      bool
@@ -50,6 +51,9 @@ func (s *mockAttempt) Write(p []byte) (int, error) {
 	}
 	if s.writeErr != nil {
 		return s.writeN, s.writeErr
+	}
+	if s.writeShort {
+		return s.writeN, nil
 	}
 	s.written = append(s.written, p...)
 	return len(p), nil

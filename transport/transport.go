@@ -113,6 +113,8 @@ var ErrDialRetired = errors.New("transport: pool retired during dial")
 // 上层据此仍把这次写失败归为路径故障，即使调用方 ctx 在错误送达前也已经结束。
 var ErrInternalDialTimeout = errors.New("transport: internal dial timeout")
 
+// Stream 的 Write 遵循 io.Writer：实现必须返回 0<=n<=len(p)，且 n<len(p) 时必须返回非 nil 错误。
+// 调用方必须把 n<0、n>len(p) 或 err==nil 的短写当作写入失败，且不得把非法 n 当作可信进度。
 type Stream interface {
 	io.Reader
 	io.Writer

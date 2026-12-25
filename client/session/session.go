@@ -116,8 +116,16 @@ func isInteractivePort(target string) bool {
 	return false
 }
 
+// zeroRecordProgress 报告 err 是否携带记录层的确定零字节进度证明。缺少该证明的错误
+// （例如第三方 WriteRecord 直接返回的错误）按进度未知处理，绝不据此重试。
+func zeroRecordProgress(err error) bool {
+	var writeErr *crypto.RecordWriteError
+	return errors.As(err, &writeErr) && writeErr.ConfirmedZero()
+}
+
 // Open 建立一次逻辑会话。只有传输层证明未送达（DeliveryNotSent）的请求才会在任意阶段
-// 换新 attempt 重试；bootstrap 记录写成功之后其余失败一律不重放载荷。
+// 换新 attempt 重试；写阶段重试还必须由记录层证明本次确定 0 字节写出。bootstrap 记录写成功
+// 之后其余失败一律不重放载荷。
 func (o *Opener) Open(ctx context.Context, req Request) (*Session, error) {
 	plaintext, err := buildBootstrapPlaintext(req)
 	if err != nil {
@@ -170,6 +178,9 @@ func (o *Opener) Open(ctx context.Context, req Request) (*Session, error) {
 			if ctx.Err() != nil {
 				return nil, lastErr
 			}
+			// 只有记录层明确报告底层 writer 以 n==0 加错误失败时，才证明本次一个记录字节都
+			// 没写出；进度未知、部分写出或 Writer 契约违规都不得当作可安全重试。
+			zeroWritten := zeroRecordProgress(err)
 			outcome := transport.ClassifyDelivery(err, false)
 			switch outcome {
 			case transport.DeliveryRejected:
@@ -178,9 +189,9 @@ func (o *Opener) Open(ctx context.Context, req Request) (*Session, error) {
 				// 重试；直接返回，保留给首读/上层分类。
 				return nil, lastErr
 			case transport.DeliveryNotSent:
-				// 传输层在请求进入服务端之前就退役了池/拨号入口：写失败由这次退役造成，请求
-				// 没有被送达，可以直接换新流重试；这不是路径故障，不得退役或判死连接。
-				if attempt < o.maxAttempts {
+				// 传输层在请求进入服务端之前就退役了池/拨号入口：这不是路径故障，不得退役
+				// 或判死连接；但只有记录层确认 0 字节写出时才换新流重试，绝不重放部分记录。
+				if zeroWritten && attempt < o.maxAttempts {
 					log.Debug("[STREAM] bootstrap write failed because the pool was retired, retrying on a new connection",
 						"attempt", attempt, "target", req.Target, "err", err)
 					continue
@@ -209,15 +220,20 @@ func (o *Opener) Open(ctx context.Context, req Request) (*Session, error) {
 					log.Warn("[STREAM] local send buffer exhausted, holding new opens",
 						"target", req.Target, "err", err)
 				}
+				// 本机发送资源枯竭同样只在确认 0 字节写出时才换连接重试；已部分写出或进度
+				// 不可信时不重放，治理已在此前完成。
+				if !zeroWritten {
+					return nil, lastErr
+				}
 				faultRetries++
 				if faultRetries > o.faultRetries {
 					return nil, lastErr
 				}
 				continue
 			}
-			// 管道被关闭说明连接在写入阶段就坏了，只有这一种写入错误值得换连接重试。上层已取消
-			// 时同样不重试：取消不是判死，也不该顺手丢弃连接池。
-			if attempt < o.maxAttempts && errors.Is(err, io.ErrClosedPipe) && ctx.Err() == nil {
+			// 只有记录层证明本次 0 字节写出且错误带安全重试标记时才换连接重试。底层原始错误
+			// 链可能自带 io.ErrClosedPipe；n>0 或进度不可信时它在链中也绝不重试。
+			if attempt < o.maxAttempts && zeroWritten && errors.Is(err, io.ErrClosedPipe) && ctx.Err() == nil {
 				log.Debug("[STREAM] bootstrap write failed, retrying on a new connection",
 					"attempt", attempt, "target", req.Target, "err", err)
 				// 写失败不能断言连接坏了（也可能是流级 RST）：优先只退役本流所在的连接代，
