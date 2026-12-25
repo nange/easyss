@@ -210,7 +210,15 @@ func (s *poolStream) shouldRetainForErrorLocked(err error) bool {
 		return false
 	}
 	tok := s.conn.Load()
-	if tok == nil || tok.Failure() != nil || tok.Ended() {
+	if tok != nil {
+		if tok.Failure() != nil {
+			return false
+		}
+		// 在途尝试仍可能绑定替代令牌；旧令牌正常结束不能否决后续 owner 的裁决。
+		if tok.Ended() && !s.attemptInFlight {
+			return false
+		}
+	} else if !s.attemptInFlight {
 		return false
 	}
 	if err == io.ErrClosedPipe && s.responseDeliveredOK() &&

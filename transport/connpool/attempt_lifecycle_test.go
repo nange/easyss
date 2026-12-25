@@ -102,6 +102,68 @@ func TestCloseAfterNormalFinishDuringAttemptKeepsVerdictPending(t *testing.T) {
 	}
 }
 
+// 旧令牌先正常结束，随后才观察到未归因错误：尝试仍可换连接，不能因旧令牌 Ended 就放弃 owner 裁决。
+func TestAmbiguousErrorAfterOldTokenFinishedKeepsReplacementWatch(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		oldEnded bool
+	}{
+		{name: "old_token_already_ended", oldEnded: true},
+		{name: "no_token_bound_yet"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				s    *poolStream
+				tok1 *Conn
+			)
+			if tc.oldEnded {
+				s, tok1 = newTerminalStream(t)
+			} else {
+				var pr *io.PipeReader
+				s, pr = newTestStream()
+				s.respReady = nil
+				t.Cleanup(func() { _ = pr.Close() })
+			}
+			s.beginAttempt(nil)
+			defer s.endAttempt(false)
+			if tok1 != nil {
+				s.watchConn(tok1)
+			}
+			failures := watchStreamFailure(s)
+			if tok1 != nil {
+				tok1.Finish()
+				require.False(t, s.snapshot().hasWatch)
+			}
+
+			require.False(t, transport.IsConnectionFailure(s.finishError(io.ErrUnexpectedEOF)))
+			snap := s.snapshot()
+			require.Equal(t, verdictPending, snap.verdict)
+			require.True(t, snap.awaitingOwner, "an in-flight attempt must keep waiting for a replacement token")
+			require.True(t, snap.attemptInFlight)
+
+			tok2 := NewConn(io.NopCloser(strings.NewReader("")))
+			t.Cleanup(func() { _ = tok2.Close() })
+			s.watchConn(tok2)
+			require.True(t, s.snapshot().hasWatch)
+
+			require.NoError(t, s.Close())
+			snap = s.snapshot()
+			require.Equal(t, verdictPending, snap.verdict, "Close must keep the replacement watch")
+			require.True(t, snap.hasWatch)
+			require.False(t, streamLocalEnded(s))
+
+			tok2.ReportFailure(errors.New("replacement connection lost"))
+			select {
+			case cause := <-failures:
+				require.True(t, transport.IsConnectionFailure(cause), "cause = %v, want connection failure", cause)
+			case <-time.After(time.Second):
+				require.FailNow(t, "Close swallowed the replacement token failure")
+			}
+		})
+	}
+}
+
 // 旧令牌在首次 watchConn 前已正常结束，且尝试仍可能换连接时也不能立即本地收尾。
 func TestEndedTokenBoundDuringAttemptWaitsForAttemptFinal(t *testing.T) {
 	t.Parallel()
