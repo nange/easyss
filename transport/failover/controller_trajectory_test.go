@@ -112,6 +112,7 @@ type scriptedRunner struct {
 	probeStarts     atomic.Int32
 	idleReads       atomic.Int32
 	canceledTasks   atomic.Int32
+	ignoreCancel    atomic.Bool
 }
 
 func newScriptedRunner() *scriptedRunner {
@@ -145,8 +146,12 @@ func (r *scriptedRunner) RunProbe(ctx context.Context, task probeTask) probeResu
 	}
 	defer r.activeProbes.Add(-1)
 	r.probeStarts.Add(1)
+	ignoreCancel := r.ignoreCancel.Load()
 	res := make(chan probeResult, 1)
 	r.probes <- probeCall{task: task, result: res}
+	if ignoreCancel {
+		return <-res
+	}
 	select {
 	case out := <-res:
 		return out
@@ -840,9 +845,7 @@ func TestTrajectoryLateTaskResultIsDropped(t *testing.T) {
 
 		// 重复投递第一轮（旧任务 ID）的结果，样本足以让 h3 看起来明显更优。
 		tr.ctl.sendWithEnv(probeFinished{
-			taskID: first.task.id,
-			round:  first.task.round,
-			launch: first.task.launch,
+			task: first.task,
 			result: probeResult{
 				h2: outcomeOK(1<<20, 60*time.Millisecond),
 				h3: outcomeOK(2<<20, 60*time.Millisecond),
@@ -969,10 +972,21 @@ func TestTrajectoryTrialTimeoutCooldownRetryAndLateProbe(t *testing.T) {
 		require.True(t, st.nextProbeAt.Equal(st.cooldownUntil), "next probe must be scheduled at cooldown end")
 		wantNext := st.nextProbeAt
 		wantCooldown := st.cooldownUntil
-		require.True(t, st.probeInFlight, "the in-flight probe is still pending")
+		require.False(t, st.probeInFlight, "trial timeout revert must revoke the in-flight trial probe")
+		require.Nil(t, st.probeGrant, "the revoked probe must not keep an active grant")
+		require.Zero(t, st.probeTaskID)
+		require.Positive(t, tr.runner.canceledTasks.Load(), "the in-flight trial probe must be canceled")
 
-		// 迟到的 trial 探针结果不能覆盖回退后的冷却排期。
+		// 迟到的 trial 探针结果（无论来自已取消任务还是伪造/重放事件）不能覆盖回退后的冷却排期。
 		tr.finishProbe(inflight, outcomeOK(1<<20, 60*time.Millisecond), outcomeFailed())
+		tr.ctl.sendWithEnv(probeFinished{
+			task: inflight.task,
+			result: probeResult{
+				h2: outcomeOK(1<<20, 60*time.Millisecond),
+				h3: outcomeOK(2<<20, 60*time.Millisecond),
+			},
+		}, tr.ctl.observeFull(tr.clock.Now()))
+		synctest.Wait()
 		st, _, _ = tr.snapshot()
 		require.Equal(t, upgradeOff, st.upgrade)
 		require.True(t, st.nextProbeAt.Equal(wantNext), "late trial result must not move the cooldown schedule")
@@ -1114,10 +1128,7 @@ func TestTrajectoryAbortedProbeResultClearsInFlight(t *testing.T) {
 		tr.advance(5 * time.Second)
 		call := tr.expectProbe()
 		tr.ctl.sendWithEnv(probeFinished{
-			taskID: call.task.id,
-			round:  call.task.round,
-			urgent: call.task.urgent,
-			launch: call.task.launch,
+			task:   call.task,
 			result: probeResult{aborted: true},
 		}, tr.ctl.observeFull(tr.clock.Now()))
 		synctest.Wait()

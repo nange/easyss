@@ -20,25 +20,21 @@ type autoRunner struct {
 func (r *autoRunner) IdleBlock() string { return r.probeIdleBlock() }
 
 func (r *autoRunner) RunProbe(ctx context.Context, task probeTask) probeResult {
-	mode := probeRoundPeriodic
-	if r.c.currentPhase() == upgradeTrial {
-		mode = probeRoundTrial
-	}
+	mode := task.mode
 	// 周期探针一次包含预热+测量两次请求，总预算按 4 次单请求超时计；Close 会取消 ctx。
 	ctx, cancel := context.WithTimeout(ctx, 4*config.H3UpgradeProbeTimeout+time.Second)
 	defer cancel()
 	ctx = context.WithValue(ctx, probeRoundModeKey{}, mode)
-	skipIdleChecks := func() bool {
-		return task.bypassIdle || r.c.currentPhase() == upgradeTrial
-	}
+	// 测量模式与空闲豁免都来自启动快照：相位在飞行中变化不会把已启动探针切成另一种模式。
+	skipIdleChecks := task.bypassIdle
 	closed := func() bool { return r.c.ctx.Err() != nil }
 	var h3Err error
 	gatedProbe := func(tr transport.Transport) (probeOutcome, bool) {
-		if closed() || (!skipIdleChecks() && !r.probeIdle()) {
+		if closed() || (!skipIdleChecks && !r.probeIdle()) {
 			return probeOutcome{}, false
 		}
 		out := r.probeFn(ctx, tr)
-		if closed() || (!skipIdleChecks() && !r.probeIdle()) {
+		if closed() || (!skipIdleChecks && !r.probeIdle()) {
 			return probeOutcome{}, false
 		}
 		return out, true
@@ -47,7 +43,7 @@ func (r *autoRunner) RunProbe(ctx context.Context, task probeTask) probeResult {
 		return gatedProbe(r.t.cfg.Primary)
 	}
 	probeH3 := func() (probeOutcome, bool) {
-		if closed() || (!skipIdleChecks() && !r.probeIdle()) {
+		if closed() || (!skipIdleChecks && !r.probeIdle()) {
 			return probeOutcome{}, false
 		}
 		secondary, err := r.t.secondaryTransport()

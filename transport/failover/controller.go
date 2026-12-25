@@ -46,7 +46,7 @@ func (s *systemTimer) Reset(d time.Duration) {
 }
 
 // taskRunner 执行控制器排出的短时任务：质量探针、存活探测与空闲连接回收。
-// 实现只做网络 I/O 并返回结果，不改策略状态；结果由控制器按任务 ID 校验后生效。
+// 实现只做网络 I/O 并返回结果，不改策略状态；结果由控制器按任务授权校验后生效。
 type taskRunner interface {
 	RunProbe(ctx context.Context, task probeTask) probeResult
 	RunLiveness(ctx context.Context, task livenessTask) livenessResult
@@ -54,11 +54,47 @@ type taskRunner interface {
 	IdleBlock() string
 }
 
+// probeSource 是一轮质量探针的实际发起来源；结果解释只读发起时冻结的来源。
+type probeSource uint8
+
+const (
+	probeSourcePeriodic probeSource = iota
+	probeSourceStartup
+	probeSourceRetry
+	probeSourceHeal
+	probeSourceUrgent
+	probeSourceTrialConfirm
+	probeSourceReview
+)
+
+func (s probeSource) String() string {
+	switch s {
+	case probeSourceStartup:
+		return "startup"
+	case probeSourceRetry:
+		return "retry"
+	case probeSourceHeal:
+		return "heal"
+	case probeSourceUrgent:
+		return "urgent"
+	case probeSourceTrialConfirm:
+		return "trial-confirm"
+	case probeSourceReview:
+		return "review"
+	default:
+		return "periodic"
+	}
+}
+
+// probeTask 是一轮探针的不可变启动快照：runner 只按它执行，结果到达时再与当前授权逐项核对。
 type probeTask struct {
 	id         uint64
+	grant      uint64
 	round      uint64
 	urgent     bool
 	bypassIdle bool
+	mode       probeRoundMode
+	source     probeSource
 	launch     probeRoundLaunch
 }
 
@@ -136,13 +172,20 @@ type routeDecision struct {
 	err    error
 }
 
-// probeRoundLaunch 记录探针发起时的相位、升级代号、质量证据代和启动首轮标记；只有发起
-// 与完成属于同一 off 调度代时，H3 单侧失败才允许折算成 off 短退避。
+// probeRoundLaunch 记录探针发起时的相位、升级代号、质量证据代和启动首轮标记；结果解释
+// 只读这份冻结快照，迁移与吊销按当前授权核对这些代次。
 type probeRoundLaunch struct {
 	phase    upgradePhase
 	epoch    uint64
 	evidence uint64
 	startup  bool
+}
+
+// probeGrant 是控制器为在飞探针铸造的唯一授权；spec 在发起时冻结，只有当前 active 的
+// 这一份授权能被一份结果消费。
+type probeGrant struct {
+	gen  uint64
+	task probeTask
 }
 
 type env struct {
@@ -187,6 +230,8 @@ type state struct {
 	// 质量探针排期
 	probeInFlight           bool
 	probeTaskID             uint64
+	probeGrantSeq           uint64
+	probeGrant              *probeGrant
 	probeRound              uint64
 	probeEvidence           uint64 // 质量证据代：h2/路径故障与恢复推进，独立于升级相位 epoch。
 	nextProbeAt             time.Time
@@ -281,11 +326,9 @@ const (
 	outcomeUpgrade
 )
 
+// probeFinished 只携带发起时冻结的探针快照；身份与授权由控制器按 active grant 校验。
 type probeFinished struct {
-	taskID uint64
-	round  uint64
-	urgent bool
-	launch probeRoundLaunch
+	task   probeTask
 	result probeResult
 }
 
@@ -405,12 +448,6 @@ func (c *controller) signal() {
 	case c.wake <- struct{}{}:
 	default:
 	}
-}
-
-func (c *controller) currentPhase() upgradePhase {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.st.upgrade
 }
 
 // send 投递不需要空闲统计观测的事件：恢复与清理结果只做状态迁移。
@@ -647,25 +684,45 @@ func (c *controller) finishTask(id uint64) {
 }
 
 func (c *controller) launchProbe(task probeTask) {
-	ctx, ok := c.taskContext(task.id)
+	ctx, spec, ok := c.beginProbeTask(task)
 	if !ok {
 		return
 	}
 	c.wg.Go(func() {
-		defer c.finishTask(task.id)
-		res := c.runner.RunProbe(ctx, task)
+		defer c.finishTask(spec.id)
+		if !c.probeGrantIsActive(spec) {
+			return
+		}
+		res := c.runner.RunProbe(ctx, spec)
 		if c.ctx.Err() != nil {
 			return
 		}
 		now := c.clock.Now()
-		c.sendWithEnv(probeFinished{
-			taskID: task.id,
-			round:  task.round,
-			urgent: task.urgent,
-			launch: task.launch,
-			result: res,
-		}, c.observeFull(now))
+		c.sendWithEnv(probeFinished{task: spec, result: res}, c.observeFull(now))
 	})
+}
+
+// beginProbeTask 只在传入任务仍是 controller 当前 active 授权时登记任务 ctx；已被吊销或
+// 替换的排队效果因此不会启动 runner。
+func (c *controller) beginProbeTask(task probeTask) (context.Context, probeTask, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	g := c.st.probeGrant
+	if c.st.closed || c.ctx.Err() != nil || g == nil || g.gen != task.grant || g.task != task {
+		return nil, probeTask{}, false
+	}
+	ctx, cancel := context.WithCancel(c.ctx)
+	c.active[task.id] = cancel
+	return ctx, g.task, true
+}
+
+// probeGrantIsActive 在调用 runner 前复核授权仍未被吊销；之后的吊销只会取消任务 ctx，
+// 迟到的结果仍按授权身份被拒。
+func (c *controller) probeGrantIsActive(task probeTask) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	g := c.st.probeGrant
+	return !c.st.closed && c.ctx.Err() == nil && g != nil && g.gen == task.grant && g.task == task
 }
 
 func (c *controller) launchLiveness(task livenessTask) {

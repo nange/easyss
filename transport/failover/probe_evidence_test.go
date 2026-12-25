@@ -28,7 +28,10 @@ func TestTrajectoryProbeCannotCrossH2FailureRecovery(t *testing.T) {
 		require.True(t, down.h2Down)
 		require.False(t, down.probeInFlight, "h2 failure must release the old probe slot")
 		require.Zero(t, down.probeTaskID)
+		require.Nil(t, down.probeGrant, "h2 failure must revoke the active probe grant")
 		require.Greater(t, down.probeEvidence, before.probeEvidence)
+		require.Equal(t, before.probeEvidence+1, down.probeEvidence, "h2 failure must advance evidence exactly once")
+		require.Equal(t, before.upgradeEpoch+1, down.upgradeEpoch, "h2 failure must advance the phase epoch exactly once")
 		require.Positive(t, tr.runner.canceledTasks.Load(), "the in-flight probe must be canceled on h2 failure")
 
 		tr.advance(10 * time.Second)
@@ -48,9 +51,7 @@ func TestTrajectoryProbeCannotCrossH2FailureRecovery(t *testing.T) {
 
 		// 即使旧任务结果在恢复后才到达，也只能被丢弃，不能刷新 h2 失败样本或进入 trial。
 		tr.ctl.sendWithEnv(probeFinished{
-			taskID: oldProbe.task.id,
-			round:  oldProbe.task.round,
-			launch: oldProbe.task.launch,
+			task: oldProbe.task,
 			result: probeResult{
 				h2: outcomeFailed(),
 				h3: outcomeOK(400<<10, 80*time.Millisecond),
@@ -71,38 +72,96 @@ func TestTrajectoryProbeCannotCrossH2FailureRecovery(t *testing.T) {
 	})
 }
 
-// 任务 ID 仍匹配但证据代已失效时，只归还探针占位，不写质量样本、不改变相位或排期。
-func TestTrajectoryProbeEvidenceMismatchOnlyClearsInflight(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		tr := newTrajectory(t, nil)
-		defer tr.ctl.close()
-		tr.advertise()
-		now := tr.clock.Now()
-		tr.ctl.updateState(func(s *state) {
-			s.probeInFlight = true
-			s.probeTaskID = 77
-			s.probeEvidence = 5
-			s.quality.h2.recordProbeSuccess(now, 1, 60*time.Millisecond, 1<<20)
-			s.nextProbeAt = now.Add(time.Minute)
-		})
-		before, _, _ := tr.snapshot()
-
-		tr.ctl.sendWithEnv(probeFinished{
-			taskID: 77,
-			round:  2,
-			launch: probeRoundLaunch{phase: upgradeOff, evidence: 4},
-			result: probeResult{
-				h2: outcomeFailed(),
-				h3: outcomeOK(400<<10, 80*time.Millisecond),
+// 身份（任务 ID + 授权代）匹配后先消费这一份授权；快照或当前代次核对失败只丢弃它，
+// 不写质量样本、不改相位或排期，后续重放同一结果也不会再匹配。
+func TestTrajectoryProbeSnapshotOrEpochMismatchDropsConsumedGrant(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(s *state)
+		event  func(task probeTask) probeFinished
+	}{
+		{
+			name: "snapshot mismatch",
+			event: func(task probeTask) probeFinished {
+				forged := task
+				forged.launch.evidence = 4
+				return probeFinished{task: forged, result: probeResult{
+					h2: outcomeFailed(),
+					h3: outcomeOK(400<<10, 80*time.Millisecond),
+				}}
 			},
-		}, tr.ctl.observeFull(now))
-		synctest.Wait()
+		},
+		{
+			name:   "phase changed",
+			mutate: func(s *state) { s.upgrade = upgradeUpgraded },
+			event: func(task probeTask) probeFinished {
+				return probeFinished{task: task, result: probeResult{
+					h2: outcomeOK(1<<20, 60*time.Millisecond),
+					h3: outcomeOK(2<<20, 60*time.Millisecond),
+				}}
+			},
+		},
+		{
+			name:   "epoch changed",
+			mutate: func(s *state) { s.upgradeEpoch++ },
+			event: func(task probeTask) probeFinished {
+				return probeFinished{task: task, result: probeResult{
+					h2: outcomeOK(1<<20, 60*time.Millisecond),
+					h3: outcomeOK(2<<20, 60*time.Millisecond),
+				}}
+			},
+		},
+		{
+			name:   "evidence changed",
+			mutate: func(s *state) { s.probeEvidence++ },
+			event: func(task probeTask) probeFinished {
+				return probeFinished{task: task, result: probeResult{
+					h2: outcomeFailed(),
+					h3: outcomeOK(400<<10, 80*time.Millisecond),
+				}}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				tr := newTrajectory(t, nil)
+				defer tr.ctl.close()
+				tr.advertise()
+				now := tr.clock.Now()
+				tr.ctl.updateState(func(s *state) {
+					s.probeEvidence = 5
+					s.quality.h2.recordProbeSuccess(now, 1, 60*time.Millisecond, 1<<20)
+					s.nextProbeAt = now.Add(time.Minute)
+					s.startupProbePending = false
+				})
+				task := tr.ctl.installProbe(2, false, false,
+					probeRoundLaunch{phase: upgradeOff, epoch: tr.ctl.stateSnapshot().upgradeEpoch, evidence: 5})
+				tr.ctl.updateState(func(s *state) {
+					if tc.mutate != nil {
+						tc.mutate(s)
+					}
+				})
+				before, _, _ := tr.snapshot()
+				ev := tc.event(task)
+				tr.ctl.sendWithEnv(ev, tr.ctl.observeFull(now))
+				synctest.Wait()
 
-		after, _, _ := tr.snapshot()
-		require.False(t, after.probeInFlight)
-		require.Zero(t, after.probeTaskID)
-		require.Equal(t, before.upgrade, after.upgrade)
-		require.Equal(t, before.quality, after.quality)
-		require.True(t, after.nextProbeAt.Equal(before.nextProbeAt), "a stale result must not rewrite probe scheduling")
-	})
+				after, _, _ := tr.snapshot()
+				require.Nil(t, after.probeGrant, "the matched grant must be consumed even when dropped")
+				require.False(t, after.probeInFlight)
+				require.Zero(t, after.probeTaskID)
+				require.Equal(t, before.upgrade, after.upgrade)
+				require.Equal(t, before.quality, after.quality)
+				require.Equal(t, before.upgradeEpoch, after.upgradeEpoch)
+				require.Equal(t, before.probeEvidence, after.probeEvidence)
+				require.True(t, after.nextProbeAt.Equal(before.nextProbeAt), "a dropped result must not rewrite probe scheduling")
+
+				// 同一份已消费授权不能被重放。
+				tr.ctl.sendWithEnv(ev, tr.ctl.observeFull(now))
+				synctest.Wait()
+				replayed, _, _ := tr.snapshot()
+				require.Equal(t, after, replayed)
+			})
+		})
+	}
 }

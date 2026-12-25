@@ -111,9 +111,16 @@ func (c *controller) injectProbeAt(at time.Time, h2, h3 probeOutcome, urgent boo
 		return
 	}
 	c.st.probeRound++
-	round := c.st.probeRound
+	spec := probeTask{
+		round:      c.st.probeRound,
+		urgent:     urgent,
+		bypassIdle: launch.phase == upgradeTrial || launch.startup,
+		mode:       probeModeFor(launch.phase),
+		source:     probeSourceForInjection(urgent, launch.startup, launch.phase),
+		launch:     launch,
+	}
 	r := &reducer{c: c, s: &c.st, env: en}
-	r.applyProbeRound(at, round, h2, h3, urgent, launch)
+	r.applyProbeRound(at, spec, h2, h3)
 	r.evaluatePhase()
 	c.pending = append(c.pending, r.effects...)
 	c.mu.Unlock()
@@ -134,15 +141,61 @@ func (c *controller) startPathHeal() {
 
 func (c *controller) runProbeRound(round uint64, urgent, bypassIdle bool, launch probeRoundLaunch) {
 	c.mu.Lock()
-	id := c.st.probeTaskID
+	if c.st.probeGrant == nil {
+		// 老测试先手工置位 probeInFlight/probeRound；这里按传入事实补齐同一份测试授权。
+		c.installProbeLocked(round, urgent, bypassIdle, launch)
+	}
+	task := c.st.probeGrant.task
 	c.mu.Unlock()
-	task := probeTask{id: id, round: round, urgent: urgent, bypassIdle: bypassIdle, launch: launch}
 	res := c.runner.RunProbe(c.ctx, task)
 	if c.ctx.Err() != nil {
 		return
 	}
 	now := c.clock.Now()
-	c.sendWithEnv(probeFinished{taskID: id, round: round, urgent: urgent, launch: launch, result: res}, c.observeFull(now))
+	c.sendWithEnv(probeFinished{task: task, result: res}, c.observeFull(now))
+}
+
+// installProbeLocked 为直接操纵排期的老测试铸造一份与当前状态一致的测试授权；调用方持锁。
+func (c *controller) installProbeLocked(round uint64, urgent, bypassIdle bool, launch probeRoundLaunch) probeTask {
+	s := &c.st
+	s.probeGrantSeq++
+	grant := s.probeGrantSeq
+	s.taskSeq++
+	task := probeTask{
+		id:         s.taskSeq,
+		grant:      grant,
+		round:      round,
+		urgent:     urgent,
+		bypassIdle: bypassIdle,
+		mode:       probeModeFor(launch.phase),
+		source:     probeSourceForInjection(urgent, launch.startup, launch.phase),
+		launch:     launch,
+	}
+	s.probeGrant = &probeGrant{gen: grant, task: task}
+	s.probeInFlight = true
+	s.probeTaskID = task.id
+	return task
+}
+
+func (c *controller) installProbe(round uint64, urgent, bypassIdle bool, launch probeRoundLaunch) probeTask {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.installProbeLocked(round, urgent, bypassIdle, launch)
+}
+
+func probeSourceForInjection(urgent, startup bool, phase upgradePhase) probeSource {
+	switch {
+	case urgent:
+		return probeSourceUrgent
+	case startup:
+		return probeSourceStartup
+	case phase == upgradeTrial:
+		return probeSourceTrialConfirm
+	case phase == upgradeUpgraded:
+		return probeSourceReview
+	default:
+		return probeSourcePeriodic
+	}
 }
 
 func newProbeTestTransport(primary, secondary *fakeTransport, backoff []time.Duration) *Transport {

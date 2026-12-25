@@ -257,44 +257,91 @@ func (r *reducer) maybeLaunchProbe() {
 	round := s.probeRound
 	s.lastProbeAt = now
 	s.nextProbeAt = now.Add(interval)
+	s.probeGrantSeq++
+	grant := s.probeGrantSeq
 	launch := probeRoundLaunch{phase: phase, epoch: s.upgradeEpoch, evidence: s.probeEvidence, startup: gate.startupForce}
 	task := probeTask{
 		id:         r.nextTaskID(),
+		grant:      grant,
 		round:      round,
 		urgent:     urgent,
 		bypassIdle: gate.bypassIdle,
+		mode:       probeModeFor(phase),
+		source:     probeSourceFor(phase, urgent, gate),
 		launch:     launch,
 	}
 	s.probeTaskID = task.id
+	s.probeGrant = &probeGrant{gen: grant, task: task}
 	r.add(launchProbeEffect{task: task})
+}
+
+func probeModeFor(phase upgradePhase) probeRoundMode {
+	if phase == upgradeTrial {
+		return probeRoundTrial
+	}
+	return probeRoundPeriodic
+}
+
+func probeSourceFor(phase upgradePhase, urgent bool, gate probeLaunchGate) probeSource {
+	switch {
+	case urgent:
+		return probeSourceUrgent
+	case gate.healForce:
+		return probeSourceHeal
+	case gate.startupForce:
+		return probeSourceStartup
+	case gate.retryForce:
+		return probeSourceRetry
+	case phase == upgradeTrial:
+		return probeSourceTrialConfirm
+	case phase == upgradeUpgraded:
+		return probeSourceReview
+	default:
+		return probeSourcePeriodic
+	}
 }
 
 func (r *reducer) probeFinished(ev probeFinished) {
 	s := r.s
-	if s.closed || !s.probeInFlight || s.probeTaskID != ev.taskID {
+	if s.closed {
 		return
 	}
+	g := s.probeGrant
+	if g == nil || !s.probeInFlight || s.probeTaskID != ev.task.id ||
+		g.gen != ev.task.grant || g.task.id != ev.task.id {
+		return
+	}
+	// 原子消费当前这一份授权；后续快照或代次核对失败也只丢弃它，不再写任何状态。
+	s.probeGrant = nil
 	s.probeInFlight = false
 	s.probeTaskID = 0
-	if ev.launch.evidence != s.probeEvidence {
+	if ev.task != g.task {
 		return
 	}
-	if ev.result.aborted {
+	if g.task.launch.phase != s.upgrade || g.task.launch.epoch != s.upgradeEpoch || g.task.launch.evidence != s.probeEvidence {
+		return
+	}
+	r.acceptProbeResult(r.env.now, g.task, ev.result)
+}
+
+// acceptProbeResult 只接收身份与代次均已通过校验的结果，全部解释字段都来自冻结快照。
+func (r *reducer) acceptProbeResult(now time.Time, spec probeTask, res probeResult) {
+	s := r.s
+	if res.aborted {
 		s.nextProbeAt = time.Time{}
 		return
 	}
-	if ev.result.h3Err != nil {
-		r.h3BecameUnavailable(ev.result.h3Err)
+	if res.h3Err != nil {
+		r.h3BecameUnavailable(res.h3Err)
 	}
-	now := r.env.now
-	if ev.result.skipped {
+	if res.skipped {
 		// 探针期间不再相对空闲：整轮作废并在下个判定周期重试，结果不计入路径质量。
 		s.probeIdleSkips++
 		s.nextProbeAt = time.Time{}
 		r.retryRetainedUpgradeProbe(now)
 		return
 	}
-	r.applyProbeRound(now, ev.round, ev.result.h2, ev.result.h3, ev.urgent, ev.launch)
+	r.applyProbeRound(now, spec, res.h2, res.h3)
 	r.evaluatePhase()
 	r.retryRetainedUpgradeProbe(now)
 }
@@ -412,6 +459,7 @@ func (r *reducer) cancelH3Recovery() {
 
 func (r *reducer) h3BecameUnavailable(cause error) {
 	s := r.s
+	r.revokeProbe()
 	if s.h3Unsupported {
 		return
 	}
@@ -435,9 +483,11 @@ func (r *reducer) beginH3RescueCleanup() {
 	r.add(launchCleanupEffect{task: cleanupTask{id: cleanupID, kind: recoveryH3, scope: idleScope{secondary: true}}})
 }
 
-// applyProbeRound 记录一轮探针结果并维护 h3 探针失败冷却。
-func (r *reducer) applyProbeRound(now time.Time, round uint64, h2, h3 probeOutcome, urgent bool, launch probeRoundLaunch) {
+// applyProbeRound 记录一轮探针结果并维护 h3 探针失败冷却；改为字段只取冻结的启动快照。
+func (r *reducer) applyProbeRound(now time.Time, spec probeTask, h2, h3 probeOutcome) {
 	s := r.s
+	round := spec.round
+	urgent := spec.urgent
 	if h2.status == probeUnsupported || h3.status == probeUnsupported {
 		s.probeUnsupportedUntil = now.Add(config.H3UpgradeProbeUnsupportedCooldown)
 		r.info("[TRANSPORT] probe endpoint unavailable, pausing h3 upgrade probes",
@@ -497,9 +547,9 @@ func (r *reducer) applyProbeRound(now time.Time, round uint64, h2, h3 probeOutco
 	default:
 		s.quality.h3.recordProbeInconclusive()
 	}
-	offPhase := launch.phase == upgradeOff && phase == upgradeOff && launch.epoch == s.upgradeEpoch
+	offPhase := spec.launch.phase == upgradeOff && phase == upgradeOff && spec.launch.epoch == s.upgradeEpoch
 	qualityMiss := r.h3UpgradeQualityMiss(now)
-	r.updateProbeRetry(now, offPhase, launch.startup, h2.status, h3.status, qualityMiss)
+	r.updateProbeRetry(now, offPhase, spec.source == probeSourceStartup, h2.status, h3.status, qualityMiss)
 }
 
 func (r *reducer) noteProbePathOutcome(h2, h3 probeOutcome) {
@@ -532,15 +582,33 @@ func (r *reducer) noteProbePathOutcome(h2, h3 probeOutcome) {
 	}
 }
 
-// invalidateProbeEvidence 推进质量证据代并取消在飞探针；旧结果到达时只归还任务占位。
+// invalidateProbeEvidence 推进质量证据代并吊销在飞探针；旧结果按授权身份丢弃，不会影响新槽位。
 func (r *reducer) invalidateProbeEvidence() {
 	s := r.s
 	s.probeEvidence++
-	if s.probeTaskID != 0 {
-		r.add(cancelTaskEffect{id: s.probeTaskID})
-		s.probeTaskID = 0
+	r.revokeProbe()
+}
+
+// revokeProbe 让当前 active 授权永不匹配：清空槽位并就地取消已登记任务的 ctx，同时为
+// 尚未登记的排队效果保留 cancelTaskEffect；尚未启动的排队效果由 launchProbe 核对 grant 跳过。
+// 调用方必须已持有状态锁。
+func (r *reducer) revokeProbe() {
+	s := r.s
+	id := s.probeTaskID
+	if s.probeGrant != nil {
+		id = s.probeGrant.task.id
 	}
+	s.probeGrant = nil
 	s.probeInFlight = false
+	s.probeTaskID = 0
+	if id == 0 {
+		return
+	}
+	if cancel := r.c.active[id]; cancel != nil {
+		delete(r.c.active, id)
+		cancel()
+	}
+	r.add(cancelTaskEffect{id: id})
 }
 
 // beginPathCleanup 进入路径自愈的清理阶段：保持 pathDown 旧路由语义，清理完成并校验
@@ -807,6 +875,7 @@ func (r *reducer) startTrial(now time.Time, reason upgradeReason) {
 	s.retryProbePending = false
 	r.resetProbeRetry()
 	s.h3Failures = 0
+	r.revokeProbe()
 	s.upgradeEpoch++
 	s.upgradeReason = reason
 	s.upgrade = upgradeTrial
@@ -893,6 +962,8 @@ func (r *reducer) recordTrialVerdict(now time.Time, favorable bool, h3Sample qua
 func (r *reducer) promoteUpgrade(now time.Time, h3 qualitySample) {
 	s := r.s
 	reason := s.trial.reason
+	// 确认结果已消费探针授权；其它晋升入口也不得把旧探针带进 upgraded。
+	r.revokeProbe()
 	s.upgrade = upgradeUpgraded
 	s.upgraded = upgradedState{lastProbeRound: s.trial.lastProbeRound}
 	s.h3Failures = 0
@@ -933,6 +1004,10 @@ func (r *reducer) evaluateUpgraded(now time.Time) {
 func (r *reducer) revertUpgrade(now time.Time, reason string, cooldown time.Duration) {
 	s := r.s
 	phase := s.upgrade
+	if phase != upgradeOff {
+		// 只有真正离开 trial/upgraded 才吊销；本来就是 off 的路径不能误杀普通 off 探针。
+		r.revokeProbe()
+	}
 	s.upgrade = upgradeOff
 	if phase == upgradeTrial {
 		s.lastTrial = s.trial
