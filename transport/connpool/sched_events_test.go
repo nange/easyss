@@ -351,7 +351,7 @@ func TestFinalizePendingBlocksNonOwnerClose(t *testing.T) {
 	slot := sch.priority.slots[0]
 	oldGen := slot.generation()
 	oldPool := f.pool(0)
-	tok := oldGen.RegisterConn(&countingConn{})
+	tok := oldGen.RegisterConn(NewConn(&countingConn{}))
 
 	events := sch.CloseIdle()
 	require.Len(t, events, 1, "events = %#v, want one retire event", events)
@@ -519,13 +519,13 @@ func TestH2DegradedRetireRejectsSameGenerationRedial(t *testing.T) {
 	slot := sch.priority.slots[0]
 	gen := slot.generation()
 	oldPool := gen.pool.(*ownerPool)
-	gen.RegisterConn(&countingConn{})
+	gen.RegisterConn(NewConn(&countingConn{}))
 	slot.degraded.Store(true)
 	decisionGen := slot.generation()
 	decisionSeq := slot.connSeq.Load()
 
 	// 同代重拨：generation 不变，但 resetConn 清掉 degraded 并递增连接版本。
-	gen.RegisterConn(&countingConn{})
+	gen.RegisterConn(NewConn(&countingConn{}))
 	require.Same(t, gen, slot.generation(), "same-generation redial must keep the generation pointer")
 	require.False(t, slot.degraded.Load(), "RegisterConn must clear degraded for the new connection")
 	require.NotEqual(t, decisionSeq, slot.connSeq.Load(), "same-generation redial must advance the connection version")
@@ -556,7 +556,7 @@ func TestH2HealthEvaluationDiscardsStaleConnectionAfterRedial(t *testing.T) {
 	s := slotWithPool()
 	s.heavy.Store(1)
 	gen := s.generation()
-	gen.RegisterConn(&countingConn{})
+	gen.RegisterConn(NewConn(&countingConn{}))
 	s.lastHeavy = 1
 	s.lastBytes = 0
 	s.bytesRecv.Store(10 * 1024)
@@ -565,7 +565,7 @@ func TestH2HealthEvaluationDiscardsStaleConnectionAfterRedial(t *testing.T) {
 	staleSeq := s.connSeq.Load()
 
 	// 同代重拨：清除旧连接的 degraded、重设期限并递增连接版本。
-	gen.RegisterConn(&countingConn{})
+	gen.RegisterConn(NewConn(&countingConn{}))
 	require.Same(t, staleGen, s.generation(), "same-generation redial must keep the generation")
 	require.NotEqual(t, staleSeq, s.connSeq.Load(), "same-generation redial must advance the connection version")
 	require.False(t, s.degraded.Load())
@@ -582,11 +582,11 @@ func TestH2ProbeResultWriteRejectsSameGenerationRedial(t *testing.T) {
 	lc := &h2Health{}
 	s := slotWithPool()
 	gen := s.generation()
-	oldTok := gen.RegisterConn(&countingConn{})
+	oldTok := gen.RegisterConn(NewConn(&countingConn{}))
 	staleGen := s.generation()
 	staleSeq := s.connSeq.Load()
 
-	gen.RegisterConn(&countingConn{})
+	gen.RegisterConn(NewConn(&countingConn{}))
 	require.Same(t, staleGen, s.generation(), "same-generation redial must keep the generation")
 	require.NotEqual(t, staleSeq, s.connSeq.Load(), "same-generation redial must advance the connection version")
 	s.probeLowCycles = config.ProbeConfirmCycles - 1
@@ -611,13 +611,13 @@ func TestH2RotationWriteRejectsStaleConnectionVersion(t *testing.T) {
 	}
 	slot := sch.priority.slots[0]
 	gen := slot.generation()
-	gen.RegisterConn(&countingConn{})
+	gen.RegisterConn(NewConn(&countingConn{}))
 	staleGen := slot.generation()
 	staleSeq := slot.connSeq.Load()
 	lc := &h2Health{sched: sch, connLifetime: time.Minute}
 
 	// 同代重拨并让新连接处于已到期状态：版本不匹配时旧判定仍不能写 expiring。
-	gen.RegisterConn(&countingConn{})
+	gen.RegisterConn(NewConn(&countingConn{}))
 	require.Same(t, staleGen, slot.generation())
 	require.NotEqual(t, staleSeq, slot.connSeq.Load())
 	slot.expireAt.Store(time.Now().Add(-time.Minute).UnixNano())
@@ -634,7 +634,7 @@ func TestH2RotationWriteRejectsStaleConnectionVersion(t *testing.T) {
 	// 已带 expiring 快照的旧判定在再次同代重拨后也不能产生关闭/收尾事件。
 	expiringGen := slot.generation()
 	expiringSeq := slot.connSeq.Load()
-	gen.RegisterConn(&countingConn{})
+	gen.RegisterConn(NewConn(&countingConn{}))
 	require.False(t, slot.expiring.Load(), "same-generation redial reset the old expiring mark")
 	events = lc.evaluateRotationAt(0, slot, expiringGen, expiringSeq, true)
 	require.Empty(t, events, "stale expiring snapshot must not produce rotation events for the new connection")
@@ -660,7 +660,7 @@ func TestFinishRotationKeepsNewConnectionDeadline(t *testing.T) {
 		slot.connBytes.Store(1024)
 
 		// closeIdle 期间同一代重拨出新连接：RegisterConn 重设期限并清掉 expiring。
-		gen.RegisterConn(&countingConn{})
+		gen.RegisterConn(NewConn(&countingConn{}))
 		newDeadline := slot.expireAt.Load()
 		require.Greater(t, newDeadline, time.Now().UnixNano(), "RegisterConn must arm a new deadline")
 
@@ -678,7 +678,7 @@ func TestFinishRotationKeepsNewConnectionDeadline(t *testing.T) {
 		require.True(t, slot.advanceGenerationReset(oldGen), "install successor generation")
 		nextGen := slot.generation()
 		require.NotSame(t, oldGen, nextGen, "successor generation")
-		nextGen.RegisterConn(&countingConn{})
+		nextGen.RegisterConn(NewConn(&countingConn{}))
 		newDeadline := slot.expireAt.Load()
 		require.Greater(t, newDeadline, time.Now().UnixNano(), "successor RegisterConn must arm a new deadline")
 

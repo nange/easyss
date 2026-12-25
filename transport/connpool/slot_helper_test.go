@@ -88,7 +88,7 @@ func (f realFactory) NewPool(g Gen) Pool {
 			}
 			// 生产里由适配器的拨号路径登记并回报身份；测试工厂复刻同一语义，
 			// 否则 GotConn 后无法把流绑定到它实际使用的连接。
-			tok := g.RegisterConn(c)
+			tok := g.RegisterConn(NewConn(c))
 			pool.alive.Store(true)
 			return &realTrackedConn{Conn: c, tok: tok}, nil
 		},

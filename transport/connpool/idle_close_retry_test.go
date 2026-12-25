@@ -81,7 +81,7 @@ func TestOpenRetriesOnNextGenerationAfterPoolRetired(t *testing.T) {
 	pt := tr.(*poolTransport)
 	slot := h2Sched(t, pt).priority.slots[0]
 	p0 := f.pool(0)
-	p0.tok = p0.gen.RegisterConn(p0)
+	p0.tok = p0.gen.RegisterConn(NewConn(p0))
 	p0.retireFirst.Store(true)
 
 	stream, err := tr.Open(context.Background(), transport.OpenRequest{Endpoint: config.EndpointTCP, Salt: "b", HighPriority: true})
@@ -165,7 +165,7 @@ func TestOpenDoesNotRetryDialRetiredError(t *testing.T) {
 	pt := tr.(*poolTransport)
 	slot := h2Sched(t, pt).priority.slots[0]
 	p0 := f.pool(0)
-	p0.tok = p0.gen.RegisterConn(p0)
+	p0.tok = p0.gen.RegisterConn(NewConn(p0))
 
 	stream, err := tr.Open(context.Background(), transport.OpenRequest{Endpoint: config.EndpointTCP, Salt: "a", HighPriority: true})
 	require.NoError(t, err, "Open")

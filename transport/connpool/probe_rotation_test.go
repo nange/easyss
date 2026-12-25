@@ -24,7 +24,7 @@ func TestColdProbePreservesConnectionStateAcrossProbesAndGrow(t *testing.T) {
 		require.Zero(t, got, "priority liveCount = %d before first probe, want 0", got)
 	}
 	// 模拟适配器在探针拨号成功后登记连接。
-	tok := first.generation().RegisterConn(&countingConn{})
+	tok := first.generation().RegisterConn(NewConn(&countingConn{}))
 	require.False(t, tok == nil || first.connIdentity() != tok, "probe connection must be registered on the current generation")
 
 	const wantBytes int64 = 128 * 1024

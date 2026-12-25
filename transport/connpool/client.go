@@ -74,7 +74,8 @@ type Config struct {
 	// ServerURL 是端点前缀（https://host:port），端点路径由请求携带。
 	ServerURL string
 	// Timeouts 由调用方派生：Base 派生空闲与心跳，Dial 是单次拨号上限，
-	// IdleConn 是空闲连接阈值，ConnLifetime 是轮换前的最大存活时长。
+	// IdleConn 是 h2 连接空闲阈值（供挂起淘汰；net/http 自发空闲关闭由适配器禁用，
+	// 上层 CloseIdle 周期经证据闸门回收），ConnLifetime 是轮换前的最大存活时长。
 	// 零值只由 config.Timeouts.Normalize 填充。
 	Timeouts config.Timeouts
 	// ConnMaxBytes 是 h2 的字节轮换预算（0 表示默认值）；h3 的字节预算固定取
@@ -491,7 +492,7 @@ func (t *poolTransport) reverifySlot(ctx context.Context, slot *transportSlot) {
 		return
 	}
 	if gen.conn.Load() != probed {
-		// 复核期间 net/http 在同一代里重拨了一条并顶替了身份（流数到限、tooIdle、GOAWAY 后
+		// 复核期间 net/http 在同一代里重拨了一条并顶替了身份（流数到限、GOAWAY 后
 		// MarkDead 都会）：本轮 HEAD 未必跑在开始时的那条连接上，不硬关任何一条旧连接，
 		// 只清掉嫌疑，槽位已经由替代连接自愈。
 		log.Info("[TRANSPORT] suspend reverify: connection replaced during the probe",

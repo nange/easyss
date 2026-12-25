@@ -25,7 +25,7 @@ type probeDialPool struct {
 
 func (p *probeDialPool) RoundTrip(req *http.Request) (*http.Response, error) {
 	if !p.registered.Swap(true) {
-		p.tok = p.gen.RegisterConn(p)
+		p.tok = p.gen.RegisterConn(NewConn(p))
 	}
 	return &http.Response{
 		StatusCode: http.StatusOK,

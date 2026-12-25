@@ -20,8 +20,8 @@ func StreamIdleTimeout(base time.Duration) time.Duration {
 	return 8 * base
 }
 
-// net/http 空闲连接超时（6 倍 base）：客户端在服务端 h2 空闲回收（默认 8 倍）与连接
-// 轮换（12 倍）之前收起空闲连接，避免对端先发 GOAWAY。
+// 连接空闲阈值（6 倍 base）：h2 适配器不再用它开启 net/http 自发的 IdleConnTimeout，
+// 空闲回收由上层既有 CloseIdle 周期经证据闸门执行；取值仍用于挂起后的空闲淘汰判定。
 func IdleConnTimeout(base time.Duration) time.Duration {
 	return 6 * base
 }
@@ -51,7 +51,7 @@ type Timeouts struct {
 	StreamIdle   time.Duration // TCP 流空闲（8 倍 base）
 	UDPIdle      time.Duration // UDP 会话空闲（2 倍 base）
 	DNSResp      time.Duration // DNS 响应读取空闲（base/3，不限制）
-	IdleConn     time.Duration // net/http 空闲连接（6 倍 base）
+	IdleConn     time.Duration // 连接空闲阈值（6 倍 base；h2 挂起淘汰与上层回收判定）
 	ConnLifetime time.Duration // 传输层连接轮换前的最大存活时长（12 倍 base）
 }
 

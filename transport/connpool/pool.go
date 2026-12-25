@@ -43,12 +43,22 @@ type CongestionReporter interface {
 	CongestionStats() (diag.CongestionStats, bool)
 }
 
+// IdleCloseDeferrer 由需要按连接证据推迟空闲回收的池实现（h2）。返回 true 表示连接仍
+// 带有未决流证据或未完成出站头，调度器的 CloseIdle 必须保留这一代：在结论落定前关闭
+// 连接既可能把本地回收误判成故障，也可能吞掉仍会由连接所有者确认的真实故障。
+type IdleCloseDeferrer interface {
+	DeferIdleClose() bool
+}
+
 // Conn 是一条连接的身份令牌：引擎只做指针相等比较，关闭动作由适配器交给它。
 type Conn struct {
 	closer    io.Closer
 	bytes     atomic.Int64
 	closeOnce sync.Once
 	closeErr  error
+	// ownedCloser 表示 closer 自身保证并发/重入 Close 幂等并返回同一次关闭的结果；
+	// Conn 直接委托而不套 Once，否则关闭者在通知回调里重入 Close 会等待自身。
+	ownedCloser bool
 	// invalidated 认领按连接身份的失效，保证同一令牌只触发一次关闭/换代。
 	invalidated atomic.Bool
 
@@ -111,13 +121,20 @@ func (w *endWatch) Cancel() (cause error, failed bool) {
 	return nil, false
 }
 
-// NewConn 把一条底层连接包装成身份令牌。
+// NewConn 把一条底层连接包装成身份令牌；通用 closer 的 Close 由令牌串行化一次。
 func NewConn(c io.Closer) *Conn { return &Conn{closer: c} }
+
+// NewConnOwned 包装一个自身实现并发/重入幂等关闭的 closer：它的 Close 必须把最终结果
+// 发布给并发调用者后再执行可能重入 Close 的观察者通知。令牌直接委托该关闭实现。
+func NewConnOwned(c io.Closer) *Conn { return &Conn{closer: c, ownedCloser: true} }
 
 // Close 关闭底层连接。nil 令牌与 nil 载体都是空操作。
 func (c *Conn) Close() error {
 	if c == nil || c.closer == nil {
 		return nil
+	}
+	if c.ownedCloser {
+		return c.closer.Close()
 	}
 	c.closeOnce.Do(func() { c.closeErr = c.closer.Close() })
 	return c.closeErr
@@ -131,28 +148,17 @@ func (c *Conn) invalidationClaimed() bool {
 	return c != nil && c.invalidated.Load()
 }
 
-// ReportFailure 由连接所有者登记一条已确认的连接级故障，且只接受首个结论。
-// 故障与具体流错误解耦：流可以继续以原错误收尾，watcher 仍会收到这次连接失效。
-func (c *Conn) ReportFailure(cause error) {
-	if c == nil || cause == nil {
-		return
-	}
-	c.finish(cause)
-}
-
-// Finish 表示连接所有者已经结束观察且没有确认故障：清空订阅者，不产生故障结论。
-func (c *Conn) Finish() {
+// ClaimEnd 认领连接终态并返回投递函数：cause 非 nil 表示故障，nil 表示正常结束。
+// 首个认领者获得实际投递函数，其余调用得到空操作；认领与外部通知分离，使关闭者能在
+// 通知可能重入 Close 之前先发布关闭结果。
+func (c *Conn) ClaimEnd(cause error) func() {
 	if c == nil {
-		return
+		return func() {}
 	}
-	c.finish(nil)
-}
-
-func (c *Conn) finish(cause error) {
 	c.doneMu.Lock()
 	if c.done {
 		c.doneMu.Unlock()
-		return
+		return func() {}
 	}
 	c.done = true
 	c.failureErr = cause
@@ -162,9 +168,28 @@ func (c *Conn) finish(cause error) {
 	}
 	c.failureSub = nil
 	c.doneMu.Unlock()
-	for _, sub := range subs {
-		sub.once.Do(func() { sub.fn(cause) })
+	return func() {
+		for _, sub := range subs {
+			sub.once.Do(func() { sub.fn(cause) })
+		}
 	}
+}
+
+// ReportFailure 由连接所有者登记一条已确认的连接级故障，且只接受首个结论。
+// 故障与具体流错误解耦：流可以继续以原错误收尾，watcher 仍会收到这次连接失效。
+func (c *Conn) ReportFailure(cause error) {
+	if c == nil || cause == nil {
+		return
+	}
+	c.ClaimEnd(cause)()
+}
+
+// Finish 表示连接所有者已经结束观察且没有确认故障：清空订阅者，不产生故障结论。
+func (c *Conn) Finish() {
+	if c == nil {
+		return
+	}
+	c.ClaimEnd(nil)()
 }
 
 // Ended 报告连接所有者已经给出终态（故障或正常结束）。
@@ -227,8 +252,9 @@ func (c *Conn) BytesUsed() int64 {
 // Gen 是引擎交给适配器的一代：适配器在拨出连接时登记身份，连接关闭时作废这一代。
 // 两个方法都由适配器的拨号路径调用。
 type Gen interface {
-	// RegisterConn 登记这一代当前的连接身份，返回的令牌供判死时精确匹配。
-	RegisterConn(c io.Closer) *Conn
+	// RegisterConn 发布适配器预构造并完全就绪的连接令牌，返回同一令牌供判死时精确匹配。
+	// 这一代已开始关闭时不发布，返回 nil；调用方负责关闭未发布的连接。
+	RegisterConn(tok *Conn) *Conn
 	// Retire 在连接关闭时作废这一代；身份不匹配（这一代已被顶替）时什么也不做。
 	Retire(expect *Conn)
 }

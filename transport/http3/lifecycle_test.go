@@ -175,8 +175,7 @@ type lifecycleRecordingGen struct {
 	advances   int
 }
 
-func (g *lifecycleRecordingGen) RegisterConn(c io.Closer) *connpool.Conn {
-	tok := connpool.NewConn(c)
+func (g *lifecycleRecordingGen) RegisterConn(tok *connpool.Conn) *connpool.Conn {
 	g.mu.Lock()
 	g.current = tok
 	g.registered = append(g.registered, tok)

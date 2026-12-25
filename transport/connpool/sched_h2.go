@@ -457,7 +457,7 @@ func (s *h2Scheduler) shrinkIdleLocked() []*slotTransport {
 func (p *slotPool) removeIdleLocked() (*transportSlot, bool) {
 	live := int(p.liveCount.Load())
 	for i := range live {
-		if p.slots[i].inUse() {
+		if p.slots[i].inUse() || idleCloseDeferred(p.slots[i]) {
 			continue
 		}
 		sl := p.slots[i]
@@ -465,6 +465,20 @@ func (p *slotPool) removeIdleLocked() (*transportSlot, bool) {
 		return sl, true
 	}
 	return nil, false
+}
+
+// idleCloseDeferred 查询适配器是否要求保留仍带未决证据的连接：它既不改变调度状态，
+// 也不关闭连接；推迟到证据落定后，上层既有周期会再次发起 CloseIdle。
+func idleCloseDeferred(sl *transportSlot) bool {
+	if sl == nil {
+		return false
+	}
+	pool := sl.pool()
+	if pool == nil {
+		return false
+	}
+	deferrer, ok := pool.(IdleCloseDeferrer)
+	return ok && deferrer.DeferIdleClose()
 }
 
 // 交换删除位置 i 的槽位；调用方必须持有 s.mu。
@@ -611,7 +625,7 @@ func (s *h2Scheduler) CloseIdle() []schedEvent {
 			// 空闲回收只处理既无业务流也无探针的槽位：h3 只认响应头是否回来就判空闲，
 			// 会把承载流式响应体的连接整条关掉。开流窗口由这里守，响应体生命周期由
 			// 适配器自己守（判死/退役路径不经过这里，直接对旧代下发）。
-			if sl.inUse() {
+			if sl.inUse() || idleCloseDeferred(sl) {
 				continue
 			}
 			idle = append(idle, idleSlot{slot: sl, gen: sl.generation()})

@@ -883,7 +883,8 @@ func (p *quicPool) install(qt *quic.Transport, pc net.PacketConn, conn *quic.Con
 	}
 	m := &managedQuicConn{pool: p, qt: qt, pc: pc, conn: conn, localAddr: localAddr, cc: cc, state: connActive}
 	if p.g != nil {
-		m.tok = p.g.RegisterConn(m)
+		m.tok = connpool.NewConn(m)
+		p.g.RegisterConn(m.tok)
 	}
 	if p.conns == nil {
 		p.conns = make(map[*managedQuicConn]struct{})

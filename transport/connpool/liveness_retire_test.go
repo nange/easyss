@@ -152,8 +152,8 @@ func TestInvalidateConnSameGenerationOldConnectionIsHandled(t *testing.T) {
 	gen := slot.generation()
 	conn1 := &countingConn{}
 	conn2 := &countingConn{}
-	tok1 := gen.RegisterConn(conn1)
-	tok2 := gen.RegisterConn(conn2)
+	tok1 := gen.RegisterConn(NewConn(conn1))
+	tok2 := gen.RegisterConn(NewConn(conn2))
 	require.Same(t, gen, slot.generation())
 	require.Same(t, gen, slot.acquireGeneration())
 

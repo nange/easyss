@@ -194,7 +194,7 @@ const (
 	H3UpgradeProbeUrgentMaxBackoff = 60 * time.Second
 
 	// 挂起复核：墙上时钟推进与单调钟推进之差即挂起时长。超阈值对在飞连接只标记待复核；
-	// 空闲且已越过 net/http 空闲阈值的连接直接退役（h2 的墙钟 tooIdle 不会再复用）。
+	// 空闲且已越过连接空闲阈值的连接直接退役，不把休眠前遗留的空闲连接带回运行态。
 	// 判据有假阳性，在飞连接的判死权留给开流前的一次真实往返。
 	SuspendDivergenceThreshold = 30 * time.Second
 	SuspendReverifyTimeout     = 2 * time.Second

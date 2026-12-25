@@ -14,8 +14,8 @@ type h2Health struct {
 	sched        *h2Scheduler
 	connLifetime time.Duration
 	connMaxBytes int64
-	// net/http 的空闲连接阈值（墙钟口径）：挂起跳变后，空闲超过它的连接会被 h2 判成
-	// tooIdle 拒绝复用，留着只会让下一个请求在同一代里再拨一条。
+	// 连接空闲阈值（墙钟口径）：挂起跳变后，空闲超过它的连接直接退役，不把休眠前
+	// 遗留的空闲连接带回运行态；占用中的连接仍只标记待复核。
 	idleTimeout time.Duration
 
 	// 为 nil 时禁用主动探测（未配置令牌）。
@@ -46,8 +46,8 @@ func (lc *h2Health) onSuspend(now time.Time) (events []schedEvent, armed, retire
 	return events, armed, retired
 }
 
-// retireIdlePastH2Timeout 退役"h2 已经不会复用"的空闲连接：net/http 用墙钟算 tooIdle，
-// 睡眠跳变会让休眠前就空闲的连接越过阈值。留到开流时，它只会让同一代里再拨一条。
+// retireIdlePastH2Timeout 退役挂起前遗留的空闲连接：墙钟跳变让睡眠前就空闲的连接
+// 越过阈值，留到开流只会让同一代里再拨一条或复用已经失联的连接。
 func (lc *h2Health) retireIdlePastH2Timeout(now time.Time) (events []schedEvent, retired int) {
 	if lc.idleTimeout <= 0 {
 		return nil, 0
@@ -55,7 +55,7 @@ func (lc *h2Health) retireIdlePastH2Timeout(now time.Time) (events []schedEvent,
 	for _, ls := range lc.sched.occupiedSlots() {
 		s := ls.Slot
 		gen := s.generation()
-		if gen == nil || s.inUse() || s.idleFor(now) <= lc.idleTimeout {
+		if gen == nil || s.inUse() || idleCloseDeferred(s) || s.idleFor(now) <= lc.idleTimeout {
 			continue
 		}
 		if ev, ok := s.retireIdleConn(gen); ok {

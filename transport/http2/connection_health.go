@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"os"
 	"sync"
 
 	"github.com/nange/easyss/v3/transport/connpool"
@@ -60,23 +61,48 @@ func newH2ConnHealth(tok *connpool.Conn) *h2ConnHealth {
 	return h
 }
 
-func (h *h2ConnHealth) observeRead(p []byte) {
+// scanRead 只观察入站字节并返回已登记的故障原因，不触发外部通知；调用方负责在关闭
+// 闸门内完成字节扫描后再认领终态与投递，避免关闭抢先 Finish 吞掉已返回的字节。
+func (h *h2ConnHealth) scanRead(p []byte) error {
+	if h == nil {
+		return nil
+	}
 	h.mu.Lock()
 	h.in.feed(p)
 	cause := h.failure
 	h.mu.Unlock()
-	if cause != nil {
-		h.tok.ReportFailure(cause)
-	}
+	return cause
 }
 
-func (h *h2ConnHealth) observeWrite(p []byte) {
+func (h *h2ConnHealth) scanWrite(p []byte) error {
+	if h == nil {
+		return nil
+	}
 	h.mu.Lock()
 	h.out.feed(p)
 	cause := h.failure
 	h.mu.Unlock()
+	return cause
+}
+
+func (h *h2ConnHealth) reportFailure(cause error) {
+	if h == nil || cause == nil || h.tok == nil {
+		return
+	}
+	h.tok.ReportFailure(cause)
+}
+
+func (h *h2ConnHealth) observeRead(p []byte) {
+	cause := h.scanRead(p)
 	if cause != nil {
-		h.tok.ReportFailure(cause)
+		h.reportFailure(cause)
+	}
+}
+
+func (h *h2ConnHealth) observeWrite(p []byte) {
+	cause := h.scanWrite(p)
+	if cause != nil {
+		h.reportFailure(cause)
 	}
 }
 
@@ -168,11 +194,18 @@ func (h *h2ConnHealth) activeEvidenceLocked() int {
 	return n
 }
 
-func (h *h2ConnHealth) readError(err error) {
-	if err == nil {
-		return
+// classifyReadError 登记入站 I/O 错误并返回已确认的故障原因，不触发通知。interrupted
+// 表示关闭在这笔 I/O 开始后发出过中断；此时 deadline 错误是本地打断的结果，不构成
+// 连接证据。其他错误（reset/EOF 等）即使关闭并发也仍是真实结果。
+func (h *h2ConnHealth) classifyReadError(err error, interrupted bool) error {
+	if h == nil {
+		return nil
 	}
 	h.mu.Lock()
+	defer h.mu.Unlock()
+	if err == nil || (interrupted && errors.Is(err, os.ErrDeadlineExceeded)) {
+		return h.failure
+	}
 	if !h.localClose && !h.failed {
 		switch {
 		case h.in.partial() || h.unregisteredOutboundHeaders():
@@ -183,19 +216,33 @@ func (h *h2ConnHealth) readError(err error) {
 			h.failure = fmt.Errorf("http2: connection lost with %d active streams: %w", h.activeEvidenceLocked(), err)
 		}
 	}
-	cause := h.failure
-	h.mu.Unlock()
-	if cause != nil {
-		h.tok.ReportFailure(cause)
-	}
+	return h.failure
 }
 
-func (h *h2ConnHealth) writeError(err error) {
+func (h *h2ConnHealth) readError(err error) {
 	if err == nil {
 		return
 	}
+	if cause := h.classifyReadError(err, false); cause != nil {
+		h.reportFailure(cause)
+	}
+}
+
+// classifyWriteError 登记出站 I/O 错误；被关闭中断的 deadline 以及可重试的部分写超时
+// （已有成功字节的 deadline）都不构成连接证据。
+func (h *h2ConnHealth) classifyWriteError(err error, n int, interrupted bool) error {
+	if h == nil {
+		return nil
+	}
 	h.mu.Lock()
-	if !h.localClose && !h.failed && (h.unregisteredOutboundHeaders() || h.activeEvidenceLocked() > 0) {
+	defer h.mu.Unlock()
+	if err == nil {
+		return h.failure
+	}
+	induced := interrupted && errors.Is(err, os.ErrDeadlineExceeded)
+	retryablePartial := n > 0 && errors.Is(err, os.ErrDeadlineExceeded)
+	if !induced && !retryablePartial && !h.localClose && !h.failed &&
+		(h.unregisteredOutboundHeaders() || h.activeEvidenceLocked() > 0) {
 		h.failed = true
 		switch {
 		case h.unregisteredOutboundHeaders():
@@ -204,10 +251,15 @@ func (h *h2ConnHealth) writeError(err error) {
 			h.failure = fmt.Errorf("http2: connection write lost with %d active streams: %w", h.activeEvidenceLocked(), err)
 		}
 	}
-	cause := h.failure
-	h.mu.Unlock()
-	if cause != nil {
-		h.tok.ReportFailure(cause)
+	return h.failure
+}
+
+func (h *h2ConnHealth) writeError(err error) {
+	if err == nil {
+		return
+	}
+	if cause := h.classifyWriteError(err, 0, false); cause != nil {
+		h.reportFailure(cause)
 	}
 }
 
@@ -217,10 +269,14 @@ func (h *h2ConnHealth) localCloseRequested() {
 	h.mu.Unlock()
 }
 
-// closing 由 trackedConn.Close 调用。h2 在协议错误、PING 超时和空闲清理时都会走到这里；
-// 只有仍有未完成或半截入站帧的连接才把关闭当作故障。
-func (h *h2ConnHealth) closing() {
+// closeVerdict 在健康器锁内形成关闭终态并返回故障原因；nil 表示正常结束。它只形成
+// 结论不通知，调用方必须先发布关闭结果再投递，保证通知里的重入 Close 不会自等待。
+func (h *h2ConnHealth) closeVerdict() error {
+	if h == nil {
+		return nil
+	}
 	h.mu.Lock()
+	defer h.mu.Unlock()
 	if !h.localClose && !h.failed {
 		switch {
 		case h.in.partial():
@@ -231,8 +287,36 @@ func (h *h2ConnHealth) closing() {
 			h.failure = fmt.Errorf("http2: connection closed with %d active streams", h.activeEvidenceLocked())
 		}
 	}
-	cause := h.failure
-	h.mu.Unlock()
+	if h.failed {
+		return h.failure
+	}
+	return nil
+}
+
+// pendingForIdleClose 报告连接仍带有尚未形成终态的流证据或未完成的出站头。这种连接
+// 不能走普通空闲关闭：关闭方会把它当成故障归因，而空闲回收不是故障来源。
+func (h *h2ConnHealth) pendingForIdleClose() bool {
+	if h == nil {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.localClose || h.failed {
+		return false
+	}
+	return h.unregisteredOutboundHeaders() || h.activeEvidenceLocked() > 0
+}
+
+// closing 由 trackedConn.Close 调用。h2 在协议错误、PING 超时和空闲清理时都会走到这里；
+// 只有仍有未完成或半截入站帧的连接才把关闭当作故障。
+func (h *h2ConnHealth) closing() {
+	if h == nil {
+		return
+	}
+	cause := h.closeVerdict()
+	if h.tok == nil {
+		return
+	}
 	if cause != nil {
 		h.tok.ReportFailure(cause)
 	} else {

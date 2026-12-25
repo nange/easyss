@@ -1,7 +1,6 @@
 package connpool
 
 import (
-	"io"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -111,12 +110,12 @@ type transportSlot struct {
 	probeConn *Conn
 }
 
-// RegisterConn 实现 Gen：登记这一代当前的连接身份，并按代重置轮换状态。
-func (g *slotTransport) RegisterConn(c io.Closer) *Conn {
-	if g == nil {
+// RegisterConn 实现 Gen：发布适配器预构造的连接令牌，并按代重置轮换状态。
+// 这一代已开始关闭时不发布并返回 nil，迟到拨号由适配器自行关闭。
+func (g *slotTransport) RegisterConn(tok *Conn) *Conn {
+	if g == nil || tok == nil {
 		return nil
 	}
-	tok := NewConn(c)
 	if g.slot == nil {
 		g.conn.Store(tok)
 		g.poolAlive.Store(true)
@@ -127,7 +126,7 @@ func (g *slotTransport) RegisterConn(c io.Closer) *Conn {
 	s.genMu.Lock()
 	if g.state >= genClosing {
 		s.genMu.Unlock()
-		return tok
+		return nil
 	}
 	s.adoptLocked(g)
 	// 用 Swap 而非 Store：归还非 nil 说明这一代已登记过连接——连接满流时 net/http 会

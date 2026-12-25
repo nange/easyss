@@ -89,9 +89,9 @@ func TestInternalDialTimeoutSourceSurvivesCallerCancelBeforeReturn(t *testing.T)
 
 type retiredTestGen struct{ registered atomic.Int32 }
 
-func (g *retiredTestGen) RegisterConn(c io.Closer) *connpool.Conn {
+func (g *retiredTestGen) RegisterConn(tok *connpool.Conn) *connpool.Conn {
 	g.registered.Add(1)
-	return connpool.NewConn(c)
+	return tok
 }
 func (g *retiredTestGen) Retire(*connpool.Conn) {}
 

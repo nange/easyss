@@ -330,8 +330,7 @@ type captureH2Gen struct {
 	toks []*connpool.Conn
 }
 
-func (g *captureH2Gen) RegisterConn(c io.Closer) *connpool.Conn {
-	tok := connpool.NewConn(c)
+func (g *captureH2Gen) RegisterConn(tok *connpool.Conn) *connpool.Conn {
 	g.mu.Lock()
 	g.toks = append(g.toks, tok)
 	g.mu.Unlock()

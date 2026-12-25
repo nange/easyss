@@ -144,7 +144,7 @@ func TestRetiredGenerationWaitsForLeaseAndRoundTrip(t *testing.T) {
 		require.Fail(t, "RoundTrip never entered old pool")
 	}
 	oldGen := ps.gen.Load()
-	tok := oldGen.RegisterConn(&countingConn{})
+	tok := oldGen.RegisterConn(NewConn(&countingConn{}))
 
 	oldGen.Retire(tok)
 	require.NotSame(t, oldGen, ps.slot.generation(), "natural connection retire must advance the slot generation")
@@ -190,7 +190,7 @@ func TestTransportCloseForceClosesRetiredLeasedGeneration(t *testing.T) {
 	oldPool := f.pool(0)
 	stream, ps := openOwnerStream(t, tr)
 	oldGen := ps.gen.Load()
-	tok := oldGen.RegisterConn(&countingConn{})
+	tok := oldGen.RegisterConn(NewConn(&countingConn{}))
 
 	oldGen.Retire(tok)
 	{
@@ -229,7 +229,7 @@ func TestTransportCloseCoversConcurrentRetirement(t *testing.T) {
 	oldPool := f.pool(0)
 	stream, ps := openOwnerStream(t, tr)
 	oldGen := ps.gen.Load()
-	tok := oldGen.RegisterConn(&countingConn{})
+	tok := oldGen.RegisterConn(NewConn(&countingConn{}))
 
 	retireDone := make(chan struct{})
 	go func() {

@@ -467,7 +467,7 @@ func TestH3RegisterConnResetsConnectionState(t *testing.T) {
 	s.expireAt.Store(time.Now().Add(-time.Minute).UnixNano())
 	s.connBytes.Store(config.HTTP3ConnMaxBytes)
 
-	tok := gen.RegisterConn(&countingConn{})
+	tok := gen.RegisterConn(NewConn(&countingConn{}))
 	require.False(t, tok == nil || gen.conn.Load() != tok, "RegisterConn must publish the connection identity on the current generation")
 	require.False(t, s.degraded.Load() || s.expiring.Load() || s.reverify.Load(), "connection-scoped marks survived RegisterConn: degraded=%v expiring=%v reverify=%v", s.degraded.Load(), s.expiring.Load(), s.reverify.Load())
 	{
@@ -489,7 +489,7 @@ func TestH3RegisterConnOnRetiredGenerationIsIgnored(t *testing.T) {
 	s.expireAt.Store(12345)
 	s.connBytes.Store(67890)
 
-	oldGen.RegisterConn(&countingConn{})
+	oldGen.RegisterConn(NewConn(&countingConn{}))
 
 	require.False(t, s.expireAt.Load() != 12345 || s.connBytes.Load() != 67890, "late RegisterConn touched the current slot state: expireAt=%d connBytes=%d", s.expireAt.Load(), s.connBytes.Load())
 	require.Nil(t, s.connIdentity(), "late RegisterConn must not publish an identity on the current generation")
@@ -501,7 +501,7 @@ func TestH3LateOldConnRetireKeepsNewGeneration(t *testing.T) {
 	s := sched.slots[0]
 	setPoolAlive(sched.slots[0], true)
 	oldGen := s.generation()
-	oldTok := oldGen.RegisterConn(&countingConn{})
+	oldTok := oldGen.RegisterConn(NewConn(&countingConn{}))
 
 	// 唯一槽位到期后原地换代；旧池由槽位所有者异步关闭。
 	oldPool := f.pool(0)
@@ -519,7 +519,7 @@ func TestH3LateOldConnRetireKeepsNewGeneration(t *testing.T) {
 	}
 
 	newGen := s.generation()
-	newTok := newGen.RegisterConn(&countingConn{})
+	newTok := newGen.RegisterConn(NewConn(&countingConn{}))
 	closedBefore = f.closed()
 	oldGen.Retire(oldTok)
 
@@ -537,7 +537,7 @@ func TestH3ConnRetireResetsStateAndIgnoresReplacedToken(t *testing.T) {
 		sched, _ := newH3Fixture(t, 8)
 		s := sched.slots[0]
 		gen := s.generation()
-		tok := gen.RegisterConn(&countingConn{})
+		tok := gen.RegisterConn(NewConn(&countingConn{}))
 		s.degraded.Store(true)
 		s.expiring.Store(true)
 		s.expireAt.Store(time.Now().Add(-time.Minute).UnixNano())
@@ -554,8 +554,8 @@ func TestH3ConnRetireResetsStateAndIgnoresReplacedToken(t *testing.T) {
 		sched, _ := newH3Fixture(t, 8)
 		s := sched.slots[0]
 		gen := s.generation()
-		oldTok := gen.RegisterConn(&countingConn{})
-		newTok := gen.RegisterConn(&countingConn{})
+		oldTok := gen.RegisterConn(NewConn(&countingConn{}))
+		newTok := gen.RegisterConn(NewConn(&countingConn{}))
 
 		gen.Retire(oldTok)
 
