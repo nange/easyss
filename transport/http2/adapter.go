@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	utls "github.com/refraction-networking/utls"
@@ -37,6 +39,8 @@ type Config struct {
 	ProbeToken string
 	// OnResponse 观察响应头；nil 表示不观察。
 	OnResponse func(*http.Response)
+	// closeHook 仅用于测试在连接关闭取证前制造确定的调度窗口，生产为 nil。
+	closeHook func()
 }
 
 // New 构建 HTTP/2 传输。nil 的 TLSConfig 会让拨号 panic，直接拒绝。
@@ -53,9 +57,10 @@ func New(cfg Config) (transport.Transport, error) {
 
 	return connpool.NewH2(connpool.H2Config{
 		Factory: &factory{
-			tlsCfg:   cfg.TLSConfig,
-			timeouts: timeouts,
-			dial:     dialContext,
+			tlsCfg:    cfg.TLSConfig,
+			timeouts:  timeouts,
+			dial:      dialContext,
+			closeHook: cfg.closeHook,
 		},
 		ServerURL:         cfg.ServerURL,
 		MaxSlotCount:      cfg.MaxSlotCount,
@@ -71,13 +76,15 @@ func New(cfg Config) (transport.Transport, error) {
 
 // factory 为引擎的每个槽位造一代 net/http 池。
 type factory struct {
-	tlsCfg   *utls.Config
-	timeouts config.Timeouts
-	dial     func(context.Context, string, string) (net.Conn, error)
+	tlsCfg    *utls.Config
+	timeouts  config.Timeouts
+	dial      func(context.Context, string, string) (net.Conn, error)
+	closeHook func()
 }
 
 func (f *factory) NewPool(g connpool.Gen) connpool.Pool {
 	gate := &dialGate{}
+	gate.beforeClose = f.closeHook
 	return &netHTTPPool{
 		t:    buildTransportWithGate(g, gate, f.tlsCfg, f.timeouts, f.dial),
 		gate: gate,
@@ -88,12 +95,13 @@ func (f *factory) NewPool(g connpool.Gen) connpool.Pool {
 // 已经完成握手的连接登记回旧代。conns 记录仍由 net/http 持有的连接，Close 时需要
 // 越过 net/http 的异步流清理直接关闭它们。
 type dialGate struct {
-	mu         sync.Mutex
-	retired    bool
-	conns      map[*trackedConn]struct{}
-	dialCtx    context.Context
-	dialCancel context.CancelFunc
-	dials      sync.WaitGroup
+	mu          sync.Mutex
+	retired     bool
+	conns       map[*trackedConn]struct{}
+	beforeClose func()
+	dialCtx     context.Context
+	dialCancel  context.CancelFunc
+	dials       sync.WaitGroup
 }
 
 func (g *dialGate) retire() {
@@ -190,7 +198,62 @@ func (p *netHTTPPool) RoundTrip(req *http.Request) (*http.Response, error) {
 	if p.gate != nil && !p.gate.allowsDial() {
 		return nil, errHTTP2PoolRetired
 	}
-	return p.t.RoundTrip(req)
+	ev := connpool.StreamEvidenceFromContext(req.Context())
+	if ev == nil {
+		ev = alwaysActiveEvidence{}
+	}
+	binding := newH2StreamBinding(ev)
+	req = withH2StreamEvidence(req, binding)
+	resp, err := p.t.RoundTrip(req)
+	if resp != nil {
+		// 响应读取与请求写入并发：把绑定发布放在响应可见之前，避免调用方先形成本地结论。
+		<-binding.headersDone
+	}
+	return resp, err
+}
+
+type alwaysActiveEvidence struct{}
+
+func (alwaysActiveEvidence) LocalEnded() bool { return false }
+
+type h2StreamBinding struct {
+	ev          connpool.StreamEvidence
+	conn        atomic.Pointer[trackedConn]
+	bound       atomic.Bool
+	headersDone chan struct{}
+	headersOnce sync.Once
+}
+
+func newH2StreamBinding(ev connpool.StreamEvidence) *h2StreamBinding {
+	return &h2StreamBinding{ev: ev, headersDone: make(chan struct{})}
+}
+
+func (b *h2StreamBinding) markHeadersWritten() {
+	b.headersOnce.Do(func() { close(b.headersDone) })
+}
+
+// withH2StreamEvidence 在请求头编码与写出期间把流身份绑定到池的本地结论状态：先经
+// WroteHeaderField 登记，健康器观察到新 HEADERS 帧头时立即发布，不等待 WroteHeaders。
+func withH2StreamEvidence(req *http.Request, binding *h2StreamBinding) *http.Request {
+	trace := &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) {
+			if conn, ok := info.Conn.(*trackedConn); ok {
+				binding.conn.Store(conn)
+			}
+		},
+		WroteHeaderField: func(string, []string) {
+			if conn := binding.conn.Load(); conn != nil && conn.health != nil {
+				conn.health.reserveStreamEvidence(binding)
+			}
+		},
+		WroteHeaders: func() {
+			defer binding.markHeadersWritten()
+			if conn := binding.conn.Load(); conn != nil && conn.health != nil {
+				conn.health.finishHeaderBinding(binding)
+			}
+		},
+	}
+	return req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
 }
 
 // RetireNewDials 关闭旧池的拨号入口：已在 t.RoundTrip 内排队或重试的请求会在下一次
@@ -367,6 +430,9 @@ func (c *trackedConn) Close() error {
 	// 先换届再关：uTLS 的 Close 会先发 close_notify，对端不响应时最坏要等到写截止时间
 	// （5s）。这期间旧身份若还在，迟到的拨号会在同一代里再拨一条。
 	c.closeOnce.Do(func() {
+		if c.gate != nil && c.gate.beforeClose != nil {
+			c.gate.beforeClose()
+		}
 		if c.health != nil {
 			c.health.closing()
 		}

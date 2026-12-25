@@ -64,6 +64,8 @@ type stats struct {
 	slotGrownH3       atomic.Int64
 	// streamsDrained 统计被 relay 排空机制提前关闭的流数：待驱逐槽位上的空闲流在完整空闲超时前被关闭。
 	streamsDrained atomic.Int64
+	// streamVerdictTimeouts 统计等待连接终态的保留窗口到期、仍未获得结论的流数。
+	streamVerdictTimeouts atomic.Int64
 	// secondConnInGeneration 统计 net/http 在同一代连接池里再拨一条连接的次数（达到服务端并发流
 	// 上限时它会让出 MaxConnsPerHost 计数）。非 0 表示这一代发生过身份顶替，判死必须按流记下的
 	// GotConn 身份而不是这一代的当前身份。
@@ -171,10 +173,11 @@ func RecordSlotProbeSlow() { g.slotProbeSlow.Add(1) }
 func RecordSlotProbeUnsupported() {
 	g.slotProbeUnsupported.Add(1)
 }
-func RecordSlotGrownPriority() { g.slotGrownPriority.Add(1) }
-func RecordSlotGrownBulk()     { g.slotGrownBulk.Add(1) }
-func RecordSlotGrownH3()       { g.slotGrownH3.Add(1) }
-func RecordStreamDrained()     { g.streamsDrained.Add(1) }
+func RecordSlotGrownPriority()    { g.slotGrownPriority.Add(1) }
+func RecordSlotGrownBulk()        { g.slotGrownBulk.Add(1) }
+func RecordSlotGrownH3()          { g.slotGrownH3.Add(1) }
+func RecordStreamDrained()        { g.streamsDrained.Add(1) }
+func RecordStreamVerdictTimeout() { g.streamVerdictTimeouts.Add(1) }
 
 func RecordSecondConnInGeneration() { g.secondConnInGeneration.Add(1) }
 
@@ -274,6 +277,7 @@ var counters = []counter{
 	{&g.slotGrownBulk, func(s *Snapshot) *int64 { return &s.SlotGrownBulk }},
 	{&g.slotGrownH3, func(s *Snapshot) *int64 { return &s.SlotGrownH3 }},
 	{&g.streamsDrained, func(s *Snapshot) *int64 { return &s.StreamsDrained }},
+	{&g.streamVerdictTimeouts, func(s *Snapshot) *int64 { return &s.StreamVerdictTimeouts }},
 	{&g.h2Down, func(s *Snapshot) *int64 { return &s.H2Down }},
 	{&g.h3Rescue, func(s *Snapshot) *int64 { return &s.H3Rescue }},
 	{&g.h3RescueOK, func(s *Snapshot) *int64 { return &s.H3RescueOK }},
@@ -381,6 +385,7 @@ type TransportHealthStats struct {
 	SlotGrownBulk          int64 `json:"slot_grown_bulk"`
 	SlotGrownH3            int64 `json:"slot_grown_h3"`
 	StreamsDrained         int64 `json:"streams_drained"`
+	StreamVerdictTimeouts  int64 `json:"stream_verdict_timeouts"`
 
 	// HTTP/3 降级与救援。
 	H2Down        int64 `json:"h2_down,omitempty"`

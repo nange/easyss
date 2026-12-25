@@ -290,6 +290,7 @@ func TestSnapshotJSONKeys(t *testing.T) {
 		"slot_retired_degraded",
 		"start_time",
 		"streams_drained",
+		"stream_verdict_timeouts",
 		"suspend_detected",
 		"suspend_reverify_alive",
 		"suspend_reverify_replaced",

@@ -22,6 +22,12 @@ func newHealthForTest() (*h2ConnHealth, *connpool.Conn) {
 	return newH2ConnHealth(tok), tok
 }
 
+func activeEvidenceForTest(h *h2ConnHealth) int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.activeEvidenceLocked()
+}
+
 func makeFrame(kind, flags byte, stream uint32, payload []byte) []byte {
 	frame := make([]byte, h2FrameHeaderSize+len(payload))
 	frame[0] = byte(len(payload) >> 16)
@@ -52,10 +58,10 @@ func TestConnHealthIgnoresIdleAndCompletedClose(t *testing.T) {
 	t.Parallel()
 	h, tok := newHealthForTest()
 	openStreamForTest(h, 1)
-	require.Equal(t, 1, tok.ActiveStreams())
+	require.Equal(t, 1, activeEvidenceForTest(h))
 	h.observeRead(makeFrame(h2FrameHeaders, h2FlagEndStream, 1, nil))
 	h.observeRead(makeFrame(h2FrameHeaders, h2FlagEndStream, 3, nil)) // server trailers/extra END_STREAM on unknown stream
-	require.Zero(t, tok.ActiveStreams())
+	require.Zero(t, activeEvidenceForTest(h))
 
 	h.closing()
 	h.readError(io.EOF)
@@ -160,7 +166,7 @@ func TestConnHealthPartialOutboundHeadersFailOnIOError(t *testing.T) {
 			frame := makeFrame(h2FrameHeaders, 0, 1, []byte("headers"))
 			h.observeWrite(frame[:h2FrameHeaderSize-1])
 			require.True(t, h.out.partial(), "test must stop inside the outbound frame header")
-			require.Zero(t, tok.ActiveStreams(), "an incomplete outbound header is not an active stream yet")
+			require.Zero(t, activeEvidenceForTest(h), "an incomplete outbound header is not an active stream yet")
 			require.NoError(t, tok.Failure(), "an unfinished frame alone is not failure evidence")
 
 			tc.terminate(h)
@@ -186,7 +192,7 @@ func TestConnHealthGracefulGoAwayWithPartialOutboundDataIsNotFailure(t *testing.
 			data := makeFrame(h2FrameData, 0, 1, []byte("payload"))
 			h.observeWrite(data[:h2FrameHeaderSize-1])
 			h.observeRead(makeFrame(h2FrameGoAway, 0, 0, goAwayPayload(0, 0)))
-			require.Zero(t, tok.ActiveStreams(), "graceful GOAWAY drained the only stream")
+			require.Zero(t, activeEvidenceForTest(h), "graceful GOAWAY drained the only stream")
 			require.True(t, h.out.partial(), "test must leave an outbound DATA frame unfinished")
 
 			tc.terminate(h)
@@ -212,7 +218,7 @@ func TestConnHealthGracefulGoAwayIgnoresLatePartialHeaders(t *testing.T) {
 			h.observeWrite(testH2Preface)
 			frame := makeFrame(h2FrameHeaders, 0, 1, []byte("headers"))
 			h.observeWrite(frame[:h2FrameHeaderSize-1])
-			require.Zero(t, tok.ActiveStreams(), "the late HEADERS was never accepted as an active stream")
+			require.Zero(t, activeEvidenceForTest(h), "the late HEADERS was never accepted as an active stream")
 			require.True(t, h.out.partial(), "test must leave a late outbound HEADERS unfinished")
 
 			tc.terminate(h)
@@ -261,7 +267,7 @@ func TestTrackedWritePartialOutboundHeaderFails(t *testing.T) {
 	n, err := tracked.Write(makeFrame(h2FrameHeaders, 0, 1, []byte("headers")))
 	require.Equal(t, h2FrameHeaderSize-1, n)
 	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
-	require.Zero(t, tok.ActiveStreams(), "the stream is not registered before its HEADERS header is complete")
+	require.Zero(t, activeEvidenceForTest(h), "the stream is not registered before its HEADERS header is complete")
 	require.Error(t, tok.Failure(), "a non-retryable partial write inside HEADERS must fail the connection")
 }
 

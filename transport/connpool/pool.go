@@ -51,9 +51,6 @@ type Conn struct {
 	closeErr  error
 	// invalidated 认领按连接身份的失效，保证同一令牌只触发一次关闭/换代。
 	invalidated atomic.Bool
-	// activeStreams 由连接所有者同步已从协议层看到的未完成请求流数，用于判断是否还值得
-	// 在调用方 Close 后继续等待连接结论。
-	activeStreams atomic.Int64
 
 	doneMu     sync.Mutex
 	done       bool
@@ -64,6 +61,54 @@ type Conn struct {
 type connFailureSub struct {
 	once sync.Once
 	fn   func(error)
+}
+
+// endWatch 是一次连接终态订阅。Cancel 与 Conn.finish 共用 doneMu，原子决定是故障先送达
+// （返回 cause）还是退订成功（本地结论先到，后续故障不再回调本流）。
+type endWatch struct {
+	c   *Conn
+	sub *connFailureSub
+}
+
+// WatchEnded 订阅连接终结但不立即回调：若连接已有终态，直接返回 cause 与 ended=true；
+// 否则返回订阅句柄，终态到达时异步调用 fn。
+func (c *Conn) WatchEnded(fn func(*endWatch, error)) (w *endWatch, cause error, ended bool) {
+	if c == nil || fn == nil {
+		return nil, nil, true
+	}
+	sub := &connFailureSub{}
+	w = &endWatch{c: c, sub: sub}
+	sub.fn = func(cause error) { fn(w, cause) }
+	c.doneMu.Lock()
+	if c.done {
+		cause := c.failureErr
+		c.doneMu.Unlock()
+		return nil, cause, true
+	}
+	if c.failureSub == nil {
+		c.failureSub = make(map[*connFailureSub]struct{})
+	}
+	c.failureSub[sub] = struct{}{}
+	c.doneMu.Unlock()
+	return w, nil, false
+}
+
+// Cancel 原子退订：若连接已确认故障则返回 cause（故障先到），否则删除订阅并返回 nil
+// （本地结论先到，后续 finish 不会再调用本流回调）。
+func (w *endWatch) Cancel() (cause error, failed bool) {
+	if w == nil || w.c == nil {
+		return nil, false
+	}
+	c := w.c
+	c.doneMu.Lock()
+	delete(c.failureSub, w.sub)
+	if c.done {
+		cause := c.failureErr
+		c.doneMu.Unlock()
+		return cause, cause != nil
+	}
+	c.doneMu.Unlock()
+	return nil, false
 }
 
 // NewConn 把一条底层连接包装成身份令牌。
@@ -132,21 +177,6 @@ func (c *Conn) Ended() bool {
 	return c.done
 }
 
-// SetActiveStreams 由连接所有者记录协议层尚未结束的请求流数。
-func (c *Conn) SetActiveStreams(n int) {
-	if c != nil && n >= 0 {
-		c.activeStreams.Store(int64(n))
-	}
-}
-
-// ActiveStreams 返回连接所有者最近一次观察到的未完成请求流数。
-func (c *Conn) ActiveStreams() int {
-	if c == nil {
-		return 0
-	}
-	return int(c.activeStreams.Load())
-}
-
 // Failure 返回连接所有者已经确认的故障；nil 表示尚未确认。
 func (c *Conn) Failure() error {
 	if c == nil {
@@ -163,31 +193,18 @@ func (c *Conn) OnEnded(fn func(error)) (stop func()) {
 	if c == nil || fn == nil {
 		return func() {}
 	}
-	sub := &connFailureSub{fn: fn}
-	c.doneMu.Lock()
-	if c.done {
-		cause := c.failureErr
-		c.doneMu.Unlock()
-		sub.once.Do(func() { fn(cause) })
+	w, cause, ended := c.WatchEnded(func(_ *endWatch, cause error) { fn(cause) })
+	if ended {
+		fn(cause)
 		return func() {}
 	}
-	if c.failureSub == nil {
-		c.failureSub = make(map[*connFailureSub]struct{})
-	}
-	c.failureSub[sub] = struct{}{}
-	c.doneMu.Unlock()
 	var once sync.Once
 	return func() {
 		once.Do(func() {
-			c.doneMu.Lock()
-			delete(c.failureSub, sub)
-			done, cause := c.done, c.failureErr
-			c.doneMu.Unlock()
-			sub.once.Do(func() {
-				if done && cause != nil {
-					fn(cause)
-				}
-			})
+			cause, failed := w.Cancel()
+			if failed {
+				w.sub.once.Do(func() { fn(cause) })
+			}
 		})
 	}
 }
