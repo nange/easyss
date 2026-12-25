@@ -74,7 +74,7 @@ func runTunHelper(httpAddr, fdSocketPath, logFilePath, logLevel string) int {
 
 	// 父进程阻塞在 ReceiveFd 等 helper 连套接字；在能发送 fd 之前就放弃的 helper 必须自己敲它，
 	// 否则父进程要空等到 30 秒 accept 超时。
-	h := &tunHelper{fd: -1}
+	h := &tunHelper{fd: -1, ops: defaultOps()}
 	defer func() {
 		if !h.fdSent {
 			notifyStartFailure(fdSocketPath, h.failure)
@@ -88,10 +88,14 @@ func runTunHelper(httpAddr, fdSocketPath, logFilePath, logLevel string) int {
 	if err != nil {
 		return h.fail(step, err)
 	}
-	defer h.cleanup()
+	defer func() {
+		if err := h.cleanup(); err != nil {
+			log.Error("[TUN-HELPER] cleanup", "err", err)
+		}
+	}()
 
-	if err := h.configure(); err != nil {
-		return h.fail("run create script", err)
+	if step, err := h.configure(); err != nil {
+		return h.fail(step, err)
 	}
 	if err := h.sendFD(fdSocketPath); err != nil {
 		return h.fail("send fd to parent", err)

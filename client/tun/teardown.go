@@ -103,7 +103,7 @@ func (m *Manager) teardown(reason TeardownReason, owner Owner) error {
 
 	// 仅在本次会话改过系统 DNS 时才恢复：darwin 上恢复从未动过的 DNS 会清空 DHCP
 	// 提供的服务器。
-	if dnsTouched && manageSystemDNS() {
+	if dnsTouched && managesSystemDNSFor(m.plat.dns.kind) {
 		if err := m.plat.restoreDNS(m); err != nil {
 			log.Warn("[TUN] restore system dns", "reason", reason.String(), "err", err)
 			errs = append(errs, err)

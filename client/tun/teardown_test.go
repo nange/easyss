@@ -4,6 +4,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/nange/easyss/v3/util"
 	"github.com/stretchr/testify/require"
 )
 
@@ -27,7 +28,7 @@ func stubTeardownHooks(m *Manager) *teardownRecorder {
 	m.plat.saveDNS = func(m *Manager) error {
 		// 与真实实现一致：只有真的改过系统 DNS 时 dnsChanged 才为 true，
 		// 而 teardown 只恢复"改过"的那一次。
-		m.originDNS = []string{"192.168.1.1"}
+		m.originDNS = util.DNSOrigin{Servers: []string{"192.168.1.1"}, Trusted: true}
 		m.dnsChanged = true
 		return nil
 	}

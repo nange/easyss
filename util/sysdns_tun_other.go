@@ -2,7 +2,10 @@
 
 package util
 
-import "slices"
+import (
+	"fmt"
+	"slices"
+)
 
 // 除 Linux 外的平台按网络服务/连接维护 DNS 并经由路由表解析，因此 TUN 路由会把
 // 查询带入隧道，不需要任何按链路（per-link）的解析器状态。
@@ -15,9 +18,13 @@ func EnsureSysDNSForTun(_ string, _ []string) error {
 	return nil
 }
 
-// RestoreSysDNSForTun 恢复 TUN 启动前保存的 DNS 服务器。
-func RestoreSysDNSForTun(_ string, origin []string) error {
-	if len(origin) == 0 {
+// RestoreSysDNSOriginForTun 恢复 TUN 启动前保存的 DNS 服务器；macOS 的空 origin 仍映射为
+// networksetup 的 Empty 语义。
+func RestoreSysDNSOriginForTun(_ string, origin DNSOrigin) error {
+	if !origin.Trusted {
+		return fmt.Errorf("%w: refusing to restore system dns", ErrDNSOriginUntrusted)
+	}
+	if len(origin.Servers) == 0 {
 		return SetSysDNS([]string{"empty"})
 	}
 
@@ -25,8 +32,8 @@ func RestoreSysDNSForTun(_ string, origin []string) error {
 	if err != nil {
 		return err
 	}
-	if slices.Equal(curr, origin) {
+	if slices.Equal(curr, origin.Servers) {
 		return nil
 	}
-	return SetSysDNS(origin)
+	return SetSysDNS(origin.Servers)
 }

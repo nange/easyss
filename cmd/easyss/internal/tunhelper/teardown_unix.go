@@ -9,6 +9,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/nange/easyss/v3/client/proxy"
 	"github.com/nange/easyss/v3/client/tun"
 	"github.com/nange/easyss/v3/log"
 	"github.com/nange/easyss/v3/util"
@@ -44,9 +45,9 @@ func waitTunHelperExit(lockPath string, timeout time.Duration) error {
 	}
 }
 
-// defaultOps 返回生产实现：控制锁、路由探测与提权回滚。
+// defaultOps 返回生产实现：控制锁、路由探测、提权回滚与系统 DNS。
 func defaultOps() ops {
-	return ops{
+	o := ops{
 		lockPath: tunControlLockPath,
 		probe: func(device, tunGW string) (string, bool) {
 			return probeTunRouteResidue(util.Command, device, tunGW)
@@ -64,7 +65,19 @@ func defaultOps() ops {
 				LocalGatewayV6: dev.LocalGatewayV6,
 			})
 		},
+		openDevice:    openTunDevice,
+		sleep:         time.Sleep,
+		closeScript:   runCloseScript,
+		createScript:  runCreateScript,
+		readSysDNS:    util.ReadSysDNSOrigin,
+		setSysDNS:     util.SetSysDNSForTun,
+		ensureSysDNS:  util.EnsureSysDNSForTun,
+		restoreSysDNS: util.RestoreSysDNSOriginForTun,
 	}
+	o.cleanupRoutes = func(o ops, device string, cfg *proxy.TunConfig) error {
+		return cleanupTunRoutes(o, device, cfg)
+	}
+	return o
 }
 
 // 等 helper 释放控制锁后自己复核一遍路由表。等不到 helper 也往下走：复核会自己发现残留。

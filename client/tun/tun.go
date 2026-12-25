@@ -40,6 +40,7 @@ type platform struct {
 	settle      func()
 	// ifaceMTU 返回接口实际生效的 MTU；Windows 上 net.Interface.MTU 并不是它（见 ifacemtu_windows.go）。
 	ifaceMTU func(string) (int, error)
+	dns      dnsPlatform
 }
 
 func defaultPlatform() platform {
@@ -52,7 +53,43 @@ func defaultPlatform() platform {
 		engineStop:  func(reason string) { stopEngine(reason) },
 		settle:      func() { time.Sleep(500 * time.Millisecond) },
 		ifaceMTU:    interfaceMTU,
+		dns:         defaultDNSPlatform(),
 	}
+}
+
+// dnsPlatform 是 TUN 会话的系统 DNS 依赖；kind 决定保存/恢复分支，生产默认由
+// defaultDNSPlatform 按运行平台填充，测试替换整组函数即可断言调用与错误传播。
+type dnsPlatform struct {
+	kind       ScriptPlatform
+	readOrigin func() (util.DNSOrigin, error)
+	setSysDNS  func([]string) error
+	setForTun  func(tunDevice string, servers []string) error
+	restore    func(tunDevice string, origin util.DNSOrigin) error
+}
+
+func defaultDNSPlatform() dnsPlatform {
+	p := Platform()
+	d := dnsPlatform{
+		kind:       p,
+		readOrigin: readSysDNSElevated,
+		setSysDNS:  setSysDNSElevated,
+		setForTun:  util.SetSysDNSForTun,
+	}
+	switch p {
+	case PlatformLinux:
+		d.restore = func(tunDevice string, origin util.DNSOrigin) error {
+			return util.RestoreSysDNSOriginForTun(tunDevice, origin)
+		}
+	case PlatformDarwin:
+		d.restore = func(_ string, origin util.DNSOrigin) error {
+			return restoreDarwinSysDNS(origin, readSysDNSElevated, setSysDNSElevated)
+		}
+	default:
+		d.restore = func(_ string, origin util.DNSOrigin) error {
+			return util.RestoreSysDNSOriginForTun("", origin)
+		}
+	}
+	return d
 }
 
 type Config struct {
@@ -89,8 +126,8 @@ type DeviceConfig struct {
 type Manager struct {
 	cfg        Config
 	dev        DeviceConfig
-	originDNS  []string // TUN 启动前的原始系统 DNS（仅 darwin/linux）
-	dnsChanged bool     // saveAndSetDNSStep 是否尝试过改动系统 DNS（即使中途失败也会置位，供回滚判断）
+	originDNS  util.DNSOrigin // TUN 启动前的原始系统 DNS 及其可信状态（仅 darwin/linux）
+	dnsChanged bool           // 本次会话是否进入过可能修改系统 DNS 的调用（失败也可能已部分写入）
 	icmpH      *ICMPHandler
 
 	// mu 保护下面的生命周期字段：Start 在后台 goroutine 上运行，Stop 可能来自托盘或退出路径。
@@ -406,12 +443,12 @@ func (m *Manager) startEngine(key *engine.Key) error {
 
 // configureLocalDevice 处理本进程拥有设备的分支：保存 DNS、标记 deviceUp 并执行创建脚本。
 func (m *Manager) configureLocalDevice() error {
-	if manageSystemDNS() {
+	if managesSystemDNSFor(m.plat.dns.kind) {
 		if err := m.plat.saveDNS(m); err != nil {
 			log.Warn("[TUN] set system dns", "err", err)
 		}
 		m.mu.Lock()
-		m.dnsTouched = true
+		m.dnsTouched = m.dnsChanged
 		m.mu.Unlock()
 	}
 
@@ -624,68 +661,98 @@ func CleanupTunDevice(cfg Config) error {
 }
 
 func (m *Manager) saveAndSetDNSStep() error {
-	origin, err := util.SysDNS()
-	if err != nil {
-		return err
-	}
-	m.originDNS = origin
+	m.originDNS = util.DNSOrigin{}
 	m.dnsChanged = false
-
 	if m.cfg.DNSServer == "" {
 		return nil
 	}
 
-	var setErr error
-	if runtime.GOOS == "linux" {
-		// Linux 还必须把解析器固定到 TUN 设备：只配 DNS 服务器的话，查询 socket 会绑定
-		// 到那条物理链路，从物理网卡发出而绕过隧道（见 util.SetSysDNSForTun）。
-		setErr = util.SetSysDNSForTun(m.dev.Device, []string{m.cfg.DNSServer})
-	} else if len(origin) == 0 {
-		// Darwin：只在系统没有自定义 DNS（用 DHCP 提供的）时才覆盖，恢复从未动过的 DNS 会清空它。
-		setErr = util.SetSysDNS([]string{m.cfg.DNSServer})
-	} else {
+	d := m.plat.dns
+	switch d.kind {
+	case PlatformLinux, PlatformDarwin:
+	default:
 		return nil
 	}
 
+	origin, err := d.readOrigin()
+	if err != nil {
+		m.originDNS = util.DNSOrigin{}
+		return fmt.Errorf("read system dns: %w", err)
+	}
+	m.originDNS = origin
+	if !origin.Trusted {
+		m.originDNS = util.DNSOrigin{}
+		return fmt.Errorf("read system dns: %w", util.ErrDNSOriginUntrusted)
+	}
+
+	if d.kind == PlatformLinux {
+		// Linux 还必须把解析器固定到 TUN 设备：只配 DNS 服务器的话，查询 socket 会绑定
+		// 到那条物理链路，从物理网卡发出而绕过隧道（见 util.SetSysDNSForTun）。
+		// 调用前就标记：写失败也可能已改掉其中一个存储，回滚必须尝试恢复。
+		m.dnsChanged = true
+		if err := d.setForTun(m.dev.Device, []string{m.cfg.DNSServer}); err != nil {
+			return fmt.Errorf("set system dns for tun: %w", err)
+		}
+		return nil
+	}
+
+	// Darwin：只在系统没有自定义 DNS（用 DHCP 提供的）时才覆盖，恢复从未动过的 DNS 会清空它。
+	if len(origin.Servers) > 0 {
+		return nil
+	}
 	m.dnsChanged = true
-	return setErr
+	if err := d.setSysDNS([]string{m.cfg.DNSServer}); err != nil {
+		return fmt.Errorf("set system dns: %w", err)
+	}
+	return nil
 }
 
 func (m *Manager) restoreDNSStep() error {
 	if !m.dnsChanged {
 		return nil
 	}
-
-	if runtime.GOOS == "linux" {
-		return util.RestoreSysDNSForTun(m.dev.Device, m.originDNS)
-	}
-
-	if len(m.originDNS) == 0 {
-		return setSysDNSWithElevation([]string{"empty"})
-	}
-
-	curr, err := sysDNSWithElevation()
-	if err != nil {
-		return err
-	}
-	if !stringSliceEqual(m.originDNS, curr) {
-		return setSysDNSWithElevation(m.originDNS)
-	}
-	return nil
+	return m.plat.dns.restore(m.dev.Device, m.originDNS)
 }
 
-func sysDNSWithElevation() ([]string, error) {
+func readSysDNSElevated() (util.DNSOrigin, error) {
 	if runtime.GOOS == "darwin" && os.Geteuid() != 0 {
-		return util.SysDNSViaOSAScript()
+		servers, err := util.SysDNSViaOSAScript()
+		if err != nil {
+			return util.DNSOrigin{}, err
+		}
+		return util.DNSOrigin{Servers: servers, Trusted: true}, nil
 	}
-	return util.SysDNS()
+	return util.ReadSysDNSOrigin()
 }
 
-func setSysDNSWithElevation(servers []string) error {
+func setSysDNSElevated(servers []string) error {
 	if runtime.GOOS == "darwin" && os.Geteuid() != 0 {
 		return util.SetSysDNSViaOSAScript(servers)
 	}
 	return util.SetSysDNS(servers)
+}
+
+// restoreDarwinSysDNS 保留 Darwin 的 Empty 哨兵语义：空 origin 经提权 networksetup 清空，
+// 非空 origin 只在当前值不同时写回；不可信 origin 不触碰系统 DNS。
+func restoreDarwinSysDNS(origin util.DNSOrigin, read func() (util.DNSOrigin, error), set func([]string) error) error {
+	if !origin.Trusted {
+		return fmt.Errorf("restore system dns: %w", util.ErrDNSOriginUntrusted)
+	}
+	if len(origin.Servers) == 0 {
+		return set([]string{"empty"})
+	}
+
+	curr, err := read()
+	if err != nil {
+		return err
+	}
+	if !curr.Trusted {
+		return fmt.Errorf("read current system dns: %w", util.ErrDNSOriginUntrusted)
+	}
+	if !stringSliceEqual(origin.Servers, curr.Servers) {
+		return set(origin.Servers)
+	}
+	return nil
 }
 
 func stringSliceEqual(a, b []string) bool {

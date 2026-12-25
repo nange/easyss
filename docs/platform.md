@@ -27,3 +27,9 @@
 - 创建失败、启动取消或运行期引擎失败都要走上述拆除路径。已交给引擎的 fd 由引擎关闭，未交接的早退路径才可自行关闭；不得根据 fd 号或设备号推测资源归属。
 - 即使 `Stop` 早于 `Start` 实际执行，也必须取消启动并回收随后创建的资源；同一 manager 只允许 `Start` 一次。最终退出路径必须做完整拆除，即使并发开启 TUN 发生在常规 `tunDown` 之后。启动安装 TUN 前要重新读取用户的最新偏好。
 - 设备读循环失效必须触发完整拆除、同步菜单勾选状态并通知用户，不得自动重试。
+
+## TUN 系统 DNS
+
+- 修改系统 DNS 前必须保存带可信状态的 origin：`util.DNSOrigin.Trusted` 为 false（读取失败或解析结果不是合法 IP 列表）时不得设置系统 DNS；恢复不可信 origin 只做链路层回退并返回明确错误，不得读写系统 nameserver。
+- Linux 上只允许把具体 IP 列表写入 resolvectl 与 resolv.conf，`"empty"` 不是清空哨兵。可信空 origin 的恢复通过显式清空移除 nameserver 并保留 search/options 等其他指令；非空 origin 按原顺序写回。Darwin 保留 networksetup 的 `Empty` 语义。
+- 设置系统 DNS 前先校验完整服务器列表；即使一个存储失败也要尝试另一个并合并错误。只有本次会话进入过可能修改系统 DNS 的调用才标记已应用并在拆除时恢复（失败也可能已部分写入），DNSAddr/DNSServer 为空或 origin 不可信时不设置、不恢复。可信 origin 的 TUN DNS 设置部分失败只记录错误并继续启动 TUN（resolv.conf 可能已生效），拆除时仍恢复；origin 不可信仍在修改 DNS/路由前失败。恢复错误必须返回并由调用方记录。

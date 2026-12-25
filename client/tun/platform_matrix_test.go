@@ -129,7 +129,7 @@ func TestPlatformMatrixTeardownSteps(t *testing.T) {
 				"%s: 只有本进程装的设备才跑关闭脚本（helper 路径必须留给 helper）", tc.name)
 
 			// DNS 恢复要三个条件同时成立：会话真的改过系统 DNS、所有权在本进程、平台由 client/tun 管 DNS。
-			// teardown 问的是运行平台，因此这条断言只对宿主平台的行有意义。
+			// teardown 问的是 Manager 的平台（默认运行平台），因此这条断言只对宿主平台的行有意义。
 			wantDNS := 0
 			if tc.managesDNS && tc.owner == OwnerLocal && managesSystemDNSFor(Platform()) {
 				wantDNS = 1

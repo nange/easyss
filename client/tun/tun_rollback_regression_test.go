@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/nange/easyss/v3/client/tun/scripts"
+	"github.com/nange/easyss/v3/util"
 	"github.com/stretchr/testify/require"
 )
 
@@ -65,7 +66,7 @@ func TestStartRollbackAfterCreateFailure(t *testing.T) {
 	m.plat.saveDNS = func(m *Manager) error {
 		order = append(order, "save-dns")
 		// 这是 saveAndSetDNSStep 在改动系统 DNS 后记录的内容。
-		m.originDNS = []string{"192.168.1.1"}
+		m.originDNS = util.DNSOrigin{Servers: []string{"192.168.1.1"}, Trusted: true}
 		m.dnsChanged = true
 		return nil
 	}
@@ -114,7 +115,7 @@ func TestStartRollbackSkipsUntouchedDNS(t *testing.T) {
 	stubStartHooks(m)
 	m.plat.saveDNS = func(m *Manager) error {
 		// darwin 手工配置了 DNS：dnsChanged 为 false，无需恢复。
-		m.originDNS = []string{"192.168.1.1"}
+		m.originDNS = util.DNSOrigin{Servers: []string{"192.168.1.1"}, Trusted: true}
 		m.dnsChanged = false
 		return nil
 	}
@@ -125,8 +126,9 @@ func TestStartRollbackSkipsUntouchedDNS(t *testing.T) {
 	}
 	require.Error(t, m.Start())
 
-	require.True(t, restoreCalled, "the failure path calls the restore step")
-	require.False(t, m.dnsChanged, "a start that did not change the system DNS must not have it restored")
+	require.False(t, restoreCalled, "a start that did not change the system DNS must not even call the restore step")
+	require.False(t, m.dnsChanged, "a start that did not change the system DNS must not mark DNS as changed")
+	require.False(t, m.dnsTouched, "a start that did not change the system DNS must not own a DNS restore")
 }
 
 // TestStartCreateScriptFailureEndToEnd 端到端跑真实脚本管道：失败必须以指明步骤的错误从
