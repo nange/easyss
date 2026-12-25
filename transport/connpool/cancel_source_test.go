@@ -57,7 +57,6 @@ func TestConfirmedFailureWrapsContextCanceledAfterWriteError(t *testing.T) {
 	t.Parallel()
 	s, tok, pr, ctx := writeFailureStream(t)
 	s.watchConn(tok)
-	tok.SetActiveStreams(1)
 	started := make(chan struct{})
 	s.r = &ctxCancelBody{ctx: ctx, started: started}
 
@@ -78,7 +77,6 @@ func TestInternalCancelPreservesWatchUntilVerdict(t *testing.T) {
 	t.Parallel()
 	s, tok, pr, ctx := writeFailureStream(t)
 	s.watchConn(tok)
-	tok.SetActiveStreams(1)
 	failures := watchStreamFailure(s)
 	started := make(chan struct{})
 	s.r = &ctxCancelBody{ctx: ctx, started: started}
@@ -102,8 +100,8 @@ func TestInternalCancelPreservesWatchUntilVerdict(t *testing.T) {
 	err = <-readErr
 	require.ErrorIs(t, err, context.Canceled)
 	require.False(t, transport.IsConnectionFailure(err))
-	require.False(t, s.localEnded.Load(), "internal I/O cancellation must not end the evidence locally")
-	require.True(t, s.retainFailure.Load(), "internal I/O cancellation must keep waiting for the owner verdict")
+	require.False(t, streamLocalEnded(s), "internal I/O cancellation must not end the evidence locally")
+	require.True(t, streamAwaitingOwner(s), "internal I/O cancellation must keep waiting for the owner verdict")
 
 	tok.ReportFailure(io.ErrUnexpectedEOF)
 	select {
@@ -138,7 +136,7 @@ func TestCallerCancelBeforeVerdictEndsLocally(t *testing.T) {
 	err := <-readErr
 	require.ErrorIs(t, err, context.Canceled)
 	require.False(t, transport.IsConnectionFailure(err))
-	require.True(t, s.localEnded.Load(), "caller cancellation must end the stream locally")
+	require.True(t, streamLocalEnded(s), "caller cancellation must end the stream locally")
 	require.True(t, s.evidence.LocalEnded())
 
 	tok.ReportFailure(errors.New("late failure after caller cancel"))
@@ -176,7 +174,7 @@ func TestCallerCloseBeforeVerdictEndsLocallyWithoutFailure(t *testing.T) {
 	err := <-readErr
 	require.ErrorIs(t, err, context.Canceled)
 	require.False(t, transport.IsConnectionFailure(err))
-	require.True(t, s.localEnded.Load())
+	require.True(t, streamLocalEnded(s))
 	require.True(t, s.evidence.LocalEnded())
 	requireWatchDone(t, s)
 
@@ -194,7 +192,6 @@ func TestVerdictBeforeCallerCloseStillWrapsLaterErrors(t *testing.T) {
 	s, tok, pr, _ := writeFailureStream(t)
 	s.watchConn(tok)
 	failures := watchStreamFailure(s)
-	tok.SetActiveStreams(1)
 
 	tok.ReportFailure(errors.New("lost ping"))
 	select {
@@ -205,7 +202,7 @@ func TestVerdictBeforeCallerCloseStillWrapsLaterErrors(t *testing.T) {
 	}
 	require.NoError(t, pr.Close())
 	require.NoError(t, s.Close())
-	require.False(t, s.localEnded.Load(), "Close after a confirmed failure must not establish a local conclusion")
+	require.False(t, streamLocalEnded(s), "Close after a confirmed failure must not establish a local conclusion")
 	require.False(t, s.evidence.LocalEnded())
 
 	_, err := s.Write([]byte("after verdict"))
@@ -216,30 +213,17 @@ func TestVerdictBeforeCallerCloseStillWrapsLaterErrors(t *testing.T) {
 	require.True(t, transport.IsConnectionFailure(err), "read err = %T %v, want connection failure", err, err)
 }
 
-// 首次取消来源一旦登记不再被后续收尾覆盖。
-func TestCancelSourceKeepsFirstOrigin(t *testing.T) {
-	t.Parallel()
-	s, _ := newTerminalStream(t)
-	s.cancel = func() {}
-
-	s.cancelWithSource(cancelSourceExternal)
-	s.cancelForTeardown()
-	s.cancelFromExternal()
-	require.Equal(t, cancelSourceExternal, cancelSource(s.cancelSource.Load()))
-}
-
 // 未归因错误后调用方 Close、令牌随后才确认故障：监听保留并送达通知，后续错误被包装。
 func TestCallerCloseWhileAwaitingVerdictStillWrapsLaterFailure(t *testing.T) {
 	t.Parallel()
 	s, tok, pr, _ := writeFailureStream(t)
 	s.watchConn(tok)
 	failures := watchStreamFailure(s)
-	tok.SetActiveStreams(1)
 
 	require.False(t, transport.IsConnectionFailure(s.finishError(io.ErrClosedPipe)))
 	require.NoError(t, pr.Close())
 	require.NoError(t, s.Close())
-	require.False(t, s.localEnded.Load())
+	require.False(t, streamLocalEnded(s))
 	require.False(t, s.evidence.LocalEnded(), "Close while awaiting the verdict must retain protocol evidence")
 
 	tok.ReportFailure(errors.New("lost ping"))
@@ -330,12 +314,12 @@ func TestParentContextCancelWhileAwaitingVerdictEndsLocally(t *testing.T) {
 
 	err = s.AwaitResponse(context.Background())
 	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
-	require.False(t, s.localEnded.Load())
-	require.True(t, s.retainFailure.Load(), "unattributed error must retain the connection watch")
+	require.False(t, streamLocalEnded(s))
+	require.True(t, streamAwaitingOwner(s), "unattributed error must retain the connection watch")
 	require.NotNil(t, s.evidence)
 
 	cancelParent()
-	require.Eventually(t, func() bool { return s.localEnded.Load() }, time.Second, time.Millisecond,
+	require.Eventually(t, func() bool { return streamLocalEnded(s) }, time.Second, time.Millisecond,
 		"parent context cancellation must end the await locally")
 	require.True(t, s.evidence.LocalEnded(), "protocol RST cleanup after parent cancellation must be treated as local")
 
@@ -382,11 +366,11 @@ func TestParentContextCancelAfterReadErrorEndsLocally(t *testing.T) {
 
 	_, err = s.Read(make([]byte, 8))
 	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
-	require.False(t, s.localEnded.Load())
-	require.True(t, s.retainFailure.Load())
+	require.False(t, streamLocalEnded(s))
+	require.True(t, streamAwaitingOwner(s))
 
 	cancelParent()
-	require.Eventually(t, func() bool { return s.localEnded.Load() }, time.Second, time.Millisecond,
+	require.Eventually(t, func() bool { return streamLocalEnded(s) }, time.Second, time.Millisecond,
 		"parent context cancellation after Read error must end the await locally")
 	require.True(t, s.evidence.LocalEnded())
 
@@ -429,7 +413,7 @@ func TestParentContextAlreadyCanceledWhenOpenReturns(t *testing.T) {
 	})
 	require.NoError(t, err)
 	s := attempt.(*poolStream)
-	require.Eventually(t, func() bool { return s.localEnded.Load() }, time.Second, time.Millisecond,
+	require.Eventually(t, func() bool { return streamLocalEnded(s) }, time.Second, time.Millisecond,
 		"already-canceled parent context must end the stream locally")
 	require.True(t, s.evidence.LocalEnded())
 	require.NoError(t, s.Close())
@@ -444,7 +428,7 @@ func TestCloseWithoutWatcherKeepsConfirmedFailure(t *testing.T) {
 	tok.ReportFailure(errors.New("lost ping"))
 
 	require.NoError(t, s.Close())
-	require.False(t, s.localEnded.Load(), "confirmed failure must win over Close without a registered watcher")
+	require.False(t, streamLocalEnded(s), "confirmed failure must win over Close without a registered watcher")
 	require.False(t, s.evidence.LocalEnded())
 	select {
 	case cause := <-failures:
@@ -511,7 +495,7 @@ func TestLocalEndAndOwnerFailureLinearizeAtUnsubscribe(t *testing.T) {
 					require.True(t, transport.IsConnectionFailure(cause), "iteration %d: cause = %v", i, cause)
 				default:
 				}
-				local := s.localEnded.Load()
+				local := streamLocalEnded(s)
 				require.NotEqual(t, delivered, local, "iteration %d: delivered=%v local=%v", i, delivered, local)
 				require.Equal(t, delivered, !s.evidence.LocalEnded(), "iteration %d: delivered=%v evidence=%v", i, delivered, s.evidence.LocalEnded())
 				_ = pr.Close()

@@ -27,6 +27,7 @@ type h2ConnHealth struct {
 	tok        *connpool.Conn
 	active     map[uint32]struct{}
 	streams    map[uint32]connpool.StreamEvidence
+	bindings   map[uint32]connpool.ProtocolBinding
 	in         h2FrameScanner
 	out        h2FrameScanner
 	localClose bool
@@ -40,9 +41,10 @@ type h2ConnHealth struct {
 
 func newH2ConnHealth(tok *connpool.Conn) *h2ConnHealth {
 	h := &h2ConnHealth{
-		tok:     tok,
-		active:  make(map[uint32]struct{}),
-		streams: make(map[uint32]connpool.StreamEvidence),
+		tok:      tok,
+		active:   make(map[uint32]struct{}),
+		streams:  make(map[uint32]connpool.StreamEvidence),
+		bindings: make(map[uint32]connpool.ProtocolBinding),
 	}
 	h.in = h2FrameScanner{
 		onHeader: h.inHeader,
@@ -81,42 +83,37 @@ func (h *h2ConnHealth) bindStreamEvidence(ev connpool.StreamEvidence) {
 	if h == nil || ev == nil {
 		return
 	}
-	observer, _ := ev.(interface{ OnLocalEnded(func()) })
 	h.mu.Lock()
+	defer h.mu.Unlock()
 	id := h.outboundID
-	bound := false
-	if _, active := h.active[id]; active {
-		if ev.LocalEnded() {
-			delete(h.active, id)
-			delete(h.streams, id)
-			h.tok.SetActiveStreams(h.activeEvidenceLocked())
-		} else {
-			h.streams[id] = ev
-			bound = true
-		}
+	if _, active := h.active[id]; !active {
+		return
 	}
-	h.mu.Unlock()
-	if bound && observer != nil {
-		observer.OnLocalEnded(func() { h.refreshLocalEndedEvidence(id, ev) })
+	if ev.LocalEnded() {
+		h.removeActiveLocked(id)
+		return
+	}
+	h.streams[id] = ev
+	if binder, ok := ev.(connpool.ProtocolEvidenceBinder); ok {
+		if old := h.bindings[id]; old != nil {
+			old.End()
+		}
+		if binding := binder.BindProtocol(h.tok); binding != nil {
+			h.bindings[id] = binding
+		} else {
+			delete(h.bindings, id)
+		}
 	}
 }
 
-// refreshLocalEndedEvidence 在流形成本地结论时同步刷新活跃证据缓存；否则无新帧的
-// 本地收尾会让 tok.ActiveStreams 长期停留在旧值。
-func (h *h2ConnHealth) refreshLocalEndedEvidence(id uint32, ev connpool.StreamEvidence) {
-	if h == nil || ev == nil || !ev.LocalEnded() {
-		return
+// removeActiveLocked 结束流的协议活跃证据并关闭该绑定句柄；本地结论本身不修改协议活跃集合。
+func (h *h2ConnHealth) removeActiveLocked(id uint32) {
+	delete(h.active, id)
+	delete(h.streams, id)
+	if binding := h.bindings[id]; binding != nil {
+		binding.End()
+		delete(h.bindings, id)
 	}
-	h.mu.Lock()
-	if _, ok := h.streams[id]; ok {
-		delete(h.streams, id)
-		delete(h.active, id)
-		h.tok.SetActiveStreams(h.activeEvidenceLocked())
-	} else if _, ok := h.active[id]; ok {
-		delete(h.active, id)
-		h.tok.SetActiveStreams(h.activeEvidenceLocked())
-	}
-	h.mu.Unlock()
 }
 
 // activeEvidenceLocked 只统计仍可能构成连接故障证据的流；本地结论已定但收尾 RST 尚未
@@ -225,12 +222,10 @@ func (h *h2ConnHealth) inHeader(f h2FrameHeader) {
 	case h2FrameRSTStream:
 		h.inboundEnded(f.stream)
 	}
-	h.tok.SetActiveStreams(h.activeEvidenceLocked())
 }
 
 func (h *h2ConnHealth) inboundEnded(id uint32) {
-	delete(h.active, id)
-	delete(h.streams, id)
+	h.removeActiveLocked(id)
 	if id != 0 && id%2 == 1 && id > h.outboundID && id-h.outboundID <= 2*h2MaxEarlyEnded &&
 		len(h.endedFirst) < h2MaxEarlyEnded {
 		if h.endedFirst == nil {
@@ -257,11 +252,9 @@ func (h *h2ConnHealth) outHeader(f h2FrameHeader) {
 		h.active[f.stream] = struct{}{}
 	case h2FrameRSTStream:
 		if ev := h.streams[f.stream]; ev != nil && ev.LocalEnded() {
-			delete(h.active, f.stream)
-			delete(h.streams, f.stream)
+			h.removeActiveLocked(f.stream)
 		}
 	}
-	h.tok.SetActiveStreams(h.activeEvidenceLocked())
 }
 
 func (h *h2ConnHealth) inGoAway(lastStream, code uint32) {
@@ -275,11 +268,9 @@ func (h *h2ConnHealth) inGoAway(lastStream, code uint32) {
 	h.draining = true
 	for id := range h.active {
 		if id > lastStream {
-			delete(h.active, id)
-			delete(h.streams, id)
+			h.removeActiveLocked(id)
 		}
 	}
-	h.tok.SetActiveStreams(h.activeEvidenceLocked())
 }
 
 func (h *h2ConnHealth) outGoAway(_ uint32, code uint32) {

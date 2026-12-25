@@ -2,20 +2,41 @@ package connpool
 
 import (
 	"context"
-	"sync"
 	"sync/atomic"
 )
 
-// StreamEvidence 报告一条流是否已经形成本地结论。适配器只在本地结论已定时允许出站
-// RST_STREAM 清除协议活跃证据；连接所有者等待结论期间产生的收尾 RST 不改变证据。
+// StreamEvidence 是流级证据的只读发布面。本地结论由池写入；协议活跃状态由适配器通过
+// ProtocolBinding 更新，状态锁内只做无锁发布。
 type StreamEvidence interface {
 	LocalEnded() bool
 }
 
+// ProtocolBinding 是协议所有者对一次流绑定的活跃句柄。End 幂等且不取锁，可在协议锁内调用；
+// 连接移除该流后，池按当前令牌查询时不再把它当作连接故障证据。
+type ProtocolBinding interface {
+	End()
+}
+
+// ProtocolEvidenceBinder 由能关联协议流生命周期的证据实现，供适配器在绑定流身份时取得句柄。
+type ProtocolEvidenceBinder interface {
+	BindProtocol(*Conn) ProtocolBinding
+}
+
+type protocolBinding struct {
+	tok    *Conn
+	active atomic.Bool
+	next   atomic.Pointer[protocolBinding]
+}
+
+func (b *protocolBinding) End() {
+	if b != nil {
+		b.active.Store(false)
+	}
+}
+
 type streamEvidence struct {
 	localEnded atomic.Bool
-	mu         sync.Mutex
-	observers  []func()
+	bindings   atomic.Pointer[protocolBinding]
 }
 
 func (e *streamEvidence) LocalEnded() bool {
@@ -26,28 +47,34 @@ func (e *streamEvidence) markLocalEnded() {
 	if e == nil || !e.localEnded.CompareAndSwap(false, true) {
 		return
 	}
-	e.mu.Lock()
-	observers := e.observers
-	e.observers = nil
-	e.mu.Unlock()
-	for _, fn := range observers {
-		fn()
+}
+
+// BindProtocol 登记一次新的协议绑定；旧重试留下的句柄不会影响新令牌的结论，重试次数有上限。
+func (e *streamEvidence) BindProtocol(tok *Conn) ProtocolBinding {
+	if e == nil || tok == nil {
+		return nil
+	}
+	b := &protocolBinding{tok: tok}
+	b.active.Store(true)
+	for {
+		head := e.bindings.Load()
+		b.next.Store(head)
+		if e.bindings.CompareAndSwap(head, b) {
+			return b
+		}
 	}
 }
 
-// OnLocalEnded 在本地结论首次确立时同步回调；注册时已结束则立即回调。
-func (e *streamEvidence) OnLocalEnded(fn func()) {
-	if e == nil || fn == nil {
-		return
+func (e *streamEvidence) protocolActive(tok *Conn) bool {
+	if e == nil || tok == nil || e.localEnded.Load() {
+		return false
 	}
-	e.mu.Lock()
-	if e.localEnded.Load() {
-		e.mu.Unlock()
-		fn()
-		return
+	for b := e.bindings.Load(); b != nil; b = b.next.Load() {
+		if b.tok == tok && b.active.Load() {
+			return true
+		}
 	}
-	e.observers = append(e.observers, fn)
-	e.mu.Unlock()
+	return false
 }
 
 type streamEvidenceContextKey struct{}

@@ -389,6 +389,8 @@ func (t *poolTransport) Open(ctx context.Context, req transport.OpenRequest) (tr
 			stream.endAttempt(false)
 			break
 		}
+		// 外层重试与 RoundTrip 内部的重试都已结束，此后不会再经 GotConn 绑定替代令牌。
+		stream.finishAttempts()
 		// 拒绝的响应体是 fallback/错误页面而非加密记录，必须立即失败，否则记录
 		// 读取器会把页面误解析为加密数据。
 		if err == nil && resp.StatusCode != http.StatusOK {

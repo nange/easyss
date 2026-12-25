@@ -260,24 +260,30 @@ RST 的请求取消”不能靠在这个闭包里加条件完成：必须拆分�
 包括 `readerDone` 已关闭时的正常 GOAWAY/优雅关闭；且回调没有连接身份，同代多连接
 无法归属。该方案已撤回。
 
-实际采用方案：池内用 `stateMu` 串行化流生命周期的唯一终态转换
-（`Active → AwaitingVerdict → LocalEnded / Failed`），本地结论同时发布给
-`StreamEvidence`；适配器在 `WroteHeaders` 回调（持写锁期间）把协议流 ID 绑定到该状态。
+实际采用方案：池内用 `stateMu` 串行化故障归属与连接绑定资格。`verdict` 是唯一终态
+（`Pending → LocalEnded / Failed`）；`awaitingOwner` 记录已看到未归因错误、需要保留
+所有者监听；`attemptInFlight` 在 `beginAttempt` 到整轮请求尝试结束期间为真，表示本轮
+仍可能经 `GotConn` 绑定替代令牌。旧令牌正常结束只在尝试已经终结时发布 `LocalEnded`；
+尝试在途时只能解除该令牌的订阅，保持 `Pending`。尝试在途期间没有 watcher 时，由
+`finishAttempts` 在 `RoundTrip` 返回后结算本地结论，避免把仍可重试的流误判为结束。
 连接令牌的 `WatchEnded/Cancel` 与 `finish` 共用 `doneMu`，由令牌原子决定故障先送达
 还是退订成功后本地结论先到；尚无 watcher 时以令牌是否已有确认故障为线性化点。
-本地结论或故障发布后立即同步刷新 `Conn` 活跃证据缓存，外部 AfterFunc 由互斥的
-`externalWatches` 登记/停止。具体行为：
 
 - 未归因 I/O 错误、内部取消或等待所有者结论期间的显式 `Close` 不把流标成本地结束；
   清理产生的出站 RST 因此不能删除 `active` 证据，`trackedConn.Close` 的帧观察器
   仍能看到活跃流并登记故障。
 - 正常 EOF、流级结果、父上下文/传输关闭以及保留窗口到期会标记本地结束；此后的
   出站 RST 只清除本地收尾流量，不计入连接故障证据。
-- 连接关闭、读写错误和 GOAWAY 的活跃计数都只统计尚未本地结束的流；未绑定状态的流
-  保守地按证据处理。没有新增错误文本、指标名或定时器依赖，也不改变 `Finish` 首终态、
-  failover 阈值或 h3 路径。
-- 本地结论变化通过观察者同步删除已绑定流并刷新 `Conn` 的活跃证据缓存，不依赖后续
-  帧；等待结论期间保留的 AfterFunc 停止函数以互斥登记/停止，覆盖父上下文在 Open
-  返回前已取消的窗口。
+- h2 的协议活跃集合由 `h2ConnHealth.active/streams` 独占。`StreamEvidence` 只发布
+  本地结论的原子谓词；`WroteHeaders` 绑定流时创建无锁 `ProtocolBinding` 句柄，
+  入站 END_STREAM/RST、GOAWAY 排空和本地结论后的出站 RST 移除流时由 h2 结束该句柄。
+  池判断正常半关闭只查询当前令牌上的绑定，不再读取 `Conn.ActiveStreams` 全局缓存，
+  也不经观察者在状态锁内反向通知 h2。连接关闭、读写错误和 GOAWAY 的活跃计数仍由
+  h2 自己按 `LocalEnded` 过滤尚未本地结束的流；未绑定流保守按证据处理。
+- `stateMu` 内只做状态转换、`Conn` 终态裁决和原子发布；`finishFailureSignal`、
+  `stopExternalWatches` 与观察者通知都在解锁后执行。`stateMu → doneMu` 是流侧唯一的
+  跨对象锁顺序，`doneMu` 的回调在释放后进入流状态机；证据绑定只使用原子操作。
+- 本地结论变化不再要求同步刷新连接级缓存，也不依赖后续帧；等待结论期间保留的
+  AfterFunc 停止函数以互斥登记/停止，覆盖父上下文在 Open 返回前已取消的窗口。
 - 所有入口（`finishError`、`endLocally`、父上下文/传输取消、显式 `Close`、令牌终态
   回调、保留超时）只调用同一组状态转换函数，不再用多个原子量各自拼接先后判断。

@@ -9,15 +9,6 @@ import (
 	"github.com/nange/easyss/v3/transport"
 )
 
-type streamPhase uint8
-
-const (
-	phaseActive streamPhase = iota
-	phaseAwaitingVerdict
-	phaseLocalEnded
-	phaseFailed
-)
-
 // lifecycleOutcome 由 stateMu 内的转换产生，离开锁后统一投递通知与停止外部监听。
 type lifecycleOutcome struct {
 	local   bool
@@ -39,18 +30,8 @@ func (s *poolStream) applyLifecycleOutcome(o lifecycleOutcome) {
 	}
 }
 
-func (s *poolStream) markCancelSource(src cancelSource) {
-	s.cancelSource.CompareAndSwap(uint32(cancelSourceNone), uint32(src))
-}
-
-func (s *poolStream) cancelWithSource(src cancelSource) {
-	s.markCancelSource(src)
-	s.cancel()
-}
-
-// cancelForTeardown 由 done 的收尾路径调用；显式 Close/外部取消已登记来源时不会覆盖。
 func (s *poolStream) cancelForTeardown() {
-	s.cancelWithSource(cancelSourceInternal)
+	s.cancel()
 }
 
 func (s *poolStream) stopExternalWatches() {
@@ -66,17 +47,26 @@ func (s *poolStream) stopRetentionTimerLocked() {
 	}
 }
 
-// setLocalLocked 发布本地结论。调用方已在锁内完成退订或确认过令牌未failed。
+func (s *poolStream) snapshot() streamSnapshot {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	return streamSnapshot{
+		verdict:         s.verdict,
+		awaitingOwner:   s.awaitingOwner,
+		attemptInFlight: s.attemptInFlight,
+		hasWatch:        s.watch != nil,
+		failureCause:    s.failureCause,
+	}
+}
+
+// setLocalLocked 发布本地结论；evidence 只做原子发布，不执行回调。
+// 调用方已在锁内完成退订或确认过令牌未failed。
 func (s *poolStream) setLocalLocked() bool {
-	if s.phase == phaseLocalEnded || s.phase == phaseFailed {
+	if s.verdict != verdictPending {
 		return false
 	}
-	s.markCancelSource(cancelSourceLocalResult)
-	s.phase = phaseLocalEnded
-	s.dataEnded = true
-	s.terminal.Store(streamEnded)
-	s.localEnded.Store(true)
-	s.retainFailure.Store(false)
+	s.verdict = verdictLocalEnded
+	s.awaitingOwner = false
 	s.stopRetentionTimerLocked()
 	s.watch = nil
 	if s.evidence != nil {
@@ -87,15 +77,12 @@ func (s *poolStream) setLocalLocked() bool {
 
 // setFailedLocked 发布连接所有者故障；调用方已清空 watch（退订成功或回调已消费）。
 func (s *poolStream) setFailedLocked(cause error) bool {
-	if s.phase == phaseFailed {
+	if s.verdict != verdictPending {
 		return false
 	}
-	s.phase = phaseFailed
+	s.verdict = verdictFailed
+	s.awaitingOwner = false
 	s.failureCause = cause
-	s.dataEnded = true
-	s.terminal.Store(streamEnded)
-	s.localEnded.Store(false)
-	s.retainFailure.Store(false)
 	s.stopRetentionTimerLocked()
 	s.watch = nil
 	return true
@@ -103,10 +90,10 @@ func (s *poolStream) setFailedLocked(cause error) bool {
 
 // committedTokenFailureLocked 检查当前令牌是否已有确认故障；若有，失败先到。
 func (s *poolStream) committedTokenFailureLocked() (error, bool) {
-	if s.phase == phaseFailed {
+	if s.verdict == verdictFailed {
 		return s.failureCause, true
 	}
-	if s.phase == phaseLocalEnded {
+	if s.verdict == verdictLocalEnded {
 		return nil, false
 	}
 	tok := s.conn.Load()
@@ -124,10 +111,10 @@ func (s *poolStream) committedTokenFailureLocked() (error, bool) {
 // tryLocalEndLocked 尝试建立本地结论：有 watch 时以退订为线性化点；没有 watch 时
 // 以令牌是否已有确认故障为线性化点。故障先到则转为 Failed。
 func (s *poolStream) tryLocalEndLocked() lifecycleOutcome {
-	switch s.phase {
-	case phaseLocalEnded:
+	switch s.verdict {
+	case verdictLocalEnded:
 		return lifecycleOutcome{local: true}
-	case phaseFailed:
+	case verdictFailed:
 		return lifecycleOutcome{failure: true, cause: s.failureCause}
 	}
 	if w := s.watch; w != nil {
@@ -146,7 +133,6 @@ func (s *poolStream) tryLocalEndLocked() lifecycleOutcome {
 }
 
 func (s *poolStream) endLocally() {
-	s.markCancelSource(cancelSourceLocalResult)
 	s.stateMu.Lock()
 	o := s.tryLocalEndLocked()
 	s.stateMu.Unlock()
@@ -154,7 +140,6 @@ func (s *poolStream) endLocally() {
 }
 
 func (s *poolStream) cancelFromExternal() {
-	s.markCancelSource(cancelSourceExternal)
 	s.endLocally()
 	s.cancel()
 }
@@ -227,7 +212,8 @@ func (s *poolStream) shouldRetainForErrorLocked(err error) bool {
 	if tok == nil || tok.Failure() != nil || tok.Ended() {
 		return false
 	}
-	if err == io.ErrClosedPipe && tok.ActiveStreams() == 0 && s.responseDeliveredOK() {
+	if err == io.ErrClosedPipe && s.responseDeliveredOK() &&
+		!s.evidence.protocolActive(tok) {
 		return false
 	}
 	return true
@@ -253,8 +239,8 @@ func isContextCancel(err error) bool {
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
-// finishError 在状态锁内完成终态判定：故障已确认则包装；本地结论先确立则原样返回；
-// 未归因错误只在需要等待所有者结论时进入 AwaitingVerdict。
+// finishError 在状态锁内完成归属判定：故障已确认则包装；本地结论先确立则原样返回；
+// 未归因错误在连接仍可能确认故障时等待所有者结论。
 func (s *poolStream) finishError(err error) error {
 	if err == nil {
 		return nil
@@ -264,11 +250,11 @@ func (s *poolStream) finishError(err error) error {
 	}
 	streamResult := s.streamResultEndsEvidence(err)
 	s.stateMu.Lock()
-	switch s.phase {
-	case phaseFailed:
+	switch s.verdict {
+	case verdictFailed:
 		s.stateMu.Unlock()
 		return &transport.ConnectionFailureError{Cause: err}
-	case phaseLocalEnded:
+	case verdictLocalEnded:
 		s.stateMu.Unlock()
 		return err
 	}
@@ -279,9 +265,7 @@ func (s *poolStream) finishError(err error) error {
 		return &transport.ConnectionFailureError{Cause: err}
 	}
 	if streamResult {
-		if s.phase == phaseAwaitingVerdict && isContextCancel(err) {
-			s.dataEnded = true
-			s.terminal.Store(streamEnded)
+		if s.awaitingOwner && isContextCancel(err) {
 			s.stateMu.Unlock()
 			return err
 		}
@@ -293,17 +277,27 @@ func (s *poolStream) finishError(err error) error {
 		}
 		return &transport.ConnectionFailureError{Cause: err}
 	}
-	s.dataEnded = true
-	s.terminal.Store(streamEnded)
-	if s.phase == phaseAwaitingVerdict {
+	if s.awaitingOwner {
 		s.stateMu.Unlock()
 		return err
 	}
 	if s.shouldRetainForErrorLocked(err) {
-		s.phase = phaseAwaitingVerdict
-		s.retainFailure.Store(true)
+		s.awaitingOwner = true
+		s.stateMu.Unlock()
+		return err
+	}
+	var outcome lifecycleOutcome
+	if !s.attemptInFlight && s.watch == nil {
+		outcome = s.tryLocalEndLocked()
 	}
 	s.stateMu.Unlock()
+	s.applyLifecycleOutcome(outcome)
+	if outcome.local {
+		return err
+	}
+	if outcome.failure {
+		return &transport.ConnectionFailureError{Cause: err}
+	}
 	return err
 }
 
@@ -313,7 +307,7 @@ func (s *poolStream) observeRoundTripError(err error) {
 		return
 	}
 	s.stateMu.Lock()
-	if s.phase == phaseLocalEnded || s.phase == phaseFailed {
+	if s.verdict != verdictPending {
 		s.stateMu.Unlock()
 		return
 	}
@@ -323,16 +317,15 @@ func (s *poolStream) observeRoundTripError(err error) {
 		s.applyLifecycleOutcome(lifecycleOutcome{failure: true, cause: cause, newly: newly})
 		return
 	}
-	if s.phase == phaseActive && s.shouldRetainForErrorLocked(err) {
-		s.phase = phaseAwaitingVerdict
-		s.retainFailure.Store(true)
+	if !s.awaitingOwner && s.shouldRetainForErrorLocked(err) {
+		s.awaitingOwner = true
 	}
 	s.stateMu.Unlock()
 }
 
 func (s *poolStream) retentionExpired() {
 	s.stateMu.Lock()
-	if s.phase != phaseAwaitingVerdict {
+	if s.verdict != verdictPending || !s.awaitingOwner {
 		s.stateMu.Unlock()
 		return
 	}
@@ -349,7 +342,7 @@ func (s *poolStream) watchConn(tok *Conn) {
 	}
 	s.stateMu.Lock()
 	s.conn.Store(tok)
-	if s.phase == phaseLocalEnded || s.phase == phaseFailed {
+	if s.verdict != verdictPending {
 		s.stateMu.Unlock()
 		return
 	}
@@ -381,7 +374,7 @@ func (s *poolStream) watchConn(tok *Conn) {
 		s.applyLifecycleOutcome(lifecycleOutcome{failure: true, cause: cause, newly: newly})
 		return
 	}
-	if s.phase == phaseAwaitingVerdict {
+	if !s.attemptInFlight {
 		newly := s.setLocalLocked()
 		s.stateMu.Unlock()
 		s.applyLifecycleOutcome(lifecycleOutcome{local: true, newly: newly})
@@ -403,7 +396,7 @@ func (s *poolStream) onConnWatchEnded(w *endWatch, cause error) {
 		s.applyLifecycleOutcome(lifecycleOutcome{failure: true, cause: cause, newly: newly})
 		return
 	}
-	if s.phase == phaseAwaitingVerdict {
+	if !s.attemptInFlight {
 		newly := s.setLocalLocked()
 		s.stateMu.Unlock()
 		s.applyLifecycleOutcome(lifecycleOutcome{local: true, newly: newly})
@@ -413,7 +406,7 @@ func (s *poolStream) onConnWatchEnded(w *endWatch, cause error) {
 }
 
 func (s *poolStream) armRetentionTimeoutLocked() {
-	if s.phase != phaseAwaitingVerdict || s.watch == nil || s.retainTimer != nil {
+	if s.verdict != verdictPending || !s.awaitingOwner || s.watch == nil || s.retainTimer != nil {
 		return
 	}
 	delay := s.retentionWindow
@@ -426,5 +419,5 @@ func (s *poolStream) armRetentionTimeoutLocked() {
 func (s *poolStream) retainsVerdictWatch() bool {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
-	return s.phase == phaseAwaitingVerdict
+	return s.verdict == verdictPending && s.awaitingOwner
 }

@@ -21,29 +21,38 @@ type roundTripResult struct {
 	err  error
 }
 
+type streamVerdict uint8
+
+const (
+	verdictPending streamVerdict = iota
+	verdictLocalEnded
+	verdictFailed
+)
+
+type streamSnapshot struct {
+	verdict         streamVerdict
+	awaitingOwner   bool
+	attemptInFlight bool
+	hasWatch        bool
+	failureCause    error
+}
+
 type poolStream struct {
 	w      *io.PipeWriter
 	cancel context.CancelFunc
 	done   func()
 	slot   *transportSlot
-	// stateMu 是流生命周期终态的唯一同步域：phase/dataEnded/watch/timer/失败归属都只在
-	// 此锁内转换；下方原子量仅作为测试可读的已发布快照与字节统计，不参与先后判定。
+	// stateMu 是故障归属与连接绑定资格的唯一同步域；attemptInFlight 表示本轮尝试仍可能
+	// 经 GotConn 绑定替代令牌，只有它终结后正常连接终态才允许发布本地结论。
 	stateMu         sync.Mutex
-	phase           streamPhase
-	dataEnded       bool
+	verdict         streamVerdict
+	awaitingOwner   bool
+	attemptInFlight bool
 	failureCause    error
 	watch           *endWatch
 	retainTimer     *time.Timer
 	retentionWindow time.Duration
-	// terminal 只表示数据面尝试已经结束；连接故障证据独立于它，不随后续错误次数变化。
-	terminal atomic.Uint32
-	// localEnded 表示本流已确定不会再产生连接故障证据（正常 EOF、取消、拒绝或流级结果）。
-	// 它与 terminal 不同：首个普通错误只结束数据面，不能关闭连接级证据。
-	localEnded atomic.Bool
-	// cancelSource 记录首次取消请求上下文的来源。context.Canceled 本身不能区分调用方取消、
-	// 流内 I/O 收尾与正常结果，需与 localEnded/retainFailure 一起判定。
-	cancelSource atomic.Uint32
-	// evidence 是适配器判定出站 RST 是否只是本地收尾流量的流级状态。
+	// evidence 发布本地结论和协议活跃句柄；它不参与流状态转换的先后判定。
 	evidence *streamEvidence
 	// external 停止父上下文与传输关闭的 AfterFunc；等待所有者结论的流延后到收尾。
 	external *externalWatches
@@ -52,7 +61,6 @@ type poolStream struct {
 	failureObservers map[*poolFailureObserver]struct{}
 	failureDone      bool
 	failureResult    error
-	retainFailure    atomic.Bool
 
 	// respReady 在 RoundTrip 结果落定后关闭：Read 与 AwaitResponse 都等它，但只有 Read 消费响应体。
 	respReady chan struct{}
@@ -114,23 +122,6 @@ const (
 	heavyIdle     int32 = iota // 流从未够格成为 heavy
 	heavyMarked                // 已够格：slot.heavy 已递增
 	heavyReleased              // 已关闭：若曾标记则 slot.heavy 已递减
-)
-
-const (
-	streamActive uint32 = iota
-	streamEnded
-)
-
-type cancelSource uint32
-
-const (
-	cancelSourceNone cancelSource = iota
-	// cancelSourceInternal 是流内 I/O 收尾为唤醒阻塞调用而取消请求上下文。
-	cancelSourceInternal
-	// cancelSourceExternal 是调用方 Close、父上下文或传输关闭引起的取消。
-	cancelSourceExternal
-	// cancelSourceLocalResult 是正常 EOF、流级结果或所有者正常终态引起的收尾。
-	cancelSourceLocalResult
 )
 
 const connectionFailureRetention = 30 * time.Second
@@ -414,17 +405,20 @@ func (s *poolStream) noteConn(info httptrace.GotConnInfo) {
 	}
 }
 
-// beginAttempt 记录本次 RoundTrip 使用的租约。租约由槽位的 acquireGeneration 原子
-// 登记，这里只接管本流对它的释放责任。
+// beginAttempt 登记本轮 RoundTrip 仍可经 GotConn 绑定替代令牌，并接管本次尝试的租约。
+// 租约由 acquireGeneration 登记，这里只负责释放。
 func (s *poolStream) beginAttempt(gen *slotTransport) {
+	s.stateMu.Lock()
+	s.attemptInFlight = true
+	s.stateMu.Unlock()
 	s.leaseMu.Lock()
 	s.heldGen = gen
 	s.attemptActive = true
 	s.leaseMu.Unlock()
 }
 
-// endAttempt 在 RoundTrip 返回后结束本次尝试。入口拒绝（release=true）时立即归还
-// 租约给下一次尝试；否则保留到流结束，或若流已结束则在这里补释放。
+// endAttempt 在 RoundTrip 返回后结算租约；release=true 表示马上换新一代重试，不终结绑定窗口。
+// 最后一次尝试在这里清除 attemptInFlight；外层因入口错误提前退出时由 finishAttempts 兜底。
 func (s *poolStream) endAttempt(release bool) {
 	var gen *slotTransport
 	s.leaseMu.Lock()
@@ -436,6 +430,9 @@ func (s *poolStream) endAttempt(release bool) {
 	s.leaseMu.Unlock()
 	if gen != nil {
 		gen.slot.releaseLease(gen)
+	}
+	if !release {
+		s.finishAttempts()
 	}
 }
 
@@ -453,6 +450,17 @@ func (s *poolStream) finish() {
 	if gen != nil {
 		gen.slot.releaseLease(gen)
 	}
+}
+
+func (s *poolStream) finishAttempts() {
+	s.stateMu.Lock()
+	s.attemptInFlight = false
+	var outcome lifecycleOutcome
+	if s.verdict == verdictPending && s.watch == nil {
+		outcome = s.tryLocalEndLocked()
+	}
+	s.stateMu.Unlock()
+	s.applyLifecycleOutcome(outcome)
 }
 
 // Abort 按 disposition 治理本流所用的连接；两种动作分别只退役一代或失效一条连接，
@@ -510,16 +518,11 @@ func (s *poolStream) CloseWrite() error {
 }
 
 func (s *poolStream) Close() error {
-	s.markCancelSource(cancelSourceExternal)
 	s.stateMu.Lock()
-	s.dataEnded = true
-	s.terminal.Store(streamEnded)
 	var outcome lifecycleOutcome
-	switch s.phase {
-	case phaseActive:
-		outcome = s.tryLocalEndLocked()
-	case phaseAwaitingVerdict:
-		if s.watch != nil {
+	switch s.verdict {
+	case verdictPending:
+		if s.awaitingOwner && s.watch != nil {
 			s.armRetentionTimeoutLocked()
 		} else {
 			outcome = s.tryLocalEndLocked()
