@@ -17,6 +17,7 @@ import (
 // fakeStream 是底层 Attempt 的假实现：失效信号、等待响应与治理结果可注入，便于验证降级判定。
 type fakeStream struct {
 	writeErr      error
+	writeN        int
 	readErr       error
 	awaitErr      error
 	blockAwait    chan struct{}
@@ -41,7 +42,7 @@ func (s *fakeStream) Read([]byte) (int, error) {
 }
 func (s *fakeStream) Write(p []byte) (int, error) {
 	if s.writeErr != nil {
-		return 0, s.writeErr
+		return s.writeN, s.writeErr
 	}
 	return len(p), nil
 }

@@ -362,9 +362,8 @@ type watchAttempt struct {
 	// onDead 由 Abort（AbortUnresponsive / AbortDead）或显式连接故障结果触发；nil
 	// 表示这一侧没有降级动作。
 	onDead func(error)
-	// onWriteError 只在 h2 侧设置，且只在 bootstrap 记录写出去之前生效：那时还写不进去，
-	// 说明这一代连接根本建不起来；bootstrap 之后写失败属于流级收尾（目标先关、服务端
-	// handler 返回），是常规事件，判死会误伤整条传输。
+	// onWriteError 只在 h2 侧设置，且只在 bootstrap 记录写出去之前生效：彼时失败说明
+	// 这一代连接建不起来；bootstrap 之后写失败属于流级收尾，判死会误伤整条传输。
 	onWriteError func(error)
 	// onRescue 只在 h3 流上设置：消费首个真实结果（是否拿到响应）给救援负反馈/触发升级探测用。
 	onRescue func(ok bool)
@@ -375,6 +374,8 @@ type watchAttempt struct {
 	reported atomic.Bool
 	// connDeadReported 让同步返回的错误与连接所有者的异步通知只上报一次连接故障。
 	connDeadReported atomic.Bool
+	// writeErrReported 让同一尝试的首写失败只驱动一次 onWriteError。
+	writeErrReported atomic.Bool
 }
 
 // startConnectionFailureWatch 注册连接所有者独立确认的故障回调。它不经过 Read/Write
@@ -392,53 +393,106 @@ func (s *watchAttempt) startConnectionFailureWatch() {
 
 func (s *watchAttempt) Read(p []byte) (int, error) {
 	n, err := s.Attempt.Read(p)
-	s.observe(err)
+	if err != nil {
+		s.observeStreamError(err)
+	}
 	return n, err
 }
 
 func (s *watchAttempt) Write(p []byte) (int, error) {
 	n, err := s.Attempt.Write(p)
-	if err != nil && !s.bootstrapped.Load() && !s.isTeardown(err) {
-		// 服务端明确拒绝不是传输层失败：原样返回交给会话层分类。判死会永久关掉这条传输，
-		// 而恢复探测打的是同一个服务端，拒绝的原因不会自己消失。
-		if transport.IsHandshakeRejected(err) || transport.IsServerAnsweredWithPage(err) {
-			s.reportRescue(true)
-			return n, err
-		}
-		if s.onWriteError != nil {
-			s.onWriteError(err)
-		}
-		s.reportRescue(false)
-		// 首记录都写不出去，说明这一代连接建不起来。报成 io.ErrClosedPipe 让会话层换一条流
-		// 重试，而 h2 已判死，重试自然落到 h3。错误原文保留在包装里。
+	if err == nil {
+		return n, nil
+	}
+	source := s.classifyFailure(err)
+	if s.bootstrapped.Load() {
+		// 首记录写成功后的写失败属于流级收尾；只有显式故障来源才上报连接结论。
+		s.observeStreamError(err)
+		return n, err
+	}
+	switch source {
+	case failureRejected:
+		// 服务端明确拒绝不是传输层失败：原样返回交给会话层分类。
+		s.reportRescue(true)
+		return n, err
+	case failureRetired, failureCallerDone:
+		// 请求未发出或调用方已收尾：原样返回，不判死也不给路径负反馈。
+		return n, err
+	}
+	// 首记录未冲刷完成即失败：在返回前上报路径证据，EOF 同样按首写失败处理。
+	s.reportFirstWriteFailure(err, source)
+	if n == 0 {
+		// 仅当本次一个字节都没写出时才标记可重试；n>0 的送达边界留给会话层按未知处理。
 		return n, fmt.Errorf("%w: %w", io.ErrClosedPipe, err)
 	}
-	s.observe(err)
 	return n, err
 }
 
-// isTeardown 报告写错误是否只是流在收尾（对端关闭、调用方取消/超时），与连接可用性无关。
-// 调用方 ctx 已结束时任何写错误都可能是收尾（取消同时关闭连接）；调用方 ctx 仍存活时
-// 只有对端正常关闭算收尾，DeadlineExceeded 等可能是内部拨号预算（http2 dialCtx）到期。
-func (s *watchAttempt) isTeardown(err error) bool {
-	if errors.Is(err, io.EOF) {
-		return true
+// failureSource 的顺序即优先级：拒绝/退役/内部超时/显式连接故障都先于调用方收尾与普通错误。
+type failureSource uint8
+
+const (
+	failureOrdinary failureSource = iota
+	failureRejected
+	failureRetired
+	failureInternalTimeout
+	failureConnection
+	failureCallerDone
+)
+
+// classifyFailure 先按来源判定并让 EOF 只作普通错误参与：EOF 不能把连接故障、拒绝、
+// 退役或内部超时吞成中性。
+func (s *watchAttempt) classifyFailure(err error) failureSource {
+	switch {
+	case transport.IsHandshakeRejected(err) || transport.IsServerAnsweredWithPage(err):
+		return failureRejected
+	case errors.Is(err, transport.ErrPoolRetired) || errors.Is(err, transport.ErrDialRetired):
+		// 连接池换代把尚未发出的请求拒之门外：请求没有到达服务端，不是路径故障。
+		return failureRetired
+	case errors.Is(err, transport.ErrInternalDialTimeout):
+		// 来源标记优先于调用方 ctx 的当前状态：拨号预算已先到期时，即使调用方随后也到期，
+		// 这次失败仍属于路径故障，不能因处理得晚而丢失。
+		return failureInternalTimeout
+	case transport.IsConnectionFailure(err):
+		return failureConnection
+	case s.callerFinished(err):
+		return failureCallerDone
+	default:
+		return failureOrdinary
 	}
-	// 连接池换代把尚未发出的请求拒之门外（入口拒绝或拨号阶段被拒）：请求没有到达
-	// 服务端，不是路径故障，由会话层换一条新流重试即可。
-	if errors.Is(err, transport.ErrPoolRetired) || errors.Is(err, transport.ErrDialRetired) {
-		return true
-	}
-	// 来源标记优先于调用方 ctx 的当前状态：拨号预算已先到期时，即使调用方随后也到期，
-	// 这次失败仍属于 h2 路径故障，不能因处理得晚而丢失。
-	if errors.Is(err, transport.ErrInternalDialTimeout) {
-		return false
-	}
+}
+
+func (s *watchAttempt) callerFinished(err error) bool {
 	if s.callerCtx != nil {
 		return s.callerCtx.Err() != nil
 	}
 	// 未携带调用方 ctx 时保留旧的 Canceled 收尾口径；DeadlineExceeded 默认按故障处理。
 	return errors.Is(err, context.Canceled)
+}
+
+// observeStreamError 只在数据路径上报显式故障来源；普通 EOF、拒绝、退役与调用方收尾
+// 都不判死，bootstrap 之后由连接所有者负责连接健康。
+func (s *watchAttempt) observeStreamError(err error) {
+	switch s.classifyFailure(err) {
+	case failureInternalTimeout, failureConnection:
+		s.reportFailureEvidence(err)
+	}
+}
+
+func (s *watchAttempt) reportFailureEvidence(err error) {
+	s.reportConnectionFailure(err)
+	s.reportRescue(false)
+}
+
+func (s *watchAttempt) reportFirstWriteFailure(err error, source failureSource) {
+	if s.onWriteError != nil {
+		if s.writeErrReported.CompareAndSwap(false, true) {
+			s.onWriteError(err)
+		}
+	} else if source == failureInternalTimeout || source == failureConnection {
+		s.reportConnectionFailure(err)
+	}
+	s.reportRescue(false)
 }
 
 // reportRescue 上报 h3 流的首个结果；无回调与重复调用都是空操作。
@@ -447,21 +501,6 @@ func (s *watchAttempt) reportRescue(ok bool) {
 		return
 	}
 	s.onRescue(ok)
-}
-
-func (s *watchAttempt) observe(err error) {
-	if err == nil {
-		return
-	}
-	if errors.Is(err, io.EOF) {
-		return
-	}
-	// onDead 为 nil 表示这一侧没有降级动作（h3 救援路径）：连接换代由连接池自己重拨，
-	// 这里什么都不做，绝不能对 nil 求值。
-	if s.onDead != nil && transport.IsConnectionFailure(err) &&
-		!errors.Is(err, transport.ErrPoolRetired) && !errors.Is(err, transport.ErrDialRetired) {
-		s.reportConnectionFailure(err)
-	}
 }
 
 func (s *watchAttempt) reportConnectionFailure(err error) {
@@ -475,18 +514,29 @@ func (s *watchAttempt) reportConnectionFailure(err error) {
 
 func (s *watchAttempt) AwaitResponse(ctx context.Context) error {
 	err := s.Attempt.AwaitResponse(ctx)
-	switch {
-	case err == nil || transport.IsServerAnsweredWithPage(err):
+	if err == nil {
 		// 拿到任何响应都证明救援通路可用：网页应答是配置问题，不是传输问题。
 		s.reportRescue(true)
-	case errors.Is(err, transport.ErrPoolRetired) || errors.Is(err, transport.ErrDialRetired):
+		return nil
+	}
+	switch s.classifyFailure(err) {
+	case failureRejected:
+		if transport.IsServerAnsweredWithPage(err) {
+			s.reportRescue(true)
+		}
+	case failureRetired:
 		// 连接池换代把未发出的请求拒之门外，不是路径结论；会话层会换新流重试，
 		// settleDeadStream 再次调用本方法时也不得据此上报负反馈。
-	case errors.Is(err, context.Canceled) || isContextDone(ctx):
-		// 调用方取消/超时（含 bootstrap 响应窗口到期）不是路径失败，与 Write 路径的
-		// isTeardown 口径一致。awaiter 自己返回的 DeadlineExceeded 仍按失败计；
-		// 等待窗口到期后的真实结论由随后 ConnAlive 的首个 known 结果或 Abort 已处理时的路径结论给出。
-	case !transport.IsHandshakeRejected(err):
+	case failureInternalTimeout, failureConnection:
+		// 显式故障来源优先于取消/EOF：调用方随后结束或错误携带 EOF 都不能把它降为中性。
+		s.reportFailureEvidence(err)
+	case failureCallerDone:
+		// 调用方取消/超时（含 bootstrap 响应窗口到期）不是路径失败。
+	default:
+		// awaiter 自己返回的 DeadlineExceeded 仍按失败计；普通 EOF 同样计失败。
+		if errors.Is(err, context.Canceled) || isContextDone(ctx) {
+			return err
+		}
 		s.reportRescue(false)
 	}
 	return err

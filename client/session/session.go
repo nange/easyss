@@ -229,6 +229,17 @@ func (o *Opener) Open(ctx context.Context, req Request) (*Session, error) {
 				}
 				continue
 			}
+			// 不再重试的非中性首写失败同样治理本流所用的连接：软退役让后续新流换连接，
+			// 但绝不因此重放可能已部分写出或已送达的 bootstrap 记录。
+			if ctx.Err() != nil {
+				return nil, lastErr
+			}
+			log.Debug("[STREAM] bootstrap write failed without a safe retry, retiring the connection",
+				"attempt", attempt, "target", req.Target, "err", err)
+			if !att.Abort(transport.AbortUnresponsive) {
+				settleDeadStream(att, o.settleTimeout)
+				o.tr.CloseIdle()
+			}
 			return nil, lastErr
 		}
 		bootstrapWriter.Flush()

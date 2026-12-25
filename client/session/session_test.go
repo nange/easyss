@@ -20,6 +20,7 @@ import (
 // mockAttempt 是会话层测试的假尝试：数据面写、响应等待、判活与治理结果都可注入。
 type mockAttempt struct {
 	writeErr  error
+	writeN    int
 	writeHook func()
 	written   []byte
 	draining  bool
@@ -48,7 +49,7 @@ func (s *mockAttempt) Write(p []byte) (int, error) {
 		s.writeHook()
 	}
 	if s.writeErr != nil {
-		return 0, s.writeErr
+		return s.writeN, s.writeErr
 	}
 	s.written = append(s.written, p...)
 	return len(p), nil
@@ -855,9 +856,10 @@ func TestOpen_WriteRejectionOutranksNotSent(t *testing.T) {
 
 func TestOpen_NoRetryOnNonClosedPipeErr(t *testing.T) {
 	otherErr := errors.New("some write error")
+	first := &mockAttempt{writeErr: otherErr}
 	tr := &mockTransport{
 		attempts: []transport.Attempt{
-			&mockAttempt{writeErr: otherErr},
+			first,
 		},
 	}
 	o := newTestOpener(tr)
@@ -866,14 +868,23 @@ func TestOpen_NoRetryOnNonClosedPipeErr(t *testing.T) {
 	require.Error(t, err, "expected error, got nil")
 	require.ErrorIs(t, err, otherErr, "expected error to wrap otherErr, got: %v", err)
 	assert.Equal(t, 1, tr.openCalls(), "expected 1 Open call (no retry), got %d", tr.openCalls())
+	assertAborts(t, first, 1, 0)
+	assert.Equal(t, 0, tr.closeIdleCalls(), "CloseIdle calls = %d, want 0 (soft retire handled the connection)", tr.closeIdleCalls())
+	{
+		_, _, invalidates, closes := first.counters()
+		assert.False(t, invalidates != 0 || closes != 1, "first attempt: invalidates=%d closes=%d, want 0/1", invalidates, closes)
+	}
 }
 
 func TestOpen_AllRetriesFail(t *testing.T) {
+	first := &mockAttempt{writeErr: io.ErrClosedPipe}
+	second := &mockAttempt{writeErr: io.ErrClosedPipe}
+	third := &mockAttempt{writeErr: io.ErrClosedPipe}
 	tr := &mockTransport{
 		attempts: []transport.Attempt{
-			&mockAttempt{writeErr: io.ErrClosedPipe},
-			&mockAttempt{writeErr: io.ErrClosedPipe},
-			&mockAttempt{writeErr: io.ErrClosedPipe},
+			first,
+			second,
+			third,
 		},
 	}
 	o := newTestOpener(tr)
@@ -882,6 +893,10 @@ func TestOpen_AllRetriesFail(t *testing.T) {
 	require.Error(t, err, "expected error, got nil")
 	require.ErrorIs(t, err, io.ErrClosedPipe, "expected error to wrap io.ErrClosedPipe, got: %v", err)
 	assert.Equal(t, bootstrapMaxAttempts, tr.openCalls(), "expected %d Open calls (max attempts), got %d", bootstrapMaxAttempts, tr.openCalls())
+	for i, attempt := range []*mockAttempt{first, second, third} {
+		assert.Equal(t, 1, attempt.retireCount(), "attempt %d retires = %d, want 1 (even the final failed attempt must soft-retire its connection)", i+1, attempt.retireCount())
+		assertAborts(t, attempt, 1, 0)
+	}
 }
 
 func TestOpen_OpenFailureNoRetry(t *testing.T) {
