@@ -198,30 +198,58 @@ func (p *netHTTPPool) RoundTrip(req *http.Request) (*http.Response, error) {
 	if p.gate != nil && !p.gate.allowsDial() {
 		return nil, errHTTP2PoolRetired
 	}
-	if ev := connpool.StreamEvidenceFromContext(req.Context()); ev != nil {
-		req = withH2StreamEvidence(req, ev)
+	ev := connpool.StreamEvidenceFromContext(req.Context())
+	if ev == nil {
+		ev = alwaysActiveEvidence{}
 	}
-	return p.t.RoundTrip(req)
+	binding := newH2StreamBinding(ev)
+	req = withH2StreamEvidence(req, binding)
+	resp, err := p.t.RoundTrip(req)
+	if resp != nil {
+		// 响应读取与请求写入并发：把绑定发布放在响应可见之前，避免调用方先形成本地结论。
+		<-binding.headersDone
+	}
+	return resp, err
 }
+
+type alwaysActiveEvidence struct{}
+
+func (alwaysActiveEvidence) LocalEnded() bool { return false }
 
 type h2StreamBinding struct {
-	ev   connpool.StreamEvidence
-	conn atomic.Pointer[trackedConn]
+	ev          connpool.StreamEvidence
+	conn        atomic.Pointer[trackedConn]
+	bound       atomic.Bool
+	headersDone chan struct{}
+	headersOnce sync.Once
 }
 
-// withH2StreamEvidence 在标准库写出请求 HEADERS 后把流身份绑定到池的本地结论状态。
-// WroteHeaders 在持写锁期间回调，此刻 health.outboundID 正是本请求的流 ID。
-func withH2StreamEvidence(req *http.Request, ev connpool.StreamEvidence) *http.Request {
-	binding := &h2StreamBinding{ev: ev}
+func newH2StreamBinding(ev connpool.StreamEvidence) *h2StreamBinding {
+	return &h2StreamBinding{ev: ev, headersDone: make(chan struct{})}
+}
+
+func (b *h2StreamBinding) markHeadersWritten() {
+	b.headersOnce.Do(func() { close(b.headersDone) })
+}
+
+// withH2StreamEvidence 在请求头编码与写出期间把流身份绑定到池的本地结论状态：先经
+// WroteHeaderField 登记，健康器观察到新 HEADERS 帧头时立即发布，不等待 WroteHeaders。
+func withH2StreamEvidence(req *http.Request, binding *h2StreamBinding) *http.Request {
 	trace := &httptrace.ClientTrace{
 		GotConn: func(info httptrace.GotConnInfo) {
 			if conn, ok := info.Conn.(*trackedConn); ok {
 				binding.conn.Store(conn)
 			}
 		},
-		WroteHeaders: func() {
+		WroteHeaderField: func(string, []string) {
 			if conn := binding.conn.Load(); conn != nil && conn.health != nil {
-				conn.health.bindStreamEvidence(binding.ev)
+				conn.health.reserveStreamEvidence(binding)
+			}
+		},
+		WroteHeaders: func() {
+			defer binding.markHeadersWritten()
+			if conn := binding.conn.Load(); conn != nil && conn.health != nil {
+				conn.health.finishHeaderBinding(binding)
 			}
 		},
 	}

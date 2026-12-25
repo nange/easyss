@@ -6,6 +6,7 @@ import (
 	"io"
 	"time"
 
+	"github.com/nange/easyss/v3/stats"
 	"github.com/nange/easyss/v3/transport"
 )
 
@@ -283,6 +284,7 @@ func (s *poolStream) finishError(err error) error {
 	}
 	if s.shouldRetainForErrorLocked(err) {
 		s.awaitingOwner = true
+		s.armRetentionTimeoutLocked()
 		s.stateMu.Unlock()
 		return err
 	}
@@ -319,6 +321,7 @@ func (s *poolStream) observeRoundTripError(err error) {
 	}
 	if !s.awaitingOwner && s.shouldRetainForErrorLocked(err) {
 		s.awaitingOwner = true
+		s.armRetentionTimeoutLocked()
 	}
 	s.stateMu.Unlock()
 }
@@ -333,6 +336,9 @@ func (s *poolStream) retentionExpired() {
 	o := s.tryLocalEndLocked()
 	s.stateMu.Unlock()
 	s.applyLifecycleOutcome(o)
+	if o.local {
+		stats.RecordStreamVerdictTimeout()
+	}
 }
 
 // watchConn 绑定连接身份并订阅终态；回调/退订与本地结论都在 stateMu 下线性化。
@@ -406,7 +412,7 @@ func (s *poolStream) onConnWatchEnded(w *endWatch, cause error) {
 }
 
 func (s *poolStream) armRetentionTimeoutLocked() {
-	if s.verdict != verdictPending || !s.awaitingOwner || s.watch == nil || s.retainTimer != nil {
+	if s.verdict != verdictPending || !s.awaitingOwner || s.retainTimer != nil {
 		return
 	}
 	delay := s.retentionWindow

@@ -87,7 +87,7 @@ func TestConnHealthProtocolBindingEndsWithActiveEvidence(t *testing.T) {
 	}
 }
 
-func TestConnHealthRebindEndsPreviousProtocolBinding(t *testing.T) {
+func TestConnHealthBindDoesNotOverwriteBoundStream(t *testing.T) {
 	t.Parallel()
 	h, _, first := newBoundHealth(t)
 	firstBinding := first.binding.Load()
@@ -96,10 +96,56 @@ func TestConnHealthRebindEndsPreviousProtocolBinding(t *testing.T) {
 
 	second := &testStreamEvidence{}
 	h.bindStreamEvidence(second)
-	secondBinding := second.binding.Load()
-	require.NotNil(t, secondBinding)
-	require.False(t, firstBinding.active.Load(), "overwriting a stream ID must end its previous binding")
-	require.True(t, secondBinding.active.Load())
+	require.True(t, firstBinding.active.Load(), "a failed new request must not end the bound stream's handle")
+	require.Nil(t, second.binding.Load(), "the new evidence must not take over the old stream ID")
+	require.Same(t, first, h.streams[1])
+	require.Equal(t, 1, activeEvidenceForTest(h))
+}
+
+func TestConnHealthReservedEvidenceBindsWhenHeadersHeadObserved(t *testing.T) {
+	t.Parallel()
+	h, _, first := newBoundHealth(t)
+	second := &testStreamEvidence{}
+	binding := newH2StreamBinding(second)
+	h.reserveStreamEvidence(binding)
+	h.observeWrite(makeFrame(h2FrameHeaders, 0, 3, nil))
+
+	require.True(t, binding.bound.Load())
+	require.Same(t, second, h.streams[3])
+	require.NotNil(t, h.bindings[3])
+	require.Same(t, first, h.streams[1])
+	require.Equal(t, 2, activeEvidenceForTest(h))
+}
+
+func TestConnHealthReservedEvidenceTakesEarlyLocalVerdict(t *testing.T) {
+	t.Parallel()
+	h, _, first := newBoundHealth(t)
+	second := &testStreamEvidence{}
+	second.localEnded.Store(true)
+	binding := newH2StreamBinding(second)
+	h.reserveStreamEvidence(binding)
+	h.observeWrite(makeFrame(h2FrameHeaders, 0, 3, nil))
+
+	require.True(t, binding.bound.Load())
+	require.Nil(t, h.streams[3], "a locally ended stream must not leave unbound active evidence")
+	require.Same(t, first, h.streams[1])
+	require.Equal(t, 1, activeEvidenceForTest(h))
+}
+
+func TestConnHealthUnwrittenReservationDoesNotTakeOverOldStream(t *testing.T) {
+	t.Parallel()
+	h, _, first := newBoundHealth(t)
+	firstBinding := first.binding.Load()
+	require.NotNil(t, firstBinding)
+	second := &testStreamEvidence{}
+	binding := newH2StreamBinding(second)
+	h.reserveStreamEvidence(binding)
+	h.finishHeaderBinding(binding)
+
+	require.False(t, binding.bound.Load())
+	require.Nil(t, second.binding.Load())
+	require.True(t, firstBinding.active.Load(), "the old bound stream must stay intact")
+	require.Same(t, first, h.streams[1])
 	require.Equal(t, 1, activeEvidenceForTest(h))
 }
 

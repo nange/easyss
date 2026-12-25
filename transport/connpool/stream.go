@@ -522,7 +522,7 @@ func (s *poolStream) Close() error {
 	var outcome lifecycleOutcome
 	switch s.verdict {
 	case verdictPending:
-		if s.awaitingOwner && s.watch != nil {
+		if s.awaitingOwner && (s.watch != nil || s.attemptInFlight) {
 			s.armRetentionTimeoutLocked()
 		} else {
 			outcome = s.tryLocalEndLocked()

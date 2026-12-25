@@ -280,6 +280,14 @@ RST 的请求取消”不能靠在这个闭包里加条件完成：必须拆分�
   池判断正常半关闭只查询当前令牌上的绑定，不再读取 `Conn.ActiveStreams` 全局缓存，
   也不经观察者在状态锁内反向通知 h2。连接关闭、读写错误和 GOAWAY 的活跃计数仍由
   h2 自己按 `LocalEnded` 过滤尚未本地结束的流；未绑定流保守按证据处理。
+  `netHTTPPool` 为所有请求安装绑定（无池级证据的探测请求使用永不本地结束的占位证据）。
+  `WroteHeaderField` 在 HEADERS 字节写出前登记本次 evidence，`outHeader` 观察到新帧头时
+  立即绑定；`WroteHeaders` 清理未写出帧的登记并兜底拒绝覆盖已绑定流。非空响应返回前
+  仍等待 `WroteHeaders`，防止响应读取或调用方 `Close` 早于绑定发布。
+- 进入 `awaitingOwner` 时启动保留计时器，终态到达时停止；到期只本地收尾并记录一次
+  `StreamVerdictTimeouts`，不伪造故障。显式 `Close` 在 `awaitingOwner` 且尝试仍在途时
+  即使原令牌正常终结已清空 watch，也保持 `Pending`，由 `finishAttempts` 或替代令牌的
+  终态结案。
 - `stateMu` 内只做状态转换、`Conn` 终态裁决和原子发布；`finishFailureSignal`、
   `stopExternalWatches` 与观察者通知都在解锁后执行。`stateMu → doneMu` 是流侧唯一的
   跨对象锁顺序，`doneMu` 的回调在释放后进入流状态机；证据绑定只使用原子操作。

@@ -3,6 +3,7 @@ package connpool
 import (
 	"errors"
 	"io"
+	"strings"
 	"testing"
 	"time"
 
@@ -63,6 +64,41 @@ func TestNormalFinishAfterAttemptsFinalEndsLocally(t *testing.T) {
 	case cause := <-failures:
 		require.FailNowf(t, "normal owner finish notified a failure", "cause = %v", cause)
 	default:
+	}
+}
+
+// 在途旧令牌正常结束清掉 watch 后，Close 不能把仍可绑定替代令牌的流提前判成本地结束。
+func TestCloseAfterNormalFinishDuringAttemptKeepsVerdictPending(t *testing.T) {
+	t.Parallel()
+	s, tok1 := newTerminalStream(t)
+	s.beginAttempt(nil)
+	defer s.endAttempt(false)
+	s.watchConn(tok1)
+	failures := watchStreamFailure(s)
+
+	require.False(t, transport.IsConnectionFailure(s.finishError(io.ErrClosedPipe)))
+	tok1.Finish()
+	snap := s.snapshot()
+	require.Equal(t, verdictPending, snap.verdict)
+	require.True(t, snap.awaitingOwner)
+	require.True(t, snap.attemptInFlight)
+	require.False(t, snap.hasWatch)
+
+	require.NoError(t, s.Close())
+	snap = s.snapshot()
+	require.Equal(t, verdictPending, snap.verdict, "Close must not settle an in-flight verdict locally")
+	require.False(t, streamLocalEnded(s))
+
+	tok2 := NewConn(io.NopCloser(strings.NewReader("")))
+	t.Cleanup(func() { _ = tok2.Close() })
+	s.watchConn(tok2)
+	require.True(t, s.snapshot().hasWatch)
+	tok2.ReportFailure(errors.New("replacement connection lost"))
+	select {
+	case cause := <-failures:
+		require.True(t, transport.IsConnectionFailure(cause), "cause = %v, want connection failure", cause)
+	case <-time.After(time.Second):
+		require.FailNow(t, "Close swallowed the replacement token failure")
 	}
 }
 

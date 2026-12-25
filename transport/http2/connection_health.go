@@ -23,20 +23,22 @@ const (
 // h2ConnHealth 只观察 HTTP/2 的流边界和连接控制帧，不读取或改写任何载荷。它属于连接
 // 所有权层：是否失效由协议生命周期决定，与业务流最后返回了哪个错误无关。
 type h2ConnHealth struct {
-	mu         sync.Mutex
-	tok        *connpool.Conn
-	active     map[uint32]struct{}
-	streams    map[uint32]connpool.StreamEvidence
-	bindings   map[uint32]connpool.ProtocolBinding
-	in         h2FrameScanner
-	out        h2FrameScanner
-	localClose bool
-	failed     bool
-	failure    error
-	draining   bool
-	lastStream uint32
-	outboundID uint32
-	endedFirst map[uint32]struct{}
+	mu       sync.Mutex
+	tok      *connpool.Conn
+	active   map[uint32]struct{}
+	streams  map[uint32]connpool.StreamEvidence
+	bindings map[uint32]connpool.ProtocolBinding
+	// pendingHeaders 是本连接正在编码的请求 evidence；写头由 wmu 串行化，同一时刻只有一个。
+	pendingHeaders *h2StreamBinding
+	in             h2FrameScanner
+	out            h2FrameScanner
+	localClose     bool
+	failed         bool
+	failure        error
+	draining       bool
+	lastStream     uint32
+	outboundID     uint32
+	endedFirst     map[uint32]struct{}
 }
 
 func newH2ConnHealth(tok *connpool.Conn) *h2ConnHealth {
@@ -78,20 +80,57 @@ func (h *h2ConnHealth) observeWrite(p []byte) {
 	}
 }
 
-// bindStreamEvidence 由适配器在 WroteHeaders 回调里调用；outHeader 已登记对应的活跃流。
+// reserveStreamEvidence 由 WroteHeaderField 在 HEADERS 字节写出前调用，只登记尚未绑定的
+// 本次请求；已绑定流之后的 trailer 字段不会再次接管 pending。
+func (h *h2ConnHealth) reserveStreamEvidence(binding *h2StreamBinding) {
+	if h == nil || binding == nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if binding.bound.Load() {
+		return
+	}
+	h.pendingHeaders = binding
+}
+
+// finishHeaderBinding 在 WroteHeaders 时清理未产生完整 HEADERS 帧的登记，并保留旧路径
+// 兜底绑定；成功的绑定已在 outHeader 看到新流 ID 时由 h 自己完成。
+func (h *h2ConnHealth) finishHeaderBinding(binding *h2StreamBinding) {
+	if h == nil || binding == nil {
+		return
+	}
+	h.mu.Lock()
+	if h.pendingHeaders == binding {
+		h.pendingHeaders = nil
+	}
+	h.mu.Unlock()
+	if !binding.bound.Load() {
+		h.bindStreamEvidence(binding.ev)
+	}
+}
+
+// bindStreamEvidence 是 WroteHeaderField 未生效时的兜底；只接受尚未绑定的活跃流，
+// 失败的后续写不能借用上一条流的 outboundID 覆盖已有证据。
 func (h *h2ConnHealth) bindStreamEvidence(ev connpool.StreamEvidence) {
 	if h == nil || ev == nil {
 		return
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	id := h.outboundID
+	h.bindEvidenceLocked(h.outboundID, ev)
+}
+
+func (h *h2ConnHealth) bindEvidenceLocked(id uint32, ev connpool.StreamEvidence) bool {
 	if _, active := h.active[id]; !active {
-		return
+		return false
+	}
+	if _, bound := h.streams[id]; bound {
+		return false
 	}
 	if ev.LocalEnded() {
 		h.removeActiveLocked(id)
-		return
+		return true
 	}
 	h.streams[id] = ev
 	if binder, ok := ev.(connpool.ProtocolEvidenceBinder); ok {
@@ -104,6 +143,7 @@ func (h *h2ConnHealth) bindStreamEvidence(ev connpool.StreamEvidence) {
 			delete(h.bindings, id)
 		}
 	}
+	return true
 }
 
 // removeActiveLocked 结束流的协议活跃证据并关闭该绑定句柄；本地结论本身不修改协议活跃集合。
@@ -250,6 +290,12 @@ func (h *h2ConnHealth) outHeader(f h2FrameHeader) {
 			return
 		}
 		h.active[f.stream] = struct{}{}
+		if binding := h.pendingHeaders; binding != nil {
+			h.pendingHeaders = nil
+			if h.bindEvidenceLocked(f.stream, binding.ev) {
+				binding.bound.Store(true)
+			}
+		}
 	case h2FrameRSTStream:
 		if ev := h.streams[f.stream]; ev != nil && ev.LocalEnded() {
 			h.removeActiveLocked(f.stream)

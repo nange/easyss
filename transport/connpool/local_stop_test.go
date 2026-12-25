@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nange/easyss/v3/stats"
 	"github.com/nange/easyss/v3/transport"
 	"github.com/stretchr/testify/require"
 )
@@ -468,24 +469,37 @@ func TestNonPipeErrorRetainsWatchEvenWithoutActiveCount(t *testing.T) {
 }
 
 func TestRetainedFailureWatchHasUpperBound(t *testing.T) {
-	t.Parallel()
-	s, tok := newTerminalStream(t)
-	s.watchConn(tok)
-	s.retentionWindow = 20 * time.Millisecond
-	failures := watchStreamFailure(s)
+	// 串行执行，避免其他用例对全局统计计数器的 Reset 干扰“未获结论”增量断言。
+	before := stats.Collect().StreamVerdictTimeouts
+	for _, tc := range []struct {
+		name  string
+		close bool
+	}{
+		{name: "after_close", close: true},
+		{name: "without_close"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, tok := newTerminalStream(t)
+			s.watchConn(tok)
+			s.retentionWindow = 20 * time.Millisecond
+			failures := watchStreamFailure(s)
 
-	require.False(t, transport.IsConnectionFailure(s.finishError(io.ErrClosedPipe)))
-	require.NoError(t, s.Close())
-	require.Eventually(t, func() bool {
-		s.failureObsMu.Lock()
-		defer s.failureObsMu.Unlock()
-		return s.failureDone
-	}, time.Second, 2*time.Millisecond, "retained watch did not expire")
-	require.NoError(t, tok.Failure())
-	tok.ReportFailure(errors.New("late failure after bound"))
-	select {
-	case cause := <-failures:
-		require.FailNowf(t, "expired watch still delivered a notification", "cause = %v", cause)
-	default:
+			require.False(t, transport.IsConnectionFailure(s.finishError(io.ErrClosedPipe)))
+			if tc.close {
+				require.NoError(t, s.Close())
+			}
+			require.Eventually(t, func() bool {
+				return failureWatchDone(s) && streamLocalEnded(s)
+			}, time.Second, 2*time.Millisecond, "retained watch did not expire")
+			require.NoError(t, tok.Failure())
+			tok.ReportFailure(errors.New("late failure after bound"))
+			select {
+			case cause := <-failures:
+				require.FailNowf(t, "expired watch still delivered a notification", "cause = %v", cause)
+			default:
+			}
+		})
 	}
+	require.Equal(t, before+2, stats.Collect().StreamVerdictTimeouts,
+		"both retention expirations must record exactly one unresolved-verdict metric")
 }
