@@ -26,23 +26,33 @@ type poolStream struct {
 	cancel context.CancelFunc
 	done   func()
 	slot   *transportSlot
+	// stateMu 是流生命周期终态的唯一同步域：phase/dataEnded/watch/timer/失败归属都只在
+	// 此锁内转换；下方原子量仅作为测试可读的已发布快照与字节统计，不参与先后判定。
+	stateMu         sync.Mutex
+	phase           streamPhase
+	dataEnded       bool
+	failureCause    error
+	watch           *endWatch
+	retainTimer     *time.Timer
+	retentionWindow time.Duration
 	// terminal 只表示数据面尝试已经结束；连接故障证据独立于它，不随后续错误次数变化。
 	terminal atomic.Uint32
 	// localEnded 表示本流已确定不会再产生连接故障证据（正常 EOF、取消、拒绝或流级结果）。
 	// 它与 terminal 不同：首个普通错误只结束数据面，不能关闭连接级证据。
 	localEnded atomic.Bool
+	// cancelSource 记录首次取消请求上下文的来源。context.Canceled 本身不能区分调用方取消、
+	// 流内 I/O 收尾与正常结果，需与 localEnded/retainFailure 一起判定。
+	cancelSource atomic.Uint32
+	// evidence 是适配器判定出站 RST 是否只是本地收尾流量的流级状态。
+	evidence *streamEvidence
+	// external 停止父上下文与传输关闭的 AfterFunc；等待所有者结论的流延后到收尾。
+	external *externalWatches
 
 	failureObsMu     sync.Mutex
 	failureObservers map[*poolFailureObserver]struct{}
 	failureDone      bool
 	failureResult    error
 	retainFailure    atomic.Bool
-	watchMu          sync.Mutex
-	watchClosed      bool
-	watchedToken     *Conn
-	watchStop        func()
-	retainTimer      atomic.Pointer[time.Timer]
-	retentionWindow  time.Duration
 
 	// respReady 在 RoundTrip 结果落定后关闭：Read 与 AwaitResponse 都等它，但只有 Read 消费响应体。
 	respReady chan struct{}
@@ -109,6 +119,18 @@ const (
 const (
 	streamActive uint32 = iota
 	streamEnded
+)
+
+type cancelSource uint32
+
+const (
+	cancelSourceNone cancelSource = iota
+	// cancelSourceInternal 是流内 I/O 收尾为唤醒阻塞调用而取消请求上下文。
+	cancelSourceInternal
+	// cancelSourceExternal 是调用方 Close、父上下文或传输关闭引起的取消。
+	cancelSourceExternal
+	// cancelSourceLocalResult 是正常 EOF、流级结果或所有者正常终态引起的收尾。
+	cancelSourceLocalResult
 )
 
 const connectionFailureRetention = 30 * time.Second
@@ -200,212 +222,6 @@ func (s *poolStream) MarkBootstrapSent() {
 	s.bootstrapSentAt.Store(time.Now().UnixNano())
 }
 
-// endLocally 登记确定性的本地收尾（正常 EOF、调用方取消、流级结果）；这些结果不需要
-// 再等待连接所有者结论，已经收到的普通错误也不会被提升。
-func (s *poolStream) endLocally() {
-	s.retainFailure.Store(false)
-	s.terminal.CompareAndSwap(streamActive, streamEnded)
-	s.localEnded.Store(true)
-	s.stopConnectionWatch()
-}
-
-// finishFailureSignal 通知已确认的连接故障；流自身正常收尾时传 nil，只结束订阅。
-func (s *poolStream) finishFailureSignal(cause error) {
-	if cause != nil && !transport.IsConnectionFailure(cause) {
-		cause = &transport.ConnectionFailureError{Cause: cause}
-	}
-	if timer := s.retainTimer.Swap(nil); timer != nil {
-		timer.Stop()
-	}
-	s.failureObsMu.Lock()
-	if s.failureDone {
-		s.failureObsMu.Unlock()
-		return
-	}
-	s.failureDone = true
-	s.failureResult = cause
-	observers := s.failureObservers
-	s.failureObservers = nil
-	s.failureObsMu.Unlock()
-	if cause != nil {
-		for observer := range observers {
-			observer.fn(cause)
-		}
-	}
-}
-
-// OnConnectionFailure 供 failover 注册故障回调；确认故障时同步调用，正常收尾只释放订阅。
-func (s *poolStream) OnConnectionFailure(fn func(error)) (stop func()) {
-	if fn == nil {
-		return func() {}
-	}
-	observer := &poolFailureObserver{fn: fn}
-	s.failureObsMu.Lock()
-	if s.failureDone {
-		cause := s.failureResult
-		s.failureObsMu.Unlock()
-		if cause != nil {
-			fn(cause)
-		}
-		return func() {}
-	}
-	if s.failureObservers == nil {
-		s.failureObservers = make(map[*poolFailureObserver]struct{})
-	}
-	s.failureObservers[observer] = struct{}{}
-	s.failureObsMu.Unlock()
-	return func() {
-		s.failureObsMu.Lock()
-		delete(s.failureObservers, observer)
-		s.failureObsMu.Unlock()
-	}
-}
-
-func (s *poolStream) retainFailureForError(err error) {
-	if err == nil || transport.IsConnectionFailure(err) || s.localEnded.Load() ||
-		s.streamResultEndsEvidence(err) {
-		return
-	}
-	if tok := s.conn.Load(); tok != nil && tok.Failure() == nil && !tok.Ended() {
-		// 正常半关闭必须同时满足：已拿到成功响应头、协议层无未完成流、写端只看到裸
-		// 管道关闭。缺少任一条件都可能只是观测滞后，仍需等待连接所有者终态。
-		if err == io.ErrClosedPipe && tok.ActiveStreams() == 0 && s.responseDeliveredOK() {
-			return
-		}
-		s.retainFailure.Store(true)
-	}
-}
-
-func (s *poolStream) responseDeliveredOK() bool {
-	if s.respReady == nil {
-		return false
-	}
-	select {
-	case <-s.respReady:
-	default:
-		return false
-	}
-	return s.roundTripErr() == nil
-}
-
-func (s *poolStream) watchConn(tok *Conn) {
-	if tok == nil {
-		return
-	}
-	s.watchMu.Lock()
-	if s.watchClosed {
-		s.watchMu.Unlock()
-		return
-	}
-	if s.watchedToken == tok {
-		s.watchMu.Unlock()
-		return
-	}
-	oldStop := s.watchStop
-	s.watchStop = tok.OnEnded(func(cause error) {
-		if cause != nil {
-			s.finishFailureSignal(cause)
-			return
-		}
-		if s.localEnded.Load() {
-			// 流已收尾且当前连接正常结束：不会再重试到替代连接，可以结束等待。
-			s.finishFailureSignal(nil)
-		}
-		// 旧 token 正常结束不代表这个流不会在替代连接上重试；通道由流自己的
-		// endLocally/Close 或已确认故障关闭。
-	})
-	s.watchedToken = tok
-	s.watchMu.Unlock()
-	if oldStop != nil {
-		oldStop()
-	}
-}
-
-func (s *poolStream) stopConnectionWatch() {
-	s.watchMu.Lock()
-	if s.watchClosed {
-		s.watchMu.Unlock()
-		return
-	}
-	s.watchClosed = true
-	stop := s.watchStop
-	s.watchStop = nil
-	s.watchedToken = nil
-	timer := s.retainTimer.Swap(nil)
-	s.watchMu.Unlock()
-	if timer != nil {
-		timer.Stop()
-	}
-	if stop != nil {
-		stop()
-	}
-	s.finishFailureSignal(nil)
-}
-
-func (s *poolStream) armRetentionTimeout() {
-	s.watchMu.Lock()
-	if s.watchClosed || s.watchStop == nil || s.retainTimer.Load() != nil {
-		s.watchMu.Unlock()
-		return
-	}
-	delay := s.retentionWindow
-	if delay <= 0 {
-		delay = connectionFailureRetention
-	}
-	s.retainTimer.Store(time.AfterFunc(delay, func() { s.stopConnectionWatch() }))
-	s.watchMu.Unlock()
-}
-
-func (s *poolStream) watchedTokenEnded() bool {
-	s.watchMu.Lock()
-	defer s.watchMu.Unlock()
-	return s.watchedToken != nil && s.watchedToken.Ended()
-}
-
-func (s *poolStream) streamResultEndsEvidence(err error) bool {
-	if errors.Is(err, io.EOF) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
-		errors.Is(err, transport.ErrPoolRetired) || errors.Is(err, transport.ErrDialRetired) ||
-		errors.Is(err, transport.ErrInternalDialTimeout) ||
-		transport.IsHandshakeRejected(err) || transport.IsServerAnsweredWithPage(err) ||
-		transport.IsProbeContentTypeMismatch(err) {
-		return true
-	}
-	gen := s.gen.Load()
-	if gen == nil || gen.pool == nil {
-		return false
-	}
-	classifier, ok := gen.pool.(interface{ IsStreamResult(error) bool })
-	return ok && classifier.IsStreamResult(err)
-}
-
-// finishError 只结束数据面，不再用首个错误决定连接归因。连接故障是连接所有者的独立事实：
-// 一旦登记，后续任何非收尾错误都携带它；已由本地收尾或流级结果结束的流不会再改判。
-func (s *poolStream) finishError(err error) error {
-	if err == nil {
-		return nil
-	}
-	if transport.IsConnectionFailure(err) {
-		return err
-	}
-	if s.localEnded.Load() {
-		return err
-	}
-	if s.streamResultEndsEvidence(err) {
-		s.endLocally()
-		return err
-	}
-	s.terminal.CompareAndSwap(streamActive, streamEnded)
-	if tok := s.conn.Load(); tok != nil {
-		if tok.Failure() != nil {
-			return &transport.ConnectionFailureError{Cause: err}
-		}
-		// 这是尚未归因的普通错误。保留到连接所有者给出终态，避免调用方立刻 Close
-		// 时错过紧随其后的故障证据。
-		s.retainFailureForError(err)
-	}
-	return err
-}
-
 func (s *poolStream) Read(p []byte) (int, error) {
 	// Close 会取消请求，使 RoundTrip 返回并落定结果。
 	if s.respReady != nil {
@@ -415,7 +231,7 @@ func (s *poolStream) Read(p []byte) (int, error) {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		return 0, io.ErrClosedPipe
+		return 0, s.finishError(io.ErrClosedPipe)
 	}
 	r := s.r
 	respErr := s.respErr
@@ -511,7 +327,7 @@ func (s *poolStream) deliver(res roundTripResult) {
 	s.mu.Unlock()
 
 	s.setRoundTripErr(res.err)
-	s.retainFailureForError(res.err)
+	s.observeRoundTripError(res.err)
 	if res.err == nil && res.resp != nil && !s.probe {
 		// 在结果落定的时刻采样，避免把会话层的等待与调度算进路径 RTT。
 		if t0 := s.bootstrapSentAt.Load(); t0 > 0 {
@@ -594,7 +410,6 @@ func (s *poolStream) noteConn(info httptrace.GotConnInfo) {
 		return
 	}
 	if tok := gen.pool.ResolveConn(info.Conn); tok != nil {
-		s.conn.Store(tok)
 		s.watchConn(tok)
 	}
 }
@@ -695,13 +510,23 @@ func (s *poolStream) CloseWrite() error {
 }
 
 func (s *poolStream) Close() error {
-	s.terminal.CompareAndSwap(streamActive, streamEnded)
-	s.localEnded.Store(true)
-	if !s.retainFailure.Load() || s.watchedTokenEnded() {
-		s.stopConnectionWatch()
-	} else {
-		s.armRetentionTimeout()
+	s.markCancelSource(cancelSourceExternal)
+	s.stateMu.Lock()
+	s.dataEnded = true
+	s.terminal.Store(streamEnded)
+	var outcome lifecycleOutcome
+	switch s.phase {
+	case phaseActive:
+		outcome = s.tryLocalEndLocked()
+	case phaseAwaitingVerdict:
+		if s.watch != nil {
+			s.armRetentionTimeoutLocked()
+		} else {
+			outcome = s.tryLocalEndLocked()
+		}
 	}
+	s.stateMu.Unlock()
+	s.applyLifecycleOutcome(outcome)
 	defer s.done()
 	s.cancel()
 	_ = s.w.Close()

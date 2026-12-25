@@ -291,22 +291,25 @@ func (t *poolTransport) Open(ctx context.Context, req transport.OpenRequest) (tr
 	}
 
 	parentCtx := ctx
-	ctx, cancel := context.WithCancel(parentCtx)
+	baseCtx, cancel := context.WithCancel(parentCtx)
+	evidence := &streamEvidence{}
+	ctx = WithStreamEvidence(baseCtx, evidence)
 
 	pr, pw := io.Pipe()
 
 	var stream *poolStream
-	var stopTransportCancel, stopParentCancel func() bool
+	external := &externalWatches{}
 	doneOnce := sync.OnceFunc(func() {
-		stopTransportCancel()
-		stopParentCancel()
 		stream.releaseHeavy()
 		releaseSlot()
 		if !req.Probe {
 			stats.RecordStreamClosed()
 		}
-		cancel()
+		stream.cancelForTeardown()
 		stream.finish()
+		if !stream.retainsVerdictWatch() {
+			stream.stopExternalWatches()
+		}
 	})
 
 	stream = &poolStream{
@@ -320,6 +323,8 @@ func (t *poolTransport) Open(ctx context.Context, req transport.OpenRequest) (tr
 		onResponse: t.onResponse,
 		slowRTT:    t.slowRTT,
 		startTime:  time.Now(),
+		evidence:   evidence,
+		external:   external,
 		// 请求身份只用于日志归因，不参与调度或协议决策。
 		endpoint: req.Endpoint,
 		target:   req.Target,
@@ -328,19 +333,18 @@ func (t *poolTransport) Open(ctx context.Context, req transport.OpenRequest) (tr
 	// 同代重拨出的新连接会被连带关掉。
 	stream.trace.GotConn = stream.noteConn
 
-	// AfterFunc 只注册回调，不像每流一个 goroutine 那样常驻；流的 done 会 stop 它们。
-	stopTransportCancel = context.AfterFunc(t.ctx, cancel)
-	stopParentCancel = context.AfterFunc(parentCtx, func() {
-		stream.endLocally()
-		cancel()
-	})
+	// AfterFunc 只注册回调，不像每流一个 goroutine 那样常驻；等待所有者结论的流保留
+	// 它们来观察父上下文/传输关闭，收尾完成时统一停止。
+	stopTransportCancel := context.AfterFunc(t.ctx, stream.cancelFromExternal)
+	external.add(stopTransportCancel)
+	stopParentCancel := context.AfterFunc(parentCtx, stream.cancelFromExternal)
+	external.add(stopParentCancel)
 
 	url := t.serverURL + req.Endpoint
 	httpReq, err := http.NewRequestWithContext(
 		httptrace.WithClientTrace(ctx, &stream.trace), "POST", url, pr)
 	if err != nil {
-		stopTransportCancel()
-		stopParentCancel()
+		external.stopAll()
 		pw.Close() //nolint:errcheck
 		cancel()
 		return nil, abortOpen(err)
