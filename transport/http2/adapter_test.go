@@ -3,11 +3,9 @@ package http2
 import (
 	"context"
 	"errors"
-	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"sync"
 	"testing"
 	"time"
 
@@ -42,7 +40,7 @@ func newH2TestServer(t *testing.T) (*httptest.Server, <-chan string) {
 func TestBuildTransportBoundsWriteStalls(t *testing.T) {
 	timeouts := config.Timeouts{Base: 42 * time.Second}.Normalize()
 
-	tr := buildTransport(nil, nil, timeouts, nil)
+	tr := buildTransport(nil, timeouts, nil)
 	require.NotNil(t, tr.HTTP2, "HTTP2 config must be set")
 	{
 		got := tr.HTTP2.WriteByteTimeout
@@ -92,7 +90,7 @@ func TestInternalDialTimeoutCarriesDeadlineExceeded(t *testing.T) {
 		<-ctx.Done()
 		return nil, errors.New("simulated blackhole dial")
 	}
-	tr := buildTransport(nil, nil, timeouts, dialContext)
+	tr := buildTransport(nil, timeouts, dialContext)
 
 	_, err := tr.DialTLSContext(context.Background(), "tcp", "example.com:443")
 	require.Error(t, err, "expected a dial timeout error")
@@ -106,67 +104,4 @@ func TestInternalDialTimeoutCarriesDeadlineExceeded(t *testing.T) {
 		require.NotErrorIs(t, err, context.DeadlineExceeded, "caller-finished dial error = %v, must not be attributed to the internal deadline", err)
 		require.NotErrorIs(t, err, transport.ErrInternalDialTimeout, "caller-finished dial error = %v, must not be attributed to the internal deadline", err)
 	}
-}
-
-// 真实 http2 适配器必须在 GotConn 时回报连接身份，ConnAlive 才能把同连接 HEAD
-// 的结论归给本流；否则每次 bootstrap 响应迟到都会退化为 unknown 并触发重试。
-func TestAdapterStreamConnAliveUsesGotConnIdentity(t *testing.T) {
-	started := make(chan struct{})
-	release := make(chan struct{})
-	var once sync.Once
-	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == config.EndpointProbe {
-			w.WriteHeader(http.StatusOK)
-			return
-		}
-		buf := make([]byte, 1)
-		if _, err := io.ReadFull(r.Body, buf); err == nil {
-			once.Do(func() { close(started) })
-		}
-		<-release
-		w.WriteHeader(http.StatusOK)
-	}))
-	srv.EnableHTTP2 = true
-	srv.Config.Protocols = &http.Protocols{}
-	srv.Config.Protocols.SetHTTP2(true)
-	srv.StartTLS()
-	t.Cleanup(func() {
-		close(release)
-		srv.Close()
-	})
-
-	tr, err := New(Config{
-		ServerURL:    srv.URL,
-		MaxSlotCount: 1,
-		TLSConfig: &utls.Config{
-			InsecureSkipVerify: true, //nolint:gosec // 测试服务器自签证书
-			NextProtos:         config.NextProtos,
-		},
-		Timeouts:   config.Timeouts{Base: time.Second},
-		ProbeToken: "unused",
-	})
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = tr.Close() })
-
-	stream, err := tr.Open(context.Background(), transport.OpenRequest{
-		Endpoint:     config.EndpointTCP,
-		Salt:         "dGVzdHNhbHR0ZXN0c2FsdA",
-		HighPriority: true,
-	})
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = stream.Close() })
-	{
-		_, err := stream.Write([]byte("x"))
-		require.NoError(t, err, "write bootstrap")
-	}
-	select {
-	case <-started:
-	case <-time.After(3 * time.Second):
-		require.FailNow(t, "server never observed the in-flight request; GotConn should have fired")
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	alive, known := stream.ConnAlive(ctx)
-	require.False(t, !known || !alive, "ConnAlive = (%v, %v), want (true, true) through the real adapter identity", alive, known)
 }

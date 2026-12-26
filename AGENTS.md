@@ -41,11 +41,11 @@ server/handler/                     TCP/UDP/ICMP 请求处理 + fallback 伪装�
 server/handler/assets/fallback/     fallback 模板/CSS/内容（//go:embed：template.html + themes.json + content.json）
 server/nextproxy/                   上游 SOCKS5 代理（动态 IP/域名学习）
 transport/                          传输层抽象：Transport/Stream/Attempt 接口
-transport/connpool/                连接池引擎 + 包内 scheduler：h2 分层调度/懒加载/heavy 隔离/降级/轮换，h3 单池双槽/继任槽位轮换；策略只做状态判定，关闭/退役/探测经 schedEvent 交引擎在锁外执行；连接身份与字节计数归 Conn 令牌
-transport/http2/                    HTTP/2 适配器（uTLS Chrome 指纹；代/连接不变量见 docs/architecture.md）
+transport/genpool/                 逻辑连接代 supervisor：单锁管理租约、封存、期限、容量与关闭；物理连接由适配器自行管理，完成只通过 Done 观察
+transport/http2/                    HTTP/2 适配器（uTLS Chrome 指纹；每个逻辑代自持一个 net/http 池及其物理连接）
 transport/http3/                    HTTP/3 适配器（apernet/quic-go，ChromeParrot，实验性）
 transport/http3/congestion/        h3 拥塞控制（auto/bbr/brutal；BBR 移植自 hysteria，pacer 子包共用）
-transport/failover/                 出站协议选择与 auto 单循环控制器（h2 判死切 h3 救援、恢复切回；按路径质量升级 h3；单管理循环/单状态锁/单定时器）
+transport/failover/                 出站协议选择与 auto 单循环控制器（路径恢复、切回与 h3 升级；单管理循环/单状态锁/单定时器）
 protocol/                           应用帧协议：HANDSHAKE/DATA/DATAGRAM/FIN/RST/PADDING/COVER 编解码
 crypto/                             加密层：PBKDF2 KDF + HKDF key 派生 + 计数器 nonce AEAD（两阶段）
 shaper/                             流量整形：分桶 padding + cover traffic 注入 + 批处理

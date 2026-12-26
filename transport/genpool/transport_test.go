@@ -1,0 +1,342 @@
+package genpool
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/nange/easyss/v3/config"
+	"github.com/nange/easyss/v3/transport"
+)
+
+type scriptedGeneration struct {
+	closes   atomic.Int32
+	closed   chan struct{}
+	closeOne sync.Once
+	rt       func(*http.Request) (*http.Response, error)
+}
+
+func newScriptedGeneration(rt func(*http.Request) (*http.Response, error)) *scriptedGeneration {
+	return &scriptedGeneration{closed: make(chan struct{}), rt: rt}
+}
+
+func (g *scriptedGeneration) RoundTrip(req *http.Request) (*http.Response, error) {
+	return g.rt(req)
+}
+
+func (g *scriptedGeneration) Close() error {
+	g.closes.Add(1)
+	g.closeOne.Do(func() { close(g.closed) })
+	return nil
+}
+
+type scriptedFactory struct {
+	mu    sync.Mutex
+	gens  []*scriptedGeneration
+	newFn func(int) *scriptedGeneration
+}
+
+func (f *scriptedFactory) New() Generation {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	i := len(f.gens)
+	g := f.newFn(i)
+	f.gens = append(f.gens, g)
+	return g
+}
+
+func (f *scriptedFactory) gen(i int) *scriptedGeneration {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.gens[i]
+}
+
+func okResponse(body io.ReadCloser) *http.Response {
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/octet-stream"}},
+		Body:       body,
+	}
+}
+
+func TestStreamHoldsLeaseUntilBodyRead(t *testing.T) {
+	t.Parallel()
+	block := make(chan struct{})
+	f := &scriptedFactory{newFn: func(int) *scriptedGeneration {
+		return newScriptedGeneration(func(*http.Request) (*http.Response, error) {
+			body := io.NopCloser(io.MultiReader(strings.NewReader("ok"), blockingReader{block}))
+			return okResponse(body), nil
+		})
+	}}
+	trAny, err := NewH2(H2Config{
+		Priority:  PoolConfig{NewGeneration: f.New, MaxGenerations: 1},
+		ServerURL: "https://example.test",
+	})
+	require.NoError(t, err)
+	tr := trAny.(*Transport)
+	t.Cleanup(func() { _ = tr.Close() })
+
+	attempt, err := tr.Open(context.Background(), transport.OpenRequest{Endpoint: config.EndpointTCP})
+	require.NoError(t, err)
+	require.NoError(t, attempt.AwaitResponse(context.Background()))
+	require.Equal(t, 1, tr.pools[0].pool.Snapshot().Leases)
+
+	buf := make([]byte, 2)
+	_, err = io.ReadFull(attempt, buf)
+	require.NoError(t, err)
+	require.Equal(t, "ok", string(buf))
+	require.Equal(t, 1, tr.pools[0].pool.Snapshot().Leases, "EOF is not observed yet")
+
+	close(block)
+	_, err = attempt.Read(buf)
+	require.ErrorIs(t, err, io.EOF)
+	require.Eventually(t, func() bool { return tr.pools[0].pool.Snapshot().Leases == 0 },
+		time.Second, time.Millisecond)
+	require.Zero(t, f.gen(0).closes.Load(), "a normal stream end must not retire the generation")
+}
+
+type blockingReader struct{ done <-chan struct{} }
+
+func (r blockingReader) Read([]byte) (int, error) {
+	<-r.done
+	return 0, io.EOF
+}
+
+func TestStreamPipesRequestAndResponse(t *testing.T) {
+	t.Parallel()
+	f := &scriptedFactory{newFn: func(int) *scriptedGeneration {
+		return newScriptedGeneration(func(req *http.Request) (*http.Response, error) {
+			data, err := io.ReadAll(req.Body)
+			if err != nil {
+				return nil, err
+			}
+			return okResponse(io.NopCloser(strings.NewReader("echo:" + string(data)))), nil
+		})
+	}}
+	trAny, err := NewH2(H2Config{
+		Priority:  PoolConfig{NewGeneration: f.New, MaxGenerations: 1},
+		ServerURL: "https://example.test",
+	})
+	require.NoError(t, err)
+	tr := trAny.(*Transport)
+	t.Cleanup(func() { _ = tr.Close() })
+
+	attempt, err := tr.Open(context.Background(), transport.OpenRequest{Endpoint: config.EndpointTCP})
+	require.NoError(t, err)
+	_, err = attempt.Write([]byte("ping"))
+	require.NoError(t, err)
+	require.NoError(t, attempt.CloseWrite())
+	require.NoError(t, attempt.AwaitResponse(context.Background()))
+	got, err := io.ReadAll(attempt)
+	require.NoError(t, err)
+	require.Equal(t, "echo:ping", string(got))
+	require.NoError(t, attempt.Close())
+	require.Eventually(t, func() bool { return tr.pools[0].pool.Snapshot().Leases == 0 },
+		time.Second, time.Millisecond)
+}
+
+func TestCloseStreamCancelsRoundTripAndReleasesLease(t *testing.T) {
+	t.Parallel()
+	entered := make(chan struct{})
+	var enteredOnce sync.Once
+	f := &scriptedFactory{newFn: func(int) *scriptedGeneration {
+		return newScriptedGeneration(func(req *http.Request) (*http.Response, error) {
+			enteredOnce.Do(func() { close(entered) })
+			<-req.Context().Done()
+			return nil, req.Context().Err()
+		})
+	}}
+	trAny, err := NewH2(H2Config{
+		Priority:  PoolConfig{NewGeneration: f.New, MaxGenerations: 1},
+		ServerURL: "https://example.test",
+	})
+	require.NoError(t, err)
+	tr := trAny.(*Transport)
+	t.Cleanup(func() { _ = tr.Close() })
+
+	attempt, err := tr.Open(context.Background(), transport.OpenRequest{Endpoint: config.EndpointTCP})
+	require.NoError(t, err)
+	<-entered
+	require.NoError(t, attempt.Close())
+	require.Eventually(t, func() bool { return tr.pools[0].pool.Snapshot().Leases == 0 },
+		time.Second, time.Millisecond)
+	require.Zero(t, f.gen(0).closes.Load())
+
+	again, err := tr.Open(context.Background(), transport.OpenRequest{Endpoint: config.EndpointTCP})
+	require.NoError(t, err)
+	require.Same(t, f.gen(0), again.(*stream).lease.gen.rt, "normal cancellation must not retire or replace a generation")
+	require.NoError(t, again.Close())
+}
+
+func TestAbortSealsOnlyAndKeepsOtherStreamsAlive(t *testing.T) {
+	t.Parallel()
+	block := make(chan struct{})
+	f := &scriptedFactory{newFn: func(i int) *scriptedGeneration {
+		return newScriptedGeneration(func(*http.Request) (*http.Response, error) {
+			if i == 0 {
+				return okResponse(io.NopCloser(io.MultiReader(strings.NewReader("tail"), blockingReader{block}))), nil
+			}
+			return okResponse(io.NopCloser(strings.NewReader("next"))), nil
+		})
+	}}
+	trAny, err := NewH2(H2Config{
+		Priority:  PoolConfig{NewGeneration: f.New, MaxGenerations: 1},
+		ServerURL: "https://example.test",
+	})
+	require.NoError(t, err)
+	tr := trAny.(*Transport)
+	t.Cleanup(func() { _ = tr.Close() })
+
+	first, err := tr.Open(context.Background(), transport.OpenRequest{Endpoint: config.EndpointTCP})
+	require.NoError(t, err)
+	second, err := tr.Open(context.Background(), transport.OpenRequest{Endpoint: config.EndpointTCP})
+	require.NoError(t, err)
+	require.NoError(t, first.AwaitResponse(context.Background()))
+	require.NoError(t, second.AwaitResponse(context.Background()))
+	require.True(t, first.Abort(transport.AbortDead))
+	require.Zero(t, f.gen(0).closes.Load(), "Abort seals the generation without closing attached leases")
+
+	third, err := tr.Open(context.Background(), transport.OpenRequest{Endpoint: config.EndpointTCP})
+	require.NoError(t, err)
+	require.NotSame(t, f.gen(0), third.(*stream).lease.gen.rt)
+	got := make([]byte, 4)
+	_, err = io.ReadFull(second, got)
+	require.NoError(t, err)
+	require.Equal(t, "tail", string(got))
+
+	close(block)
+	require.NoError(t, first.Close())
+	require.NoError(t, second.Close())
+	require.Eventually(t, func() bool { return f.gen(0).closes.Load() == 1 },
+		time.Second, time.Millisecond)
+	require.NoError(t, third.Close())
+}
+
+func TestOpenRejectsAfterTransportClose(t *testing.T) {
+	t.Parallel()
+	f := &scriptedFactory{newFn: func(int) *scriptedGeneration {
+		return newScriptedGeneration(func(req *http.Request) (*http.Response, error) {
+			<-req.Context().Done()
+			return nil, req.Context().Err()
+		})
+	}}
+	trAny, err := NewH2(H2Config{
+		Priority:  PoolConfig{NewGeneration: f.New, MaxGenerations: 1},
+		ServerURL: "https://example.test",
+	})
+	require.NoError(t, err)
+	tr := trAny.(*Transport)
+	attempt, err := tr.Open(context.Background(), transport.OpenRequest{Endpoint: config.EndpointTCP})
+	require.NoError(t, err)
+	require.NoError(t, tr.Close())
+	require.Equal(t, int32(1), f.gen(0).closes.Load())
+	require.NoError(t, attempt.Close())
+	_, err = tr.Open(context.Background(), transport.OpenRequest{Endpoint: config.EndpointTCP})
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestProbeDoesNotCountAsActiveBusinessStream(t *testing.T) {
+	t.Parallel()
+	f := &scriptedFactory{newFn: func(int) *scriptedGeneration {
+		return newScriptedGeneration(func(*http.Request) (*http.Response, error) {
+			return okResponse(io.NopCloser(strings.NewReader("ok"))), nil
+		})
+	}}
+	trAny, err := NewH3(Config{
+		Pool: PoolConfig{NewGeneration: f.New, MaxGenerations: 1}, ServerURL: "https://example.test",
+	})
+	require.NoError(t, err)
+	tr := trAny.(*Transport)
+	t.Cleanup(func() { _ = tr.Close() })
+
+	business, err := tr.Open(context.Background(), transport.OpenRequest{Endpoint: config.EndpointTCP})
+	require.NoError(t, err)
+	probe, err := tr.Open(context.Background(), transport.OpenRequest{Endpoint: config.EndpointProbe, Probe: true})
+	require.NoError(t, err)
+	snap := tr.pools[0].pool.Snapshot()
+	require.Equal(t, 1, snap.Active)
+	require.Equal(t, 2, snap.Leases)
+	_, err = io.ReadAll(business)
+	require.NoError(t, err)
+	_, err = io.ReadAll(probe)
+	require.NoError(t, err)
+	require.Equal(t, 0, tr.pools[0].pool.Snapshot().Active)
+}
+
+func TestRoundTripErrorFlowsToWriterAndReader(t *testing.T) {
+	t.Parallel()
+	boom := errors.New("accept gone")
+	f := &scriptedFactory{newFn: func(int) *scriptedGeneration {
+		return newScriptedGeneration(func(req *http.Request) (*http.Response, error) {
+			_, _ = req.Body.Read(make([]byte, 1))
+			return nil, boom
+		})
+	}}
+	trAny, err := NewH2(H2Config{
+		Priority:  PoolConfig{NewGeneration: f.New, MaxGenerations: 1},
+		ServerURL: "https://example.test",
+	})
+	require.NoError(t, err)
+	tr := trAny.(*Transport)
+	t.Cleanup(func() { _ = tr.Close() })
+
+	attempt, err := tr.Open(context.Background(), transport.OpenRequest{Endpoint: config.EndpointTCP})
+	require.NoError(t, err)
+	_, err = attempt.Write([]byte("payload"))
+	if err == nil {
+		_, err = attempt.Read(make([]byte, 1))
+	}
+	require.ErrorIs(t, err, boom)
+	require.NoError(t, attempt.Close())
+}
+
+func TestConnAliveProbesSameLogicalGeneration(t *testing.T) {
+	t.Parallel()
+	var heads atomic.Int32
+	f := &scriptedFactory{newFn: func(int) *scriptedGeneration {
+		return newScriptedGeneration(func(req *http.Request) (*http.Response, error) {
+			if req.Method == http.MethodHead && req.URL.Path == config.EndpointProbe {
+				heads.Add(1)
+				return okResponse(io.NopCloser(strings.NewReader(""))), nil
+			}
+			return okResponse(io.NopCloser(strings.NewReader("ok"))), nil
+		})
+	}}
+	trAny, err := NewH2(H2Config{
+		Priority:   PoolConfig{NewGeneration: f.New, MaxGenerations: 1},
+		ServerURL:  "https://example.test",
+		ProbeToken: "token",
+	})
+	require.NoError(t, err)
+	tr := trAny.(*Transport)
+	t.Cleanup(func() { _ = tr.Close() })
+
+	attempt, err := tr.Open(context.Background(), transport.OpenRequest{Endpoint: config.EndpointTCP})
+	require.NoError(t, err)
+	require.NoError(t, attempt.AwaitResponse(context.Background()))
+	alive, known := attempt.ConnAlive(context.Background())
+	require.True(t, alive)
+	require.True(t, known)
+	require.EqualValues(t, 1, heads.Load())
+	require.NoError(t, attempt.Close())
+
+	noProbe, err := NewH2(H2Config{
+		Priority:  PoolConfig{NewGeneration: f.New, MaxGenerations: 1},
+		ServerURL: "https://example.test",
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = noProbe.Close() })
+	other, err := noProbe.Open(context.Background(), transport.OpenRequest{Endpoint: config.EndpointTCP})
+	require.NoError(t, err)
+	_, known = other.ConnAlive(context.Background())
+	require.False(t, known)
+	require.NoError(t, other.Close())
+}
