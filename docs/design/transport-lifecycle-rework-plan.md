@@ -81,10 +81,11 @@
    于租约计数归零。迟到的结果、回调和事件按身份与版本丢弃，不能作用到后继代。
 8. **可重入且有序**：终态先发布、外部通知后投递；通知回调可重入关闭且不会等待自己；
    并发关闭共享一次结果；持有 owner 锁时不调用用户回调、策略回调或网络收尾。
-9. **延后有边界且有人负责到期**：每个 `Deferred` 都有原因、记录、事实触发条件，以及由
-   接受命令的 owner 用注入时钟管理的最晚评审期限。到期由该 owner 发出带身份的
-   非阻塞事件，由策略选择重试、延长或显式放弃；不允许靠无归属的周期轮询兜底、静默
-   丢弃或把到期直接当完成。
+9. **延后有边界且有人负责到期**：每个活动的 `Deferred` 尝试都有原因、记录、事实触发条件
+   和由接受命令的 owner 用注入时钟管理的 `ReviewDeadline`；尝试终结时同一迁移取消它的
+   计时。到期只把尝试标成 `Overdue` 并保留在 owner 可重放的状态中，直到策略显式延长、
+   取消/放弃或重试；通知必须保证不丢失未观察到的唤醒（可合并重复）。不允许用无归属的
+   周期轮询兜底、静默丢弃或把到期直接当完成。
 10. **失败分类独立**：关闭调用返回的 I/O 错误、策略延后、无目标可关和连接故障是不同
     结果；关闭错误不能直接写成路径故障，延后不能写成已完成。
 
@@ -124,8 +125,9 @@
 跨对象传递不透明身份，不用可变指针或当前槽位推断目标：
 
 - `GenID`：槽位身份 + 单调代次；复用槽位索引不改变身份。
-- `ConnID`：代内连接序号；同一代重拨得到新 `ConnID`。`ConnVersion` 仍表示当前身份
-  被登记或摘除的版本。
+- `ConnID`：代内连接序号；同一代重拨得到新 `ConnID`。它必须与 `GenID` 成对使用，跨对象
+  不得只传裸 `ConnID`；`ConnVersion` 仍表示当前身份被登记或摘除的版本。`TargetID` 对连接
+  目标至少包含 `(GenID, ConnID, ConnVersion)`，对代目标包含 `GenID`。
 - `ObligationID`：一项需要达成的生命周期义务（如某目标必须退役、关闭或排空）。它从第一次
   命令被接受开始，跨重试保持不变，直到目标 `Closed: true` 或获得明确授权的放弃/取消才终结。
 - `AttemptID`：同一义务下的一次命令执行尝试。一个尝试按目标返回结果并产生自己的
@@ -157,11 +159,14 @@ type Completion struct {
     Attempt    AttemptID
     Target     TargetID
     Closed     bool
-    CloseErr   error // 关闭机制的错误，不是故障裁决
+    Reason     CompletionReason // Closed / CloseFailed / CancelledByPolicy 等，区分非正常结束原因
+    CloseErr   error            // 关闭机制的错误，不是故障裁决
 }
 
 type ConnectionTerminal struct {
-    ConnID  ConnID
+    Gen     GenID
+    Conn    ConnID
+    Version uint64
     Verdict Verdict // NoFault / Fault / Inconclusive / NoConclusion(h3)
 }
 ```
@@ -169,17 +174,19 @@ type ConnectionTerminal struct {
 `Deferred` 不是适配器否决，而是 owner 已经接受并记下义务，只是目标还没有结束。每个
 `Deferred` 必须为该 **AttemptID** 产生恰好一次匹配身份的 `Completion`。一次
 `Completion{Closed: false}` 表示这次尝试以关闭错误或无法终止结束，只终结该 `AttemptID`，
-并不解除义务；策略可显式在同一 `ObligationID` 下创建新 `AttemptID` 重试或升级。
+并不解除义务；在该尝试结束后，策略可显式在同一 `ObligationID` 下创建新 `AttemptID`
+重试或升级（活动期间的限制见 5.6）。
 同一目标同一时刻只允许一个活动尝试，活动期间重复命令复用当前 `AttemptID`；尝试失败后
 新开重试不算第二条同时存在的关闭路径。只有 `Closed: true` 或明确授权的放弃/取消才能解除
 对应策略义务。部分目标已完成的批量回收可以同时返回 `Done` 和 `Deferred`，不能用一个
 标量概括整池。
 
-连接裁决不属于 `Completion`。`Completion` 只报告一次尝试对目标是否完成物理/资源关闭及
-关闭机制错误；裁决由连接 owner 在自身终态封存时通过 `ConnectionTerminal` 按 `ConnID`
-恰好发布一次（故障另经现有订阅通道通知 failover）。所以一代或一次批量操作不会被迫合成
-一个 `Verdict`：A 为 `Fault`、B 为 `NoFault` 时分别发布；代级完成只表示该代所有连接与
-资源已终止，不覆盖任何单连接裁决。
+连接裁决不属于 `Completion`。`Completion` 只报告一次尝试对目标是否完成物理/资源关闭、
+非正常结束原因及关闭机制错误；裁决由连接 owner 在自身终态封存时通过
+`ConnectionTerminal{Gen, Conn, Version, Verdict}` 恰好发布一次（故障另经现有订阅通道
+通知 failover），消费者必须按这组完整身份丢弃旧代/旧连接的迟到事件。所以一代或一次批量
+操作不会被迫合成一个 `Verdict`：A 为 `Fault`、B 为 `NoFault` 时分别发布；代级完成只
+表示该代所有连接与资源已终止，不覆盖任何单连接裁决。
 
 **接受即封存**：命令一旦对某个目标返回 `Done` 或 `Deferred`，owner 必须在同一原子临界区
 停止该目标的新租约和新拨号。并发到达的租约只有两种结果：在封存前拿到，计入该操作的
@@ -200,14 +207,16 @@ owner 按统一规则得出的前置条件结果，不是适配器通过可选�
 
 连接只有 `Open → Closing → Closed` 三个阶段，另有三个互相独立的事实：
 
-1. **关闭意图**：原因、模式、`AttemptID`、是否允许在到期后放弃未决证据。首个有效意图
+1. **关闭意图**：原因、模式、`AttemptID` 和该命令允许的关闭权限。放弃未决证据即使已被
+   策略预先授权，也必须由策略在到期后提交显式命令，不由计时器自动执行。首个有效意图
    不可被后来到达的 `forceClose` 改写；后来者只能等待同一结果或提交明确的新授权。
 2. **证据账本**：每条协议流的当前阶段、结构完整性、已返回但尚未归因的 I/O 错误，以及
    这些事实的来源。证据只由连接 owner 修改。
 3. **终态裁决**：`Pending → NoFault / Fault(cause) / Inconclusive(reason)`，只封存一次。
    已经确认的 `Fault` 不因随后本地强制关闭而变成正常；关闭中断制造的 deadline/closed
-   错误不单独产生 `Fault`；关闭前已经返回的真实错误必须先入账。封存后按 `ConnID` 通过
-   `ConnectionTerminal` 恰好发布一次，不由某个关闭命令的 `Completion` 代发或聚合。
+   错误不单独产生 `Fault`；关闭前已经返回的真实错误必须先入账。封存后按
+   `(GenID, ConnID, Version)` 通过 `ConnectionTerminal` 恰好发布一次，不由某个关闭命令的
+   `Completion` 代发或聚合。
 
 流和协议观察通过明确事件更新账本，不再由健康器读取流的 `LocalEnded` 之类谓词：
 
@@ -250,9 +259,10 @@ owner 按统一规则得出的前置条件结果，不是适配器通过可选�
 - `Retire(cause)` 只在 `genMu` 内封住新租约、开始封拨号入口并用原因记录退役；它成功
   不等于物理连接已关闭。
 - 适配器和连接 owner 不直接修改代：连接进入 `Closing` 前，经唯一的关闭闸门向代 owner
-  登记 `ConnClosing(ConnID)`。代 owner 按连接身份和当前代状态决定是只摘除该连接身份，还是
-  因为这是必须换代的当前连接/已有退役命令而封存整代并安装后继代；确认后才允许执行底层
-  关闭。普通连接关闭只影响该 `ConnID`，代 owner 不封存整个代：h3 同代中已被替代的旧连接
+  登记 `ConnClosing(GenID, ConnID)`。代 owner 按连接身份和当前代状态决定是只摘除该连接
+  身份，还是因为这是必须换代的当前连接/已有退役命令而封存整代并安装后继代；确认后才允许
+  执行底层关闭。普通连接关闭只影响该 `(GenID, ConnID)`，代 owner 不封存整个代：h3 同代中
+  已被替代的旧连接
   A 自然关闭时，替代连接 B 和该代的拨号/新租约能力必须保持。只有代级退役、切换命令或
   代 owner 针对当前连接明确作出的换代决定才封存整代。标准库或对端触发的 `Close` 也必须
   先经过这个闸门，但不能把任何 `ConnClosing` 一律升级成整代退役。
@@ -261,14 +271,16 @@ owner 按统一规则得出的前置条件结果，不是适配器通过可选�
   租约时开始物理关闭，并记录被中断的流；这些流随后返回错误并释放租约。`Closed` 要等到
   该代所有连接和池资源都达到终态，不以租约归零为条件。
 - 每个退役、回收或清理义务在代 owner 中有一条义务记录：目标、原因、模式、保留的未决
-  条件、最晚评审期限和是否允许放弃；其下可以按次记录 `AttemptID`、结果和完成。现有
+  条件；其下按次记录活动 `AttemptID`、该尝试的 `ReviewDeadline`、结果和完成。放弃权限
+  只是允许策略提交的命令范围，不授权计时器自动放弃。现有
   `finalizePending/dialsRetired` 可以作为内部步骤，但不得成为其他对象轮询的独立条件。
 - 尝试完成事件必须带 `ObligationID`、`AttemptID` 和目标身份；槽位收到后先在 `genMu` 下
   核对代、连接版本、义务仍成立且尝试仍是当前活动尝试，再更新策略可见状态。迟到或针对
   已换代目标的事件丢弃并计数。
 - 一个目标同一时刻只能有一个活动的关闭尝试；活动期间重复的同一命令复用该尝试，不再开
-  第二条关闭路径。该尝试以 `Completion{Closed: false}` 结束后，策略可在同一
-  `ObligationID` 下创建新 `AttemptID` 重试；这是串行重试，不是并发重复关闭。
+  第二条关闭路径。该尝试以 `Completion{Closed: false}` 结束后，owner 同时取消它的期限
+  计时；策略可在同一 `ObligationID` 下创建带新 `ReviewDeadline` 的 `AttemptID` 重试，
+  这是串行重试，不是并发重复关闭，也不继承旧期限。
 
 策略完成与物理完成分开表示：
 
@@ -338,29 +350,42 @@ owner 按统一规则得出的前置条件结果，不是适配器通过可选�
 本地取消不进入故障计数。探针授权、epoch 和救援反馈属于控制器自身的独立重构，应在本
 契约落地后按各自计划处理，不与本次合并成一个大 PR。
 
-### 5.6 延后、到期和重试
+### 5.6 期限、通知与重试
 
-- `Deferred` 的接受者就是该尝试的 owner，也是期限计时和到期事件的唯一责任者；调度器、
-  控制器只提交命令并消费事件，不自行扫描全局义务。owner 使用构造器注入的时钟/定时器
-  服务登记期限，不新增包级可变钩子，也不为每个延后启动常驻轮询 goroutine。
-- 命令必须为每项接受的目标给出 `ReviewDeadline`，以及到期策略：默认 `Notify`（只报告
-  需要裁决），或在命令中显式预授权 `Abandon`。没有显式 `Abandon` 授权时，计时器绝不能
-  自行关闭或解除义务；期限是“最晚评审时间”，不是“自动完成时间”。
-- 目标因证据结案、租约释放或连接终态而完成时，owner 在同一操作状态中取消未触发的期限；
-  已触发但尚未处理的事件按 `ObligationID/AttemptID` 丢弃。期限到达时，owner 原子标记该
-  尝试为 `Overdue`，再通过构造器注入的非阻塞投递入口发出
-  `ObligationDue{ObligationID, AttemptID, Targets, Deadline}`；回调不执行网络关闭、不改
-  策略状态，也不在 owner 锁内执行。
-- 策略在自己的管理循环/状态锁中消费该事件，必须在同一 `ObligationID` 下三选一：
-  1. 新开一个 `AttemptID` 重试（通常把期限设为新的值）；
-  2. 提交显式授权放弃并保留原因（owner 按授权关闭；无可避免的未决证据记 `Inconclusive`）；
-  3. 延长评审期限并记录新值。
-  没有处理者、没有动作或被取消的事件不能静默把义务结束：它保持 `Overdue` 并出现在诊断
-  中；停服仍可按自身规则强制并报告未终止目标。普通运营下，策略循环必须保证 `Overdue`
-  最终得到上述三种动作之一。
+- `ReviewDeadline` 属于当前活动的 `AttemptID`：`Deferred` 的接受者就是该尝试的 owner，
+  也是期限计时和通知的唯一责任者。owner 使用构造器注入的时钟/定时器服务登记期限，
+  不新增包级可变钩子，也不为每个延后启动常驻轮询 goroutine；调度器、控制器不自行扫描
+  全局义务。
+- 尝试因任何 `Completion` 结束（`Closed: true`、`Closed: false` 或策略取消）时，owner
+  必须在同一状态迁移中取消该尝试的期限。已排队的旧计时回调/到期事件按
+  `ObligationID/AttemptID` 丢弃；旧期限不转给新尝试，新尝试必须有新的
+  `ReviewDeadline`。义务在 `Closed: false` 后仍然存在但没有活动尝试，owner 记录
+  `NeedsDecision` 并保留失败完成，直到策略启动新尝试或显式放弃/取消。
+- 活动尝试到达期限时，owner 原子把该 `AttemptID` 标为 `Overdue`，保留未处理记录，
+  然后发出唤醒。它**不**关闭连接、不放弃未决证据、不解除义务、不自动结束尝试；即使
+  策略此前已预授权放弃，计时器也不能代策略执行，必须等策略收到唤醒后提交显式命令。
+- 活动尝试处于 `Overdue` 时，策略只能：
+  1. 为同一个活动 `AttemptID` 延长 `ReviewDeadline`，owner 记录新期限并清 `Overdue`；
+  2. 提交显式授权放弃（owner 在同一尝试下执行并最终给出一个 `Completion`）；
+  3. 提交明确取消该尝试；owner 以一次 `Completion{Closed:false, Reason:CancelledByPolicy}`
+     结束旧 `AttemptID`（不关闭目标、义务仍保持封存），之后策略才可在同一
+     `ObligationID` 下创建带新期限的新 `AttemptID`。
+  活动尝试未先结束前，策略不得创建第二个活动 `AttemptID` 重试。已有 `Closed:false`
+  且无活动尝试的 `NeedsDecision` 义务，才可由策略直接创建新 `AttemptID` 或显式放弃。
+- **到期与完成通知是可重放的 level-triggered 状态，不是一次性丢失即没了的数据。**
+  owner 在账本中保留所有未处理的 `Overdue`、`NeedsDecision` 和 `Completion` 记录，
+  直到策略做出对应状态迁移。唤醒原语必须是容量至少为 1 的合并信号（满表示已有一个
+  未消费唤醒）或等价的“待处理唤醒”状态：重复唤醒可合并，但不得出现“已有待处理记录且
+  没有任何已投递/待投递唤醒”的状态。投递暂时失败时 owner 保留继续投递的义务，直到至少
+  一个唤醒被接受；不能把 drain 仅绑在下一个外部事件上，也不能用会静默丢信号的队列。
+  策略启动/恢复时先 drain，每次唤醒后按已知 owner 句柄再 drain 记录（不是扫描全局义务），
+  记录可重复投递，按
+  `ObligationID/AttemptID/Deadline` 幂等；drain 本身不 ack，只有上述策略命令导致的迁移
+  才清除待处理项。没有处理者时 `Overdue` 保持并可见于诊断，不能被周期 `CloseIdle` 静默
+  清除；停服仍可按自身规则强制并报告未终止目标。
 - `IdleConn` 到期不是同一层机制：它是槽位/调度策略的定时触发，到点**提交**精确回收命令；
-  命令若返回 `Deferred`，之后的最晚评审和重试按本节管理。两者共用注入时钟，但一个是
-  策略输入的期限，一个是义务到期后的裁决事件，不能混成一个通用 ticker。
+  命令若返回 `Deferred`，之后按本节为那个活动尝试设 `ReviewDeadline`。两者共用注入
+  时钟，但一个是策略输入的期限，一个是已有尝试的评审状态，不能混成一个通用 ticker。
 
 ## 6. 触发入口归类
 
@@ -408,7 +433,9 @@ owner 按统一规则得出的前置条件结果，不是适配器通过可选�
 - 实现义务与尝试状态：目标列表、`Done/Deferred/Rejected`、延后原因、每个 `AttemptID`
   唯一完成事件、同一 `ObligationID` 下失败后的新尝试、活动尝试去重、授权放弃和过期。
 - 实现连接级 `ConnectionTerminal` 与关闭 `Completion` 分离；验证批量/代级结果不能携带
-  单个聚合裁决。实现通用 `ReviewDeadline` 与到期事件状态，和 `IdleConn` 策略到期分开。
+  单个聚合裁决，终态按 `(GenID, ConnID, Version)` 可丢弃旧事件。实现通用
+  `ReviewDeadline`、`Overdue`、`NeedsDecision`、重放/合并唤醒和显式延长/取消/重试迁移，
+  和 `IdleConn` 策略到期分开。
 - 实现“接受即封存”和租约并发规则：封存前取得的租约属于操作，封存后新租约被拒绝；
   `Deferred` 不会因新租约或版本更新而被取消。实现 `RecoveryCutover` 与普通关闭分开的
   状态，确保切换不等待证据、不产生故障裁决。
@@ -416,7 +443,9 @@ owner 按统一规则得出的前置条件结果，不是适配器通过可选�
 - 测试覆盖所有 `原因 × 模式 × 证据状态 × 是否有既有故障`，以及重复命令、活动尝试去重、
   `Closed:false` 后同一义务下的新 `AttemptID` 重试、重入通知、迟到尝试/版本、放弃未决
   证据、每个尝试完成恰好一次、接受后迟到的租约被拒绝、`Rejected` 与 `Deferred` 区分、
-  `ConnClosing` 只摘除非当前连接而不封代、到期事件恰好一次且不自动解除义务。
+  `ConnClosing` 只摘除非当前连接而不封代、活动尝试 Overdue 时不能并发新尝试、取消旧尝试
+  先产生 `Closed:false/CancelledByPolicy` 才能串行重试、旧期限取消/新期限独立、唤醒可
+  合并重放且不自动解除义务。
 
 退出条件：无 I/O 的模型测试可穷举规则；不变量 1～10 中与纯状态有关的部分有对应断言；
 `go test ./transport/internal/lifecycle` 和 race 通过。
@@ -440,15 +469,17 @@ owner 按统一规则得出的前置条件结果，不是适配器通过可选�
    封存目标；删除“发出 `closeIdleEvent` 后同批发出 `finishRotationEvent`”的写法，
    轮换只在匹配目标 `Done`/`Closed: true` 后清除。并发租约按阶段 1 的规则处理，旧义务
    不能被新流顶掉。为接受命令的 owner 注入时钟和非阻塞事件投递入口，实现
-   `ReviewDeadline -> Overdue -> ObligationDue`；到期不自动完成，由策略重试新尝试/显式
-   放弃/延长。`ConnectionTerminal` 按 `ConnID` 从连接 owner 单独发布。
+   `ReviewDeadline -> Overdue` 记录与可重放唤醒/drain；到期不自动完成，活动尝试只能延长
+   同一尝试、显式放弃或提交取消（取消先给出 `CancelledByPolicy` 完成，之后才允许新
+   `AttemptID`）；尝试结束时同迁移取消期限。`ConnectionTerminal` 按
+   `(GenID, ConnID, Version)` 从连接 owner 单独发布。
 3. 落地 h2 连接 owner，保留可复用的正确机制：`RegisterConn` 发布已完整构造的令牌；
    关闭与在途 I/O 排序；关闭结果先发布再通知；并发/重入关闭共享结果；真实
    uTLS `close_notify` 有明确期限。把 `trackedConn` 的物理关闭门禁、`h2ConnHealth`
    证据字段和 `Conn` 的终态认领合并到一份状态，`Conn` 退为身份、终态读取和订阅分发。
 4. 流/协议观察改成事件写入 owner；删除适配器读取 `StreamEvidence.LocalEnded` 和用
    跨层 `ProtocolBinding` 决定证据的做法。流先向 owner 登记本地事实，再执行会产生 RST
-   的清理。外部标准库 Close 先经关闭闸门向代 owner 登记 `ConnClosing(ConnID)`；只有
+   的清理。外部标准库 Close 先经关闭闸门向代 owner 登记 `ConnClosing(GenID, ConnID)`；只有
    代 owner 判定该连接属于必须换代的当前代或退役/切换命令已封存整代时，才先安装后继代
    并封存拨号，再执行物理关闭。普通连接关闭和 h3 同代旧连接关闭不得封存整个代。
 5. **本阶段先保留** `net/http` 的 `IdleConnTimeout`，不把标准库自发空闲关闭换成尚未
@@ -463,10 +494,12 @@ owner 按统一规则得出的前置条件结果，不是适配器通过可选�
 
 - 延后回收期间槽位保持 `expiring`；证据结案触发一次精准完成；接受命令后新 Open
   拿不到旧目标；封存前已取得的租约会被计入并排空；迟到完成不影响新代。
-- `Completion{Closed:false}` 只结束当前 `AttemptID`；同义务下新 `AttemptID` 可以重试且
-  结果、完成计数独立；旧尝试迟到完成不改变新尝试。注入时钟下 `ObligationDue` 只触发一次，
-  到期不会自动关闭/解除义务；已结案的期限取消，策略回应能生成新尝试、显式放弃或延长；
-  批量关闭不产生单一连接 `Verdict`。
+- `Completion{Closed:false}` 只结束当前 `AttemptID` 并同时取消它的期限；同义务下新
+  `AttemptID` 有独立的新期限，旧尝试迟到完成/旧期限事件不改变新尝试；无活动尝试的
+  `NeedsDecision` 义务可重试或显式放弃。活动尝试 Overdue 时不能并发新尝试：策略延长原
+  尝试、显式放弃，或取消后得到唯一的 `CancelledByPolicy` 完成再串行重试。到期不会自动
+  关闭/解除；唤醒可合并/重放，队列满/未启动/恢复后 drain 不丢 `Overdue`。批量关闭不产生
+  单一连接 `Verdict`。
 - 真实 `net/http` + uTLS server 和构造器注入屏障：读/写真实错误先返回或关闭先到、
   半帧、阻塞 I/O 被中断、标准库自行 RST 先于 `trackedConn.Close`、真实 reset 与关闭
   并发、uTLS `close_notify` 不阻塞调度锁/关闭流程超过注入期限。
@@ -477,8 +510,8 @@ owner 按统一规则得出的前置条件结果，不是适配器通过可选�
 - 并发/重入 Close、回调里 Close、关闭错误与故障分离；外部标准库空闲关闭遇到未决证据
   只记 `Inconclusive`。
 - h2 当前连接确实需要换代时先封旧代/装后继再 close；普通外部关闭若 owner 判定无需换代，
-  不得误封其他槽位。`ConnectionTerminal` 的 `Fault/NoFault/Inconclusive` 按 `ConnID`
-  独立发布，不能由批量完成结果聚合覆盖。
+  不得误封其他槽位。`ConnectionTerminal` 的 `Fault/NoFault/Inconclusive` 按
+  `(GenID, ConnID, Version)` 独立发布，不能由批量完成结果聚合覆盖。
 
 退出条件：Pool 接口没有无结果空闲关闭，connpool 不再提前清轮换义务，h2 不再存在第二份
 连接终态；真实协议顺序测试、现有 h2 回归和 race 通过。本阶段不改公开
@@ -491,7 +524,7 @@ owner 按统一规则得出的前置条件结果，不是适配器通过可选�
 
 - h3 一代可有多条连接；每条连接各自终态，代的完成要等全部连接和资源终态。
 - 同代重拨/顶替只影响实际连接，不能关闭其他仍在承载流的连接。必须回归“已被替代的旧连接
-  A 自然关闭时，替代连接 B 及该代仍能接收新租约/继续拨号”：`ConnClosing(A)` 只摘除 A，
+  A 自然关闭时，替代连接 B 及该代仍能接收新租约/继续拨号”：`ConnClosing(GenID, A)` 只摘除 A，
   不得封存整个代；只有显式代退役/切换或当前连接经代 owner 判定的换代才封存整代。
 - 保持 h3 不产生连接级路径故障结论的现有口径（`NoConclusion`），不把 h2 证据规则
   强加给 QUIC。
@@ -563,7 +596,8 @@ owner 驱动；控制器只在旧范围隔离切换确认后发布恢复，不�
 1. **纯状态机测试**：不建 socket、不注入计时器，穷举规则表和操作义务，能快速发现规则
    漏洞与不可能状态。
 2. **契约测试**：同一组测试驱动 h2、h3 适配器以及 fake Pool，断言命令结果、延后原因、
-   每个尝试完成恰好一次、义务跨尝试保持、连接终态按 `ConnID` 独立发布和无锁内回调。
+   每个尝试完成恰好一次、义务跨尝试保持、连接终态按 `(GenID, ConnID, Version)` 独立发布
+   和无锁内回调。
 3. **真实行为接线测试**：标准库的 RST、半帧清理、uTLS `close_notify` 等真实连接失败
    顺序必须用真实协议栈和可控屏障验证；fake closer 不能证明这些。
 4. **端到端恢复/会话测试**：探针成功后等待清理、延后、取消、新故障、`Abort` 兜底删除、
@@ -582,9 +616,12 @@ owner 驱动；控制器只在旧范围隔离切换确认后发布恢复，不�
 - 一次 `Deferred` 关闭失败产生唯一的 `Completion{Closed:false}`，义务不解除；同一
   `ObligationID` 下用新 `AttemptID` 重试，旧尝试的迟到完成不能解除新尝试。活动期间重复
   命令复用同一尝试；没有并发两个活动尝试，也没有同一尝试两个完成。
-- 注入时钟推进延后义务的 `ReviewDeadline`：到期恰好发一次非阻塞 `ObligationDue`，不自动
-  关闭或解除；策略分别选择新 `AttemptID`、显式授权放弃或延长期限。提前结案会取消计时；
-  无人处理时保持 `Overdue` 可诊断，普通 `CloseIdle` 周期不能把它静默清掉。
+- 注入时钟推进活动尝试的 `ReviewDeadline`：到期只标 `Overdue` 并产生可合并/重放的唤醒，
+  不自动关闭或解除；策略只能延长同一 `AttemptID`、显式授权放弃，或先取消旧尝试并拿到
+  `CancelledByPolicy` 完成，再串行创建带新期限的 `AttemptID`。活动尝试期间并发创建新
+  `AttemptID` 必须被拒绝。尝试以 `Closed:false` 结束会取消旧计时并进入 `NeedsDecision`，
+  旧期限回调即使迟到也按 `AttemptID` 丢弃；队列满、处理器尚未启动或恢复后 drain 必须
+  仍看到 `Overdue`，普通 `CloseIdle` 周期不能把它静默清掉。
 - 并发屏障强制“封存前后”两种租约顺序：封存前取得的租约属于操作并排空/按授权中断，
   封存后到达的租约被拒绝；不接受先 `Deferred` 后又被新流取消的义务。
 - 降级退役、轮换、挂起/复核失败、软退役均不能强制关闭等结论的连接；同代重拨后旧操作

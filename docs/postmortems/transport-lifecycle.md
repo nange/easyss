@@ -84,10 +84,23 @@
 `bool`、同一批事件里的“完成事件”、版本覆盖或周期轮询冒充完成。不愿停用目标的顺手回收
 遇到证据/租约应返回 `Rejected`，不得先返回 `Deferred` 再让新流把义务顶掉。
 
-每个接受的目标都要有由接受命令的 owner 用注入时钟管理的 `ReviewDeadline`。到期时 owner
-只发带 `ObligationID/AttemptID` 的非阻塞事件，策略必须选择新 `AttemptID` 重试、显式
-放弃或延长期限；到期不是自动完成，也不能靠无归属的周期 ticker 代替。`IdleConn` 到期是
-另一个策略触发，到点提交命令，之后按同一义务规则处理。
+`ReviewDeadline` 属于当前活动的 `AttemptID`，由接受命令的 owner 用注入时钟管理；尝试以
+任何 `Completion` 结束时，同一迁移取消其期限。活动尝试到期时 owner 只把它标成
+`Overdue` 并保留可重放记录，**不**关闭、不放弃、不解除义务；即使策略内部预授权放弃，
+计时器也不能代策略执行，必须等策略提交显式命令。活动尝试 `Overdue` 时策略只能延长同一
+尝试、显式授权放弃，或先取消旧尝试并收到唯一的
+`Completion{Closed:false, Reason:CancelledByPolicy}`，之后才能串行创建带新期限的新
+`AttemptID`；旧尝试未结束前禁止并发新尝试。`Closed:false` 后义务仍在但没有活动尝试，
+owner 记为 `NeedsDecision`，策略可启动新尝试或显式放弃；旧期限不转给新尝试，迟到旧回调
+按 `ObligationID/AttemptID` 丢弃。
+
+`Overdue`、`NeedsDecision` 和未处理 `Completion` 都是 owner 持有的状态。通知是可合并的
+唤醒，必须保证至少一个未观察到的唤醒处于已投递或待投递状态：不能使用会静默丢信号的
+队列，投递暂时失败时 owner 必须继续尝试到有唤醒被接受；可重放 drain 只消费状态，不能
+替代唤醒保证，也不能只绑在下一个外部事件上。策略启动、恢复或每次唤醒后按 owner 句柄
+drain 记录，记录按
+`ObligationID/AttemptID/Deadline` 幂等；只有策略命令造成的迁移才清除待处理项。`IdleConn`
+到期是另一个策略触发，到点提交命令，之后按同一期限规则处理。
 
 ### C4：关闭意图、证据账本、终态裁决分离
 
@@ -99,7 +112,7 @@ owner 的一个账本修改；流/协议观察以明确事件进入，不能在�
 关闭 `Close()` 的 I/O 错误单独记录，不自动成为连接故障或路径故障。无法判断时必须是
 `Inconclusive`，不得伪装成 `NoFault` 或 `Fault`。禁止用 `localClose`、`forceClose` 等
 旁路标志让裁决函数提前返回正常。`Verdict` 是物理连接级事实，由连接 owner 封存后按
-`ConnID` 通过独立的 `ConnectionTerminal`/故障订阅恰好发布一次；`Completion` 只说明某个
+`(GenID, ConnID, Version)` 通过独立的 `ConnectionTerminal`/故障订阅恰好发布一次；`Completion` 只说明某个
 目标是否终止及关闭错误，不得承载一个代或一批连接的单一聚合裁决。
 
 ### C5：强制关闭必须获授权，租约不因强制而消失
@@ -128,7 +141,7 @@ owner 的一个账本修改；流/协议观察以明确事件进入，不能在�
 
 标准库 HTTP/2、uTLS、QUIC 和对端可以自行关闭、发 RST/GOAWAY 或等待 `close_notify`
 写超时。适配器通过唯一关闭闸门把观察带连接身份送入 owner，不能先关底层再猜代数。
-连接关闭必须先按 `ConnID` 交给代 owner 判定：普通连接关闭只摘除该连接身份，不封存整个
+连接关闭必须先按 `(GenID, ConnID)` 交给代 owner 判定：普通连接关闭只摘除该连接身份，不封存整个
 代；只有代 owner 判定这是必须换代的当前连接，或收到显式退役/切换命令时，才先在 `genMu`
 封存新租约/新拨号并安装后继代，再执行物理关闭。h3 同代中已被替代的旧连接自然关闭时，
 替代连接和该代的拨号/新租约必须保持，不能把任何 `ConnClosing` 一律升级成整代退役。
@@ -155,8 +168,10 @@ closer 只能证明本地状态机，不能证明它们的自发行为。
 先于 `trackedConn.Close`；本地取消/正常 EOF 不发故障；强制关闭不覆盖既有故障；并发/重入
 Close；`Deferred` 后新租约被拒绝；恢复切换后迟到 `RegisterConn` 被拒绝；fallback 不被
 误清理；真实 uTLS `close_notify` 有界；旧 `AttemptID` 失败后同义务新尝试的完成互不
-覆盖；注入时钟下 `ReviewDeadline` 的事件恰好一次且有明确策略处理；h3 旧连接关闭不封存
-仍在服务的替代连接所在代；同代不同连接的 `ConnectionTerminal` 各自发布。
+覆盖；注入时钟下活动尝试到期只标 `Overdue`、不能并发新尝试、取消旧尝试后能串行拿到新
+期限的新尝试、旧期限事件按身份丢弃；队列满/处理器未启动/恢复后 drain 仍看到 `Overdue`；
+h3 旧连接关闭不封存仍在服务的替代连接所在代；同代不同连接的
+`ConnectionTerminal{Gen,Conn,Version,Verdict}` 各自发布且旧身份可丢弃。
 
 测试使用构造器注入的屏障、假时钟和真实协议栈；不用固定 sleep 掩盖顺序。提交前检查所有
 触发入口映射，删除旧路径而不是留下两套真相。“普通测试通过、race 通过、CI 全绿”只是
@@ -185,12 +200,15 @@ Close；`Deferred` 后新租约被拒绝；恢复切换后迟到 `RegisterConn` 
 - [ ] 已指出每份状态的唯一写入者；没有策略/适配器读取另一个对象的可变谓词。
 - [ ] 每个接受或延后的操作都有目标身份、`ObligationID`/`AttemptID`、接受即封存；每个尝试
       恰好一个完成，`Closed:false` 不解除义务，重试用同义务下的新尝试。
-- [ ] 每个接受的目标都有 owner 管理的 `ReviewDeadline`/到期事件；策略明确处理重试、放弃
-      或延长，不靠周期轮询，也不把到期当完成。
+- [ ] 每个活动 `AttemptID` 有 owner 管理的 `ReviewDeadline`；尝试终结时取消、迟到按身份
+      丢弃，不转给新尝试；无活动尝试的 `NeedsDecision` 义务可被明确重试或放弃。
+- [ ] 到期只标 `Overdue` 并保证可重放唤醒/drain；不自动关闭/放弃/解除，也不允许活动
+      尝试未结束时并发新 `AttemptID`。
 - [ ] 已列出关闭原因、模式、证据状态和授权；强制关闭不会掩盖既有故障，放弃会记
       `Inconclusive`。
-- [ ] 连接关闭只按 `ConnID`/代 owner 判定影响范围；普通关闭或 h3 旧连接关闭不误封整代。
-- [ ] `Completion` 不聚合多条连接的 `Verdict`；裁决按 `ConnID` 独立发布。
+- [ ] 连接关闭只按 `(GenID, ConnID)` 由代 owner 判定影响范围；普通关闭或 h3 旧连接关闭不误封整代。
+- [ ] `Completion` 不聚合多条连接的 `Verdict`；裁决按 `(GenID, ConnID, Version)` 独立发布，
+      消费者能丢弃旧代/旧连接的迟到事件。
 - [ ] 有租约时的 Graceful/Force 行为明确；`Closed` 不等待租约，迟到事件按身份丢弃。
 - [ ] 恢复先隔离旧范围并拒绝迟到登记；fallback 不在范围；不等待或强杀健康长流。
 - [ ] 标准库/uTLS 的真实顺序和外部空闲关闭有接线测试；未用 fake closer 代替。
@@ -211,8 +229,10 @@ Close；`Deferred` 后新租约被拒绝；恢复切换后迟到 `RegisterConn` 
 7. 在未合入的旧 PR 分支上继续叠补丁，或用 CI 绿、已有测试数代替不变量审查。
 8. 任何连接关闭都无条件封存整个代，导致 h3 替代连接/同代其他连接失效。
 9. 批量/代级完成携带一个聚合 `Verdict`，丢失各连接独立的故障/正常裁决。
-10. `Deferred` 的期限只有一句描述，没有 owner、注入时钟、到期事件或策略动作，靠轮询或
-    自动到期解除义务。
+10. `Deferred` 的期限没有 owner、注入时钟、可重放 `Overdue` 状态或策略动作，靠轮询、
+    一次性丢失的通知或自动到期解除义务。
+11. 活动尝试 `Overdue` 时未先结束旧尝试就并发新 `AttemptID`，或把旧尝试的期限转给新
+    尝试；预授权被计时器直接执行成关闭/放弃。
 
 ## 6. 参考
 
