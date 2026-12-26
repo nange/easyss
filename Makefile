@@ -221,9 +221,9 @@ test:
 test-race:
 	$(GO) test -race -timeout 20m -v ./...
 
-# 生命周期模型测试带随机事件交错；在常规 race 覆盖外重复多轮，放大并发窗口。
+# 代/租约/计时器模型测试在常规 race 覆盖外重复多轮，放大并发窗口。
 test-race-lifecycle:
-	$(GO) test -race -timeout 10m -count=5 -v -run '^TestSlotLifecycle' ./transport/connpool
+	$(GO) test -race -timeout 10m -count=5 -v -run '^(TestSealDoesNotCloseLeasedGeneration|TestForceRetireClosesWithLease|TestIdleExpiryUsesInjectedClock|TestLifetimeExpirySealsOnlyThenDrains|TestByteBudgetRetiresAfterLeaseRelease|TestCloseClosesLeasedGenerationsAndWaits|TestConcurrentLeaseRetireAndClose|TestProbeDoesNotGrowOrConsumeByteBudget)$$' ./transport/genpool
 
 # headless (Android/无托盘) 下只有 cmd/easyss 子树的文件集随该标签变化，其余包
 # 完全相同，因此测试只跑 cmd/easyss/...；vet 用同一标签覆盖全部包的编译（含
