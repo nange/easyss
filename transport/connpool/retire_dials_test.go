@@ -46,7 +46,7 @@ func (p *retireOrderPool) ConnAlive() bool            { return true }
 func (p *retireOrderPool) ResolveConn(net.Conn) *Conn { return nil }
 func (p *retireOrderPool) SameGenerationRedial() bool { return false }
 
-// 换代后的旧池必须先停止接收新拨号，再关闭旧身份并清理空闲连接。
+// 换代后的旧池必须先停止接收新拨号，再关闭旧身份；旧代已封存，无需先做空闲回收。
 func TestRetireConnRetiresNewDialsBeforeClosingOldIdentity(t *testing.T) {
 	rec := &retireOrderRecorder{}
 	slot := &transportSlot{}
@@ -59,7 +59,7 @@ func TestRetireConnRetiresNewDialsBeforeClosingOldIdentity(t *testing.T) {
 	slot.gen.Store(gen)
 
 	require.True(t, slot.invalidateConnIf(gen, tok, "test"))
-	require.Equal(t, []string{"retire_dials", "close_idle", "close_token"}, rec.snapshot())
+	require.Equal(t, []string{"retire_dials", "close_token"}, rec.snapshot())
 }
 
 // 连接自然关闭走 Gen.Retire -> retireGeneration 时，同样必须退役旧池的拨号入口；

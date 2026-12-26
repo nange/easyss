@@ -13,6 +13,7 @@ import (
 
 	qhttp3 "github.com/apernet/quic-go/http3"
 	"github.com/nange/easyss/v3/transport/connpool"
+	"github.com/nange/easyss/v3/transport/internal/lifecycle"
 	"github.com/stretchr/testify/require"
 )
 
@@ -48,7 +49,7 @@ func TestUpstreamErrorEvictsSingleAttemptConn(t *testing.T) {
 	require.Eventually(t, func() bool { return conn.Context().Err() != nil }, 2*time.Second, 10*time.Millisecond)
 }
 
-// Pool.Close 自己会把连接置为 connClosed；随后 watcher 的 finishConn 早退也必须结束令牌，
+// Pool.Close 自己会把连接置为 Closed 终态；随后 watcher 的 finishConn 早退也必须结束令牌，
 // 否则订阅者永远等不到终态。
 func TestPoolCloseFinishesConnectionTokens(t *testing.T) {
 	addr := startLifecycleQUICServer(t)
@@ -104,7 +105,8 @@ func TestCancelWithoutUpstreamRetryKeepsConn(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	p.mu.Lock()
 	require.Same(t, m, p.connMgr)
-	require.Equal(t, connActive, m.state)
+	require.Equal(t, lifecycle.ConnOpen, m.lc.Phase())
+	require.False(t, m.draining, "an active connection must not be draining")
 	p.mu.Unlock()
 	require.Zero(t, pc.closed.Load())
 }
@@ -156,13 +158,15 @@ func TestOldConnFinishDoesNotRetirePoolWhileCurrentDraining(t *testing.T) {
 	p.evictConn(m2)
 	p.mu.Lock()
 	require.Nil(t, p.connMgr)
-	require.Equal(t, connDraining, m2.state)
+	require.Equal(t, lifecycle.ConnOpen, m2.lc.Phase())
+	require.True(t, m2.draining, "evicted connection with inflight work must be draining")
 	p.mu.Unlock()
 
 	p.finishConn(m1)
 	p.mu.Lock()
 	require.False(t, p.retired, "finishing an old conn must not retire a pool whose current conn is draining")
-	require.Equal(t, connDraining, m2.state)
+	require.Equal(t, lifecycle.ConnOpen, m2.lc.Phase())
+	require.True(t, m2.draining)
 	p.mu.Unlock()
 
 	p.rt = &stubRoundTripper{err: errors.New("stub")}
@@ -191,7 +195,8 @@ func TestRetrySelectionProtectsChosenConn(t *testing.T) {
 
 	p.evictConn(m)
 	p.mu.Lock()
-	require.Equal(t, connDraining, m.state)
+	require.Equal(t, lifecycle.ConnOpen, m.lc.Phase())
+	require.True(t, m.draining)
 	p.mu.Unlock()
 	require.Zero(t, pc.closed.Load(), "a selected retry connection was closed before GotConn")
 

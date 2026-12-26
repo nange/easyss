@@ -190,17 +190,16 @@ func (o *Opener) Open(ctx context.Context, req Request) (*Session, error) {
 			// 写失败没有同连接判活结论，其余情况都是 DeliverySentUnknown；记录尚未写成功，
 			// 下面沿用既有本机发送错误的重试策略，只软退役本代，不硬关仍承载其他在飞流的旧连接。
 
-			// 本机发不出去（10055/ENOBUFS）只是流级写失败，不是连接已死的证据：只退役本流
-			// 所在的连接代让重试换新连接，旧连接上其他在飞流继续；整池 CloseIdle 会把同一
-			// 次抖动里其他还活着的空闲槽位一起换掉，而每次重拨都要再造一个 UDP socket。
+			// 本机发不出去（10055/ENOBUFS）只是流级写失败，不是连接已死的证据：优先只退役
+			// 本流所在的连接代，旧连接上其他在飞流继续；无法治理时才在流收敛后全量换代。
 			if IsLocalSendResourceError(err) {
 				if ctx.Err() != nil {
 					return nil, lastErr
 				}
-				// 没有实际治理到连接时只能退回全局回收，否则这次重拨会拿回同一条死连接。
+				// 没有实际治理到连接时在流收敛后切走全部当前代，否则重拨会拿回同一条死连接。
 				if !att.Abort(transport.AbortUnresponsive) {
 					settleDeadStream(att, o.settleTimeout)
-					o.tr.CloseIdle()
+					o.tr.Cutover()
 				}
 				if ctx.Err() != nil {
 					return nil, lastErr
@@ -220,12 +219,11 @@ func (o *Opener) Open(ctx context.Context, req Request) (*Session, error) {
 			if attempt < o.maxAttempts && errors.Is(err, io.ErrClosedPipe) && ctx.Err() == nil {
 				log.Debug("[STREAM] bootstrap write failed, retrying on a new connection",
 					"attempt", attempt, "target", req.Target, "err", err)
-				// 写失败不能断言连接坏了（也可能是流级 RST）：优先只退役本流所在的连接代，
-				// 让重试落到新连接，旧连接上其他在飞流不受影响。没有治理到连接时才在 RoundTrip
-				// 收敛后靠全局回收丢掉这条旧连接，否则重试会再拿到它。
+				// 写失败不能断言连接坏了（也可能是流级 RST）：优先只退役本流所在的连接代。
+				// 没有治理到连接时才在 RoundTrip 收敛后全量换代，否则重试会再拿到它。
 				if !att.Abort(transport.AbortUnresponsive) {
 					settleDeadStream(att, o.settleTimeout)
-					o.tr.CloseIdle()
+					o.tr.Cutover()
 				}
 				continue
 			}
@@ -285,11 +283,11 @@ func (o *Opener) Open(ctx context.Context, req Request) (*Session, error) {
 		}
 		handled := att.Abort(disposition)
 		_ = att.Close()
-		// 返回 false 表示没有实际治理连接：按 Attempt.Abort 契约等 RoundTrip 收敛后全局
-		// CloseIdle，否则可疑连接会被后续流复用。
+		// 返回 false 表示没有实际治理连接：等 RoundTrip 收敛后同步切走全部当前代，
+		// 否则可疑连接会被后续流复用。
 		if !handled {
 			settleDeadStream(att, o.settleTimeout)
-			o.tr.CloseIdle()
+			o.tr.Cutover()
 		}
 		if bootstrapWritten && attempt < o.maxAttempts {
 			log.Debug("[STREAM] bootstrap failed after its record was written, not retrying to avoid replay",

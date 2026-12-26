@@ -201,6 +201,9 @@ type TransportStats struct {
 type Transport interface {
 	Open(ctx context.Context, req OpenRequest) (Attempt, error)
 	CloseIdle()
+	// Cutover 封存所有当前代并安装后继代。旧代上的在飞流继续由原代承载并自然排空，
+	// 此后新流只可能落到后继代；返回 false 表示传输正在关闭或隔离未完成。
+	Cutover() bool
 	Stats() TransportStats
 	Close() error
 }

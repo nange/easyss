@@ -78,6 +78,8 @@ func (m *mockTransport) CloseIdle() {
 	}
 }
 
+func (m *mockTransport) Cutover() bool { return true }
+
 func (m *mockTransport) Stats() transport.TransportStats { return m.transportStats }
 func (m *mockTransport) Close() error                    { return nil }
 
@@ -102,6 +104,7 @@ func (t *saltCapturingTransport) Open(ctx context.Context, req transport.OpenReq
 }
 
 func (t *saltCapturingTransport) CloseIdle()                      {}
+func (t *saltCapturingTransport) Cutover() bool                   { return true }
 func (t *saltCapturingTransport) Stats() transport.TransportStats { return transport.TransportStats{} }
 func (t *saltCapturingTransport) Close() error                    { return t.inner.Close() }
 

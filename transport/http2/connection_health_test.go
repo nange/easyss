@@ -318,7 +318,7 @@ func TestConnHealthLocalAndIdleCloseNeverFails(t *testing.T) {
 	t.Parallel()
 	h, tok := newHealthForTest()
 	openStreamForTest(h, 1)
-	h.localCloseRequested()
+	h.beginForceClose()
 	h.closing()
 	h.readError(io.ErrClosedPipe)
 	h.writeError(io.ErrClosedPipe)

@@ -16,6 +16,7 @@ import (
 type idleCountPool struct {
 	release chan struct{}
 	idle    atomic.Int32
+	closes  atomic.Int32
 }
 
 func (p *idleCountPool) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -31,7 +32,7 @@ func (p *idleCountPool) RoundTrip(req *http.Request) (*http.Response, error) {
 
 func (p *idleCountPool) CloseIdleConnections()      { p.idle.Add(1) }
 func (p *idleCountPool) RetireNewDials()            {}
-func (p *idleCountPool) Close() error               { return nil }
+func (p *idleCountPool) Close() error               { p.closes.Add(1); return nil }
 func (p *idleCountPool) ConnAlive() bool            { return true }
 func (p *idleCountPool) ResolveConn(net.Conn) *Conn { return nil }
 func (p *idleCountPool) SameGenerationRedial() bool { return false }
@@ -42,7 +43,7 @@ type idleCountFactory struct{ release chan struct{} }
 
 func (f idleCountFactory) NewPool(Gen) Pool { return &idleCountPool{release: f.release} }
 
-func activeSlotPool(t *testing.T, pt *poolTransport) *idleCountPool {
+func activeSlotAndPool(t *testing.T, pt *poolTransport) (*transportSlot, *idleCountPool) {
 	t.Helper()
 	sched := h2Sched(t, pt)
 	sched.mu.RLock()
@@ -54,15 +55,15 @@ func activeSlotPool(t *testing.T, pt *poolTransport) *idleCountPool {
 			}
 			p, ok := s.pool().(*idleCountPool)
 			require.True(t, ok, "slot pool = %T, want *idleCountPool", s.pool())
-			return p
+			return s, p
 		}
 	}
 	require.Fail(t, "no slot carries the active stream")
-	return nil
+	return nil, nil
 }
 
-// 引擎只对空闲槽位下发 CloseIdleConnections：h3 的实现在响应头到达时就判连接空闲，
-// 承载流式响应体的连接会被整条关掉，同连接的所有流一起断（适配器侧另有 inflight 守卫）。
+// 承载活跃流时 CloseIdle 不得动它的代；空闲后换下旧代并由 owner 关闭，不再调用 void
+// CloseIdleConnections。
 func TestCloseIdleSkipsSlotsWithActiveStreams(t *testing.T) {
 	f := idleCountFactory{release: make(chan struct{})}
 	tr, err := NewH2(H2Config{
@@ -81,23 +82,19 @@ func TestCloseIdleSkipsSlotsWithActiveStreams(t *testing.T) {
 		HighPriority: true,
 	})
 	require.NoError(t, err, "Open")
-	pool := activeSlotPool(t, pt)
+	slot, pool := activeSlotAndPool(t, pt)
+	oldGen := slot.generation()
 
 	tr.CloseIdle()
-	{
-		got := pool.idle.Load()
-		require.Zero(t, got, "CloseIdleConnections calls with an active stream = %d, want 0", got)
-	}
+	require.Same(t, oldGen, slot.generation(), "CloseIdle must not replace a generation with an active stream")
+	require.Zero(t, pool.idle.Load(), "CloseIdleConnections calls with an active stream")
 
 	close(f.release)
-	{
-		err := stream.Close()
-		require.NoError(t, err, "stream.Close")
-	}
+	err = stream.Close()
+	require.NoError(t, err, "stream.Close")
 
 	tr.CloseIdle()
-	{
-		got := pool.idle.Load()
-		require.Equal(t, int32(1), got, "CloseIdleConnections calls after the stream closed = %d, want 1", got)
-	}
+	require.NotSame(t, oldGen, slot.generation(), "idle CloseIdle must install a successor generation")
+	require.Zero(t, pool.idle.Load(), "h2 CloseIdle must not call void CloseIdleConnections")
+	waitFor(t, "old idle pool closed by owner", func() bool { return pool.closes.Load() == 1 })
 }

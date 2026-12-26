@@ -20,36 +20,7 @@ import (
 	"github.com/nange/easyss/v3/transport"
 )
 
-// 关闭必须等到响应体结束：http3.Transport 在响应头到达时就把请求数清零，正在流式
-// 读响应体的连接会被它整条关掉（CONNECTION_CLOSE 0x0），同连接所有流一起断。
-func TestCloseIdleConnectionsKeepsStreamingConnection(t *testing.T) {
-	t.Parallel()
-
-	p := &quicPool{rt: &stubRoundTripper{resp: &http.Response{
-		StatusCode: http.StatusOK,
-		Header:     http.Header{},
-		Body:       io.NopCloser(strings.NewReader("payload")),
-	}}}
-	req, err := http.NewRequest(http.MethodPost, "https://example.com/v3/tcp", nil)
-	require.NoError(t, err)
-
-	resp, err := p.RoundTrip(req)
-	require.NoError(t, err)
-	require.Equal(t, int64(1), p.inflight.Load(), "the response body is still streaming")
-
-	// tr 留 nil 当哨兵：守卫失效时会直接 panic，测试因此失败。
-	p.CloseIdleConnections()
-
-	got, err := io.ReadAll(resp.Body)
-	require.NoError(t, err)
-	require.Equal(t, "payload", string(got))
-	require.Equal(t, int64(0), p.inflight.Load(), "EOF releases the generation")
-
-	p.tr = &qhttp3.Transport{}
-	p.CloseIdleConnections()
-}
-
-func TestCloseIdleConnectionsReleasedOnBodyClose(t *testing.T) {
+func TestStreamingBodyCloseReleasesInflight(t *testing.T) {
 	t.Parallel()
 
 	p := &quicPool{rt: &stubRoundTripper{resp: &http.Response{
@@ -159,37 +130,6 @@ func startStreamingH3Server(t *testing.T) (int, func()) {
 	go func() { _ = srv.Serve(ln) }()
 	t.Cleanup(func() { _ = srv.Close() })
 	return ln.LocalAddr().(*net.UDPAddr).Port, func() { once.Do(func() { close(tail) }) }
-}
-
-// 适配器守卫的回归锁：不经过引擎的 active 判断，直接对这一代的池下发。
-func TestQuicPoolCloseIdleKeepsStreamingBody(t *testing.T) {
-	port, release := startStreamingH3Server(t)
-	p := &quicPool{cfg: Config{ServerURL: fmt.Sprintf("https://127.0.0.1:%d", port)}}
-	p.tr = &qhttp3.Transport{
-		TLSClientConfig: &tls.Config{
-			InsecureSkipVerify: true, //nolint:gosec // 测试服务器自签证书
-			NextProtos:         []string{"h3"},
-		},
-		QUICConfig: &quic.Config{KeepAlivePeriod: config.HTTP3KeepAlivePeriod},
-		Dial: func(ctx context.Context, addr string, tlsCfg *tls.Config, quicCfg *quic.Config) (*quic.Conn, error) {
-			return p.dial(ctx, addr, tlsCfg, quicCfg)
-		},
-	}
-	p.rt = p.tr
-	t.Cleanup(func() { _ = p.Close() })
-
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost,
-		p.cfg.ServerURL+config.EndpointTCP, strings.NewReader("ping"))
-	require.NoError(t, err)
-	resp, err := p.RoundTrip(req)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = resp.Body.Close() })
-	require.Equal(t, []byte("pong"), readWithinTimeout(t, resp.Body, 4))
-
-	p.CloseIdleConnections()
-
-	release()
-	require.Equal(t, []byte("tail"), readWithinTimeout(t, resp.Body, 4))
 }
 
 // 请求上下文结束是兜底的归还时机：调用方既不读也不关时，这一代的回收也不能永久失效。

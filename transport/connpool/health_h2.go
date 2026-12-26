@@ -349,6 +349,7 @@ func (lc *h2Health) evaluateRotationAt(idx int, s *transportSlot, gen *slotTrans
 			s.expiring.Store(false)
 			s.expireAt.Store(0)
 			s.connBytes.Store(0)
+			s.clearRotationObligation()
 			s.genMu.Unlock()
 			return []schedEvent{
 				schedStatEvent{kind: statConnRotated},
@@ -366,11 +367,9 @@ func (lc *h2Health) evaluateRotationAt(idx int, s *transportSlot, gen *slotTrans
 		if !valid {
 			return nil
 		}
-		// 轮换标记与期限保留到精确代的空闲回收执行完毕，期间槽位继续不可选；若有新流
-		// 在清理期间获取槽位，完成事件会因序号变化而放弃清除，等下一轮空闲再收尾。
+		// 轮换只换下已经空闲的到期代；事件在槽位锁外排空旧池，新流从后继代取得连接。
 		return []schedEvent{
-			closeIdleEvent{slot: s, gen: gen, connSeq: connSeq},
-			finishRotationEvent{slot: s, gen: gen, connSeq: connSeq, seq: seq},
+			rotateGenEvent{slot: s, gen: gen, connSeq: connSeq, seq: seq},
 			schedStatEvent{kind: statConnRotated},
 			schedLogEvent{level: schedLogInfo, msg: "[TRANSPORT] connection rotated", args: []any{"slot", idx}},
 		}
@@ -383,6 +382,7 @@ func (lc *h2Health) evaluateRotationAt(idx int, s *transportSlot, gen *slotTrans
 	}
 	if lc.rotationDue(s, time.Now()) {
 		s.expiring.Store(true)
+		s.armRotationObligation(connSeq)
 		return []schedEvent{schedLogEvent{level: schedLogInfo, msg: "[TRANSPORT] slot connection expiring", args: []any{"slot", idx}}}
 	}
 	return nil
@@ -399,7 +399,7 @@ func (lc *h2Health) retire(idx int, s *transportSlot, expected *slotTransport, c
 	}
 	// 退役的槽位留在预分配数组里等下次扩容；旧代由槽位所有者关闭。
 	return []schedEvent{
-		retireGenEvent{gen: old, closeIdle: true},
+		retireGenEvent{gen: old},
 		schedStatEvent{kind: statSlotRetiredDegraded},
 		schedLogEvent{level: schedLogInfo, msg: "[TRANSPORT] slot retired (degraded)", args: []any{"slot", idx}},
 	}

@@ -101,11 +101,13 @@ type idleCall struct {
 }
 
 type scriptedRunner struct {
-	mu       sync.Mutex
-	idle     string
-	probes   chan probeCall
-	liveness chan livenessCall
-	idles    chan idleCall
+	mu           sync.Mutex
+	idle         string
+	probes       chan probeCall
+	liveness     chan livenessCall
+	idles        chan idleCall
+	cuts         chan idleCall
+	cutoverFails atomic.Bool
 
 	activeProbes    atomic.Int32
 	maxActiveProbes atomic.Int32
@@ -119,6 +121,7 @@ func newScriptedRunner() *scriptedRunner {
 		probes:   make(chan probeCall, 64),
 		liveness: make(chan livenessCall, 64),
 		idles:    make(chan idleCall, 64),
+		cuts:     make(chan idleCall, 64),
 	}
 }
 
@@ -175,6 +178,18 @@ func (r *scriptedRunner) CloseIdle(ctx context.Context, scope idleScope) {
 	case <-call.release:
 	case <-ctx.Done():
 		r.canceledTasks.Add(1)
+	}
+}
+
+func (r *scriptedRunner) Cutover(ctx context.Context, scope idleScope) bool {
+	call := idleCall{scope: scope, release: make(chan struct{})}
+	r.cuts <- call
+	select {
+	case <-call.release:
+		return !r.cutoverFails.Load()
+	case <-ctx.Done():
+		r.canceledTasks.Add(1)
+		return false
 	}
 }
 
@@ -271,13 +286,13 @@ func (tr *trajectory) finishLiveness(call livenessCall, res livenessResult) {
 	synctest.Wait()
 }
 
-func (tr *trajectory) expectIdle() idleCall {
+func (tr *trajectory) expectCutover() idleCall {
 	tr.t.Helper()
 	select {
-	case call := <-tr.runner.idles:
+	case call := <-tr.runner.cuts:
 		return call
 	default:
-		tr.t.Fatal("expected an idle-connection cleanup")
+		tr.t.Fatal("expected a recovery cutover")
 		return idleCall{}
 	}
 }
@@ -421,8 +436,8 @@ func TestTrajectoryH2RecoveryWaitsForCleanupBeforePublishing(t *testing.T) {
 		require.Equal(t, uint64(1), call.task.gen)
 
 		tr.finishLiveness(call, livenessResult{ok: true})
-		idle := tr.expectIdle()
-		require.Equal(t, idleScope{primary: true, secondary: true}, idle.scope, "h2 recovery cleans both idle pools")
+		idle := tr.expectCutover()
+		require.Equal(t, idleScope{primary: true}, idle.scope, "h2 recovery only cuts over the primary range")
 
 		st, h3State, _ := tr.snapshot()
 		require.True(t, st.h2Down, "recovery must not be published before cleanup finishes")
@@ -466,7 +481,7 @@ func TestTrajectoryStaleH2CleanupDoesNotClearNewFailure(t *testing.T) {
 		call := tr.expectLiveness()
 		require.Equal(t, livenessH2, call.task.kind)
 		tr.finishLiveness(call, livenessResult{ok: true})
-		idle := tr.expectIdle()
+		idle := tr.expectCutover()
 
 		// 清理仍在进行：制造一个新的 h2 故障代，并让 h3 救援失败触发新冷却。
 		tr.ctl.updateState(func(s *state) {
@@ -530,7 +545,7 @@ func TestTrajectoryH3RecoveryPublishesAfterCleanup(t *testing.T) {
 		call := tr.expectLiveness()
 		require.Equal(t, livenessH3, call.task.kind)
 		tr.finishLiveness(call, livenessResult{ok: true})
-		idle := tr.expectIdle()
+		idle := tr.expectCutover()
 		require.Equal(t, idleScope{secondary: true}, idle.scope, "h3 rescue cleanup only closes h3 idle connections")
 
 		during, _, _ := tr.snapshot()
@@ -557,7 +572,7 @@ func TestTrajectoryH3RecoveryPublishesAfterCleanup(t *testing.T) {
 		next := tr.expectLiveness()
 		require.Equal(t, livenessH3, next.task.kind)
 		tr.finishLiveness(next, livenessResult{ok: true})
-		idle = tr.expectIdle()
+		idle = tr.expectCutover()
 		close(idle.release)
 		synctest.Wait()
 		final, _, _ := tr.snapshot()
@@ -596,7 +611,7 @@ func TestTrajectoryH3RecoveryBlocksRoutingAndSuccessKeepsCleanup(t *testing.T) {
 		require.True(t, tr.ctl.rescueSkipped())
 
 		tr.finishLiveness(call, livenessResult{ok: true})
-		idle := tr.expectIdle()
+		idle := tr.expectCutover()
 		require.Equal(t, idleScope{secondary: true}, idle.scope)
 		st, h3State, _ = tr.snapshot()
 		require.NotNil(t, st.cleaning[recoveryH3])
@@ -650,7 +665,7 @@ func TestTrajectoryH3RescueSuccessDuringLivenessStartsCleanup(t *testing.T) {
 
 		tr.ctl.observeRescue(gen, true)
 		synctest.Wait()
-		idle := tr.expectIdle()
+		idle := tr.expectCutover()
 		require.Equal(t, idleScope{secondary: true}, idle.scope)
 		require.Equal(t, int32(1), tr.runner.canceledTasks.Load(), "in-flight liveness probe must be cancelled in favor of cleanup")
 		during, h3State, _ := tr.snapshot()
@@ -690,7 +705,7 @@ func TestTrajectoryPathHealCleanupAndStaleCompletion(t *testing.T) {
 		require.Equal(t, livenessPath, call.task.kind)
 		require.Equal(t, uint64(1), call.task.epoch)
 		tr.finishLiveness(call, livenessResult{h2OK: true})
-		idle := tr.expectIdle()
+		idle := tr.expectCutover()
 		require.Equal(t, idleScope{primary: true, secondary: true}, idle.scope)
 
 		during, _, _ := tr.snapshot()
@@ -721,7 +736,7 @@ func TestTrajectoryPathHealCleanupAndStaleCompletion(t *testing.T) {
 		require.Equal(t, livenessPath, next.task.kind)
 		require.Equal(t, after.pathEpoch, next.task.epoch)
 		tr.finishLiveness(next, livenessResult{h2OK: true})
-		idle = tr.expectIdle()
+		idle = tr.expectCutover()
 		close(idle.release)
 		synctest.Wait()
 		final, _, _ := tr.snapshot()
@@ -748,7 +763,7 @@ func TestTrajectoryPathHealSuccessProbeWaitsForCleanup(t *testing.T) {
 		tr.advance(5 * time.Second)
 		call := tr.expectLiveness()
 		tr.finishLiveness(call, livenessResult{h2OK: true})
-		idle := tr.expectIdle()
+		idle := tr.expectCutover()
 		require.Equal(t, idleScope{primary: true, secondary: true}, idle.scope)
 
 		during, _, _ := tr.snapshot()
@@ -795,7 +810,7 @@ func TestTrajectoryH2FailureKeepsPathCleanupRunning(t *testing.T) {
 		call := tr.expectLiveness()
 		require.Equal(t, livenessPath, call.task.kind)
 		tr.finishLiveness(call, livenessResult{h2OK: true})
-		idle := tr.expectIdle()
+		idle := tr.expectCutover()
 		require.Equal(t, idleScope{primary: true, secondary: true}, idle.scope)
 
 		during, _, _ := tr.snapshot()
@@ -1040,7 +1055,7 @@ func TestTrajectoryCloseDuringCleanupDoesNotPublish(t *testing.T) {
 		tr.advance(10 * time.Second)
 		call := tr.expectLiveness()
 		tr.finishLiveness(call, livenessResult{ok: true})
-		_ = tr.expectIdle()
+		_ = tr.expectCutover()
 
 		closed := make(chan struct{})
 		go func() {
@@ -1166,5 +1181,32 @@ func TestTrajectoryTickSamplesIdleOnlyWhenGateNeedsIt(t *testing.T) {
 		require.True(t, trialProbe.task.bypassIdle)
 		require.Equal(t, reads, tr.runner.idleReads.Load(), "trial tick with idle bypass must not sample idle stats")
 		tr.finishProbe(trialProbe, outcomeOK(20<<10, 60*time.Millisecond), outcomeOK(400<<10, 80*time.Millisecond))
+	})
+}
+
+func TestTrajectoryFailedCutoverDoesNotPublishRecovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tr := newTrajectory(t, nil)
+		defer tr.ctl.close()
+		tr.advertise()
+		tr.runner.cutoverFails.Store(true)
+
+		tr.ctl.reportH2Failure(routeStamp{h2Gen: 0}, errors.New("h2 failed"))
+		synctest.Wait()
+		tr.advance(10 * time.Second)
+		call := tr.expectLiveness()
+		require.Equal(t, livenessH2, call.task.kind)
+		tr.finishLiveness(call, livenessResult{ok: true})
+
+		cut := tr.expectCutover()
+		require.Equal(t, idleScope{primary: true}, cut.scope)
+		close(cut.release)
+		synctest.Wait()
+
+		st, _, _ := tr.snapshot()
+		require.True(t, st.h2Down, "a failed cutover must not publish recovery")
+		require.Nil(t, st.cleaning[recoveryH2], "failed cutover must release the pending cleanup slot")
+		require.False(t, st.recovering, "failed cutover must allow a later recovery attempt")
+		require.Equal(t, routeSecondary, tr.ctl.Route().target, "traffic stays on the fallback while h2 remains down")
 	})
 }

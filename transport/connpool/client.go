@@ -74,7 +74,7 @@ type Config struct {
 	// ServerURL 是端点前缀（https://host:port），端点路径由请求携带。
 	ServerURL string
 	// Timeouts 由调用方派生：Base 派生空闲与心跳，Dial 是单次拨号上限，
-	// IdleConn 是空闲连接阈值，ConnLifetime 是轮换前的最大存活时长。
+	// IdleConn 是策略层空闲连接阈值，ConnLifetime 是轮换前的最大存活时长。
 	// 零值只由 config.Timeouts.Normalize 填充。
 	Timeouts config.Timeouts
 	// ConnMaxBytes 是 h2 的字节轮换预算（0 表示默认值）；h3 的字节预算固定取
@@ -577,15 +577,13 @@ func (t *poolTransport) applySchedEvents(events []schedEvent, req transport.Open
 			case statTierRetiringSkipped:
 				stats.RecordTierRetiringSkipped()
 			}
-		case closeIdleEvent:
-			ev.slot.closeIdleGen(ev.gen, ev.connSeq)
-		case finishRotationEvent:
-			ev.slot.finishRotation(ev.gen, ev.connSeq, ev.seq)
+		case rotateGenEvent:
+			ev.slot.rotateIdleGeneration(ev.gen, ev.connSeq, ev.seq)
 		case retireGenEvent:
 			if ev.rotated {
 				stats.RecordConnRotated()
 			}
-			ev.gen.slot.finalizeRetiredGen(ev.gen, ev.closeIdle)
+			ev.gen.slot.finalizeRetiredGen(ev.gen)
 		case healthProbeEvent:
 			ev.health.probeSlot(ev.idx, ev.slot, ev.now)
 		}
@@ -604,6 +602,14 @@ func (t *poolTransport) appendGrowEvent(ev diag.GrowEvent) {
 
 func (t *poolTransport) CloseIdle() {
 	t.applySchedEvents(t.sched.CloseIdle(), transport.OpenRequest{})
+}
+
+func (t *poolTransport) Cutover() bool {
+	if t.stopErr() != nil {
+		return false
+	}
+	t.applySchedEvents(t.sched.Cutover(), transport.OpenRequest{})
+	return t.stopErr() == nil
 }
 
 func (t *poolTransport) Stats() transport.TransportStats {

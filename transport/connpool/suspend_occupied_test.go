@@ -129,8 +129,6 @@ func TestSuspendIdleRetireCoversProbeConnectionOnNonLiveSlot(t *testing.T) {
 	require.Equal(t, 1, retired, "onSuspend retired %d slots, want 1", retired)
 	_ = armed
 	require.NotSame(t, genBefore, slot.generation(), "suspend idle sweep left the stale probe connection on the non-live slot")
-	{
-		got := oldPool.idle.Load()
-		require.NotZero(t, got, "retiring the probe-dialed connection must close the idle connection on the old pool")
-	}
+	require.Zero(t, oldPool.idle.Load(), "retiring must not use void CloseIdleConnections")
+	waitFor(t, "old probe pool closed by retired generation", func() bool { return oldPool.closed.Load() == 1 })
 }

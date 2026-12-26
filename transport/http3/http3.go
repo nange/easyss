@@ -25,6 +25,7 @@ import (
 	"github.com/nange/easyss/v3/transport/diag"
 	"github.com/nange/easyss/v3/transport/http3/congestion"
 	"github.com/nange/easyss/v3/transport/internal/browser"
+	"github.com/nange/easyss/v3/transport/internal/lifecycle"
 	"github.com/nange/easyss/v3/util"
 )
 
@@ -128,9 +129,10 @@ type managedQuicConn struct {
 	// localAddr 是 GotConn 回报的 fakeConn 对应的连接地址，用来反查这条连接的身份。
 	localAddr string
 	// inflight 是仍实际使用这条连接的请求数（含响应体读取）；旧连接靠它独立排空，
-	// 不能被同代新连接上的长流拖住。state 由 pool.mu 保护，所有转换经同一入口。
+	// 不能被同代新连接上的长流拖住。conn/draining 由 pool.mu 保护，所有转换经同一入口。
 	inflight atomic.Int64
-	state    connState
+	lc       lifecycle.ConnState
+	draining bool
 	// cc 与 peerBPS 归连接所有，避免旧连接的协商改到替代连接。peerMu 串行化同一连接
 	// 的协商去重与控制器写入，使 peerBPS 只用于日志去重且与 cc 的最终值一致。
 	cc      *congestion.Conn
@@ -141,23 +143,21 @@ type managedQuicConn struct {
 	retireOnce sync.Once
 }
 
-type connState uint8
+func (m *managedQuicConn) openLocked() bool     { return m.lc.Phase() == lifecycle.ConnOpen }
+func (m *managedQuicConn) activeLocked() bool   { return m.openLocked() && !m.draining }
+func (m *managedQuicConn) drainingLocked() bool { return m.openLocked() && m.draining }
+func (m *managedQuicConn) closedLocked() bool   { return m.lc.Phase() == lifecycle.ConnClosed }
 
-const (
-	connActive connState = iota
-	connDraining
-	connClosing
-	connClosed
-)
+// quicInflightEvidence 在强制关闭仍有在飞请求的连接时记入未归因证据：物理关闭后裁决为
+// Inconclusive，不把本地关闭产生的错误算成路径故障。
+const quicInflightEvidence lifecycle.EvidenceID = 1
 
 // Close 是 Gen 持有的连接身份：按身份关闭只影响这一条连接，同代更新的连接不会被连带关闭。
 func (m *managedQuicConn) Close() error {
 	if m.pool != nil {
 		p := m.pool
 		p.mu.Lock()
-		if m.state == connActive || m.state == connDraining {
-			p.transitionConnLocked(m, connClosing, true)
-		}
+		p.startCloseLocked(m, true)
 		p.mu.Unlock()
 	}
 	if m.conn != nil {
@@ -183,27 +183,51 @@ func (m *managedQuicConn) watch() {
 	m.pool.connEnded(m)
 }
 
-// transitionConnLocked 是连接状态的唯一转换入口，调用方必须持有 p.mu。
-func (p *quicPool) transitionConnLocked(m *managedQuicConn, next connState, force bool) bool {
-	if m == nil {
+// startDrainLocked 只让仍活跃的连接停止接新请求，物理连接继续由 inflight 排空。
+func (p *quicPool) startDrainLocked(m *managedQuicConn) bool {
+	if m == nil || !m.activeLocked() {
 		return false
 	}
-	allowed := false
-	switch m.state {
-	case connActive:
-		allowed = next == connDraining || next == connClosing
-	case connDraining:
-		allowed = next == connClosing
-	case connClosing:
-		allowed = next == connClosed
-	}
-	if !allowed || (next == connClosing && !force && m.inflight.Load() != 0) {
-		return false
-	}
-	m.state = next
-	if next != connActive && p.connMgr == m {
+	m.draining = true
+	if p.connMgr == m {
 		p.connMgr = nil
 	}
+	return true
+}
+
+// startCloseLocked 经 lifecycle.ConnState 进入 Closing；graceful 关闭必须等 inflight 归零。
+func (p *quicPool) startCloseLocked(m *managedQuicConn, force bool) bool {
+	if m == nil || !m.openLocked() || (!force && m.inflight.Load() != 0) {
+		return false
+	}
+	if m.inflight.Load() > 0 {
+		if _, exists := m.lc.EvidenceState(quicInflightEvidence); !exists {
+			m.lc, _ = m.lc.OpenEvidence(quicInflightEvidence)
+		}
+	}
+	next, status := m.lc.BeginClose(force)
+	if status != lifecycle.CloseAccepted {
+		return false
+	}
+	m.lc = next
+	m.draining = false
+	if p.connMgr == m {
+		p.connMgr = nil
+	}
+	return true
+}
+
+// markClosedLocked 把已关闭资源的连接封存为终态；非 Closing 状态拒绝重复关闭。
+func (p *quicPool) markClosedLocked(m *managedQuicConn) bool {
+	if m == nil || m.lc.Phase() != lifecycle.ConnClosing {
+		return false
+	}
+	next, ok := m.lc.ObserveClosed()
+	if !ok {
+		return false
+	}
+	m.lc = next
+	m.draining = false
 	return true
 }
 
@@ -212,16 +236,16 @@ func (p *quicPool) drainConnLocked(m *managedQuicConn) bool {
 	if m == nil {
 		return false
 	}
-	switch m.state {
-	case connActive:
+	switch {
+	case m.activeLocked():
 		if m.inflight.Load() > 0 {
-			p.transitionConnLocked(m, connDraining, false)
+			p.startDrainLocked(m)
 			return false
 		}
-		return p.transitionConnLocked(m, connClosing, false)
-	case connDraining:
+		return p.startCloseLocked(m, false)
+	case m.drainingLocked():
 		if m.inflight.Load() == 0 {
-			return p.transitionConnLocked(m, connClosing, false)
+			return p.startCloseLocked(m, false)
 		}
 	}
 	return false
@@ -462,17 +486,6 @@ func (b *inflightBody) Close() error {
 	return err
 }
 
-func (p *quicPool) CloseIdleConnections() {
-	// 有流在飞时这一代不空闲：http3.Transport 的 useCount 在响应头到达时就归零，
-	// 交给它会把承载流式响应体的连接整条关掉（CONNECTION_CLOSE 0x0）。判死与退役
-	// 路径不经过引擎的 active 守卫，这里是那些调用唯一的防线。
-	if p.inflight.Load() != 0 {
-		return
-	}
-	p.tr.CloseIdleConnections()
-	p.closeDrained()
-}
-
 // RetireNewDials 在 p.mu 下与 install 的检查/发布串行，置 retired 后由 closeDrained
 // 收走已经滑入且自身在飞流归零的连接。这里只取 p.mu：适配器的连接关闭回调可能在
 // 持有 identityMu 时进入本方法，重取 identityMu 会自锁。
@@ -504,7 +517,7 @@ func (p *quicPool) Close() error {
 	cancelDials := p.dialCancel
 	conns := make([]*managedQuicConn, 0, len(p.conns))
 	for m := range p.conns {
-		p.transitionConnLocked(m, connClosing, true)
+		p.startCloseLocked(m, true)
 		conns = append(conns, m)
 	}
 	p.conns = nil
@@ -519,7 +532,7 @@ func (p *quicPool) Close() error {
 		p.identityMu.Lock()
 		m.retireLocked()
 		p.mu.Lock()
-		p.transitionConnLocked(m, connClosed, true)
+		p.markClosedLocked(m)
 		p.mu.Unlock()
 		p.identityMu.Unlock()
 		if m.tok != nil {
@@ -542,7 +555,7 @@ func (p *quicPool) ConnAlive() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	m := p.connMgr
-	return m != nil && m.state == connActive && m.conn != nil && m.conn.Context().Err() == nil
+	return m != nil && m.activeLocked() && m.conn != nil && m.conn.Context().Err() == nil
 }
 
 // CongestionStats 实现 connpool.CongestionReporter：只报告池当前连接自己的控制器；
@@ -550,7 +563,7 @@ func (p *quicPool) ConnAlive() bool {
 func (p *quicPool) CongestionStats() (diag.CongestionStats, bool) {
 	p.mu.Lock()
 	m := p.connMgr
-	active := m != nil && m.state == connActive
+	active := m != nil && m.activeLocked()
 	p.mu.Unlock()
 	if !active || m.cc == nil {
 		return diag.CongestionStats{}, false
@@ -598,9 +611,7 @@ func (m *managedQuicConn) retireLocked() {
 // 池不能先以 retired 拒绝新请求，否则引擎重试仍会命中同一个旧代。
 func (p *quicPool) connEnded(m *managedQuicConn) {
 	p.mu.Lock()
-	if m.state == connActive || m.state == connDraining {
-		p.transitionConnLocked(m, connClosing, true)
-	}
+	p.startCloseLocked(m, true)
 	p.mu.Unlock()
 	p.finishConn(m)
 }
@@ -608,7 +619,7 @@ func (p *quicPool) connEnded(m *managedQuicConn) {
 func (p *quicPool) finishConn(m *managedQuicConn) {
 	p.identityMu.Lock()
 	p.mu.Lock()
-	if m.state == connClosed {
+	if m.closedLocked() {
 		p.mu.Unlock()
 		p.identityMu.Unlock()
 		if m.tok != nil {
@@ -616,14 +627,14 @@ func (p *quicPool) finishConn(m *managedQuicConn) {
 		}
 		return
 	}
-	p.transitionConnLocked(m, connClosing, true)
+	p.startCloseLocked(m, true)
 	p.mu.Unlock()
 
 	m.closeResources()
 	m.retireLocked()
 	p.mu.Lock()
 	delete(p.conns, m)
-	p.transitionConnLocked(m, connClosed, true)
+	p.markClosedLocked(m)
 	p.mu.Unlock()
 	p.identityMu.Unlock()
 	if m.tok != nil {
@@ -648,8 +659,8 @@ func (p *quicPool) closeDrained() {
 		}
 	}
 	for m := range p.conns {
-		if m.state == connDraining && m.inflight.Load() == 0 {
-			if p.transitionConnLocked(m, connClosing, false) {
+		if m.drainingLocked() && m.inflight.Load() == 0 {
+			if p.startCloseLocked(m, false) {
 				closers = append(closers, m)
 			}
 		}
@@ -779,11 +790,11 @@ func (p *quicPool) resolveManagedConnLocked(c net.Conn) *managedQuicConn {
 func (p *quicPool) evictConn(m *managedQuicConn) {
 	var closeNow bool
 	p.mu.Lock()
-	if m != nil && m.state == connActive {
+	if m != nil && m.activeLocked() {
 		if m.inflight.Load() > 0 || p.unbound > 0 || p.selecting > 0 {
-			p.transitionConnLocked(m, connDraining, false)
+			p.startDrainLocked(m)
 		} else {
-			closeNow = p.transitionConnLocked(m, connClosing, false)
+			closeNow = p.startCloseLocked(m, false)
 		}
 	}
 	p.mu.Unlock()
@@ -803,7 +814,7 @@ func (p *quicPool) bindManagedConn(c net.Conn, old *managedQuicConn, selecting b
 	}
 	m := p.resolveManagedConnLocked(c)
 	if m != nil {
-		if m.state != connActive && m.state != connDraining {
+		if !m.openLocked() {
 			m = nil
 		} else if _, ok := p.conns[m]; !ok {
 			m = nil
@@ -881,7 +892,7 @@ func (p *quicPool) install(qt *quic.Transport, pc net.PacketConn, conn *quic.Con
 	if conn != nil && conn.LocalAddr() != nil {
 		localAddr = conn.LocalAddr().String()
 	}
-	m := &managedQuicConn{pool: p, qt: qt, pc: pc, conn: conn, localAddr: localAddr, cc: cc, state: connActive}
+	m := &managedQuicConn{pool: p, qt: qt, pc: pc, conn: conn, localAddr: localAddr, cc: cc}
 	if p.g != nil {
 		m.tok = p.g.RegisterConn(m)
 	}
@@ -891,8 +902,8 @@ func (p *quicPool) install(qt *quic.Transport, pc net.PacketConn, conn *quic.Con
 	var closers []*managedQuicConn
 	if old := p.connMgr; old != nil && old != m {
 		if old.inflight.Load() > 0 || p.unbound > 0 || p.selecting > 0 {
-			p.transitionConnLocked(old, connDraining, false)
-		} else if p.transitionConnLocked(old, connClosing, false) {
+			p.startDrainLocked(old)
+		} else if p.startCloseLocked(old, false) {
 			closers = append(closers, old)
 		}
 	}

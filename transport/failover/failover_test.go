@@ -158,6 +158,8 @@ type fakeTransport struct {
 	closed      atomic.Int32
 	idleClosed  atomic.Int32
 	onCloseIdle func()
+	cutovers    atomic.Int32
+	onCutover   func()
 	stats       transport.TransportStats
 	openStarted chan struct{}
 	openRelease chan struct{}
@@ -182,6 +184,13 @@ func (f *fakeTransport) CloseIdle() {
 		f.onCloseIdle()
 	}
 	f.idleClosed.Add(1)
+}
+func (f *fakeTransport) Cutover() bool {
+	if f.onCutover != nil {
+		f.onCutover()
+	}
+	f.cutovers.Add(1)
+	return true
 }
 func (f *fakeTransport) Close() error                    { f.closed.Add(1); return nil }
 func (f *fakeTransport) Stats() transport.TransportStats { return f.stats }

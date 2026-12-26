@@ -21,8 +21,10 @@ import (
 )
 
 type testStreamEvidence struct {
-	localEnded atomic.Bool
-	binding    atomic.Pointer[testProtocolBinding]
+	localEnded  atomic.Bool
+	binding     atomic.Pointer[testProtocolBinding]
+	callbacksMu sync.Mutex
+	callbacks   []func()
 }
 
 func (e *testStreamEvidence) LocalEnded() bool { return e.localEnded.Load() }
@@ -33,15 +35,32 @@ type testProtocolBinding struct {
 
 func (b *testProtocolBinding) End() { b.active.Store(false) }
 
-func (e *testStreamEvidence) BindProtocol(*connpool.Conn) connpool.ProtocolBinding {
+func (e *testStreamEvidence) BindProtocol(_ *connpool.Conn, onLocalEnd func()) (connpool.ProtocolBinding, bool) {
 	b := &testProtocolBinding{}
 	b.active.Store(true)
 	e.binding.Store(b)
-	return b
+	if e.localEnded.Load() {
+		return b, true
+	}
+	if onLocalEnd != nil {
+		e.callbacksMu.Lock()
+		e.callbacks = append(e.callbacks, onLocalEnd)
+		e.callbacksMu.Unlock()
+	}
+	return b, e.localEnded.Load()
 }
 
 func (e *testStreamEvidence) markLocalEnded() {
-	e.localEnded.Store(true)
+	if !e.localEnded.CompareAndSwap(false, true) {
+		return
+	}
+	e.callbacksMu.Lock()
+	callbacks := append([]func(){}, e.callbacks...)
+	e.callbacks = nil
+	e.callbacksMu.Unlock()
+	for _, fn := range callbacks {
+		fn()
+	}
 }
 
 func newBoundHealth(t *testing.T) (*h2ConnHealth, *connpool.Conn, *testStreamEvidence) {
@@ -121,7 +140,7 @@ func TestConnHealthReservedEvidenceTakesEarlyLocalVerdict(t *testing.T) {
 	t.Parallel()
 	h, _, first := newBoundHealth(t)
 	second := &testStreamEvidence{}
-	second.localEnded.Store(true)
+	second.markLocalEnded()
 	binding := newH2StreamBinding(second)
 	h.reserveStreamEvidence(binding)
 	h.observeWrite(makeFrame(h2FrameHeaders, 0, 3, nil))
@@ -415,7 +434,7 @@ func TestHTTP2RoundTripBindsStreamEvidenceAndLocalEndClearsIt(t *testing.T) {
 	require.Same(t, ev, bound, "WroteHeaders must bind this request's stream ID to the pool evidence state")
 	require.Equal(t, 1, activeEvidenceForTest(conn.health))
 
-	ev.localEnded.Store(true)
+	ev.markLocalEnded()
 	require.NoError(t, resp.Body.Close())
 	require.Eventually(t, func() bool { return activeEvidenceForTest(conn.health) == 0 }, time.Second, time.Millisecond,
 		"outbound RST after a local conclusion must clear the active protocol stream")

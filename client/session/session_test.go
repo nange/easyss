@@ -318,14 +318,14 @@ func TestOpen_TransportErrorAfterWriteDoesNotRetry(t *testing.T) {
 }
 
 // bootstrap 已写成功后，尝试的治理动作返回 false：必须关闭本流、等 RoundTrip 收敛，
-// 再全局 CloseIdle，不能让可疑连接留在池里。
+// 再同步切走全部当前代，不能让可疑连接留在池里。
 func TestOpen_PostWriteFailureFallsBackWhenAbortUnhandled(t *testing.T) {
 	first := &mockAttempt{await: alwaysDeadline, retireFails: true}
 	tr := &mockTransport{attempts: []transport.Attempt{first}}
-	tr.onCloseIdle = func() {
+	tr.onCutover = func() {
 		{
 			got := first.countersAwait()
-			assert.GreaterOrEqual(t, got, 2, "CloseIdle ran before the failed attempt settled (awaits=%d)", got)
+			assert.GreaterOrEqual(t, got, 2, "Cutover ran before the failed attempt settled (awaits=%d)", got)
 		}
 	}
 	o := newTestOpener(tr)
@@ -334,8 +334,8 @@ func TestOpen_PostWriteFailureFallsBackWhenAbortUnhandled(t *testing.T) {
 	require.ErrorIs(t, err, context.DeadlineExceeded, "expected context.DeadlineExceeded, got: %v", err)
 	assert.Equal(t, 1, tr.openCalls(), "Open calls = %d, want 1 (a written bootstrap must not be replayed)", tr.openCalls())
 	{
-		got := tr.closeIdleCalls()
-		assert.Equal(t, 1, got, "CloseIdle calls = %d, want 1 fallback for an unhandled abort", got)
+		got := tr.cutoverCalls()
+		assert.Equal(t, 1, got, "Cutover calls = %d, want 1 fallback for an unhandled abort", got)
 	}
 	{
 		got := first.countersAwait()
@@ -379,9 +379,9 @@ func TestOpen_PostWriteFailureFallsBackWhenAbortFails(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			first := tt.attempt()
 			tr := &mockTransport{attempts: []transport.Attempt{first}}
-			tr.onCloseIdle = func() {
+			tr.onCutover = func() {
 				await, _, _, closes := first.counters()
-				assert.False(t, await < 2 || closes != 1, "CloseIdle ran before the failed attempt settled and closed (await=%d closes=%d)", await, closes)
+				assert.False(t, await < 2 || closes != 1, "Cutover ran before the failed attempt settled and closed (await=%d closes=%d)", await, closes)
 			}
 			o := newTestOpener(tr)
 
@@ -398,8 +398,8 @@ func TestOpen_PostWriteFailureFallsBackWhenAbortFails(t *testing.T) {
 			}
 			assertAborts(t, first, tt.wantRetires, tt.wantInvalidates)
 			{
-				got := tr.closeIdleCalls()
-				assert.Equal(t, 1, got, "CloseIdle calls = %d, want 1 fallback", got)
+				got := tr.cutoverCalls()
+				assert.Equal(t, 1, got, "Cutover calls = %d, want 1 fallback", got)
 			}
 		})
 	}
@@ -549,16 +549,16 @@ func TestOpen_ServerPageFailsWithoutRetire(t *testing.T) {
 	}
 }
 
-// TestOpen_WriteFailureFallbackSettlesBeforeCloseIdle 固定写失败重试的兜底顺序：
-// 传输层没有实际治理到连接时，必须先等本流 RoundTrip 收敛再全局 CloseIdle。
-func TestOpen_WriteFailureFallbackSettlesBeforeCloseIdle(t *testing.T) {
+// TestOpen_WriteFailureFallbackSettlesBeforeCutover 固定写失败重试的兜底顺序：
+// 传输层没有实际治理到连接时，必须先等本流 RoundTrip 收敛再同步切走全部当前代。
+func TestOpen_WriteFailureFallbackSettlesBeforeCutover(t *testing.T) {
 	first := &mockAttempt{writeErr: io.ErrClosedPipe, await: alwaysDeadline, retireFails: true}
 	second := &mockAttempt{}
 	tr := &mockTransport{attempts: []transport.Attempt{first, second}}
-	tr.onCloseIdle = func() {
+	tr.onCutover = func() {
 		{
 			got := first.countersAwait()
-			assert.GreaterOrEqual(t, got, 1, "CloseIdle ran before the failed attempt settled (awaits=%d)", got)
+			assert.GreaterOrEqual(t, got, 1, "Cutover ran before the failed attempt settled (awaits=%d)", got)
 		}
 	}
 	o := newTestOpener(tr)
@@ -569,8 +569,8 @@ func TestOpen_WriteFailureFallbackSettlesBeforeCloseIdle(t *testing.T) {
 
 	assert.Equal(t, 2, tr.openCalls(), "Open calls = %d, want 2", tr.openCalls())
 	{
-		got := tr.closeIdleCalls()
-		assert.Equal(t, 1, got, "CloseIdle calls = %d, want 1 (fallback for an unhandled abort)", got)
+		got := tr.cutoverCalls()
+		assert.Equal(t, 1, got, "Cutover calls = %d, want 1 (fallback for an unhandled abort)", got)
 	}
 	{
 		got := first.countersAwait()
@@ -618,11 +618,13 @@ type mockTransport struct {
 	mu             sync.Mutex
 	openCount      int
 	closeIdleCount int
+	cutoverCount   int
 	attempts       []transport.Attempt
 	openErrs       []error
 	transportStats transport.TransportStats
 	// onCloseIdle 在计数递增后回调，供用例断言无实际治理时的回退顺序。
 	onCloseIdle func()
+	onCutover   func()
 }
 
 func (m *mockTransport) Open(ctx context.Context, req transport.OpenRequest) (transport.Attempt, error) {
@@ -650,6 +652,17 @@ func (m *mockTransport) CloseIdle() {
 	}
 }
 
+func (m *mockTransport) Cutover() bool {
+	m.mu.Lock()
+	m.cutoverCount++
+	hook := m.onCutover
+	m.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	return true
+}
+
 func (m *mockTransport) Stats() transport.TransportStats { return m.transportStats }
 func (m *mockTransport) Close() error                    { return nil }
 
@@ -663,6 +676,12 @@ func (m *mockTransport) closeIdleCalls() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.closeIdleCount
+}
+
+func (m *mockTransport) cutoverCalls() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.cutoverCount
 }
 
 func newTestOpener(tr transport.Transport) *Opener {
@@ -912,6 +931,7 @@ func (t *saltCapturingTransport) Open(ctx context.Context, req transport.OpenReq
 }
 
 func (t *saltCapturingTransport) CloseIdle()                      {}
+func (t *saltCapturingTransport) Cutover() bool                   { return true }
 func (t *saltCapturingTransport) Stats() transport.TransportStats { return transport.TransportStats{} }
 func (t *saltCapturingTransport) Close() error                    { return t.inner.Close() }
 

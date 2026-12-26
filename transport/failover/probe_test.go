@@ -64,6 +64,7 @@ func (t *probeTestTransport) Open(ctx context.Context, req transport.OpenRequest
 	return t.stream, nil
 }
 func (t *probeTestTransport) CloseIdle()                      {}
+func (t *probeTestTransport) Cutover() bool                   { return true }
 func (t *probeTestTransport) Close() error                    { return nil }
 func (t *probeTestTransport) Stats() transport.TransportStats { return transport.TransportStats{} }
 
@@ -82,6 +83,7 @@ func (t *probeSequenceTransport) Open(_ context.Context, req transport.OpenReque
 	return stream, nil
 }
 func (t *probeSequenceTransport) CloseIdle()                      {}
+func (t *probeSequenceTransport) Cutover() bool                   { return true }
 func (t *probeSequenceTransport) Close() error                    { return nil }
 func (t *probeSequenceTransport) Stats() transport.TransportStats { return transport.TransportStats{} }
 

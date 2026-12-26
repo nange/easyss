@@ -1164,7 +1164,8 @@ func (r *reducer) recoveryFinished(ev recoveryFinished) {
 		if ev.result.ok && ev.gen == s.h2DownGen {
 			s.h2RecoveryAttempt++
 			cleanupID := r.nextTaskID()
-			scope := idleScope{primary: true, secondary: true}
+			// h3 仍承担救援，不在 h2 恢复的隔离范围；只切走旧 h2 代。
+			scope := idleScope{primary: true}
 			s.cleaning[recoveryH2] = &cleanupState{id: cleanupID, h2Gen: ev.gen}
 			r.add(launchCleanupEffect{task: cleanupTask{id: cleanupID, kind: recoveryH2, scope: scope}})
 			return
@@ -1240,6 +1241,27 @@ func (r *reducer) cleanupFinished(ev cleanupFinished) {
 	}
 	s.cleaning[ev.kind] = nil
 	if s.closed {
+		return
+	}
+	if !ev.ok {
+		switch ev.kind {
+		case recoveryH2:
+			s.h2RecoveryTaskID = 0
+			s.recovering = false
+			if s.h2Down {
+				r.scheduleH2RecoveryAfter(now)
+			}
+		case recoveryH3:
+			s.h3RecoveryTaskID = 0
+			s.recoveringH3 = false
+			if !s.h3CooldownUntil.IsZero() {
+				r.armH3RescueCooldown(now)
+			}
+		case recoveryPath:
+			s.pathHealTaskID = 0
+			s.pathHealRunning = false
+			r.schedulePathHeal(now)
+		}
 		return
 	}
 	switch ev.kind {
