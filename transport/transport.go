@@ -94,8 +94,8 @@ func IsConnectionFailure(err error) bool {
 	return errors.As(err, &target)
 }
 
-// ConnectionFailureNotifier 是 failover 消费连接故障的首选事件接口。确认故障时同步调用
-// fn；流或连接正常结束、或订阅被停止时不调用。fn 必须快速返回，不能等待网络或关闭操作。
+// ConnectionFailureNotifier 是可选的事件接口；内建 genpool 传输不实现它，路径健康由
+// 探针和明确的请求/拨号结果驱动。fn 必须快速返回，不能等待网络或关闭操作。
 type ConnectionFailureNotifier interface {
 	OnConnectionFailure(fn func(error)) (stop func())
 }
@@ -124,9 +124,9 @@ type Stream interface {
 type AbortDisposition uint8
 
 const (
-	// AbortUnresponsive 软退役本流所用的一代：新流换连接，旧连接继续承载其他在飞流。
+	// AbortUnresponsive 封存本流所用的一代：新流换下一代，已有租约流继续排空。
 	AbortUnresponsive AbortDisposition = iota
-	// AbortDead 硬失效本流实际使用的连接。
+	// AbortDead 是对端明确失效的提示；内建传输只封存逻辑代，不按物理连接杀流。
 	AbortDead
 )
 
@@ -141,14 +141,13 @@ type Attempt interface {
 	// 已转成 HandshakeRejectedError）返回 nil；"200 但返回网页"（ServerAnsweredWithPageError）
 	// 与其余传输层错误一样返回该错误，调用方据此快速失败。
 	AwaitResponse(ctx context.Context) error
-	// ConnAlive 在本流所在连接上做存活探测：响应头迟到既可能是连接已死，也可能是服务端仍在
-	// 解析目标域名。ok=false 表示无法判定，调用方按原样返回超时错误。
+	// ConnAlive 在本流所在连接上做存活探测；ok=false 表示实现无法把结果可靠归因到同一
+	// 物理连接，调用方按原样返回超时错误。
 	ConnAlive(ctx context.Context) (alive, known bool)
 	// Draining 报告槽位是否即将被驱逐，中继据此提前排空空闲流。
 	Draining() bool
-	// Abort 按 disposition 治理连接并返回 handled：true 表示这次尝试已被处理，不要走全局回收兜底；
-	// 另一条流可能已治理过同一代或连接，此时同样返回 true，不代表本调用首次认领治理权。
-	// false 表示没有实际治理到连接，会话层按契约等待本流收敛后 CloseIdle。
+	// Abort 返回 handled=true 表示这次尝试已被记录，调用方不再走全局回收兜底；不表示本调用
+	// 关闭了某条物理连接，也不允许中断同代其他流。false 表示没有可封存的逻辑代。
 	Abort(disposition AbortDisposition) bool
 }
 
