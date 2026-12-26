@@ -7,7 +7,7 @@
 测试来源，不再作为新 PR 的依赖链。本文只规划关闭、退役、回收、恢复发布及其完成语义，
 不重写协议选择、调度阈值或代理业务。
 
-配套的工程约束见 [transport-lifecycle-postmortem.md](../transport-lifecycle-postmortem.md)：
+配套的工程约束见 [postmortems/transport-lifecycle.md](../postmortems/transport-lifecycle.md)：
 修改相关生命周期前先读复盘契约，再按本文的所有权和完成语义设计实现。
 
 ## 1. 结论

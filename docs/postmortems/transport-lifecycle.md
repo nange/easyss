@@ -6,8 +6,8 @@
 适用范围：改动 `transport/connpool`、`transport/http2`、`transport/http3`、`transport/failover`
 或 `client/session` 中涉及连接关闭、退役、空闲回收、轮换、挂起、流证据、恢复发布、`Abort`、
 `CloseIdle`、`RegisterConn` 的代码、测试或设计文档时，先读本文件，再读
-[transport-lifecycle-rework-plan.md](design/transport-lifecycle-rework-plan.md) 和
-[architecture.md](architecture.md) 的传输契约。
+[transport-lifecycle-rework-plan.md](../design/transport-lifecycle-rework-plan.md) 和
+[architecture.md](../architecture.md) 的传输契约。
 
 ## 1. 事件摘要
 
@@ -191,13 +191,13 @@ Close；`Deferred` 后新租约被拒绝；恢复切换后迟到 `RegisterConn` 
 
 ## 6. 参考
 
-- [传输关闭与回收生命周期契约及重做计划](design/transport-lifecycle-rework-plan.md)：当前重做
+- [传输关闭与回收生命周期契约及重做计划](../design/transport-lifecycle-rework-plan.md)：当前重做
   边界、状态模型、阶段 0～5 和验收。
-- [h2 故障证据竞态修复计划](design/h2-evidence-race-remediation-plan.md)：本轮竞态的取证记录；
+- [h2 故障证据竞态修复计划](../design/h2-evidence-race-remediation-plan.md)：本轮竞态的取证记录；
   其中关闭完成假设已被重做计划取代。
-- [传输层简化与职责收口设计](design/transport-simplification.md)：历史分层参考；其中
+- [传输层简化与职责收口设计](../design/transport-simplification.md)：历史分层参考；其中
   `CloseIdle` 返回即清理完成的假设已被取代。
-- [传输接口契约](architecture.md)。
+- [传输接口契约](../architecture.md)。
 
 本文件是重做计划的配套评审约束；后续若生命周期契约改变，必须同步更新本文件的条款和
 拒绝条件，而不是只改实现。

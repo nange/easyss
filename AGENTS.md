@@ -55,7 +55,7 @@ config/                             共享常量（默认端口、端点路径�
 log/                                基于 slog 的日志，默认时区 Asia/Shanghai
 util/                               工具函数（网络、文件、DNS、系统命令）
 util/bytespool/                     字节缓冲池（2 的幂次分配器，最大 128KB）
-docs/                               架构接口与配置契约（architecture.md）、平台与 TUN 约束（platform.md）、生命周期复盘契约（transport-lifecycle-postmortem.md）、README 截图（images/）
+docs/                               架构接口与配置契约（architecture.md）、平台与 TUN 约束（platform.md）、生命周期复盘契约（postmortems/transport-lifecycle.md）、README 截图（images/）
 build/                              构建/打包资源与工具（darwin bundle/icns/plist、windows manifest/ico/syso、图标源图、证书示例）
 pprof/                              可选 pprof HTTP 服务（127.0.0.1:6060）
 version/                            构建版本信息（GitTag、BuildDate 等）
@@ -121,7 +121,7 @@ make lint                               # golangci-lint + go fix 检查
 
 - [docs/architecture.md](docs/architecture.md)：配置、传输、协议、加密、回落、DNS 与规则的接口级契约。
 - [docs/platform.md](docs/platform.md)：Windows 权限、启动路径/系统代理、TUN 脚本入口与生命周期。
-- [docs/transport-lifecycle-postmortem.md](docs/transport-lifecycle-postmortem.md)：传输关闭/回收/恢复反复返工的复盘契约；改动相关生命周期、关闭/证据/完成语义前必读。
+- [docs/postmortems/transport-lifecycle.md](docs/postmortems/transport-lifecycle.md)：传输关闭/回收/恢复反复返工的复盘契约；改动相关生命周期、关闭/证据/完成语义前必读。
 
 README 面向使用者，只保留安装、配置、部署和使用限制，不记录内部实现与调优细节。
 
