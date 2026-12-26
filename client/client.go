@@ -814,7 +814,7 @@ func (c *Client) Close() error {
 }
 
 func (c *Client) closeIdleLoop() {
-	ticker := time.NewTicker(8 * c.cfg.TimeoutDuration())
+	ticker := time.NewTicker(config.IdleConnTimeout(c.cfg.TimeoutDuration()))
 	defer ticker.Stop()
 	for {
 		select {

@@ -131,10 +131,10 @@ func TestH2CloseIdleRunsPoolCallsOutsideSchedulerLock(t *testing.T) {
 		waitFor(t, "old pool closed after its last lease", func() bool { return oldPool.closes.Load() == 1 })
 	})
 
-	t.Run("close idle connections", func(t *testing.T) {
+	t.Run("retire both expired pools outside lock", func(t *testing.T) {
 		gate := newBlockingPoolGate()
 		t.Cleanup(gate.releaseAll)
-		sch, f := newBlockingH2Scheduler(gate, true, false, 2, 1, 1)
+		sch, f := newBlockingH2Scheduler(gate, false, true, 2, 1, 1)
 		if pool, live := sch.grow(true); pool != sch.priority || live != 1 {
 			require.FailNowf(t, "unexpected initial grow", "grow(true) = %v, %d; want priority, 1", pool, live)
 		}
@@ -148,19 +148,21 @@ func TestH2CloseIdleRunsPoolCallsOutsideSchedulerLock(t *testing.T) {
 		require.NotSame(t, oldGen, sch.priority.slots[0].generation(), "CloseIdle must shrink the idle priority slot when deciding")
 		require.NotSame(t, oldBulkGen, sch.bulk.slots[0].generation(), "CloseIdle must shrink the idle bulk slot when deciding")
 		done := applySchedEventsAsync(events)
-		waitPoolSignal(t, "CloseIdleConnections during CloseIdle", gate.idleEntered)
+		waitPoolSignal(t, "RetireNewDials during CloseIdle", gate.retireEntered)
 
-		// 引擎阻塞在旧池的空闲回收上时，调度器的选择/扩容/快照都不能被卡住。
+		// 引擎阻塞在旧池收尾上时，调度器的选择/快照都不能被卡住。
 		mustFinishWhileBlocked(t, "Acquire", func() {
 			slot := acquireSlot(sch, false)
 			slot.releaseStream()
 		})
 		mustFinishWhileBlocked(t, "Snapshot", func() { _ = sch.Snapshot() })
 
-		gate.idleReleaseOnce.Do(func() { close(gate.idleRelease) })
+		gate.retireReleaseOnce.Do(func() { close(gate.retireRelease) })
 		waitPoolSignal(t, "CloseIdle after the pool was unblocked", done)
 		require.Equal(t, int32(1), f.pool(0).retireDials.Load(), "RetireNewDials calls on the priority pool")
 		require.Equal(t, int32(1), f.pool(1).retireDials.Load(), "RetireNewDials calls on the bulk pool")
+		require.Zero(t, f.pool(0).idleCloses.Load(), "priority void CloseIdleConnections calls")
+		require.Zero(t, f.pool(1).idleCloses.Load(), "bulk void CloseIdleConnections calls")
 		waitFor(t, "old priority pool closed", func() bool { return f.pool(0).closes.Load() == 1 })
 		waitFor(t, "old bulk pool closed", func() bool { return f.pool(1).closes.Load() == 1 })
 	})

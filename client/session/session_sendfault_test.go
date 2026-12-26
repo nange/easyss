@@ -91,8 +91,8 @@ func TestOpen_LocalSendFaultWithCanceledContextDoesNotGovern(t *testing.T) {
 	assert.False(t, armed, "local send fault breaker must not be armed after caller cancellation")
 }
 
-// 没有实际治理到连接时退回全局回收：否则这次重拨会拿回同一条死连接。
-func TestOpen_LocalSendFaultFallsBackToCloseIdle(t *testing.T) {
+// 没有实际治理到连接时退回全量换代：否则这次重拨会拿回同一条死连接。
+func TestOpen_LocalSendFaultFallsBackToCutover(t *testing.T) {
 	first := &mockAttempt{writeErr: errLocalSendFault, retireFails: true}
 	tr := &mockTransport{attempts: []transport.Attempt{first, &mockAttempt{}}}
 	o := newSendFaultTestOpener(tr, 5*time.Millisecond)
@@ -102,13 +102,13 @@ func TestOpen_LocalSendFaultFallsBackToCloseIdle(t *testing.T) {
 	defer bs.Stream.Close() //nolint:errcheck
 
 	{
-		got := tr.closeIdleCalls()
-		assert.Equal(t, 1, got, "CloseIdle calls = %d, want 1 (fallback when abort reports unhandled)", got)
+		got := tr.cutoverCalls()
+		assert.Equal(t, 1, got, "Cutover calls = %d, want 1 (fallback when abort reports unhandled)", got)
 	}
 }
 
-// 按代退役返回 false（连接已换代或没有对象）时，同样必须走全局回收兜底。
-func TestOpen_RetireNoOpFallsBackToCloseIdle(t *testing.T) {
+// 按代退役返回 false（连接已换代或没有对象）时，同样必须走全量换代兜底。
+func TestOpen_RetireNoOpFallsBackToCutover(t *testing.T) {
 	first := failingBootstrapAttempt()
 	first.retireFails = true
 	tr := &mockTransport{attempts: []transport.Attempt{first, &mockAttempt{}}}
@@ -119,8 +119,8 @@ func TestOpen_RetireNoOpFallsBackToCloseIdle(t *testing.T) {
 	defer bs.Stream.Close() //nolint:errcheck
 
 	{
-		got := tr.closeIdleCalls()
-		require.Equal(t, 1, got, "CloseIdle calls = %d, want 1 when Abort reports unhandled", got)
+		got := tr.cutoverCalls()
+		require.Equal(t, 1, got, "Cutover calls = %d, want 1 when Abort reports unhandled", got)
 	}
 	{
 		_, _, invalidates, closes := first.counters()
@@ -225,7 +225,7 @@ func TestOpen_FaultWaitHonorsContext(t *testing.T) {
 }
 
 // 非本机发送类写失败维持原逻辑：没有实际治理到连接时只能等 RoundTrip 收敛后全局回收。
-func TestOpen_UnclassifiedWriteErrorKeepsGlobalFallback(t *testing.T) {
+func TestOpen_UnclassifiedWriteErrorKeepsCutoverFallback(t *testing.T) {
 	tr := &mockTransport{attempts: []transport.Attempt{
 		&mockAttempt{writeErr: io.ErrClosedPipe, retireFails: true},
 		&mockAttempt{},
@@ -237,8 +237,8 @@ func TestOpen_UnclassifiedWriteErrorKeepsGlobalFallback(t *testing.T) {
 	defer bs.Stream.Close() //nolint:errcheck
 
 	{
-		got := tr.closeIdleCalls()
-		assert.Equal(t, 1, got, "CloseIdle calls = %d, want 1 (unchanged fallback for unhandled abort)", got)
+		got := tr.cutoverCalls()
+		assert.Equal(t, 1, got, "Cutover calls = %d, want 1 (unchanged fallback for unhandled abort)", got)
 	}
 }
 
@@ -282,6 +282,8 @@ func (t *sendFaultBurstTransport) CloseIdle() {
 	t.closeIdles++
 	t.mu.Unlock()
 }
+
+func (t *sendFaultBurstTransport) Cutover() bool { return true }
 
 func (t *sendFaultBurstTransport) Stats() transport.TransportStats { return transport.TransportStats{} }
 func (t *sendFaultBurstTransport) Close() error                    { return nil }
@@ -398,6 +400,8 @@ func (t *sendFaultOutageTransport) Open(context.Context, transport.OpenRequest) 
 }
 
 func (t *sendFaultOutageTransport) CloseIdle() {}
+
+func (t *sendFaultOutageTransport) Cutover() bool { return true }
 
 func (t *sendFaultOutageTransport) Stats() transport.TransportStats {
 	return transport.TransportStats{}

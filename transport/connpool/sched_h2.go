@@ -572,37 +572,25 @@ type idleSlot struct {
 	gen  *slotTransport
 }
 
-// h2CloseIdleEvents 以 shrink 实际换下的旧代作为退役事件的真相源：空闲快照只用于决定
-// 是否补一次空闲回收，以及为未被换下的空闲槽位产生精确代的 closeIdleEvent。
-func h2CloseIdleEvents(idle []idleSlot, retired []*slotTransport) []schedEvent {
-	idleGens := make(map[*slotTransport]struct{}, len(idle))
-	for _, entry := range idle {
-		if entry.gen != nil {
-			idleGens[entry.gen] = struct{}{}
-		}
-	}
-	retiredSet := make(map[*slotTransport]struct{}, len(retired))
-	events := make([]schedEvent, 0, len(retired)+len(idle))
+func h2RetireGenEvents(retired []*slotTransport) []schedEvent {
+	seen := make(map[*slotTransport]struct{}, len(retired))
+	events := make([]schedEvent, 0, len(retired))
 	for _, gen := range retired {
-		retiredSet[gen] = struct{}{}
-		_, closeIdle := idleGens[gen]
-		events = append(events, retireGenEvent{gen: gen, closeIdle: closeIdle})
-	}
-	for _, entry := range idle {
-		if entry.gen == nil {
+		if gen == nil {
 			continue
 		}
-		if _, ok := retiredSet[entry.gen]; ok {
+		if _, ok := seen[gen]; ok {
 			continue
 		}
-		events = append(events, closeIdleEvent{slot: entry.slot, gen: entry.gen})
+		seen[gen] = struct{}{}
+		events = append(events, retireGenEvent{gen: gen})
 	}
 	return events
 }
 
-// CloseIdle 实现 scheduler：找出空闲连接与可收缩的空闲槽位，只做状态变更，返回锁外
-// 要关闭的对象。存活区间内的空闲槽位换下旧代（旧代退役前做一次空闲回收）；区间外的
-// 空闲槽位（例如只承载过探针连接）只关闭其空闲连接。
+// CloseIdle 实现 scheduler：把所有空闲槽位的当前代换成后继代，并收缩 live 区间。
+// 空闲代已经被封住、无法再接新流，因此不需要 void CloseIdleConnections；旧代由 owner
+// 在锁外直接排空关闭。
 func (s *h2Scheduler) CloseIdle() []schedEvent {
 	s.mu.Lock()
 	var idle []idleSlot
@@ -620,7 +608,46 @@ func (s *h2Scheduler) CloseIdle() []schedEvent {
 	// releaseStream 不持调度锁：快照后被释放为 idle 的槽位也可能在这里被 shrink 换下，
 	// 所以事件必须覆盖 shrink 返回的全部 retired，而不能只遍历上面的 idle 快照。
 	retired := s.shrinkIdleLocked()
-	events := h2CloseIdleEvents(idle, retired)
+	retiredSet := make(map[*slotTransport]struct{}, len(retired))
+	for _, gen := range retired {
+		retiredSet[gen] = struct{}{}
+	}
+	// 已不在 live 区间或刚承载过探针的空闲槽位不在 shrink 范围内，也要封存旧代；
+	// 若并发路径已经换过代，swapGeneration 会返回 nil，不能关闭新的当前代。
+	for _, entry := range idle {
+		if entry.gen == nil {
+			continue
+		}
+		if _, ok := retiredSet[entry.gen]; ok {
+			continue
+		}
+		if old := entry.slot.swapGeneration(entry.gen, false); old != nil {
+			retired = append(retired, old)
+			retiredSet[old] = struct{}{}
+		}
+	}
+	events := h2RetireGenEvents(retired)
+	s.mu.Unlock()
+	return events
+}
+
+// Cutover 把所有槽位的当前代换成后继代，不等待空闲也不移除槽位。旧代上的在飞流继续
+// 由旧代承载，新流只会取得后继代。
+func (s *h2Scheduler) Cutover() []schedEvent {
+	s.mu.Lock()
+	var retired []*slotTransport
+	for _, pool := range []*slotPool{s.priority, s.bulk} {
+		for _, sl := range pool.slots {
+			gen := sl.generation()
+			if gen == nil {
+				continue
+			}
+			if old := sl.swapGeneration(gen, true); old != nil {
+				retired = append(retired, old)
+			}
+		}
+	}
+	events := h2RetireGenEvents(retired)
 	s.mu.Unlock()
 	return events
 }

@@ -12,13 +12,17 @@ import (
 
 // lifecycleOutcome 由 stateMu 内的转换产生，离开锁后统一投递通知与停止外部监听。
 type lifecycleOutcome struct {
-	local   bool
-	failure bool
-	cause   error
-	newly   bool
+	local             bool
+	failure           bool
+	cause             error
+	newly             bool
+	localEndCallbacks []func()
 }
 
 func (s *poolStream) applyLifecycleOutcome(o lifecycleOutcome) {
+	for _, fn := range o.localEndCallbacks {
+		fn()
+	}
 	if !o.newly {
 		return
 	}
@@ -60,20 +64,21 @@ func (s *poolStream) snapshot() streamSnapshot {
 	}
 }
 
-// setLocalLocked 发布本地结论；evidence 只做原子发布，不执行回调。
+// setLocalLocked 发布本地结论并返回待流状态锁外调用的通知。
 // 调用方已在锁内完成退订或确认过令牌未failed。
-func (s *poolStream) setLocalLocked() bool {
+func (s *poolStream) setLocalLocked() (bool, []func()) {
 	if s.verdict != verdictPending {
-		return false
+		return false, nil
 	}
 	s.verdict = verdictLocalEnded
 	s.awaitingOwner = false
 	s.stopRetentionTimerLocked()
 	s.watch = nil
+	var callbacks []func()
 	if s.evidence != nil {
-		s.evidence.markLocalEnded()
+		callbacks = s.evidence.markLocalEnded()
 	}
-	return true
+	return true, callbacks
 }
 
 // setFailedLocked 发布连接所有者故障；调用方已清空 watch（退订成功或回调已消费）。
@@ -129,8 +134,8 @@ func (s *poolStream) tryLocalEndLocked() lifecycleOutcome {
 		newly := s.setFailedLocked(cause)
 		return lifecycleOutcome{failure: true, cause: cause, newly: newly}
 	}
-	newly := s.setLocalLocked()
-	return lifecycleOutcome{local: true, newly: newly}
+	newly, callbacks := s.setLocalLocked()
+	return lifecycleOutcome{local: true, newly: newly, localEndCallbacks: callbacks}
 }
 
 func (s *poolStream) endLocally() {
@@ -389,9 +394,9 @@ func (s *poolStream) watchConn(tok *Conn) {
 		return
 	}
 	if !s.attemptInFlight {
-		newly := s.setLocalLocked()
+		newly, callbacks := s.setLocalLocked()
 		s.stateMu.Unlock()
-		s.applyLifecycleOutcome(lifecycleOutcome{local: true, newly: newly})
+		s.applyLifecycleOutcome(lifecycleOutcome{local: true, newly: newly, localEndCallbacks: callbacks})
 		return
 	}
 	s.stateMu.Unlock()
@@ -411,9 +416,9 @@ func (s *poolStream) onConnWatchEnded(w *endWatch, cause error) {
 		return
 	}
 	if !s.attemptInFlight {
-		newly := s.setLocalLocked()
+		newly, callbacks := s.setLocalLocked()
 		s.stateMu.Unlock()
-		s.applyLifecycleOutcome(lifecycleOutcome{local: true, newly: newly})
+		s.applyLifecycleOutcome(lifecycleOutcome{local: true, newly: newly, localEndCallbacks: callbacks})
 		return
 	}
 	s.stateMu.Unlock()

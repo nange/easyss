@@ -17,6 +17,8 @@ type scheduler interface {
 	Tick(now time.Time, interval time.Duration) []schedEvent
 	// CloseIdle 回收空闲连接、收缩空闲槽位，返回锁外待执行的收尾事件。
 	CloseIdle() []schedEvent
+	// Cutover 封存每个槽位当前代并安装后继代，返回锁外待执行的旧代收尾事件。
+	Cutover() []schedEvent
 	// OnSuspend 在识别到系统挂起后调用，返回挂起事件与需要收尾的退役代。
 	OnSuspend(now time.Time) []schedEvent
 	// Snapshot 返回中性池视图；只读槽位缓存信号，不调用适配器。
@@ -44,21 +46,10 @@ type growEvent struct {
 	attributed bool
 }
 
-// closeIdleEvent 对决策时捕获的精确代执行一次空闲连接回收（经临时租约）；迟到事件不会
-// 作用到后继代。
-type closeIdleEvent struct {
-	slot *transportSlot
-	gen  *slotTransport
-	// connSeq 非零时还要求执行时的连接版本未变；健康轮换用它在同代重拨后丢弃旧事件。
-	connSeq uint64
-}
-
-// retireGenEvent 携带换代时换下的精确旧代；closeIdle 表示退役前还要做一次空闲回收，
-// rotated 表示这次退役来自轮换（用于记 ConnRotated）。
+// retireGenEvent 携带换代时换下的精确旧代；rotated 表示这次退役来自轮换（用于记 ConnRotated）。
 type retireGenEvent struct {
-	gen       *slotTransport
-	closeIdle bool
-	rotated   bool
+	gen     *slotTransport
+	rotated bool
 }
 
 type schedStatKind uint8
@@ -100,15 +91,12 @@ type healthProbeEvent struct {
 	now    time.Time
 }
 
-// finishRotationEvent 在精确代的空闲回收完成后清除轮换标记与预算，使槽位恢复可选。
-type finishRotationEvent struct {
-	slot *transportSlot
-	gen  *slotTransport
-	// connSeq 是判定轮换时的连接版本；同代重拨后旧轮换完成事件必须失效。
+// rotateGenEvent 把已经空闲的到期代换成后继代；代切换在槽位锁内完成，Pool 收尾在锁外。
+type rotateGenEvent struct {
+	slot    *transportSlot
+	gen     *slotTransport
 	connSeq uint64
-	// seq 是判定轮换空闲时的流获取序号；有新流在清理期间获取槽位时，完成事件不得清掉
-	// 轮换标记与截止时间，否则时间轮换会被永久吞掉。
-	seq uint64
+	seq     uint64
 }
 
 // suspendEvent 是 OnSuspend 的计数摘要，供引擎记录同一条挂起日志。
@@ -117,14 +105,13 @@ type suspendEvent struct {
 	retired int
 }
 
-func (growEvent) isSchedEvent()           {}
-func (closeIdleEvent) isSchedEvent()      {}
-func (retireGenEvent) isSchedEvent()      {}
-func (schedStatEvent) isSchedEvent()      {}
-func (schedLogEvent) isSchedEvent()       {}
-func (healthProbeEvent) isSchedEvent()    {}
-func (finishRotationEvent) isSchedEvent() {}
-func (suspendEvent) isSchedEvent()        {}
+func (growEvent) isSchedEvent()        {}
+func (retireGenEvent) isSchedEvent()   {}
+func (schedStatEvent) isSchedEvent()   {}
+func (schedLogEvent) isSchedEvent()    {}
+func (healthProbeEvent) isSchedEvent() {}
+func (rotateGenEvent) isSchedEvent()   {}
+func (suspendEvent) isSchedEvent()     {}
 
 // PoolSnapshot 是一个调度池的中性视图。Name 由协议决定（h2: priority/bulk；h3: primary）；
 // Live 是活跃槽位数，Conns 只数当前代持有连接信号的槽位，Status 列出全部 Live 槽位

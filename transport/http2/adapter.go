@@ -30,7 +30,8 @@ type Config struct {
 	StreamThreshold   int
 	PrioritySlotRatio float64
 	// Timeouts 由调用方派生：Base 派生空闲与 h2 ping，Dial 是单次 TCP 拨号上限，
-	// IdleConn 是 net/http 的空闲连接阈值，ConnLifetime 是轮换前的最大存活时长。
+	// IdleConn 是策略层空闲阈值；ConnLifetime 是轮换前的最大存活时长。net/http 自身
+	// 的空闲计时器不启用，避免 owner 内存在两套退役时钟。
 	// 零值只由 config.Timeouts.Normalize 填充。
 	Timeouts     config.Timeouts
 	ConnMaxBytes int64 // 轮换前连接在任一方向承载的最大字节数（0 表示默认值）
@@ -257,15 +258,12 @@ func withH2StreamEvidence(req *http.Request, binding *h2StreamBinding) *http.Req
 }
 
 // RetireNewDials 关闭旧池的拨号入口：已在 t.RoundTrip 内排队或重试的请求会在下一次
-// DialTLSContext/收尾登记处被拒绝。不在这里调用 CloseIdleConnections，因为本方法可能
-// 从 net/http 的关闭路径重入；空闲连接由正常关闭与 IdleConnTimeout 回收。
+// DialTLSContext/收尾登记处被拒绝。这里不做池级网络调用，旧代由 slot owner 封存后关闭。
 func (p *netHTTPPool) RetireNewDials() {
 	if p.gate != nil {
 		p.gate.retire()
 	}
 }
-
-func (p *netHTTPPool) CloseIdleConnections() { p.t.CloseIdleConnections() }
 
 // Close 直接关闭本池登记过的连接：net/http 的 CloseIdleConnections 依赖流完成异步清理，
 // 已取消或处于收尾窗口的旧流仍可能被它视为活跃，不能作为退役代/Transport.Close 的兜底。
@@ -334,7 +332,6 @@ func buildTransportWithGate(g connpool.Gen, gate *dialGate, utlsCfg *utls.Config
 		},
 		ForceAttemptHTTP2:      true,
 		MaxConnsPerHost:        1,
-		IdleConnTimeout:        timeouts.IdleConn,
 		MaxResponseHeaderBytes: config.HTTP2ClientMaxResponseHeaderBytes,
 		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			baseCtx, ok := gate.beginDial()
@@ -400,43 +397,101 @@ type trackedConn struct {
 	closeErr  error
 	// health 观察本连接的 h2 流边界并产生连接故障结论；它不解释流错误文本。
 	health *h2ConnHealth
+
+	ioMu         sync.Mutex
+	ioClosed     bool
+	inflight     int
+	interruptSeq uint64
+	drained      chan struct{}
 }
 
 func (c *trackedConn) Read(p []byte) (int, error) {
-	n, err := c.Conn.Read(p)
-	if n > 0 && c.health != nil {
-		c.health.observeRead(p[:n])
+	startSeq, ok := c.beginIO()
+	if !ok {
+		return 0, net.ErrClosed
 	}
-	if err != nil && c.health != nil {
-		c.health.readError(err)
+	n, err := c.Conn.Read(p)
+	c.ioMu.Lock()
+	interrupted := c.interruptSeq != startSeq
+	var cause error
+	if c.health != nil {
+		if n > 0 {
+			cause = c.health.feedRead(p[:n])
+		}
+		if err != nil {
+			if classified := c.health.registerReadError(err, interrupted); classified != nil {
+				cause = classified
+			}
+		}
+	}
+	c.finishIOLocked()
+	c.ioMu.Unlock()
+	if cause != nil && c.health != nil {
+		c.health.reportCause(cause)
 	}
 	return n, err
 }
 
 func (c *trackedConn) Write(p []byte) (int, error) {
+	startSeq, ok := c.beginIO()
+	if !ok {
+		return 0, net.ErrClosed
+	}
 	n, err := c.Conn.Write(p)
-	if n > 0 && c.health != nil {
-		c.health.observeWrite(p[:n])
+	c.ioMu.Lock()
+	interrupted := c.interruptSeq != startSeq
+	var cause error
+	if c.health != nil && n > 0 {
+		cause = c.health.feedWrite(p[:n])
 	}
 	// writeWithByteTimeout 会在已写出部分字节后延长 deadline 并重试同一帧的剩余部分；
 	// 这种中间错误不是连接结论，剩余字节会在下一次 Write 中按实际成功量继续观察。
 	if err != nil && c.health != nil && (n == 0 || !errors.Is(err, os.ErrDeadlineExceeded)) {
-		c.health.writeError(err)
+		if classified := c.health.registerWriteError(err, interrupted); classified != nil {
+			cause = classified
+		}
+	}
+	c.finishIOLocked()
+	c.ioMu.Unlock()
+	if cause != nil && c.health != nil {
+		c.health.reportCause(cause)
 	}
 	return n, err
 }
 
 func (c *trackedConn) Close() error {
+	return c.close(false)
+}
+
+func (c *trackedConn) forceClose() error {
+	return c.close(true)
+}
+
+func (c *trackedConn) close(force bool) error {
 	// 先换届再关：uTLS 的 Close 会先发 close_notify，对端不响应时最坏要等到写截止时间
 	// （5s）。这期间旧身份若还在，迟到的拨号会在同一代里再拨一条。
 	c.closeOnce.Do(func() {
 		if c.gate != nil && c.gate.beforeClose != nil {
 			c.gate.beforeClose()
 		}
+		drained, interrupted := c.stopNewIO()
+		if force {
+			// 池已决定回收这条连接，不能让 close_notify 等对端配合到写截止时间。
+			_ = c.SetWriteDeadline(time.Now())
+		}
+		if interrupted {
+			_ = c.SetDeadline(time.Now())
+			<-drained
+		}
 		if c.health != nil {
+			if force {
+				c.health.beginForceClose()
+			}
 			c.health.closing()
 		}
-		c.g.Retire(c.tok)
+		if c.g != nil {
+			c.g.Retire(c.tok)
+		}
 		c.closeErr = c.Conn.Close()
 		if c.gate != nil {
 			c.gate.forget(c)
@@ -445,13 +500,34 @@ func (c *trackedConn) Close() error {
 	return c.closeErr
 }
 
-func (c *trackedConn) forceClose() error {
-	// 池已决定回收这条连接，不能让 close_notify 等对端配合到写截止时间。
-	if c.health != nil {
-		c.health.localCloseRequested()
+func (c *trackedConn) beginIO() (uint64, bool) {
+	c.ioMu.Lock()
+	defer c.ioMu.Unlock()
+	if c.ioClosed {
+		return 0, false
 	}
-	_ = c.SetWriteDeadline(time.Now())
-	return c.Close()
+	c.inflight++
+	return c.interruptSeq, true
+}
+
+func (c *trackedConn) finishIOLocked() {
+	c.inflight--
+	if c.ioClosed && c.inflight == 0 && c.drained != nil {
+		close(c.drained)
+		c.drained = nil
+	}
+}
+
+func (c *trackedConn) stopNewIO() (<-chan struct{}, bool) {
+	c.ioMu.Lock()
+	defer c.ioMu.Unlock()
+	c.ioClosed = true
+	if c.inflight == 0 {
+		return nil, false
+	}
+	c.interruptSeq++
+	c.drained = make(chan struct{})
+	return c.drained, true
 }
 
 func defaultDialContext(ctx context.Context, network, addr string) (net.Conn, error) {

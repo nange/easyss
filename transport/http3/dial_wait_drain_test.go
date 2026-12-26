@@ -5,6 +5,7 @@ import (
 	"time"
 
 	qhttp3 "github.com/apernet/quic-go/http3"
+	"github.com/nange/easyss/v3/transport/internal/lifecycle"
 	"github.com/stretchr/testify/require"
 )
 
@@ -32,17 +33,19 @@ func TestRetiredPoolDoesNotDrainConnAwaitedByDialingRequest(t *testing.T) {
 	// 模拟另一条旧流释放时直接调用 closeDrained：等待中的替代连接必须保持存活。
 	p.closeDrained()
 	p.mu.Lock()
-	state := m.state
+	state := m.lc.Phase()
+	draining := m.draining
 	p.mu.Unlock()
-	require.Equal(t, connActive, state, "closeDrained closed a conn still awaited by a dialing request")
+	require.Equal(t, lifecycle.ConnOpen, state, "closeDrained closed a conn still awaited by a dialing request")
+	require.False(t, draining)
 	require.NoError(t, conn.Context().Err())
 	// 再次调用 RetireNewDials 同样不能关掉它。
 	p.RetireNewDials()
 	require.NoError(t, conn.Context().Err())
 	p.mu.Lock()
-	state = m.state
+	state = m.lc.Phase()
 	p.mu.Unlock()
-	require.Equal(t, connActive, state)
+	require.Equal(t, lifecycle.ConnOpen, state)
 
 	// 请求不再等待且自身在飞归零后，才按退役池排空回收。
 	p.dialWait.Store(0)

@@ -31,7 +31,7 @@ func TestH2RecoveryClearsNetworkSoftStateAndRevalidates(t *testing.T) {
 	tr := newProbeTestTransport(primary, secondary, []time.Duration{10 * time.Millisecond})
 	t.Cleanup(func() { _ = tr.Close() })
 	var wrongOrder atomic.Bool
-	primary.onCloseIdle = func() {
+	primary.onCutover = func() {
 		if !tr.ctl.stateSnapshot().h2Down {
 			wrongOrder.Store(true)
 		}
@@ -51,7 +51,7 @@ func TestH2RecoveryClearsNetworkSoftStateAndRevalidates(t *testing.T) {
 	close(block)
 
 	waitFor(t, "h2 recovery", func() bool { return !tr.ctl.stateSnapshot().h2Down })
-	waitFor(t, "idle h2 connections recycled", func() bool { return primary.idleClosed.Load() > 0 })
+	waitFor(t, "old h2 generations cut over", func() bool { return primary.cutovers.Load() > 0 })
 	tr.ctl.mu.Lock()
 	backoff := tr.ctl.st.h3RescueBackoff
 	healPending := tr.ctl.st.healProbePending
@@ -172,7 +172,7 @@ func TestH3RescueLivenessClearsCooldown(t *testing.T) {
 	}, time.Hour)
 	t.Cleanup(func() { _ = tr.Close() })
 	var wrongOrder atomic.Bool
-	secondary.onCloseIdle = func() {
+	secondary.onCutover = func() {
 		if tr.ctl.stateSnapshot().h3CooldownUntil.UnixNano() == 0 {
 			wrongOrder.Store(true)
 		}
@@ -189,7 +189,7 @@ func TestH3RescueLivenessClearsCooldown(t *testing.T) {
 	waitFor(t, "h3 liveness recovery", func() bool {
 		tr.ctl.mu.Lock()
 		defer tr.ctl.mu.Unlock()
-		return !h3CoolingDownAt(&tr.ctl.st, time.Now()) && tr.ctl.st.h3RescueBackoff == 0 && secondary.idleClosed.Load() > 0
+		return !h3CoolingDownAt(&tr.ctl.st, time.Now()) && tr.ctl.st.h3RescueBackoff == 0 && secondary.cutovers.Load() > 0
 	})
 	require.NotEqualValues(t, 0, secondary.opened.Load(), "the h3 cooldown must be retried by a liveness probe")
 	failures := tr.ctl.stateSnapshot().h3Failures
@@ -243,7 +243,7 @@ func TestBothProbeFailureRunsPathHealAndRevalidates(t *testing.T) {
 	h.tr.ctl.st.nextProbeAt = time.Now().Add(-time.Second)
 	h.tr.ctl.mu.Unlock()
 	var wrongOrder atomic.Bool
-	h.primary.onCloseIdle = func() {
+	h.primary.onCutover = func() {
 		h.tr.ctl.mu.Lock()
 		defer h.tr.ctl.mu.Unlock()
 		if !h.tr.ctl.st.pathDown || h.tr.ctl.st.healProbePending {
@@ -262,7 +262,7 @@ func TestBothProbeFailureRunsPathHealAndRevalidates(t *testing.T) {
 		got := calls.Load()
 		require.EqualValues(t, 2, got, "quality probe calls = %d, want one paired probe (2 path calls)", got)
 	}
-	require.False(t, h.primary.idleClosed.Load() == 0 || h.secondary.idleClosed.Load() == 0, "path recovery must recycle idle connections on both transports")
+	require.False(t, h.primary.cutovers.Load() == 0 || h.secondary.cutovers.Load() == 0, "path recovery must cut over both transports")
 	h.tr.ctl.mu.Lock()
 	attempt := h.tr.ctl.st.pathHealAttempt
 	h.tr.ctl.mu.Unlock()
@@ -348,7 +348,7 @@ func TestPathHealWakesOnNewAttempt(t *testing.T) {
 	h.tr.ctl.mu.Unlock()
 	h.tr.ctl.startPathHeal()
 	time.Sleep(30 * time.Millisecond)
-	require.EqualValues(t, 0, h.primary.idleClosed.Load()+h.secondary.idleClosed.Load(), "long backoff attempt must not probe yet")
+	require.EqualValues(t, 0, h.primary.cutovers.Load()+h.secondary.cutovers.Load(), "long backoff attempt must not probe yet")
 
 	h.tr.ctl.mu.Lock()
 	h.tr.ctl.st.pathHealAttempt = 1
@@ -356,7 +356,7 @@ func TestPathHealWakesOnNewAttempt(t *testing.T) {
 	h.tr.ctl.mu.Unlock()
 	h.tr.ctl.startPathHeal()
 	waitForWithin(t, 500*time.Millisecond, "new path heal attempt to probe", func() bool {
-		return h.primary.idleClosed.Load() > 0 || h.secondary.idleClosed.Load() > 0
+		return h.primary.cutovers.Load() > 0 || h.secondary.cutovers.Load() > 0
 	})
 }
 

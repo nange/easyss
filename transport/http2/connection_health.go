@@ -4,9 +4,11 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"os"
 	"sync"
 
 	"github.com/nange/easyss/v3/transport/connpool"
+	"github.com/nange/easyss/v3/transport/internal/lifecycle"
 )
 
 const (
@@ -28,12 +30,12 @@ type h2ConnHealth struct {
 	active   map[uint32]struct{}
 	streams  map[uint32]connpool.StreamEvidence
 	bindings map[uint32]connpool.ProtocolBinding
+	localEnd map[uint32]struct{}
 	// pendingHeaders 是本连接正在编码的请求 evidence；写头由 wmu 串行化，同一时刻只有一个。
 	pendingHeaders *h2StreamBinding
 	in             h2FrameScanner
 	out            h2FrameScanner
-	localClose     bool
-	failed         bool
+	conn           lifecycle.ConnState
 	failure        error
 	draining       bool
 	lastStream     uint32
@@ -44,9 +46,11 @@ type h2ConnHealth struct {
 func newH2ConnHealth(tok *connpool.Conn) *h2ConnHealth {
 	h := &h2ConnHealth{
 		tok:      tok,
+		conn:     lifecycle.NewConn(),
 		active:   make(map[uint32]struct{}),
 		streams:  make(map[uint32]connpool.StreamEvidence),
 		bindings: make(map[uint32]connpool.ProtocolBinding),
+		localEnd: make(map[uint32]struct{}),
 	}
 	h.in = h2FrameScanner{
 		onHeader: h.inHeader,
@@ -61,22 +65,32 @@ func newH2ConnHealth(tok *connpool.Conn) *h2ConnHealth {
 }
 
 func (h *h2ConnHealth) observeRead(p []byte) {
+	h.reportCause(h.feedRead(p))
+}
+
+func (h *h2ConnHealth) feedRead(p []byte) error {
 	h.mu.Lock()
+	defer h.mu.Unlock()
 	h.in.feed(p)
-	cause := h.failure
-	h.mu.Unlock()
-	if cause != nil {
-		h.tok.ReportFailure(cause)
-	}
+	return h.failureLocked()
 }
 
 func (h *h2ConnHealth) observeWrite(p []byte) {
+	h.reportCause(h.feedWrite(p))
+}
+
+func (h *h2ConnHealth) feedWrite(p []byte) error {
 	h.mu.Lock()
+	defer h.mu.Unlock()
 	h.out.feed(p)
-	cause := h.failure
-	h.mu.Unlock()
+	return h.failureLocked()
+}
+
+func (h *h2ConnHealth) reportCause(cause error) {
 	if cause != nil {
-		h.tok.ReportFailure(cause)
+		if h.tok != nil {
+			h.tok.ReportFailure(cause)
+		}
 	}
 }
 
@@ -128,16 +142,22 @@ func (h *h2ConnHealth) bindEvidenceLocked(id uint32, ev connpool.StreamEvidence)
 	if _, bound := h.streams[id]; bound {
 		return false
 	}
-	if ev.LocalEnded() {
-		h.removeActiveLocked(id)
-		return true
-	}
 	h.streams[id] = ev
 	if binder, ok := ev.(connpool.ProtocolEvidenceBinder); ok {
 		if old := h.bindings[id]; old != nil {
 			old.End()
 		}
-		if binding := binder.BindProtocol(h.tok); binding != nil {
+		binding, alreadyEnded := binder.BindProtocol(h.tok, func() { h.onLocalEnded(id) })
+		if alreadyEnded {
+			if binding != nil {
+				binding.End()
+			}
+			delete(h.bindings, id)
+			h.localEndedLocked(id)
+			h.removeActiveLocked(id)
+			return true
+		}
+		if binding != nil {
 			h.bindings[id] = binding
 		} else {
 			delete(h.bindings, id)
@@ -150,92 +170,132 @@ func (h *h2ConnHealth) bindEvidenceLocked(id uint32, ev connpool.StreamEvidence)
 func (h *h2ConnHealth) removeActiveLocked(id uint32) {
 	delete(h.active, id)
 	delete(h.streams, id)
+	delete(h.localEnd, id)
 	if binding := h.bindings[id]; binding != nil {
 		binding.End()
 		delete(h.bindings, id)
 	}
 }
 
-// activeEvidenceLocked 只统计仍可能构成连接故障证据的流；本地结论已定但收尾 RST 尚未
-// 被观察到的流不算。ev 为 nil 表示尚未绑定，按协议活跃证据处理。
+// activeEvidenceLocked 返回连接 owner 账本中仍未决的证据数；本地结论由流事件直接更新
+// ConnState，这里不读取流谓词。
 func (h *h2ConnHealth) activeEvidenceLocked() int {
-	n := 0
-	for id := range h.active {
-		if ev := h.streams[id]; ev == nil || !ev.LocalEnded() {
-			n++
-		}
+	return h.conn.PendingEvidence()
+}
+
+func (h *h2ConnHealth) localEndedLocked(id uint32) {
+	if h.conn.Phase() == lifecycle.ConnClosed {
+		return
 	}
-	return n
+	h.localEnd[id] = struct{}{}
+	h.conn, _ = h.conn.LocalEnded(lifecycle.EvidenceID(id))
+}
+
+// onLocalEnded 由流/尝试 owner 在释放自己的状态锁后回调；h2 不读取流上的原子谓词。
+func (h *h2ConnHealth) onLocalEnded(id uint32) {
+	h.mu.Lock()
+	if _, active := h.active[id]; active {
+		h.localEndedLocked(id)
+	}
+	h.mu.Unlock()
+}
+
+func (h *h2ConnHealth) failureLocked() error {
+	if h.conn.Verdict() == lifecycle.VerdictFault {
+		return h.failure
+	}
+	return nil
+}
+
+func (h *h2ConnHealth) recordFaultLocked(cause error) {
+	if cause == nil || h.conn.Verdict() == lifecycle.VerdictFault {
+		return
+	}
+	next, ok := h.conn.RecordFault()
+	if !ok {
+		return
+	}
+	h.conn = next
+	if h.failure == nil {
+		h.failure = cause
+	}
 }
 
 func (h *h2ConnHealth) readError(err error) {
+	h.reportCause(h.registerReadError(err, false))
+}
+
+func (h *h2ConnHealth) registerReadError(err error, interrupted bool) error {
 	if err == nil {
-		return
+		return nil
 	}
 	h.mu.Lock()
-	if !h.localClose && !h.failed {
+	defer h.mu.Unlock()
+	if (!interrupted || !errors.Is(err, os.ErrDeadlineExceeded)) &&
+		h.conn.Verdict() != lifecycle.VerdictFault && h.conn.Phase() != lifecycle.ConnClosed {
 		switch {
 		case h.in.partial() || h.unregisteredOutboundHeaders():
-			h.failed = true
-			h.failure = fmt.Errorf("http2: connection ended inside a frame: %w", err)
-		case h.activeEvidenceLocked() > 0:
-			h.failed = true
-			h.failure = fmt.Errorf("http2: connection lost with %d active streams: %w", h.activeEvidenceLocked(), err)
+			h.recordFaultLocked(fmt.Errorf("http2: connection ended inside a frame: %w", err))
+		case h.conn.PendingEvidence() > 0:
+			h.recordFaultLocked(fmt.Errorf("http2: connection lost with %d active streams: %w",
+				h.conn.PendingEvidence(), err))
 		}
 	}
-	cause := h.failure
-	h.mu.Unlock()
-	if cause != nil {
-		h.tok.ReportFailure(cause)
-	}
+	return h.failureLocked()
 }
 
 func (h *h2ConnHealth) writeError(err error) {
-	if err == nil {
-		return
-	}
-	h.mu.Lock()
-	if !h.localClose && !h.failed && (h.unregisteredOutboundHeaders() || h.activeEvidenceLocked() > 0) {
-		h.failed = true
-		switch {
-		case h.unregisteredOutboundHeaders():
-			h.failure = fmt.Errorf("http2: connection write lost inside outbound HEADERS: %w", err)
-		case h.activeEvidenceLocked() > 0:
-			h.failure = fmt.Errorf("http2: connection write lost with %d active streams: %w", h.activeEvidenceLocked(), err)
-		}
-	}
-	cause := h.failure
-	h.mu.Unlock()
-	if cause != nil {
-		h.tok.ReportFailure(cause)
-	}
+	h.reportCause(h.registerWriteError(err, false))
 }
 
-func (h *h2ConnHealth) localCloseRequested() {
+func (h *h2ConnHealth) registerWriteError(err error, interrupted bool) error {
+	if err == nil {
+		return nil
+	}
 	h.mu.Lock()
-	h.localClose = true
+	defer h.mu.Unlock()
+	if (!interrupted || !errors.Is(err, os.ErrDeadlineExceeded)) &&
+		h.conn.Verdict() != lifecycle.VerdictFault && h.conn.Phase() != lifecycle.ConnClosed {
+		switch {
+		case h.unregisteredOutboundHeaders():
+			h.recordFaultLocked(fmt.Errorf("http2: connection write lost inside outbound HEADERS: %w", err))
+		case h.conn.PendingEvidence() > 0:
+			h.recordFaultLocked(fmt.Errorf("http2: connection write lost with %d active streams: %w",
+				h.conn.PendingEvidence(), err))
+		}
+	}
+	return h.failureLocked()
+}
+
+func (h *h2ConnHealth) beginForceClose() {
+	h.mu.Lock()
+	h.conn, _ = h.conn.BeginClose(true)
 	h.mu.Unlock()
 }
 
 // closing 由 trackedConn.Close 调用。h2 在协议错误、PING 超时和空闲清理时都会走到这里；
-// 只有仍有未完成或半截入站帧的连接才把关闭当作故障。
+// 本地已声明 Force 的关闭把未决证据记为 Inconclusive；未声明关闭来源的外部关闭若仍有
+// 活跃或未决证据或半截入站帧，则由连接 owner 记为 Fault。
 func (h *h2ConnHealth) closing() {
 	h.mu.Lock()
-	if !h.localClose && !h.failed {
+	if h.conn.Verdict() != lifecycle.VerdictFault && h.conn.Phase() == lifecycle.ConnOpen {
 		switch {
 		case h.in.partial():
-			h.failed = true
-			h.failure = errors.New("http2: connection closed inside a frame")
-		case h.activeEvidenceLocked() > 0:
-			h.failed = true
-			h.failure = fmt.Errorf("http2: connection closed with %d active streams", h.activeEvidenceLocked())
+			h.recordFaultLocked(errors.New("http2: connection closed inside a frame"))
+		case h.conn.PendingEvidence() > 0:
+			h.recordFaultLocked(fmt.Errorf("http2: connection closed with %d active streams", h.conn.PendingEvidence()))
 		}
 	}
-	cause := h.failure
+	next, sealed := h.conn.ObserveClosed()
+	h.conn = next
+	cause := h.failureLocked()
 	h.mu.Unlock()
+	if !sealed {
+		return
+	}
 	if cause != nil {
-		h.tok.ReportFailure(cause)
-	} else {
+		h.reportCause(cause)
+	} else if h.tok != nil {
 		h.tok.Finish()
 	}
 }
@@ -265,6 +325,7 @@ func (h *h2ConnHealth) inHeader(f h2FrameHeader) {
 }
 
 func (h *h2ConnHealth) inboundEnded(id uint32) {
+	h.conn, _ = h.conn.PeerResolved(lifecycle.EvidenceID(id))
 	h.removeActiveLocked(id)
 	if id != 0 && id%2 == 1 && id > h.outboundID && id-h.outboundID <= 2*h2MaxEarlyEnded &&
 		len(h.endedFirst) < h2MaxEarlyEnded {
@@ -289,6 +350,11 @@ func (h *h2ConnHealth) outHeader(f h2FrameHeader) {
 		if h.draining && f.stream > h.lastStream {
 			return
 		}
+		next, ok := h.conn.OpenEvidence(lifecycle.EvidenceID(f.stream))
+		if !ok {
+			return
+		}
+		h.conn = next
 		h.active[f.stream] = struct{}{}
 		if binding := h.pendingHeaders; binding != nil {
 			h.pendingHeaders = nil
@@ -297,7 +363,8 @@ func (h *h2ConnHealth) outHeader(f h2FrameHeader) {
 			}
 		}
 	case h2FrameRSTStream:
-		if ev := h.streams[f.stream]; ev != nil && ev.LocalEnded() {
+		if _, locallyEnded := h.localEnd[f.stream]; locallyEnded {
+			h.conn, _ = h.conn.LocalEnded(lifecycle.EvidenceID(f.stream))
 			h.removeActiveLocked(f.stream)
 		}
 	}
@@ -314,6 +381,7 @@ func (h *h2ConnHealth) inGoAway(lastStream, code uint32) {
 	h.draining = true
 	for id := range h.active {
 		if id > lastStream {
+			h.conn, _ = h.conn.PeerResolved(lifecycle.EvidenceID(id))
 			h.removeActiveLocked(id)
 		}
 	}
@@ -327,10 +395,7 @@ func (h *h2ConnHealth) outGoAway(_ uint32, code uint32) {
 
 // failLocked 由持有 h.mu 的帧观察回调调用；实际通知在 feed 返回后统一发出。
 func (h *h2ConnHealth) failLocked(cause error) {
-	if !h.localClose && !h.failed {
-		h.failed = true
-		h.failure = cause
-	}
+	h.recordFaultLocked(cause)
 }
 
 type h2FrameHeader struct {

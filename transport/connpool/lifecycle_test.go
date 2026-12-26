@@ -605,7 +605,8 @@ func TestRotationLifetimeJitter(t *testing.T) {
 func TestEvaluateRotation(t *testing.T) {
 	t.Run("marks expiring and completes rotation when idle", func(t *testing.T) {
 		lc := &h2Health{connLifetime: time.Minute}
-		s := slotWithPool()
+		s := slotWithGenFactory()
+		oldGen := s.generation()
 		s.expireAt.Store(time.Now().Add(-2 * time.Minute).UnixNano())
 		s.connBytes.Store(1024)
 		s.active.Store(1)
@@ -617,6 +618,7 @@ func TestEvaluateRotation(t *testing.T) {
 		// 在复用连接的状态上再次触发。
 		s.active.Store(0)
 		applySchedEventsForTest(lc.evaluateRotation(0, s))
+		require.NotSame(t, oldGen, s.generation(), "idle rotation must install a successor generation")
 		require.False(t, s.expiring.Load(), "expected expiring cleared after rotation")
 		require.Zero(t, s.expireAt.Load(), "expireAt = %d, want 0 after rotation completed", s.expireAt.Load())
 		require.Zero(t, s.connBytes.Load(), "connBytes = %d, want 0 after rotation completed", s.connBytes.Load())

@@ -829,8 +829,9 @@ func TestH3ProbeIsolatedAndProtectsSlot(t *testing.T) {
 	}
 	{
 		got := f2.pool(1).idleCloses.Load()
-		require.Equal(t, int32(1), got, "CloseIdle sent %d idle closes to the other idle slot, want 1", got)
+		require.Zero(t, got, "CloseIdle sent %d void idle closes to the other idle slot, want 0", got)
 	}
+	waitFor(t, "other idle slot's generation closed by owner", func() bool { return f2.pool(1).closes.Load() == 1 })
 	require.Equal(t, int32(1), held.probeActive.Load(), "probeActive = %d after CloseIdle, want 1", held.probeActive.Load())
 	held.releaseProbe()
 }

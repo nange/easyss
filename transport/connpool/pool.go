@@ -22,8 +22,6 @@ type Pool interface {
 	// SameGenerationRedial 报告同代拨出替代连接是否属于正常生命周期（h3 的 GOAWAY/重试），
 	// 用于决定是否计入 second_conn_in_generation 异常指标。
 	SameGenerationRedial() bool
-	// CloseIdleConnections 关掉池中的空闲连接，不打断承载活跃流的连接。
-	CloseIdleConnections()
 	// Close 关闭本代全部底层连接（含仍承载流的连接）并释放适配器持有的资源。
 	// 槽位所有者在一代租约归零或强制封存时通过唯一关闭入口调用；实现必须幂等且可安全
 	// 并发调用，并保证返回时资源已经关闭。

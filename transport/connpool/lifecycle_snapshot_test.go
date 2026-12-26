@@ -19,8 +19,9 @@ func bindProtocolForTest(t *testing.T, s *poolStream, tok *Conn) ProtocolBinding
 	if s.evidence == nil {
 		s.evidence = &streamEvidence{}
 	}
-	binding := s.evidence.BindProtocol(tok)
+	binding, ended := s.evidence.BindProtocol(tok, nil)
 	require.NotNil(t, binding)
+	require.False(t, ended)
 	t.Cleanup(binding.End)
 	return binding
 }

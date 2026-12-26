@@ -28,7 +28,7 @@ func TestUTLSDialUsesHTTP2(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	slot := newSlot(realFactory{tlsCfg: &tls.Config{InsecureSkipVerify: true}}, config.NewTimeouts(time.Second))
-	t.Cleanup(slot.pool().CloseIdleConnections)
+	t.Cleanup(func() { _ = slot.pool().Close() })
 
 	req, err := http.NewRequest(http.MethodPost, srv.URL, nil)
 	require.NoError(t, err)

@@ -632,6 +632,7 @@ func (p *plainOnlyTransport) Open(context.Context, transport.OpenRequest) (trans
 	return p.stream, nil
 }
 func (p *plainOnlyTransport) CloseIdle()                      {}
+func (p *plainOnlyTransport) Cutover() bool                   { return true }
 func (p *plainOnlyTransport) Stats() transport.TransportStats { return transport.TransportStats{} }
 func (p *plainOnlyTransport) Close() error                    { return nil }
 

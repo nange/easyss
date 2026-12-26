@@ -51,6 +51,7 @@ type taskRunner interface {
 	RunProbe(ctx context.Context, task probeTask) probeResult
 	RunLiveness(ctx context.Context, task livenessTask) livenessResult
 	CloseIdle(ctx context.Context, scope idleScope)
+	Cutover(ctx context.Context, scope idleScope) bool
 	IdleBlock() string
 }
 
@@ -298,6 +299,7 @@ type recoveryFinished struct {
 type cleanupFinished struct {
 	taskID uint64
 	kind   recoveryKind
+	ok     bool
 }
 
 type h3BecameUnavailable struct{ cause error }
@@ -694,11 +696,11 @@ func (c *controller) launchCleanup(task cleanupTask) {
 	}
 	c.wg.Go(func() {
 		defer c.finishTask(task.id)
-		c.runner.CloseIdle(ctx, task.scope)
+		ok := c.runner.Cutover(ctx, task.scope)
 		if c.ctx.Err() != nil {
 			return
 		}
-		c.send(cleanupFinished{taskID: task.id, kind: task.kind})
+		c.send(cleanupFinished{taskID: task.id, kind: task.kind, ok: ok})
 	})
 }
 

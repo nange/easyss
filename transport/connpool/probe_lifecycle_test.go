@@ -224,75 +224,25 @@ func TestSlotProberSkipsRetiredGeneration(t *testing.T) {
 	waitFor(t, "soft-retired pool closed", func() bool { return oldPool.closes.Load() == 1 })
 }
 
-// CloseIdleConnections 经 owner 的临时租约执行：调用被拖住期间同一代被软退役时，
-// 关闭必须等这次空闲回收返回后由 owner 接手。
-func TestCloseIdleConnectionsHoldsGenerationLease(t *testing.T) {
-	slot, _, oldPool := newLivenessRetireSlot(t)
-	oldGen := slot.generation()
-	oldPool.idleEntered = make(chan struct{})
-	oldPool.idleRelease = make(chan struct{})
-	release := sync.OnceFunc(func() { close(oldPool.idleRelease) })
-	defer release()
-
-	done := make(chan struct{})
-	go func() {
-		slot.closeIdleConnections()
-		close(done)
-	}()
-	waitProbeLifecycleSignal(t, oldPool.idleEntered, "CloseIdleConnections")
-
-	require.True(t, slot.retireConnForRetry(oldGen), "soft retire while CloseIdleConnections is in flight failed")
-	requireGenerationLeases(t, slot, oldGen, 1)
-	{
-		got := oldPool.closes.Load()
-		require.Zero(t, got, "pool closed %d times while CloseIdleConnections is in flight, want 0", got)
-	}
-
-	release()
-	waitProbeLifecycleSignal(t, done, "CloseIdleConnections return")
-	waitFor(t, "retired idle pool closed after CloseIdleConnections returned", func() bool { return oldPool.closes.Load() == 1 })
-}
-
-// 硬失效换代后，owner 还会为退役代做一次 CloseIdleConnections。若外部最后一个租约在它
-// 返回前释放，必须先由这次空闲回收的临时租约挡住 Pool.Close，直到 CloseIdleConnections 返回。
-func TestRetiredIdleCloseHoldsLeaseUntilItReturns(t *testing.T) {
+// 硬失效换代后旧代进入 retiring，Pool.Close 必须等最后一个流租约释放；这里验证不再经过
+// void 空闲回收也能守住这一顺序。
+func TestRetiredGenerationWaitsForLastLeaseBeforePoolClose(t *testing.T) {
 	slot, _, oldPool := newLivenessRetireSlot(t)
 	oldGen := slot.generation()
 	token := oldGen.conn.Load()
-	oldPool.idleEntered = make(chan struct{})
-	oldPool.idleRelease = make(chan struct{})
-	releaseIdle := sync.OnceFunc(func() { close(oldPool.idleRelease) })
-	defer releaseIdle()
-	{
-		lease := slot.acquireGeneration()
-		require.Same(t, oldGen, lease, "acquired generation = %p, want %p", lease, oldGen)
-	}
+	lease := slot.acquireGeneration()
+	require.Same(t, oldGen, lease, "acquired generation = %p, want %p", lease, oldGen)
 
-	invalidated := make(chan bool, 1)
-	go func() {
-		invalidated <- slot.invalidateConnIf(oldGen, token, "retire idle lease test")
-	}()
-	waitProbeLifecycleSignal(t, oldPool.idleEntered, "retire CloseIdleConnections")
-
-	// 外部最后一个租约释放到 0：此时仍在 CloseIdleConnections 内，不得启动 Pool.Close。
-	slot.releaseLease(oldGen)
+	require.True(t, slot.invalidateConnIf(oldGen, token, "retire lease test"))
 	slot.genMu.Lock()
 	leases := oldGen.leases
 	state := oldGen.state
 	slot.genMu.Unlock()
-	require.Equal(t, 1, leases, "generation leases = %d while retire CloseIdleConnections is in flight, want 1 (close-idle lease)", leases)
-	require.Equal(t, genRetiring, state, "generation state = %v while retire CloseIdleConnections is in flight, want genRetiring", state)
-	{
-		got := oldPool.closes.Load()
-		require.Zero(t, got, "pool closed %d times while retire CloseIdleConnections is in flight, want 0", got)
-	}
+	require.Equal(t, 1, leases, "generation leases while the last stream is active")
+	require.Equal(t, genRetiring, state, "generation waits for its last lease before closing")
+	require.Zero(t, oldPool.idleCloses.Load(), "retire must not call void CloseIdleConnections")
+	require.Zero(t, oldPool.closes.Load(), "Pool.Close started while generation lease is active")
 
-	releaseIdle()
-	select {
-	case ok := <-invalidated:
-		require.True(t, ok, "invalidateConnIf returned false, want the generation to be invalidated")
-	case <-time.After(2 * time.Second):
-		require.Fail(t, "invalidateConnIf did not return after CloseIdleConnections was released")
-	}
-	waitFor(t, "retired pool closed after retire CloseIdleConnections returned", func() bool { return oldPool.closes.Load() == 1 })
+	slot.releaseLease(oldGen)
+	waitFor(t, "retired pool closed after last lease release", func() bool { return oldPool.closes.Load() == 1 })
 }

@@ -53,8 +53,8 @@ func (s *h3Scheduler) Acquire(req acquireRequest) (*transportSlot, []schedEvent)
 	return slot, events
 }
 
-// CloseIdle 实现 scheduler：先做排空与缩容的状态变更，再返回锁外要关闭的对象。空闲的
-// 存活槽位在换代前做一次空闲回收；被换下的旧代绑定在事件里的精确代上。
+// CloseIdle 实现 scheduler：排空、缩容以及最后剩余的空闲槽位都通过原地换代完成。
+// 旧代被换下后无法再接新流，由 owner 在锁外关闭，不再调用 void CloseIdleConnections。
 func (s *h3Scheduler) CloseIdle() []schedEvent {
 	s.mu.Lock()
 	var idle []idleSlot
@@ -65,25 +65,40 @@ func (s *h3Scheduler) CloseIdle() []schedEvent {
 	}
 	events := s.drainLocked()
 	events = append(events, s.shrinkIdleLocked()...)
-	idleGens := make(map[*slotTransport]struct{}, len(idle))
-	for _, entry := range idle {
-		if entry.gen != nil {
-			idleGens[entry.gen] = struct{}{}
-		}
-	}
-	for i, ev := range events {
-		if retire, ok := ev.(retireGenEvent); ok {
-			if _, ok := idleGens[retire.gen]; ok {
-				retire.closeIdle = true
-				events[i] = retire
-			}
+	retired := make(map[*slotTransport]struct{}, len(events))
+	for _, ev := range events {
+		if re, ok := ev.(retireGenEvent); ok && re.gen != nil {
+			retired[re.gen] = struct{}{}
 		}
 	}
 	for _, entry := range idle {
-		if entry.gen != nil && entry.slot.generation() != entry.gen {
-			continue // 旧代已随排空/缩容退役，由对应 retireGenEvent 做空闲回收
+		if entry.gen == nil {
+			continue
 		}
-		events = append(events, closeIdleEvent{slot: entry.slot, gen: entry.gen})
+		if _, ok := retired[entry.gen]; ok {
+			continue
+		}
+		if entry.slot.generation() != entry.gen || entry.slot.inUse() {
+			continue // 已被排空/缩容换下，或快照后又有流进入
+		}
+		if old, rotated := s.rotateInPlaceLocked(entry.slot); old != nil {
+			retired[old] = struct{}{}
+			events = append(events, retireGenEvent{gen: old, rotated: rotated})
+		}
+	}
+	s.mu.Unlock()
+	return events
+}
+
+// Cutover 原地换下所有槽位的当前代，不改变 live 区间。在飞流留在旧代，新流只落到
+// 新代；旧代由 owner 在租约归零后关闭。
+func (s *h3Scheduler) Cutover() []schedEvent {
+	s.mu.Lock()
+	var events []schedEvent
+	for _, sl := range s.slots {
+		if old, rotated := s.rotateInPlaceLocked(sl); old != nil {
+			events = append(events, retireGenEvent{gen: old, rotated: rotated})
+		}
 	}
 	s.mu.Unlock()
 	return events

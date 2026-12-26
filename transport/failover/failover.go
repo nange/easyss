@@ -264,6 +264,14 @@ func (t *Transport) CloseIdle() {
 	}
 }
 
+func (t *Transport) Cutover() bool {
+	ok := t.cfg.Primary.Cutover()
+	if secondary := t.loadSecondary(); secondary != nil && !secondary.Cutover() {
+		ok = false
+	}
+	return ok
+}
+
 func (t *Transport) Close() error {
 	t.openGate.Lock()
 	t.closeOnce.Do(func() { close(t.done) })

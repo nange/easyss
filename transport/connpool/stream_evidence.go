@@ -18,14 +18,16 @@ type ProtocolBinding interface {
 }
 
 // ProtocolEvidenceBinder 由能关联协议流生命周期的证据实现，供适配器在绑定流身份时取得句柄。
+// onLocalEnd 在本地结论建立且流状态锁释放后调用；第二个返回值报告绑定时是否已经本地结束。
 type ProtocolEvidenceBinder interface {
-	BindProtocol(*Conn) ProtocolBinding
+	BindProtocol(*Conn, func()) (ProtocolBinding, bool)
 }
 
 type protocolBinding struct {
-	tok    *Conn
-	active atomic.Bool
-	next   atomic.Pointer[protocolBinding]
+	tok        *Conn
+	active     atomic.Bool
+	onLocalEnd func()
+	next       atomic.Pointer[protocolBinding]
 }
 
 func (b *protocolBinding) End() {
@@ -43,24 +45,31 @@ func (e *streamEvidence) LocalEnded() bool {
 	return e == nil || e.localEnded.Load()
 }
 
-func (e *streamEvidence) markLocalEnded() {
+func (e *streamEvidence) markLocalEnded() []func() {
 	if e == nil || !e.localEnded.CompareAndSwap(false, true) {
-		return
+		return nil
 	}
+	var callbacks []func()
+	for b := e.bindings.Load(); b != nil; b = b.next.Load() {
+		if b.onLocalEnd != nil {
+			callbacks = append(callbacks, b.onLocalEnd)
+		}
+	}
+	return callbacks
 }
 
 // BindProtocol 登记一次新的协议绑定；旧重试留下的句柄不会影响新令牌的结论，重试次数有上限。
-func (e *streamEvidence) BindProtocol(tok *Conn) ProtocolBinding {
+func (e *streamEvidence) BindProtocol(tok *Conn, onLocalEnd func()) (ProtocolBinding, bool) {
 	if e == nil || tok == nil {
-		return nil
+		return nil, e == nil || e.localEnded.Load()
 	}
-	b := &protocolBinding{tok: tok}
+	b := &protocolBinding{tok: tok, onLocalEnd: onLocalEnd}
 	b.active.Store(true)
 	for {
 		head := e.bindings.Load()
 		b.next.Store(head)
 		if e.bindings.CompareAndSwap(head, b) {
-			return b
+			return b, e.localEnded.Load()
 		}
 	}
 }

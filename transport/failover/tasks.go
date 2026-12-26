@@ -120,6 +120,19 @@ func (r *autoRunner) CloseIdle(ctx context.Context, scope idleScope) {
 	}
 }
 
+func (r *autoRunner) Cutover(ctx context.Context, scope idleScope) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	ok := !scope.primary || r.t.cfg.Primary.Cutover()
+	if scope.secondary {
+		if secondary := r.t.loadSecondary(); secondary != nil && !secondary.Cutover() {
+			ok = false
+		}
+	}
+	return ok && ctx.Err() == nil
+}
+
 // probeIdleBlock 返回空闲门控拒绝质量探针的具体原因；空串表示 h2/h3 都相对空闲，可以发起探针。
 // 速度只含真实代理流；调用点都在探针流的生命周期之外，不会把探针自身算成活跃流。
 func (r *autoRunner) probeIdleBlock() string {

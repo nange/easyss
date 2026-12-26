@@ -36,7 +36,7 @@ func TestTrajectoryProbeCannotCrossH2FailureRecovery(t *testing.T) {
 		require.Equal(t, livenessH2, live.task.kind)
 		tr.finishLiveness(live, livenessResult{ok: true})
 
-		idle := tr.expectIdle()
+		idle := tr.expectCutover()
 		close(idle.release)
 		synctest.Wait()
 		recovered, _, _ := tr.snapshot()
