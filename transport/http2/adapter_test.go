@@ -3,11 +3,9 @@ package http2
 import (
 	"context"
 	"errors"
-	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"sync"
 	"testing"
 	"time"
 
@@ -42,7 +40,7 @@ func newH2TestServer(t *testing.T) (*httptest.Server, <-chan string) {
 func TestBuildTransportBoundsWriteStalls(t *testing.T) {
 	timeouts := config.Timeouts{Base: 42 * time.Second}.Normalize()
 
-	tr := buildTransport(nil, nil, timeouts, nil)
+	tr := buildTransport(nil, timeouts, nil)
 	require.NotNil(t, tr.HTTP2, "HTTP2 config must be set")
 	{
 		got := tr.HTTP2.WriteByteTimeout
@@ -84,15 +82,16 @@ func TestUTLSDialNegotiatesHTTP2(t *testing.T) {
 }
 
 // dialCtx 是适配器自己的拨号预算：它先于调用方 ctx 到期时，即使底层拨号错误没有
-// 包装 ctx.Err()，错误链也必须带上 DeadlineExceeded，上层才能判为 h2 路径故障
-// 而不是调用方收尾。调用方 ctx 已结束时不做这种归一化。
+// 包装 ctx.Err()，错误链也必须带上 ErrInternalDialTimeout/DeadlineExceeded，上层才能
+// 不把它误归为调用方收尾，并交给传输层路径确认；最终 h2 是否不可用仍由探针确认。
+// 调用方 ctx 已结束时不做这种归一化。
 func TestInternalDialTimeoutCarriesDeadlineExceeded(t *testing.T) {
 	timeouts := config.Timeouts{Base: 3 * time.Second, Dial: 20 * time.Millisecond}.Normalize()
 	dialContext := func(ctx context.Context, network, addr string) (net.Conn, error) {
 		<-ctx.Done()
 		return nil, errors.New("simulated blackhole dial")
 	}
-	tr := buildTransport(nil, nil, timeouts, dialContext)
+	tr := buildTransport(nil, timeouts, dialContext)
 
 	_, err := tr.DialTLSContext(context.Background(), "tcp", "example.com:443")
 	require.Error(t, err, "expected a dial timeout error")
@@ -108,65 +107,28 @@ func TestInternalDialTimeoutCarriesDeadlineExceeded(t *testing.T) {
 	}
 }
 
-// 真实 http2 适配器必须在 GotConn 时回报连接身份，ConnAlive 才能把同连接 HEAD
-// 的结论归给本流；否则每次 bootstrap 响应迟到都会退化为 unknown 并触发重试。
-func TestAdapterStreamConnAliveUsesGotConnIdentity(t *testing.T) {
-	started := make(chan struct{})
-	release := make(chan struct{})
-	var once sync.Once
-	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == config.EndpointProbe {
-			w.WriteHeader(http.StatusOK)
-			return
-		}
-		buf := make([]byte, 1)
-		if _, err := io.ReadFull(r.Body, buf); err == nil {
-			once.Do(func() { close(started) })
-		}
-		<-release
-		w.WriteHeader(http.StatusOK)
-	}))
-	srv.EnableHTTP2 = true
-	srv.Config.Protocols = &http.Protocols{}
-	srv.Config.Protocols.SetHTTP2(true)
-	srv.StartTLS()
-	t.Cleanup(func() {
-		close(release)
-		srv.Close()
-	})
-
-	tr, err := New(Config{
-		ServerURL:    srv.URL,
-		MaxSlotCount: 1,
-		TLSConfig: &utls.Config{
-			InsecureSkipVerify: true, //nolint:gosec // 测试服务器自签证书
-			NextProtos:         config.NextProtos,
-		},
-		Timeouts:   config.Timeouts{Base: time.Second},
-		ProbeToken: "unused",
-	})
+func TestDialGateClaimsOnlyOnePhysicalConnection(t *testing.T) {
+	t.Parallel()
+	g := &dialGate{}
+	first, err := g.beginDial()
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = tr.Close() })
+	require.NotNil(t, first)
+	require.True(t, g.available(), "the first dial may proceed")
 
-	stream, err := tr.Open(context.Background(), transport.OpenRequest{
-		Endpoint:     config.EndpointTCP,
-		Salt:         "dGVzdHNhbHR0ZXN0c2FsdA",
-		HighPriority: true,
-	})
+	second, err := g.beginDial()
+	require.Nil(t, second)
+	require.ErrorIs(t, err, transport.ErrPoolRetired, "a second dial in one generation must be rejected")
+	require.False(t, g.available())
+	require.NoError(t, g.failureCause(), "capacity exhaustion is not a connection-level failure")
+}
+
+func TestDialFailureMakesGenerationUnavailableAndReportsCause(t *testing.T) {
+	t.Parallel()
+	g := &dialGate{}
+	_, err := g.beginDial()
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = stream.Close() })
-	{
-		_, err := stream.Write([]byte("x"))
-		require.NoError(t, err, "write bootstrap")
-	}
-	select {
-	case <-started:
-	case <-time.After(3 * time.Second):
-		require.FailNow(t, "server never observed the in-flight request; GotConn should have fired")
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	alive, known := stream.ConnAlive(ctx)
-	require.False(t, !known || !alive, "ConnAlive = (%v, %v), want (true, true) through the real adapter identity", alive, known)
+	cause := errors.New("network unreachable")
+	g.dialFailed(cause)
+	require.False(t, g.available())
+	require.ErrorIs(t, g.failureCause(), cause)
 }

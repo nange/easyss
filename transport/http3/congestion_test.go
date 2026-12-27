@@ -2,6 +2,7 @@ package http3
 
 import (
 	"crypto/tls"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -12,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/nange/easyss/v3/config"
+	"github.com/nange/easyss/v3/transport"
 	"github.com/nange/easyss/v3/transport/http3/congestion"
 )
 
@@ -131,9 +133,8 @@ func TestRoundTripNegotiatesBandwidth(t *testing.T) {
 	require.Equal(t, config.MbpsToBPS(20), cc.TargetBPS(), "missing x-es-tx must keep the previous target")
 }
 
-// 同代新连接已经安装时，旧连接上的响应迟到只能更新旧连接的控制器；当前连接统计
-// 也必须跟随池的当前连接，而不是继续看旧连接。
-func TestOldConnectionResponseDoesNotChangeReplacementCongestion(t *testing.T) {
+// 一代只允许一条物理连接：第二次安装必须被拒绝，迟到响应仍只更新原连接控制器。
+func TestSecondConnectionInstallIsRejectedAndKeepsCurrentController(t *testing.T) {
 	t.Parallel()
 
 	f, err := congestion.New(congestion.Config{Mode: congestion.ModeAuto, MaxTxBPS: config.MbpsToBPS(30)})
@@ -175,37 +176,38 @@ func TestOldConnectionResponseDoesNotChangeReplacementCongestion(t *testing.T) {
 	}()
 	<-started
 
-	replacement := addCongestionTestConn(t, p, "new", f.NewConn())
-	require.NotSame(t, oldConn, replacement)
-	require.Equal(t, int64(1), oldConn.inflight.Load(), "the old request is still attached to the replaced connection")
-	require.Equal(t, config.MbpsToBPS(30), replacement.cc.TargetBPS(), "installing a replacement starts with its own target")
+	require.False(t, p.install(nil, nil, nil, f.NewConn()), "a second physical connection must not be installed in one generation")
+	p.mu.Lock()
+	require.Same(t, oldConn, p.connMgr, "the original connection must remain the generation's only connection")
+	p.mu.Unlock()
+	require.Equal(t, int64(1), oldConn.inflight.Load(), "the in-flight request remains attached to the original connection")
 
 	close(release)
 	got := <-done
 	require.NoError(t, got.err)
 	require.Same(t, resp, got.resp)
 	require.Equal(t, config.MbpsToBPS(20), oldConn.cc.TargetBPS(), "the late response must update the connection that carried it")
-	require.Equal(t, config.MbpsToBPS(30), replacement.cc.TargetBPS(), "the late response must not touch the replacement")
 	stats, ok := p.CongestionStats()
 	require.True(t, ok)
-	require.Equal(t, config.MbpsToBPS(30), stats.TargetBPS, "current connection stats must stay with the replacement")
-
-	nextResp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: http.NoBody}
-	nextResp.Header.Set(congestion.HeaderTX, strconv.FormatUint(config.MbpsToBPS(10), 10))
-	p.rt = &stubRoundTripper{
-		conn: &lifecycleAddrConn{local: congestionTestAddr("new")},
-		resp: nextResp,
-	}
-	nextReq, err := http.NewRequest(http.MethodPost, "https://example.com/v3/tcp", nil)
-	require.NoError(t, err)
-	_, err = p.RoundTrip(nextReq)
-	require.NoError(t, err)
-	require.Equal(t, config.MbpsToBPS(10), replacement.cc.TargetBPS())
-	require.Equal(t, config.MbpsToBPS(20), oldConn.cc.TargetBPS(), "a response on the replacement must not update the old connection")
-	stats, ok = p.CongestionStats()
-	require.True(t, ok)
-	require.Equal(t, config.MbpsToBPS(10), stats.TargetBPS)
+	require.Equal(t, config.MbpsToBPS(20), stats.TargetBPS)
 	require.NoError(t, got.resp.Body.Close())
+}
+
+func TestStreamLevelRoundTripErrorIsNotConnectionFailure(t *testing.T) {
+	t.Parallel()
+	f, err := congestion.New(congestion.Config{Mode: congestion.ModeAuto, MaxTxBPS: config.MbpsToBPS(30)})
+	require.NoError(t, err)
+	p := newCongestionTestPool(t)
+	addCongestionTestConn(t, p, "old", f.NewConn())
+	p.rt = &stubRoundTripper{
+		conn: &lifecycleAddrConn{local: congestionTestAddr("old")},
+		err:  errors.New("request rejected"),
+	}
+	req, err := http.NewRequest(http.MethodPost, "https://example.com/v3/tcp", nil)
+	require.NoError(t, err)
+	_, err = p.RoundTrip(req)
+	require.Error(t, err)
+	require.False(t, transport.IsConnectionFailure(err), "a stream-level error must not be reported as a failed physical connection")
 }
 
 type gatedRoundTripper struct {

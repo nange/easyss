@@ -40,11 +40,7 @@ func TestRescueFailuresPauseH3(t *testing.T) {
 	secondary := &fakeTransport{stream: &fakeStream{awaitErr: context.DeadlineExceeded}}
 	tr := newTestTransport(primary, secondary, nil)
 
-	// 第一次 Open 把 h2 的开流错误如实返回并判死，之后才走 h3 救援。
-	{
-		_, err := tr.Open(context.Background(), transport.OpenRequest{})
-		require.Error(t, err, "the first Open must surface the h2 error")
-	}
+	// 第一次 Open 触发 h2 判死，并在同一次请求里走 h3 救援。
 	rescue := func() {
 		stream, err := tr.Open(context.Background(), transport.OpenRequest{})
 		require.NoError(t, err, "rescue Open")
@@ -79,11 +75,7 @@ func TestRescueSuccessResetsFailures(t *testing.T) {
 	secondary := &fakeTransport{stream: &fakeStream{awaitErr: context.DeadlineExceeded}}
 	tr := newTestTransport(primary, secondary, nil)
 
-	// 第一次 Open 把 h2 的开流错误如实返回并判死，之后才走 h3 救援。
-	{
-		_, err := tr.Open(context.Background(), transport.OpenRequest{})
-		require.Error(t, err, "the first Open must surface the h2 error")
-	}
+	// 第一次 Open 触发 h2 判死，并在同一次请求里走 h3 救援。
 	rescue := func() {
 		stream, err := tr.Open(context.Background(), transport.OpenRequest{})
 		require.NoError(t, err, "rescue Open")

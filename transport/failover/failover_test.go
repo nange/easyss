@@ -3,6 +3,7 @@ package failover
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"sync"
 	"sync/atomic"
@@ -14,9 +15,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func confirmedConnectionFailure(cause error) error {
+	return fmt.Errorf("%w: %w", transport.ErrPathUnavailable, &transport.ConnectionFailureError{Cause: cause})
+}
+
 // fakeStream 是底层 Attempt 的假实现：失效信号、等待响应与治理结果可注入，便于验证降级判定。
 type fakeStream struct {
 	writeErr      error
+	rawWriteErr   bool
 	readErr       error
 	awaitErr      error
 	blockAwait    chan struct{}
@@ -41,7 +47,10 @@ func (s *fakeStream) Read([]byte) (int, error) {
 }
 func (s *fakeStream) Write(p []byte) (int, error) {
 	if s.writeErr != nil {
-		return 0, s.writeErr
+		if s.rawWriteErr {
+			return 0, s.writeErr
+		}
+		return 0, fmt.Errorf("%w: %w", transport.ErrPathUnavailable, s.writeErr)
 	}
 	return len(p), nil
 }
@@ -153,6 +162,7 @@ func (t *notifyingPrimaryTransport) Open(context.Context, transport.OpenRequest)
 
 type fakeTransport struct {
 	openErr     error
+	rawOpenErr  bool
 	stream      *fakeStream
 	opened      atomic.Int32
 	closed      atomic.Int32
@@ -170,7 +180,10 @@ func (f *fakeTransport) Open(context.Context, transport.OpenRequest) (transport.
 	}
 	f.opened.Add(1)
 	if f.openErr != nil {
-		return nil, f.openErr
+		if f.rawOpenErr {
+			return nil, f.openErr
+		}
+		return nil, fmt.Errorf("%w: %w", transport.ErrPathUnavailable, f.openErr)
 	}
 	if f.stream == nil {
 		f.stream = &fakeStream{}
@@ -447,10 +460,6 @@ func TestAwaitResponseHealthyClearsH3Failures(t *testing.T) {
 	secondary := &fakeTransport{stream: &fakeStream{}}
 	tr := newTestTransport(primary, secondary, []time.Duration{time.Hour})
 	t.Cleanup(func() { _ = tr.Close() })
-	{
-		_, err := tr.Open(context.Background(), transport.OpenRequest{})
-		require.Error(t, err, "expected the h2 open error")
-	}
 	tr.ctl.updateState(func(s *state) { s.h3Failures = 1 })
 	stream, err := tr.Open(context.Background(), transport.OpenRequest{})
 	require.NoError(t, err, "rescue Open")
@@ -475,10 +484,6 @@ func TestAbortNegativeIsOneShotPerAttempt(t *testing.T) {
 			secondary := &fakeTransport{stream: &fakeStream{}}
 			tr := newTestTransport(primary, secondary, []time.Duration{time.Hour})
 			t.Cleanup(func() { _ = tr.Close() })
-			{
-				_, err := tr.Open(context.Background(), transport.OpenRequest{})
-				require.Error(t, err, "expected the h2 open error")
-			}
 			stream, err := tr.Open(context.Background(), transport.OpenRequest{})
 			require.NoError(t, err, "rescue Open")
 			require.True(t, stream.Abort(tc.disposition), "Abort handled = false, want true")
@@ -524,10 +529,6 @@ func TestRepeatedAbortAcrossH3AttemptsKeepsEachAttemptFirstResult(t *testing.T) 
 	secondary := &fakeTransport{stream: &fakeStream{}}
 	tr := newTestTransport(primary, secondary, nil)
 	t.Cleanup(func() { _ = tr.Close() })
-	{
-		_, err := tr.Open(context.Background(), transport.OpenRequest{})
-		require.Error(t, err, "first h2 Open must fail")
-	}
 
 	first, err := tr.Open(context.Background(), transport.OpenRequest{})
 	require.NoError(t, err, "first rescue Open")
@@ -562,7 +563,7 @@ func TestH2EffectiveFailureAfterHealthyResponseStillReports(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			inner := &fakeStream{readErr: &transport.ConnectionFailureError{Cause: errors.New("connection closed")}}
+			inner := &fakeStream{readErr: confirmedConnectionFailure(errors.New("connection closed"))}
 			tr := newTestTransport(&fakeTransport{stream: inner}, &fakeTransport{}, nil)
 			t.Cleanup(func() { _ = tr.Close() })
 
@@ -625,21 +626,36 @@ func TestStatsCarriesH3SlotStatus(t *testing.T) {
 	require.Equal(t, "[0:1:active]", got.PriorityConnsStatus, "primary slot status = %q, must stay the h2 pool's", got.PriorityConnsStatus)
 }
 
-// 开流阶段失败同样说明 h2 不可用：本次如实报错，下一次直接走 h3。
-func TestPrimaryOpenErrorSwitchesNextRequest(t *testing.T) {
+// 开流阶段探针已确认 h2 不可用时，当前请求尚未写出 bootstrap，直接改走 h3 救援。
+func TestPrimaryOpenErrorFallsBackToSecondaryInSameRequest(t *testing.T) {
 	primary := &fakeTransport{openErr: errors.New("tcp blocked")}
 	secondary := &fakeTransport{}
 	tr := newTestTransport(primary, secondary, nil)
 
 	{
-		_, err := tr.Open(context.Background(), transport.OpenRequest{})
-		require.Error(t, err, "the first request must surface the h2 error")
+		stream, err := tr.Open(context.Background(), transport.OpenRequest{})
+		require.NoError(t, err, "the first request must fall back to h3 in the same Open")
+		require.NotNil(t, stream)
+		_ = stream.Close()
 	}
 	{
-		_, err := tr.Open(context.Background(), transport.OpenRequest{})
+		stream, err := tr.Open(context.Background(), transport.OpenRequest{})
 		require.NoError(t, err, "second Open")
+		_ = stream.Close()
 	}
-	require.EqualValues(t, 1, secondary.opened.Load(), "h3 opened %d times, want 1", secondary.opened.Load())
+	require.EqualValues(t, 2, secondary.opened.Load(), "h3 opened %d times, want 2", secondary.opened.Load())
+}
+
+func TestUpgradeFallbackDoesNotRetryH3OnH2PathUnavailable(t *testing.T) {
+	h := newUpgradeHarness(t)
+	h.startUpgraded(t, time.Now())
+	h.secondary.openErr = errors.New("udp blocked")
+	h.primary.openErr = errors.New("tcp blocked")
+
+	_, err := h.tr.Open(context.Background(), transport.OpenRequest{})
+	require.Error(t, err, "both transports failed")
+	require.EqualValues(t, 1, h.secondary.opened.Load(), "h3 must be attempted only once in this request")
+	require.True(t, h.tr.ctl.stateSnapshot().h2Down, "the confirmed h2 path failure must be recorded")
 }
 
 // 服务端明确拒绝（口令/端点错）不是传输层失败：它会由代理层分类，绝不能切换协议。
@@ -665,7 +681,7 @@ func TestRejectionDoesNotSwitch(t *testing.T) {
 // h3 也失败时记负缓存：后续请求不再尝试 h3。
 func TestH3FailureIsCached(t *testing.T) {
 	primary := &fakeTransport{openErr: errors.New("tcp blocked")}
-	secondary := &fakeTransport{openErr: errors.New("udp blocked")}
+	secondary := &fakeTransport{openErr: errors.New("udp blocked"), rawOpenErr: true}
 	tr := newTestTransport(primary, secondary, nil)
 
 	for range 3 {
@@ -678,6 +694,22 @@ func TestH3FailureIsCached(t *testing.T) {
 		got := secondary.opened.Load()
 		require.EqualValues(t, 1, got, "h3 opened %d times, want 1 (negative cache)", got)
 	}
+}
+
+func TestH3ProbeConfirmedFailureUsesCooldownNotPermanentUnsupported(t *testing.T) {
+	primary := &fakeTransport{stream: &fakeStream{}}
+	secondary := &fakeTransport{openErr: errors.New("h3 path confirmed down")}
+	tr := newTestTransport(primary, secondary, nil)
+	t.Cleanup(func() { _ = tr.Close() })
+
+	stream, err := tr.Open(context.Background(), transport.OpenRequest{})
+	require.NoError(t, err)
+	require.True(t, abortDead(stream))
+	require.Eventually(t, func() bool { return tr.ctl.stateSnapshot().h2Down }, time.Second, time.Millisecond)
+
+	_, err = tr.Open(context.Background(), transport.OpenRequest{})
+	require.ErrorIs(t, err, errH2Unavailable)
+	require.False(t, tr.ctl.stateSnapshot().h3Unsupported, "a confirmed h3 path outage must remain recoverable")
 }
 
 // 包装流必须把 BootstrapSent 转发下去：路径 RTT 采样依赖它。
@@ -741,7 +773,7 @@ func TestPrimaryWriteFailureRetriesOnH3(t *testing.T) {
 // bootstrap 之后的写失败是流级收尾（目标先关、服务端 handler 返回），不能判死整条传输，
 // 更不能伪装成 io.ErrClosedPipe——那会让代理层把它当常规错误吞掉。
 func TestLateWriteDoesNotJudgeH2(t *testing.T) {
-	inner := &fakeStream{writeErr: errors.New("connection reset by peer")}
+	inner := &fakeStream{writeErr: errors.New("connection reset by peer"), rawWriteErr: true}
 	primary := &fakeTransport{stream: inner}
 	secondary := &fakeTransport{}
 	tr := newTestTransport(primary, secondary, nil)
@@ -760,17 +792,13 @@ func TestLateWriteDoesNotJudgeH2(t *testing.T) {
 	require.EqualValues(t, 0, secondary.opened.Load(), "the next request must still use h2")
 }
 
-// h3 的连接换代由连接池自己重拨：单条 QUIC 连接死掉不能被记成"服务端不支持 h3"。
+// h3 的连接换代由 genpool 封存旧代并新建代完成：单条 QUIC 连接死掉不能被记成"服务端不支持 h3"。
 func TestH3StreamDeathDoesNotDisableH3(t *testing.T) {
 	primary := &fakeTransport{openErr: errors.New("tcp blocked")}
 	h3Stream := &fakeStream{}
 	secondary := &fakeTransport{stream: h3Stream}
 	tr := newTestTransport(primary, secondary, nil)
 
-	{
-		_, err := tr.Open(context.Background(), transport.OpenRequest{})
-		require.Error(t, err, "the first request must surface the h2 error")
-	}
 	stream, err := tr.Open(context.Background(), transport.OpenRequest{})
 	require.NoError(t, err, "rescue Open")
 	require.True(t, abortDead(stream), "proxy invalidate should succeed")
@@ -783,18 +811,14 @@ func TestH3StreamDeathDoesNotDisableH3(t *testing.T) {
 	require.EqualValues(t, 2, secondary.opened.Load(), "h3 opened %d times, want 2", secondary.opened.Load())
 }
 
-// h3 流不带 onDead（连接换代由池重拨）：兄弟流判死让整代作废后，其余流读到的
+// h3 流不带 onDead（连接换代由 genpool 管理）：兄弟流判死让整代作废后，其余流读到的
 // 显式连接故障必须只是错误，不能让客户端 panic。
 func TestH3RetiredReadDoesNotPanic(t *testing.T) {
 	primary := &fakeTransport{openErr: errors.New("tcp blocked")}
-	retired := &fakeStream{readErr: &transport.ConnectionFailureError{Cause: errors.New("connection closed")}}
+	retired := &fakeStream{readErr: confirmedConnectionFailure(errors.New("connection closed"))}
 	secondary := &fakeTransport{stream: retired}
 	tr := newTestTransport(primary, secondary, nil)
 
-	{
-		_, err := tr.Open(context.Background(), transport.OpenRequest{})
-		require.Error(t, err, "the first request must surface the h2 error")
-	}
 	stream, err := tr.Open(context.Background(), transport.OpenRequest{})
 	require.NoError(t, err, "rescue Open")
 	{
@@ -836,7 +860,7 @@ func TestWatchAttemptReceivesConnectionFailureWithoutDataError(t *testing.T) {
 	}
 	attempt.startConnectionFailureWatch()
 
-	cause := &transport.ConnectionFailureError{Cause: errors.New("connection lost")}
+	cause := confirmedConnectionFailure(errors.New("connection lost"))
 	inner.fail(cause)
 	select {
 	case got := <-dead:
@@ -846,7 +870,7 @@ func TestWatchAttemptReceivesConnectionFailureWithoutDataError(t *testing.T) {
 	}
 
 	require.NoError(t, attempt.Close())
-	inner.fail(&transport.ConnectionFailureError{Cause: errors.New("late failure")})
+	inner.fail(confirmedConnectionFailure(errors.New("late failure")))
 	select {
 	case got := <-dead:
 		require.FailNowf(t, "reported after Close", "got %v", got)
@@ -868,7 +892,7 @@ func TestTransportOpenWiresConnectionFailureEvents(t *testing.T) {
 	stream, err := tr.Open(context.Background(), transport.OpenRequest{})
 	require.NoError(t, err, "Open")
 	t.Cleanup(func() { _ = stream.Close() })
-	notify.fail(&transport.ConnectionFailureError{Cause: errors.New("connection lost")})
+	notify.fail(confirmedConnectionFailure(errors.New("connection lost")))
 	require.Eventually(t, func() bool { return tr.ctl.stateSnapshot().h2Down }, 500*time.Millisecond, time.Millisecond,
 		"a connection-owner failure must reach the h2 controller")
 }
@@ -882,7 +906,7 @@ func TestWatchAttemptKeepsRetainedFailureSourceAfterClose(t *testing.T) {
 	attempt.startConnectionFailureWatch()
 	require.NoError(t, attempt.Close(), "caller Close after an ambiguous stream error")
 
-	cause := &transport.ConnectionFailureError{Cause: errors.New("late protocol failure")}
+	cause := confirmedConnectionFailure(errors.New("late protocol failure"))
 	inner.fail(cause)
 	select {
 	case got := <-dead:
@@ -890,4 +914,37 @@ func TestWatchAttemptKeepsRetainedFailureSourceAfterClose(t *testing.T) {
 	case <-time.After(time.Second):
 		require.FailNow(t, "retained connection failure was not reported after Close")
 	}
+}
+
+func TestRawConnectionErrorsWaitForPathConfirmation(t *testing.T) {
+	t.Run("open", func(t *testing.T) {
+		primary := &fakeTransport{openErr: errors.New("connection reset"), rawOpenErr: true}
+		secondary := &fakeTransport{}
+		tr := newTestTransport(primary, secondary, nil)
+		t.Cleanup(func() { _ = tr.Close() })
+
+		_, err := tr.Open(context.Background(), transport.OpenRequest{})
+		require.Error(t, err)
+		require.False(t, tr.ctl.stateSnapshot().h2Down, "a raw Open error is only a path suspicion")
+		_, err = tr.Open(context.Background(), transport.OpenRequest{})
+		require.Error(t, err)
+		require.EqualValues(t, 0, secondary.opened.Load())
+	})
+	t.Run("bootstrap write", func(t *testing.T) {
+		primary := &fakeTransport{stream: &fakeStream{
+			writeErr: errors.New("connection reset"), rawWriteErr: true,
+		}}
+		secondary := &fakeTransport{}
+		tr := newTestTransport(primary, secondary, nil)
+		t.Cleanup(func() { _ = tr.Close() })
+
+		stream, err := tr.Open(context.Background(), transport.OpenRequest{})
+		require.NoError(t, err)
+		_, err = stream.Write([]byte("bootstrap"))
+		require.ErrorIs(t, err, io.ErrClosedPipe)
+		require.False(t, tr.ctl.stateSnapshot().h2Down, "a raw connection error must wait for the probe")
+		_, err = tr.Open(context.Background(), transport.OpenRequest{})
+		require.NoError(t, err)
+		require.EqualValues(t, 0, secondary.opened.Load())
+	})
 }

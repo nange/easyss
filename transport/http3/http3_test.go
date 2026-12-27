@@ -121,8 +121,7 @@ func TestClientQUICConfigWiresReceiveWindowCeilings(t *testing.T) {
 		cfg:      Config{ServerURL: "https://127.0.0.1:443", TLSConfig: &tls.Config{InsecureSkipVerify: true}},
 		timeouts: config.NewTimeouts(5 * time.Second),
 	}
-	pool, ok := f.NewPool(nil).(*quicPool)
-	require.True(t, ok, "factory did not return an h3 pool")
+	pool := f.NewPool()
 	{
 		got := pool.tr.QUICConfig.MaxStreamReceiveWindow
 		assert.EqualValues(t, config.HTTP3ClientMaxStreamRecvWindow, got, "MaxStreamReceiveWindow = %d, want %d", got, config.HTTP3ClientMaxStreamRecvWindow)
