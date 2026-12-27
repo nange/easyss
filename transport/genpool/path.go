@@ -180,6 +180,42 @@ func (g *pathGuard) isHealthy() bool {
 	return g.state == pathHealthy
 }
 
+// confirm 供恢复任务触发或加入一次路径确认：健康立即返回 true；有探针在飞就等待同一结果；
+// Down/Cooldown 时跳过退避计时立即发起一次探针。没有探针能力时不在调用方上下文里建代。
+func (g *pathGuard) confirm(ctx context.Context) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	g.mu.Lock()
+	if g.closed {
+		g.mu.Unlock()
+		return false
+	}
+	switch g.state {
+	case pathHealthy:
+		g.mu.Unlock()
+		return true
+	case pathProbing:
+	default:
+		if g.probe == nil {
+			g.mu.Unlock()
+			return false
+		}
+		g.stopTimerLocked()
+		g.startProbeLocked()
+	}
+	changed := g.changed
+	g.mu.Unlock()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-changed:
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return !g.closed && g.state == pathHealthy
+}
+
 func (g *pathGuard) startProbeLocked() {
 	g.state = pathProbing
 	g.probeAttempts++

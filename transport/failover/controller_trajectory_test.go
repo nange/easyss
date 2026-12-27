@@ -491,12 +491,20 @@ func TestTrajectoryStaleH2CleanupDoesNotClearNewFailure(t *testing.T) {
 		require.True(t, after.h2Down, "stale cleanup completion must not publish recovery over a new outage")
 		require.Nil(t, after.cleaning[recoveryH2])
 		require.True(t, after.h3CooldownUntil.Equal(wantCooldown), "stale cleanup must not clear the new h3 cooldown")
-		require.Equal(t, time.Minute, after.h3RescueBackoff)
+		require.Equal(t, config.HTTP3RescueCooldownMax, after.h3RescueBackoff)
 		dec := tr.ctl.Route()
 		require.ErrorIs(t, dec.err, errH2Unavailable, "h2 down with fresh h3 cooldown must surface errH2Unavailable")
 
-		// 新代恢复探测从清理完成时刻按下一档退避（20s）起算，而不是沿用旧代的锚点。
-		tr.advance(19 * time.Second)
+		// h3 冷却上限 10s：先消费这次 h3 救援存活探测，再验证新代 h2 恢复探测从清理完成
+		// 时刻按下一档退避（20s）起算，而不是沿用旧代的锚点。
+		tr.advance(10 * time.Second)
+		h3Call := tr.expectLiveness()
+		require.Equal(t, livenessH3, h3Call.task.kind)
+		tr.finishLiveness(h3Call, livenessResult{ok: true})
+		h3Idle := tr.expectIdle()
+		close(h3Idle.release)
+		synctest.Wait()
+		tr.advance(9 * time.Second)
 		tr.expectNoLiveness()
 		tr.advance(time.Second)
 		next := tr.expectLiveness()
@@ -567,6 +575,34 @@ func TestTrajectoryH3RecoveryPublishesAfterCleanup(t *testing.T) {
 		require.NoError(t, dec.err)
 		require.Equal(t, routeSecondary, dec.target)
 		require.True(t, dec.rescue)
+	})
+}
+
+// h3 救援冷却封顶 10s：连续失败多轮后，下一次 h3 存活探测仍必须在 10s 内到期。
+func TestTrajectoryH3RescueCooldownCapsAtTenSeconds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tr := newTrajectory(t, func(c *controller) {
+			c.cfg.probeBackoff = []time.Duration{time.Hour}
+		})
+		defer tr.ctl.close()
+		tr.ctl.reportH2Failure(routeStamp{h2Gen: 0}, errors.New("h2 failed"))
+		synctest.Wait()
+		snap, _, _ := tr.snapshot()
+		gen := snap.h2DownGen
+
+		for range 5 {
+			tr.ctl.observeRescue(gen, false)
+			tr.ctl.observeRescue(gen, false)
+			synctest.Wait()
+		}
+		st, _, _ := tr.snapshot()
+		require.Equal(t, config.HTTP3RescueCooldownMax, st.h3RescueBackoff)
+
+		tr.advance(9 * time.Second)
+		tr.expectNoLiveness()
+		tr.advance(time.Second)
+		call := tr.expectLiveness()
+		require.Equal(t, livenessH3, call.task.kind)
 	})
 }
 

@@ -87,11 +87,12 @@ const (
 	HTTP3PerConnStreamBaseline = HTTP3ServerMaxConcurrentStreams / 4
 	HTTP3RescueTimeout         = 6 * time.Second // auto 救援时等待首个响应头的上限
 
-	// auto 救援失败的负反馈：连续失败达到阈值后暂停 h3。服务端没开 h3 或 UDP 被封锁时，
-	// h2 判死期间的每个请求都要白付一次握手超时；暂停到期后允许再试，成功一次即清零。
-	// 冷却从 Base 开始逐次翻倍，上限 Cooldown。
+	// auto 救援失败的负反馈：连续失败达到阈值后暂停 h3，避免 h2 判死期间每个请求都白付
+	// 握手超时。救援冷却从 Base 翻倍到 CooldownMax；Cooldown 是质量探针暂停的上限，
+	// 不能让救援恢复也被它拖到一分钟。成功一次即清零。
 	HTTP3RescueFailThreshold = 2
 	HTTP3RescueCooldownBase  = 5 * time.Second
+	HTTP3RescueCooldownMax   = 10 * time.Second
 	HTTP3RescueCooldown      = 60 * time.Second
 
 	DefaultServerPort = 443

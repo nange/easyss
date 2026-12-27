@@ -374,7 +374,7 @@ func nextH3RescueCooldown(prev time.Duration) time.Duration {
 	if prev <= 0 {
 		return config.HTTP3RescueCooldownBase
 	}
-	return min(prev*2, config.HTTP3RescueCooldown)
+	return min(prev*2, config.HTTP3RescueCooldownMax)
 }
 
 func (r *reducer) armH3RescueCooldown(now time.Time) time.Duration {

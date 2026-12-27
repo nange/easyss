@@ -43,5 +43,7 @@ func TestH3RecoveryBackoffBounds(t *testing.T) {
 		got := H3PathHealBackoff[len(H3PathHealBackoff)-1]
 		require.LessOrEqual(t, got, 2*time.Minute, "path heal backoff cap = %v, want <= 2m", got)
 	}
-	require.Less(t, HTTP3RescueCooldownBase, HTTP3RescueCooldown, "rescue cooldown base = %v, want below cap %v", HTTP3RescueCooldownBase, HTTP3RescueCooldown)
+	require.Less(t, HTTP3RescueCooldownBase, HTTP3RescueCooldownMax, "rescue cooldown base = %v, want below cap %v", HTTP3RescueCooldownBase, HTTP3RescueCooldownMax)
+	require.LessOrEqual(t, HTTP3RescueCooldownMax, 10*time.Second, "rescue cooldown cap = %v, want <= 10s", HTTP3RescueCooldownMax)
+	require.LessOrEqual(t, HTTP3RescueCooldownMax, HTTP3RescueCooldown, "rescue cooldown cap = %v, want <= quality probe pause %v", HTTP3RescueCooldownMax, HTTP3RescueCooldown)
 }
