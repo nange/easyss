@@ -171,6 +171,8 @@ func (p *pool) applyDegradedProbe(g *generation, result degradedProbeResult) {
 		g.probeBackoff = 0
 		g.lastProbeAt = now
 		g.probeHoldUntil = now.Add(config.DegradedProbeHoldWindow)
+		g.sampling = false
+		g.stopStallTimerLocked()
 		event = "fast"
 	case degradedProbeSlow:
 		g.lastProbeAt = now
@@ -212,7 +214,7 @@ func (p *pool) applyDegradedProbe(g *generation, result degradedProbeResult) {
 		g.probeBackoff++
 		event = "inconclusive"
 	}
-	if event == "fast" || event == "slow" || event == "slow-ignored" || event == "inconclusive" {
+	if event == "slow" || event == "slow-ignored" || event == "inconclusive" {
 		p.ensureStallTimerLocked(g)
 	}
 	g.healthMu.Unlock()

@@ -83,6 +83,41 @@ func TestDegradedFastProbePreventsDegradation(t *testing.T) {
 	lease.Release()
 }
 
+func TestFastProbeStopsStallProbingWhileIdle(t *testing.T) {
+	t.Parallel()
+	clock := newFakeClock()
+	f := &fakeFactory{}
+	p := newPool(PoolConfig{
+		NewGeneration: f.New, MaxGenerations: 1, MaxLiveGenerations: 1, GrowAt: 10,
+		Clock: clock, EnableHeavy: true, EnableDegraded: true,
+	})
+	t.Cleanup(func() { _ = p.Close(context.Background()) })
+
+	var calls atomic.Int32
+	p.degradedProbe = func(context.Context, *Lease) degradedProbeResult {
+		calls.Add(1)
+		return degradedProbeResult{verdict: degradedProbeFast, speedBPS: 1 << 20}
+	}
+	lease, _, err := p.Acquire(context.Background(), false)
+	require.NoError(t, err)
+	lease.gen.heavy.Add(1)
+	lease.AddReadBytes(1)
+
+	clock.Advance(3 * config.HealthCheckInterval)
+	require.Eventually(t, func() bool { return calls.Load() == 1 }, time.Second, time.Millisecond)
+	waitDegradedProbeIdle(t, lease.gen)
+	lease.gen.healthMu.Lock()
+	sampling := lease.gen.sampling
+	hasStallTimer := lease.gen.stallTimer != nil
+	lease.gen.healthMu.Unlock()
+	require.False(t, sampling, "a fast probe must stop stall sampling until new reads arrive")
+	require.False(t, hasStallTimer, "a fast probe must stop the stall timer while the stream is idle")
+
+	clock.Advance(10 * time.Minute)
+	require.EqualValues(t, 1, calls.Load(), "a long-idle heavy stream must not trigger periodic 128KB probes")
+	lease.Release()
+}
+
 func TestDegradedProbeInconclusiveBacksOff(t *testing.T) {
 	t.Parallel()
 	clock := newFakeClock()

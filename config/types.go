@@ -124,8 +124,8 @@ const (
 	// h2 简化降级：只对承载 heavy 流的代按应用层读取事件采样下行吞吐，连续若干有效健康周期
 	// 低于阈值只产生怀疑；随后必须在同一代连接上用 /v3/probe 主动确认后才封存该代。
 	// 收到合法响应后超时或未读完载荷按 slow，完整载荷才按 goodput 判 fast/slow；读取长间隔
-	// 不累计慢周期，无读事件的停滞由定时检查触发确认。探测不可用或服务端不支持时不自动降级，
-	// 只保留 heavy 隔离。
+	// 不累计慢周期，无读事件的停滞由定时检查触发确认；fast 探测后暂停停滞检查直到新的读取。
+	// 探测不可用或服务端不支持时不自动降级，只保留 heavy 隔离。
 	HealthCheckInterval         = 5 * time.Second
 	DegradedThroughputThreshold = 80 * 1024 // 80KB/s
 	DegradedPersistCycles       = 3
