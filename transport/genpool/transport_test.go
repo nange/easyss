@@ -59,6 +59,12 @@ func (f *scriptedFactory) gen(i int) *scriptedGeneration {
 	return f.gens[i]
 }
 
+func (f *scriptedFactory) snapshot() []*scriptedGeneration {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]*scriptedGeneration(nil), f.gens...)
+}
+
 func okResponse(body io.ReadCloser) *http.Response {
 	return &http.Response{
 		StatusCode: http.StatusOK,
@@ -193,6 +199,7 @@ func TestAbortSealsOnlyAndKeepsOtherStreamsAlive(t *testing.T) {
 	})
 	require.NoError(t, err)
 	tr := trAny.(*Transport)
+	tr.path = newPathGuard(pathConfig{Probe: func(context.Context) pathProbeOutcome { return pathProbeReachable }})
 	t.Cleanup(func() { _ = tr.Close() })
 
 	first, err := tr.Open(context.Background(), transport.OpenRequest{Endpoint: config.EndpointTCP})
@@ -201,7 +208,7 @@ func TestAbortSealsOnlyAndKeepsOtherStreamsAlive(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, first.AwaitResponse(context.Background()))
 	require.NoError(t, second.AwaitResponse(context.Background()))
-	require.True(t, first.Abort(transport.AbortDead))
+	require.False(t, first.Abort(transport.AbortDead), "a single Abort is not a probe-confirmed path failure")
 	require.Zero(t, f.gen(0).closes.Load(), "Abort seals the generation without closing attached leases")
 
 	third, err := tr.Open(context.Background(), transport.OpenRequest{Endpoint: config.EndpointTCP})
@@ -218,6 +225,166 @@ func TestAbortSealsOnlyAndKeepsOtherStreamsAlive(t *testing.T) {
 	require.Eventually(t, func() bool { return f.gen(0).closes.Load() == 1 },
 		time.Second, time.Millisecond)
 	require.NoError(t, third.Close())
+}
+
+func TestGenerationFailureStartsOneProbeAndBlocksReplacementOpen(t *testing.T) {
+	t.Parallel()
+	clock := newFakeClock()
+	calls, probe := newControlledProbe()
+	f := &scriptedFactory{newFn: func(i int) *scriptedGeneration {
+		return newScriptedGeneration(func(*http.Request) (*http.Response, error) {
+			if i == 0 {
+				return nil, &transport.ConnectionFailureError{Cause: errors.New("connection reset")}
+			}
+			return okResponse(io.NopCloser(strings.NewReader("next"))), nil
+		})
+	}}
+	trAny, err := NewH2(H2Config{
+		Priority:  PoolConfig{NewGeneration: f.New, MaxGenerations: 1},
+		ServerURL: "https://example.test",
+	})
+	require.NoError(t, err)
+	tr := trAny.(*Transport)
+	tr.path = newPathGuard(pathConfig{
+		Clock: clock, Probe: probe, Timeout: time.Hour,
+		BackoffMin: 10 * time.Second, BackoffMax: 40 * time.Second, StableAfter: 30 * time.Second,
+	})
+	t.Cleanup(func() { _ = tr.Close() })
+
+	first, err := tr.Open(context.Background(), transport.OpenRequest{Endpoint: config.EndpointTCP})
+	require.NoError(t, err)
+	require.ErrorContains(t, first.AwaitResponse(context.Background()), "connection reset")
+	reply := <-calls
+
+	secondDone := make(chan error, 1)
+	go func() {
+		_, err := tr.Open(context.Background(), transport.OpenRequest{Endpoint: config.EndpointTCP})
+		secondDone <- err
+	}()
+	select {
+	case err := <-secondDone:
+		require.FailNow(t, "Open did not wait for the confirmation probe", "err=%v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	require.Len(t, f.snapshot(), 1, "a suspect path must not create a replacement generation before confirmation")
+
+	reply <- pathProbeReachable
+	select {
+	case err := <-secondDone:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		require.FailNow(t, "Open did not resume after a reachable probe")
+	}
+	require.Len(t, f.snapshot(), 2)
+	require.NoError(t, first.Close())
+}
+
+func TestAbortUnresponsiveDoesNotStartPathProbe(t *testing.T) {
+	t.Parallel()
+	calls, probe := newControlledProbe()
+	f := &scriptedFactory{newFn: func(int) *scriptedGeneration {
+		return newScriptedGeneration(func(*http.Request) (*http.Response, error) {
+			return okResponse(io.NopCloser(strings.NewReader("ok"))), nil
+		})
+	}}
+	trAny, err := NewH2(H2Config{
+		Priority:  PoolConfig{NewGeneration: f.New, MaxGenerations: 1},
+		ServerURL: "https://example.test",
+	})
+	require.NoError(t, err)
+	tr := trAny.(*Transport)
+	tr.path = newPathGuard(pathConfig{Probe: probe, Timeout: time.Hour})
+	t.Cleanup(func() { _ = tr.Close() })
+
+	first, err := tr.Open(context.Background(), transport.OpenRequest{Endpoint: config.EndpointTCP})
+	require.NoError(t, err)
+	require.NoError(t, first.AwaitResponse(context.Background()))
+	require.False(t, first.Abort(transport.AbortUnresponsive))
+	select {
+	case <-calls:
+		require.FailNow(t, "AbortUnresponsive is not connection-level evidence and must not probe the path")
+	case <-time.After(20 * time.Millisecond):
+	}
+	require.True(t, first.Draining())
+	require.NoError(t, first.Close())
+}
+
+func TestProbeConfirmedFailureRejectsOpenUntilRecoveryProbe(t *testing.T) {
+	t.Parallel()
+	clock := newFakeClock()
+	calls, probe := newControlledProbe()
+	f := &scriptedFactory{newFn: func(i int) *scriptedGeneration {
+		return newScriptedGeneration(func(*http.Request) (*http.Response, error) {
+			if i == 0 {
+				return nil, &transport.ConnectionFailureError{Cause: errors.New("connection reset")}
+			}
+			return okResponse(io.NopCloser(strings.NewReader("ok"))), nil
+		})
+	}}
+	trAny, err := NewH2(H2Config{
+		Priority:  PoolConfig{NewGeneration: f.New, MaxGenerations: 1},
+		ServerURL: "https://example.test",
+	})
+	require.NoError(t, err)
+	tr := trAny.(*Transport)
+	tr.path = newPathGuard(pathConfig{
+		Clock: clock, Probe: probe, Timeout: time.Hour,
+		BackoffMin: 10 * time.Second, BackoffMax: 40 * time.Second, StableAfter: 30 * time.Second,
+	})
+	t.Cleanup(func() { _ = tr.Close() })
+
+	first, err := tr.Open(context.Background(), transport.OpenRequest{Endpoint: config.EndpointTCP})
+	require.NoError(t, err)
+	require.Error(t, first.AwaitResponse(context.Background()))
+	(<-calls) <- pathProbeUnreachable
+	require.Eventually(t, tr.path.isDown, time.Second, time.Millisecond)
+
+	_, err = tr.Open(context.Background(), transport.OpenRequest{Endpoint: config.EndpointTCP})
+	require.ErrorIs(t, err, transport.ErrPathUnavailable)
+	require.Len(t, f.snapshot(), 1, "a confirmed-down path must not create ordinary generations")
+
+	clock.Advance(10 * time.Second)
+	(<-calls) <- pathProbeReachable
+	next, err := tr.Open(context.Background(), transport.OpenRequest{Endpoint: config.EndpointTCP})
+	require.NoError(t, err)
+	require.Len(t, f.snapshot(), 2)
+	require.NoError(t, next.Close())
+	require.NoError(t, first.Close())
+}
+
+func TestBuiltInProbePathUsesFreshGeneration(t *testing.T) {
+	t.Parallel()
+	var probes atomic.Int32
+	f := &scriptedFactory{newFn: func(i int) *scriptedGeneration {
+		return newScriptedGeneration(func(req *http.Request) (*http.Response, error) {
+			if i == 0 {
+				return nil, &transport.ConnectionFailureError{Cause: errors.New("connection reset")}
+			}
+			if req.Method == http.MethodHead && req.URL.Path == config.EndpointProbe {
+				probes.Add(1)
+			}
+			return okResponse(io.NopCloser(strings.NewReader("probe"))), nil
+		})
+	}}
+	trAny, err := NewH2(H2Config{
+		Priority:  PoolConfig{NewGeneration: f.New, MaxGenerations: 1},
+		ServerURL: "https://example.test", ProbeToken: "token", UserAgent: "test",
+	})
+	require.NoError(t, err)
+	tr := trAny.(*Transport)
+	t.Cleanup(func() { _ = tr.Close() })
+
+	first, err := tr.Open(context.Background(), transport.OpenRequest{Endpoint: config.EndpointTCP})
+	require.NoError(t, err)
+	require.Error(t, first.AwaitResponse(context.Background()))
+
+	next, err := tr.Open(context.Background(), transport.OpenRequest{Endpoint: config.EndpointTCP})
+	require.NoError(t, err)
+	require.Len(t, f.snapshot(), 2, "the confirmation probe must create exactly one fresh generation")
+	require.EqualValues(t, 1, probes.Load())
+	require.NoError(t, next.AwaitResponse(context.Background()))
+	require.NoError(t, next.Close())
+	require.NoError(t, first.Close())
 }
 
 func TestOpenRejectsAfterTransportClose(t *testing.T) {

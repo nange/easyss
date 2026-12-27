@@ -17,7 +17,8 @@ const (
 	// DeliveryRejected 服务端明确拒绝握手（非 200，或 200 但返回网页）：重试不会改变结论，
 	// 直接返回错误，不退役或判死连接。
 	DeliveryRejected
-	// DeliveryConfirmedDead 写后同连接判活确认连接不可用：只硬关本流所用连接，不得重放请求。
+	// DeliveryConfirmedDead 写后同连接判活确认连接不可用，且路径已由探针确认失败：
+	// 不得重放请求，后续新流改走其他路径。
 	DeliveryConfirmedDead
 )
 

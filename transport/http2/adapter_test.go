@@ -105,3 +105,29 @@ func TestInternalDialTimeoutCarriesDeadlineExceeded(t *testing.T) {
 		require.NotErrorIs(t, err, transport.ErrInternalDialTimeout, "caller-finished dial error = %v, must not be attributed to the internal deadline", err)
 	}
 }
+
+func TestDialGateClaimsOnlyOnePhysicalConnection(t *testing.T) {
+	t.Parallel()
+	g := &dialGate{}
+	first, err := g.beginDial()
+	require.NoError(t, err)
+	require.NotNil(t, first)
+	require.True(t, g.available(), "the first dial may proceed")
+
+	second, err := g.beginDial()
+	require.Nil(t, second)
+	require.ErrorIs(t, err, transport.ErrPoolRetired, "a second dial in one generation must be rejected")
+	require.False(t, g.available())
+	require.NoError(t, g.failureCause(), "capacity exhaustion is not a connection-level failure")
+}
+
+func TestDialFailureMakesGenerationUnavailableAndReportsCause(t *testing.T) {
+	t.Parallel()
+	g := &dialGate{}
+	_, err := g.beginDial()
+	require.NoError(t, err)
+	cause := errors.New("network unreachable")
+	g.dialFailed(cause)
+	require.False(t, g.available())
+	require.ErrorIs(t, g.failureCause(), cause)
+}

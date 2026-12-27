@@ -3,6 +3,7 @@ package genpool
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"mime"
 	"net/http"
@@ -56,6 +57,7 @@ type Transport struct {
 	protocol   string
 	onResponse func(*http.Response)
 	pools      []namedPool
+	path       *pathGuard
 
 	growMu     sync.Mutex
 	growEvents []diag.GrowEvent
@@ -77,22 +79,33 @@ func NewH2(cfg H2Config) (transport.Transport, error) {
 	if cfg.Bulk.NewGeneration != nil {
 		pools = append(pools, namedPool{name: "bulk", pool: newPool(cfg.Bulk)})
 	}
-	return &Transport{
+	t := &Transport{
 		serverURL: cfg.ServerURL, userAgent: cfg.UserAgent, probeToken: cfg.ProbeToken,
 		protocol: config.ProtocolH2, onResponse: cfg.OnResponse, pools: pools, closeDone: make(chan struct{}),
-	}, nil
+	}
+	t.path = newPathGuard(pathConfig{Clock: cfg.Priority.Clock, Probe: t.pathProbe()})
+	return t, nil
 }
 
 func NewH3(cfg Config) (transport.Transport, error) {
 	if cfg.Pool.NewGeneration == nil {
 		return nil, errors.New("genpool: h3 factory is required")
 	}
-	return &Transport{
+	t := &Transport{
 		serverURL: cfg.ServerURL, userAgent: cfg.UserAgent, probeToken: cfg.ProbeToken,
 		protocol: config.ProtocolH3, onResponse: cfg.OnResponse,
 		pools:     []namedPool{{name: "primary", pool: newPool(cfg.Pool)}},
 		closeDone: make(chan struct{}),
-	}, nil
+	}
+	t.path = newPathGuard(pathConfig{Clock: cfg.Pool.Clock, Probe: t.pathProbe()})
+	return t, nil
+}
+
+func (t *Transport) pathProbe() func(context.Context) pathProbeOutcome {
+	if t.probeToken == "" || len(t.pools) == 0 {
+		return nil
+	}
+	return t.probePath
 }
 
 func (t *Transport) Open(ctx context.Context, req transport.OpenRequest) (transport.Attempt, error) {
@@ -104,6 +117,9 @@ func (t *Transport) Open(ctx context.Context, req transport.OpenRequest) (transp
 	t.openWG.Add(1)
 	t.admitMu.Unlock()
 	defer t.openWG.Done()
+	if err := t.path.beforeOpen(ctx); err != nil {
+		return nil, err
+	}
 
 	idx := 0
 	if len(t.pools) > 1 && !req.HighPriority {
@@ -174,6 +190,10 @@ func (t *Transport) Close() error {
 		t.admitMu.Lock()
 		t.closed.Store(true)
 		t.admitMu.Unlock()
+		t.path.close()
+		for i := range t.pools {
+			t.pools[i].pool.stopAdmission()
+		}
 		t.openWG.Wait()
 		ctx, cancel := context.WithTimeout(context.Background(), closeTimeout)
 		defer cancel()
@@ -316,7 +336,7 @@ func isWebPageResponse(ct string) bool {
 func (t *Transport) runRoundTrip(req *http.Request, lease *Lease, probe bool) (*http.Response, error) {
 	resp, err := lease.RoundTrip(req)
 	if err != nil {
-		return nil, err
+		return nil, t.observeStreamError(lease, err)
 	}
 	if resp.StatusCode != http.StatusOK {
 		rejectErr := &transport.HandshakeRejectedError{StatusCode: resp.StatusCode, Status: resp.Status}
@@ -334,6 +354,30 @@ func (t *Transport) runRoundTrip(req *http.Request, lease *Lease, probe bool) (*
 		return nil, probeErr
 	}
 	return resp, nil
+}
+
+// observeStreamError 把适配器确认的连接级错误留在传输层：封存这一代、触发路径探针，
+// 但对上层只暴露原始错误或探针确认后的 ErrPathUnavailable，避免 failover 凭单流错误切路径。
+func (t *Transport) observeStreamError(lease *Lease, err error) error {
+	if err == nil {
+		return nil
+	}
+	if transport.IsConnectionFailure(err) {
+		t.path.noteFailure()
+		lease.Retire(false)
+		var cf *transport.ConnectionFailureError
+		if errors.As(err, &cf) && cf.Cause != nil {
+			err = cf.Cause
+		}
+		if t.path.isDown() {
+			return fmt.Errorf("%w: %w", transport.ErrPathUnavailable, err)
+		}
+		return err
+	}
+	if errors.Is(err, transport.ErrPoolRetired) || errors.Is(err, transport.ErrDialRetired) {
+		lease.Retire(false)
+	}
+	return err
 }
 
 // connAlive checks whether the same logical generation can still complete a
@@ -357,6 +401,38 @@ func (t *Transport) connAlive(ctx context.Context, lease *Lease) (alive, ok bool
 	}
 	_ = resp.Body.Close()
 	return ctx.Err() == nil, ctx.Err() == nil
+}
+
+// probePath 只用“能否拿到任意 HTTP 响应”确认路径存活；状态码、探针能力与内容类型
+// 属于质量/配置结论，不能把一次配置错误升级成路径故障。
+func (t *Transport) probePath(ctx context.Context) pathProbeOutcome {
+	lease, err := t.pools[0].pool.acquireFreshProbe(ctx)
+	if err != nil {
+		if ctx.Err() != nil {
+			return pathProbeInconclusive
+		}
+		return pathProbeInconclusive
+	}
+	defer lease.Release()
+	req, err := probeutil.HTTPRequest(ctx, http.MethodHead, t.serverURL, config.EndpointProbe, t.probeToken, t.userAgent)
+	if err != nil {
+		return pathProbeInconclusive
+	}
+	stats.RecordSlotProbeHead()
+	resp, err := lease.RoundTrip(req)
+	if err != nil {
+		_ = lease.Retire(false)
+		if errors.Is(ctx.Err(), context.Canceled) ||
+			errors.Is(err, transport.ErrPoolRetired) || errors.Is(err, transport.ErrDialRetired) {
+			return pathProbeInconclusive
+		}
+		return pathProbeUnreachable
+	}
+	_ = resp.Body.Close()
+	if t.pools[0].pool.overLiveLimit() {
+		_ = lease.Retire(false)
+	}
+	return pathProbeReachable
 }
 
 var _ transport.Transport = (*Transport)(nil)

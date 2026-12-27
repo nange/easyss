@@ -83,9 +83,10 @@ func (c *fakeClock) Advance(d time.Duration) {
 }
 
 type fakeGeneration struct {
-	closes   atomic.Int32
-	block    <-chan struct{}
-	closeErr error
+	closes    atomic.Int32
+	block     <-chan struct{}
+	closeErr  error
+	available func() bool
 }
 
 func (g *fakeGeneration) RoundTrip(*http.Request) (*http.Response, error) {
@@ -104,14 +105,19 @@ func (g *fakeGeneration) Close() error {
 	return g.closeErr
 }
 
+func (g *fakeGeneration) Available() bool {
+	return g.available == nil || g.available()
+}
+
 type fakeFactory struct {
-	mu    sync.Mutex
-	gens  []*fakeGeneration
-	block <-chan struct{}
+	mu        sync.Mutex
+	gens      []*fakeGeneration
+	block     <-chan struct{}
+	available func() bool
 }
 
 func (f *fakeFactory) New() Generation {
-	g := &fakeGeneration{block: f.block}
+	g := &fakeGeneration{block: f.block, available: f.available}
 	f.mu.Lock()
 	f.gens = append(f.gens, g)
 	f.mu.Unlock()
@@ -367,4 +373,109 @@ func TestConcurrentLeaseRetireAndClose(t *testing.T) {
 	for _, g := range gens {
 		require.Equal(t, int32(1), g.closes.Load(), "each logical generation closes exactly once")
 	}
+}
+
+func TestUnavailableGenerationIsSealedBeforeReuse(t *testing.T) {
+	t.Parallel()
+	f := &fakeFactory{}
+	p := newPool(PoolConfig{NewGeneration: f.New, MaxGenerations: 1})
+	t.Cleanup(func() { _ = p.Close(context.Background()) })
+
+	first, _, err := p.Acquire(context.Background(), false)
+	require.NoError(t, err)
+	first.gen.rt.(*fakeGeneration).available = func() bool { return false }
+
+	second, created, err := p.Acquire(context.Background(), false)
+	require.NoError(t, err)
+	require.True(t, created)
+	require.NotSame(t, first.gen, second.gen, "an unavailable physical generation must not receive new leases")
+	require.True(t, first.Draining())
+
+	first.Release()
+	waitDone(t, first.gen)
+	second.Release()
+}
+
+func TestMaxLiveGenerationsWaitsForClosingGeneration(t *testing.T) {
+	t.Parallel()
+	block := make(chan struct{})
+	f := &fakeFactory{block: block}
+	p := newPool(PoolConfig{NewGeneration: f.New, MaxGenerations: 1, MaxLiveGenerations: 1})
+	t.Cleanup(func() { _ = p.Close(context.Background()) })
+
+	first, _, err := p.Acquire(context.Background(), false)
+	require.NoError(t, err)
+	require.True(t, first.Retire(false))
+	first.Release()
+	require.Eventually(t, func() bool { return f.snapshot()[0].closes.Load() == 1 }, time.Second, time.Millisecond)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	_, _, err = p.Acquire(ctx, false)
+	require.ErrorIs(t, err, context.DeadlineExceeded, "a closing generation still consumes the live-generation budget")
+	require.Len(t, f.snapshot(), 1)
+
+	close(block)
+	next, created, err := p.Acquire(context.Background(), false)
+	require.NoError(t, err)
+	require.True(t, created)
+	require.Len(t, f.snapshot(), 2)
+	next.Release()
+}
+
+func TestStopAdmissionUnblocksCapacityWaiter(t *testing.T) {
+	t.Parallel()
+	block := make(chan struct{})
+	f := &fakeFactory{block: block}
+	p := newPool(PoolConfig{NewGeneration: f.New, MaxGenerations: 1, MaxLiveGenerations: 1})
+	t.Cleanup(func() { _ = p.Close(context.Background()) })
+
+	first, _, err := p.Acquire(context.Background(), false)
+	require.NoError(t, err)
+	require.True(t, first.Retire(false))
+	first.Release()
+	require.Eventually(t, func() bool { return f.snapshot()[0].closes.Load() == 1 }, time.Second, time.Millisecond)
+
+	waiting := make(chan error, 1)
+	go func() {
+		_, _, err := p.Acquire(context.Background(), false)
+		waiting <- err
+	}()
+	select {
+	case err := <-waiting:
+		require.FailNow(t, "Acquire did not wait for capacity", "err=%v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	p.stopAdmission()
+	select {
+	case err := <-waiting:
+		require.ErrorIs(t, err, errPoolClosed)
+	case <-time.After(time.Second):
+		require.FailNow(t, "stopAdmission did not wake the capacity waiter")
+	}
+	close(block)
+}
+
+func TestFreshProbeBeyondLiveLimitMustBeRetiredBeforeAnother(t *testing.T) {
+	t.Parallel()
+	f := &fakeFactory{}
+	p := newPool(PoolConfig{NewGeneration: f.New, MaxGenerations: 1, MaxLiveGenerations: 1})
+	t.Cleanup(func() { _ = p.Close(context.Background()) })
+
+	normal, _, err := p.Acquire(context.Background(), false)
+	require.NoError(t, err)
+	probe1, err := p.acquireFreshProbe(context.Background())
+	require.NoError(t, err)
+	require.True(t, p.overLiveLimit(), "a probe may transiently exceed the ordinary limit")
+	_, err = p.acquireFreshProbe(context.Background())
+	require.ErrorIs(t, err, errPoolClosed, "the extra probe connection must not accumulate")
+
+	require.True(t, probe1.Retire(false))
+	probe1.Release()
+	waitDone(t, probe1.gen)
+	probe2, err := p.acquireFreshProbe(context.Background())
+	require.NoError(t, err)
+	require.NotSame(t, probe1.gen, probe2.gen)
+	probe2.Release()
+	normal.Release()
 }

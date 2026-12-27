@@ -341,7 +341,7 @@ func TestStaleH2StreamSignalsIgnoredAfterRecovery(t *testing.T) {
 	// 旧代流 S2 的迟到失效：PathDead 与连接故障都不能重新判死。
 	abortDead(s2)
 	require.False(t, tr.ctl.stateSnapshot().h2Down, "a pre-recovery watchAttempt must not re-mark recovered h2 down via PathDead")
-	primary.stream.readErr = &transport.ConnectionFailureError{Cause: errors.New("connection closed")}
+	primary.stream.readErr = confirmedConnectionFailure(errors.New("connection closed"))
 	{
 		_, err := s2.Read(make([]byte, 4))
 		require.True(t, transport.IsConnectionFailure(err), "old stream Read = %v, want connection failure", err)

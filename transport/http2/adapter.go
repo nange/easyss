@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"sync"
@@ -98,35 +99,56 @@ func New(cfg Config) (transport.Transport, error) {
 type dialGate struct {
 	mu         sync.Mutex
 	retired    bool
+	used       bool
+	dialing    bool
+	live       bool
+	exhausted  bool
+	failure    error
 	conns      map[*trackedConn]struct{}
 	dialCtx    context.Context
 	dialCancel context.CancelFunc
 	dials      sync.WaitGroup
 }
 
-func (g *dialGate) allowsDial() bool {
+func (g *dialGate) available() bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return !g.retired
+	return !g.retired && !g.exhausted && (!g.used || g.live || g.dialing)
 }
 
-func (g *dialGate) beginDial() (context.Context, bool) {
+func (g *dialGate) beginDial() (context.Context, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.retired {
-		return nil, false
+		return nil, errHTTP2DialRetired
+	}
+	if g.used {
+		g.exhausted = true
+		return nil, errHTTP2PoolRetired
 	}
 	if g.dialCtx == nil {
 		g.dialCtx, g.dialCancel = context.WithCancel(context.Background())
 	}
+	g.used = true
+	g.dialing = true
 	g.dials.Add(1)
-	return g.dialCtx, true
+	return g.dialCtx, nil
+}
+
+func (g *dialGate) dialFailed(err error) {
+	g.mu.Lock()
+	g.dialing = false
+	g.exhausted = true
+	if err != nil && !g.retired {
+		g.failure = err
+	}
+	g.mu.Unlock()
 }
 
 func (g *dialGate) registerIfActive(conn *utls.UConn) (*trackedConn, bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.retired {
+	if g.retired || g.exhausted || !g.used || g.live {
 		return nil, false
 	}
 	tc := &trackedConn{Conn: conn, gate: g}
@@ -134,13 +156,30 @@ func (g *dialGate) registerIfActive(conn *utls.UConn) (*trackedConn, bool) {
 		g.conns = make(map[*trackedConn]struct{})
 	}
 	g.conns[tc] = struct{}{}
+	g.dialing = false
+	g.live = true
 	return tc, true
 }
 
 func (g *dialGate) forget(conn *trackedConn) {
 	g.mu.Lock()
 	delete(g.conns, conn)
+	g.live = false
+	g.dialing = false
+	if !g.retired && g.failure == nil {
+		g.failure = net.ErrClosed
+	}
+	g.exhausted = true
 	g.mu.Unlock()
+}
+
+func (g *dialGate) failureCause() error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.retired {
+		return nil
+	}
+	return g.failure
 }
 
 func (g *dialGate) connections() int {
@@ -189,10 +228,22 @@ type netHTTPPool struct {
 }
 
 func (p *netHTTPPool) RoundTrip(req *http.Request) (*http.Response, error) {
-	if p.gate != nil && !p.gate.allowsDial() {
+	if p.gate != nil && !p.gate.available() {
 		return nil, errHTTP2PoolRetired
 	}
-	return p.t.RoundTrip(req)
+	resp, err := p.t.RoundTrip(req)
+	if err != nil {
+		if p.gate != nil && req.Context().Err() == nil {
+			if cause := p.gate.failureCause(); cause != nil {
+				return nil, &transport.ConnectionFailureError{Cause: err}
+			}
+		}
+		return nil, err
+	}
+	if p.gate != nil && resp.Body != nil {
+		resp.Body = &gateBody{ReadCloser: resp.Body, gate: p.gate, ctx: req.Context()}
+	}
+	return resp, nil
 }
 
 func (p *netHTTPPool) Connections() int {
@@ -200,6 +251,28 @@ func (p *netHTTPPool) Connections() int {
 		return 0
 	}
 	return p.gate.connections()
+}
+
+func (p *netHTTPPool) Available() bool {
+	return p.gate == nil || p.gate.available()
+}
+
+// gateBody 把连接所有者已经确认的物理连接失败带给 genpool；普通流级错误和 EOF
+// 不触发路径嫌疑。
+type gateBody struct {
+	io.ReadCloser
+	gate *dialGate
+	ctx  context.Context
+}
+
+func (b *gateBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil && err != io.EOF && b.gate != nil && (b.ctx == nil || b.ctx.Err() == nil) {
+		if b.gate.failureCause() != nil {
+			return n, &transport.ConnectionFailureError{Cause: err}
+		}
+	}
+	return n, err
 }
 
 func (p *netHTTPPool) Close() error {
@@ -259,14 +332,16 @@ func buildTransportWithGate(gate *dialGate, utlsCfg *utls.Config, timeouts confi
 			PingTimeout:                   timeouts.Base / 3,
 			WriteByteTimeout:              timeouts.Base,
 		},
-		ForceAttemptHTTP2:      true,
-		MaxConnsPerHost:        1,
-		IdleConnTimeout:        timeouts.IdleConn,
+		ForceAttemptHTTP2: true,
+		MaxConnsPerHost:   1,
+		// 物理连接的关闭只由代 owner 驱动；标准库的独立空闲计时器会悄悄丢掉
+		// 一代唯一的连接，使单连接不变量失效。
+		IdleConnTimeout:        0,
 		MaxResponseHeaderBytes: config.HTTP2ClientMaxResponseHeaderBytes,
 		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			baseCtx, ok := gate.beginDial()
-			if !ok {
-				return nil, errHTTP2DialRetired
+			baseCtx, err := gate.beginDial()
+			if err != nil {
+				return nil, err
 			}
 			defer gate.dials.Done()
 			dialCtx, cancel := context.WithTimeoutCause(ctx, timeouts.Dial, transport.ErrInternalDialTimeout)
@@ -282,7 +357,13 @@ func buildTransportWithGate(gate *dialGate, utlsCfg *utls.Config, timeouts confi
 
 			tcpConn, err := dialContext(dialCtx, network, addr)
 			if err != nil {
-				return nil, internalTimeout(err)
+				err = internalTimeout(err)
+				if ctx.Err() != nil || baseCtx.Err() != nil {
+					gate.dialFailed(nil)
+					return nil, err
+				}
+				gate.dialFailed(err)
+				return nil, &transport.ConnectionFailureError{Cause: err}
 			}
 
 			ucfg := utlsCfg.Clone()
@@ -296,11 +377,19 @@ func buildTransportWithGate(gate *dialGate, utlsCfg *utls.Config, timeouts confi
 			uconn := utls.UClient(tcpConn, ucfg, utls.HelloChrome_Auto)
 			if err := uconn.HandshakeContext(dialCtx); err != nil {
 				_ = tcpConn.Close()
-				return nil, internalTimeout(err)
+				err = internalTimeout(err)
+				if ctx.Err() != nil || baseCtx.Err() != nil {
+					gate.dialFailed(nil)
+					return nil, err
+				}
+				gate.dialFailed(err)
+				return nil, &transport.ConnectionFailureError{Cause: err}
 			}
 			if proto := uconn.ConnectionState().NegotiatedProtocol; proto != "h2" {
 				_ = uconn.Close()
-				return nil, fmt.Errorf("server negotiated %q, want h2", proto)
+				err := fmt.Errorf("server negotiated %q, want h2", proto)
+				gate.dialFailed(err)
+				return nil, &transport.ConnectionFailureError{Cause: err}
 			}
 			tc, ok := gate.registerIfActive(uconn)
 			if !ok {

@@ -123,6 +123,7 @@ func (s *stream) Read(p []byte) (int, error) {
 		s.lease.AddBytes(int64(n))
 	}
 	if err != nil {
+		err = s.t.observeStreamError(s.lease, err)
 		s.mu.Lock()
 		s.bodyDone = true
 		s.body = nil
@@ -139,6 +140,9 @@ func (s *stream) Write(p []byte) (int, error) {
 		s.lease.AddBytes(int64(n))
 	}
 	if err != nil {
+		if s.t.path.isDown() {
+			err = fmt.Errorf("%w: %w", transport.ErrPathUnavailable, err)
+		}
 		if errors.Is(err, io.ErrClosedPipe) {
 			if rtErr := s.roundTripErrorFor(100 * time.Millisecond); rtErr != nil {
 				err = fmt.Errorf("%w: %w", io.ErrClosedPipe, rtErr)
@@ -214,10 +218,13 @@ func (s *stream) MarkBootstrapSent() {
 func (s *stream) Abort(disposition transport.AbortDisposition) bool {
 	switch disposition {
 	case transport.AbortUnresponsive:
-		return s.lease.Retire(false)
+		_ = s.lease.Retire(false)
+		return s.t.path.isDown()
 	case transport.AbortDead:
-		// 物理连接由适配器负责；Abort 只封存逻辑代，不能让同代其他流陪葬。
-		return s.lease.Retire(false)
+		// Abort 只封存逻辑代；是否构成路径故障由独立探针确认。
+		s.t.path.noteFailure()
+		_ = s.lease.Retire(false)
+		return s.t.path.isDown()
 	default:
 		return false
 	}

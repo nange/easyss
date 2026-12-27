@@ -41,7 +41,7 @@ server/handler/                     TCP/UDP/ICMP 请求处理 + fallback 伪装�
 server/handler/assets/fallback/     fallback 模板/CSS/内容（//go:embed：template.html + themes.json + content.json）
 server/nextproxy/                   上游 SOCKS5 代理（动态 IP/域名学习）
 transport/                          传输层抽象：Transport/Stream/Attempt 接口
-transport/genpool/                 逻辑连接代 supervisor：单锁管理租约、封存、期限、容量与关闭；物理连接由适配器自行管理，完成只通过 Done 观察
+transport/genpool/                 逻辑连接代 supervisor：一代一物理连接、禁代内重拨；单锁管理租约、封存、期限、存活代上限与探针确认的路径故障
 transport/http2/                    HTTP/2 适配器（uTLS Chrome 指纹；每个逻辑代自持一个 net/http 池及其物理连接）
 transport/http3/                    HTTP/3 适配器（apernet/quic-go，ChromeParrot，实验性）
 transport/http3/congestion/        h3 拥塞控制（auto/bbr/brutal；BBR 移植自 hysteria，pacer 子包共用）

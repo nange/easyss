@@ -148,11 +148,19 @@ func (t *Transport) openPrimary(ctx context.Context, req transport.OpenRequest, 
 		if ctx.Err() != nil {
 			return nil, err
 		}
-		t.ctl.reportH2Failure(stamp, err)
+		// 传输层的连接级错误只触发它自己的路径探针；failover 只消费探针确认后的结论。
+		if errors.Is(err, transport.ErrPathUnavailable) {
+			t.ctl.reportH2Failure(stamp, err)
+		}
 		return nil, err
 	}
 	dead := func(err error) { t.ctl.reportH2Failure(stamp, err) }
-	attempt := &watchAttempt{Attempt: stream, callerCtx: ctx, onDead: dead, onWriteError: dead}
+	writeDead := func(err error) {
+		if errors.Is(err, transport.ErrPathUnavailable) {
+			dead(err)
+		}
+	}
+	attempt := &watchAttempt{Attempt: stream, callerCtx: ctx, onDead: dead, onWriteError: writeDead}
 	attempt.startConnectionFailureWatch()
 	return attempt, nil
 }
@@ -185,6 +193,10 @@ func (t *Transport) openSecondary(ctx context.Context, req transport.OpenRequest
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, err
+			}
+			if errors.Is(err, transport.ErrPathUnavailable) {
+				t.ctl.reportRescue(stamp, false)
+				return nil, errH2Unavailable
 			}
 			t.ctl.reportH3Unavailable(err)
 			return nil, errH2Unavailable
@@ -398,7 +410,10 @@ func (s *watchAttempt) Read(p []byte) (int, error) {
 
 func (s *watchAttempt) Write(p []byte) (int, error) {
 	n, err := s.Attempt.Write(p)
-	if err != nil && !s.bootstrapped.Load() && !s.isTeardown(err) {
+	if err != nil && !s.bootstrapped.Load() {
+		if s.isTeardown(err) {
+			return n, err
+		}
 		// 服务端明确拒绝不是传输层失败：原样返回交给会话层分类。判死会永久关掉这条传输，
 		// 而恢复探测打的是同一个服务端，拒绝的原因不会自己消失。
 		if transport.IsHandshakeRejected(err) || transport.IsServerAnsweredWithPage(err) {
@@ -458,14 +473,14 @@ func (s *watchAttempt) observe(err error) {
 	}
 	// onDead 为 nil 表示这一侧没有降级动作（h3 救援路径）：连接换代由连接池自己重拨，
 	// 这里什么都不做，绝不能对 nil 求值。
-	if s.onDead != nil && transport.IsConnectionFailure(err) &&
+	if s.onDead != nil && errors.Is(err, transport.ErrPathUnavailable) &&
 		!errors.Is(err, transport.ErrPoolRetired) && !errors.Is(err, transport.ErrDialRetired) {
 		s.reportConnectionFailure(err)
 	}
 }
 
 func (s *watchAttempt) reportConnectionFailure(err error) {
-	if err == nil || s.onDead == nil {
+	if err == nil || s.onDead == nil || !errors.Is(err, transport.ErrPathUnavailable) {
 		return
 	}
 	if s.connDeadReported.CompareAndSwap(false, true) {

@@ -109,6 +109,10 @@ var ErrPoolRetired = errors.New("transport: pool retired")
 // DeliveryNotSent。
 var ErrDialRetired = errors.New("transport: pool retired during dial")
 
+// ErrPathUnavailable 表示一条传输路径已被独立探针确认不可用。适配器自己的连接级错误
+// 只能触发探针，不能直接产生这个结论。
+var ErrPathUnavailable = errors.New("transport: path unavailable after probe")
+
 // ErrInternalDialTimeout 标记传输层自己的拨号预算先于调用方上下文到期。
 // 上层据此仍把这次写失败归为路径故障，即使调用方 ctx 在错误送达前也已经结束。
 var ErrInternalDialTimeout = errors.New("transport: internal dial timeout")
@@ -146,8 +150,8 @@ type Attempt interface {
 	ConnAlive(ctx context.Context) (alive, known bool)
 	// Draining 报告槽位是否即将被驱逐，中继据此提前排空空闲流。
 	Draining() bool
-	// Abort 返回 handled=true 表示这次尝试已被记录，调用方不再走全局回收兜底；不表示本调用
-	// 关闭了某条物理连接，也不允许中断同代其他流。false 表示没有可封存的逻辑代。
+	// Abort 封存本流所在代并触发路径确认探针。只有路径已被探针确认不可用时才返回
+	// handled=true；探针尚未完成或未配置时返回 false，由会话层按未处理收尾。
 	Abort(disposition AbortDisposition) bool
 }
 

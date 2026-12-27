@@ -39,13 +39,14 @@ func (realClock) AfterFunc(d time.Duration, f func()) Timer { return time.AfterF
 // PoolConfig describes one capacity band. NewGeneration must be cheap and
 // must not block or invoke callbacks because it runs under the pool owner.
 type PoolConfig struct {
-	NewGeneration  func() Generation
-	MaxGenerations int
-	GrowAt         int
-	IdleTimeout    time.Duration
-	MaxLifetime    time.Duration
-	MaxBytes       int64
-	Clock          Clock
+	NewGeneration      func() Generation
+	MaxGenerations     int
+	MaxLiveGenerations int
+	GrowAt             int
+	IdleTimeout        time.Duration
+	MaxLifetime        time.Duration
+	MaxBytes           int64
+	Clock              Clock
 }
 
 type genState uint8
@@ -129,6 +130,8 @@ type pool struct {
 	cfg   PoolConfig
 	clock Clock
 	mu    sync.Mutex
+	// changed 在存活代集合变化时关闭并重建，Acquire 在达到硬上限时等待它。
+	changed chan struct{}
 
 	gens     []*generation
 	closed   bool
@@ -145,67 +148,109 @@ func newPool(cfg PoolConfig) *pool {
 	if cfg.GrowAt < 1 {
 		cfg.GrowAt = 1
 	}
+	if cfg.MaxLiveGenerations < cfg.MaxGenerations {
+		cfg.MaxLiveGenerations = 2 * cfg.MaxGenerations
+	}
 	if cfg.Clock == nil {
 		cfg.Clock = realClock{}
 	}
-	return &pool{cfg: cfg, clock: cfg.Clock}
+	return &pool{cfg: cfg, clock: cfg.Clock, changed: make(chan struct{})}
 }
 
 // Acquire returns a lease on an active generation. Sealing and lease
 // acquisition happen under the same lock, so either the lease belongs to the
 // retiring generation or it lands on its successor.
 func (p *pool) Acquire(ctx context.Context, probe bool) (*Lease, bool, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, false, err
-	}
-	p.mu.Lock()
-	if p.closed {
-		p.mu.Unlock()
-		return nil, false, errPoolClosed
-	}
-	now := p.clock.Now()
-	p.expireLocked(now)
-
-	active := p.activeLocked()
-	var chosen *generation
-	created := false
-	if len(active) == 0 {
-		chosen = p.newGenerationLocked()
-		created = true
-	} else {
-		busy := true
-		var least *generation
-		for _, g := range active {
-			if g.business < p.cfg.GrowAt {
-				busy = false
-			}
-			if least == nil || g.leases < least.leases {
-				least = g
-			}
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
 		}
-		if busy && len(active) < p.cfg.MaxGenerations {
+		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			return nil, false, errPoolClosed
+		}
+		p.expireLocked(p.clock.Now())
+
+		active := p.activeLocked()
+		var chosen *generation
+		created := false
+		if len(active) == 0 {
+			if len(p.gens) >= p.cfg.MaxLiveGenerations {
+				changed := p.changed
+				p.mu.Unlock()
+				select {
+				case <-ctx.Done():
+					return nil, false, ctx.Err()
+				case <-changed:
+					continue
+				}
+			}
 			chosen = p.newGenerationLocked()
 			created = true
 		} else {
-			chosen = least
+			busy := true
+			var least *generation
+			for _, g := range active {
+				if g.business < p.cfg.GrowAt {
+					busy = false
+				}
+				if least == nil || g.leases < least.leases {
+					least = g
+				}
+			}
+			if busy && len(active) < p.cfg.MaxGenerations && len(p.gens) < p.cfg.MaxLiveGenerations {
+				chosen = p.newGenerationLocked()
+				created = true
+			} else {
+				chosen = least
+			}
 		}
-	}
-	if chosen == nil {
+		if chosen == nil {
+			p.mu.Unlock()
+			return nil, false, errPoolClosed
+		}
+		p.takeLeaseLocked(chosen, probe)
 		p.mu.Unlock()
-		return nil, false, errPoolClosed
+		return &Lease{pool: p, gen: chosen, probe: probe}, created, nil
 	}
-	if chosen.leases == 0 {
-		chosen.idleAt = time.Time{}
+}
+
+func (p *pool) takeLeaseLocked(g *generation, probe bool) {
+	if g.leases == 0 {
+		g.idleAt = time.Time{}
 	}
-	chosen.leases++
+	g.leases++
 	if probe {
-		chosen.probes++
+		g.probes++
 	} else {
-		chosen.business++
+		g.business++
 	}
 	p.rescheduleLocked()
-	p.mu.Unlock()
-	return &Lease{pool: p, gen: chosen, probe: probe}, created, nil
+}
+
+// acquireFreshProbe 始终为路径确认创建一条新物理连接，不复用可疑代。
+func (p *pool) acquireFreshProbe(ctx context.Context) (*Lease, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return nil, errPoolClosed
+	}
+	p.expireLocked(p.clock.Now())
+	// 普通流量受 MaxLiveGenerations 约束；单飞探针最多临时多建一条确认连接，
+	// 探针成功后若仍超出普通上限，会由调用方立即退役，不把额外连接留作正常代。
+	if len(p.gens) >= p.cfg.MaxLiveGenerations+1 {
+		return nil, errPoolClosed
+	}
+	g := p.newGenerationLocked()
+	p.takeLeaseLocked(g, true)
+	return &Lease{pool: p, gen: g, probe: true}, nil
+}
+
+func (p *pool) overLiveLimit() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.gens) > p.cfg.MaxLiveGenerations
 }
 
 func (p *pool) newGenerationLocked() *generation {
@@ -252,6 +297,13 @@ func (p *pool) expireLocked(now time.Time) {
 		if g.state != genActive {
 			continue
 		}
+		if !generationAvailable(g) {
+			p.sealLocked(g)
+			if g.leases == 0 {
+				p.launchCloseLocked(g)
+			}
+			continue
+		}
 		rotated := false
 		if p.cfg.MaxLifetime > 0 && !g.expiresAt.IsZero() && !now.Before(g.expiresAt) {
 			rotated = true
@@ -271,6 +323,16 @@ func (p *pool) expireLocked(now time.Time) {
 			p.launchCloseLocked(g)
 		}
 	}
+}
+
+func generationAvailable(g *generation) bool {
+	if g == nil || g.rt == nil {
+		return false
+	}
+	if a, ok := g.rt.(interface{ Available() bool }); ok {
+		return a.Available()
+	}
+	return true
 }
 
 func (p *pool) sealLocked(g *generation) {
@@ -306,6 +368,8 @@ func (p *pool) removeLocked(target *generation) {
 	for i, g := range p.gens {
 		if g == target {
 			p.gens = append(p.gens[:i], p.gens[i+1:]...)
+			close(p.changed)
+			p.changed = make(chan struct{})
 			return
 		}
 	}
@@ -372,12 +436,27 @@ func (p *pool) closeIdle() {
 	p.mu.Unlock()
 }
 
+// stopAdmission 让等待容量的 Acquire 立即退出，但不关闭已有代；Transport.Close 用它
+// 打破“Open 等租约释放、Close 等 Open 返回”的环。
+func (p *pool) stopAdmission() {
+	p.mu.Lock()
+	if !p.closed {
+		p.closed = true
+		p.stopTimerLocked()
+		close(p.changed)
+		p.changed = make(chan struct{})
+	}
+	p.mu.Unlock()
+}
+
 // Close seals all generations, forces adapters to close, and waits for every
 // adapter Close to return or the context to expire.
 func (p *pool) Close(ctx context.Context) error {
 	p.mu.Lock()
 	p.closed = true
 	p.stopTimerLocked()
+	close(p.changed)
+	p.changed = make(chan struct{})
 	for _, g := range p.gens {
 		p.sealLocked(g)
 		if g.state == genDraining {
