@@ -84,10 +84,12 @@ func New(cfg Config) (transport.Transport, error) {
 		Priority: genpool.PoolConfig{
 			NewGeneration: newGeneration, MaxGenerations: prioritySlots, GrowAt: threshold,
 			IdleTimeout: timeouts.IdleConn, MaxLifetime: timeouts.ConnLifetime, MaxBytes: connMaxBytes,
+			EnableHeavy: true, EnableDegraded: true,
 		},
 		Bulk: genpool.PoolConfig{
 			NewGeneration: newGeneration, MaxGenerations: bulkSlots, GrowAt: threshold * 2,
 			IdleTimeout: timeouts.IdleConn, MaxLifetime: timeouts.ConnLifetime, MaxBytes: connMaxBytes,
+			EnableHeavy: true, EnableDegraded: true,
 		},
 		ServerURL: cfg.ServerURL, UserAgent: browser.ChromeUserAgent(), ProbeToken: cfg.ProbeToken, OnResponse: cfg.OnResponse,
 	})

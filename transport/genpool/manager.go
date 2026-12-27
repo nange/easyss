@@ -8,6 +8,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nange/easyss/v3/config"
+	"github.com/nange/easyss/v3/log"
 	"github.com/nange/easyss/v3/stats"
 )
 
@@ -47,6 +49,9 @@ type PoolConfig struct {
 	MaxLifetime        time.Duration
 	MaxBytes           int64
 	Clock              Clock
+	// EnableHeavy/EnableDegraded 只由 h2 适配器打开；h3 使用独立的 QUIC 拥塞控制。
+	EnableHeavy    bool
+	EnableDegraded bool
 }
 
 type genState uint8
@@ -74,6 +79,18 @@ type generation struct {
 	idleAt      time.Time
 	bytes       atomic.Int64
 	closeCalled bool
+	// retireDegraded 只在真正启动 Close 时记一次 degraded 退役统计。
+	retireDegraded bool
+
+	// heavy 是仍活跃的 heavy 流数；degraded 是 h2 连接级慢速结论，只影响调度。
+	heavy    atomic.Int32
+	degraded atomic.Bool
+	healthMu sync.Mutex
+	recv     int64
+	sampling bool
+	lastRecv int64
+	lastAt   time.Time
+	low      int
 }
 
 // Lease pins one stream to one logical generation. A lease is acquired before
@@ -116,6 +133,14 @@ func (l *Lease) Draining() bool {
 func (l *Lease) AddBytes(n int64) {
 	if l != nil && l.gen != nil && n > 0 && !l.probe {
 		l.gen.bytes.Add(n)
+	}
+}
+
+// AddReadBytes 单独记录下行字节：总量仍进入字节预算，h2 的健康采样只看下行吞吐。
+func (l *Lease) AddReadBytes(n int64) {
+	if l != nil && l.gen != nil && l.pool != nil && n > 0 && !l.probe {
+		l.gen.bytes.Add(n)
+		l.pool.noteRead(l.gen, n)
 	}
 }
 
@@ -189,21 +214,50 @@ func (p *pool) Acquire(ctx context.Context, probe bool) (*Lease, bool, error) {
 			chosen = p.newGenerationLocked()
 			created = true
 		} else {
-			busy := true
-			var least *generation
+			var room, healthyBusy, fallback *generation
+			fallbackRank := int(^uint(0) >> 1)
 			for _, g := range active {
-				if g.business < p.cfg.GrowAt {
-					busy = false
+				heavy := !probe && p.cfg.EnableHeavy && g.heavy.Load() > 0
+				degraded := !probe && p.cfg.EnableDegraded && g.degraded.Load()
+				if !heavy && !degraded {
+					if g.business < p.cfg.GrowAt {
+						if room == nil || g.leases < room.leases {
+							room = g
+						}
+					} else if healthyBusy == nil || g.leases < healthyBusy.leases {
+						healthyBusy = g
+					}
+					continue
 				}
-				if least == nil || g.leases < least.leases {
-					least = g
+				rank := 0
+				if degraded {
+					rank += 2
+				}
+				if heavy {
+					rank++
+				}
+				if fallback == nil || rank < fallbackRank || (rank == fallbackRank && g.leases < fallback.leases) {
+					fallback, fallbackRank = g, rank
 				}
 			}
-			if busy && len(active) < p.cfg.MaxGenerations && len(p.gens) < p.cfg.MaxLiveGenerations {
+			canGrow := len(active) < p.cfg.MaxGenerations && len(p.gens) < p.cfg.MaxLiveGenerations
+			switch {
+			case room != nil:
+				chosen = room
+			case canGrow:
 				chosen = p.newGenerationLocked()
 				created = true
-			} else {
-				chosen = least
+			case healthyBusy != nil:
+				chosen = healthyBusy
+			default:
+				chosen = fallback
+				if fallback != nil {
+					if fallbackRank&2 != 0 {
+						stats.RecordTierDegraded()
+					} else {
+						stats.RecordTierHeavy()
+					}
+				}
 			}
 		}
 		if chosen == nil {
@@ -227,6 +281,86 @@ func (p *pool) takeLeaseLocked(g *generation, probe bool) {
 		g.business++
 	}
 	p.rescheduleLocked()
+}
+
+// noteRead 是 h2 专用的保守降级采样：只在有 heavy 流、读取持续发生且相邻样本间隔
+// 不超过两个健康周期时评估吞吐。读取停顿或长间隔直接重设基线，不把慢源站或空闲当成慢连接。
+func (p *pool) noteRead(g *generation, n int64) {
+	if g == nil || !p.cfg.EnableDegraded || n <= 0 {
+		return
+	}
+	now := p.clock.Now()
+	var became bool
+	var throughput float64
+	g.healthMu.Lock()
+	g.recv += n
+	recv := g.recv
+	if g.sealed.Load() {
+		g.healthMu.Unlock()
+		return
+	}
+	if g.heavy.Load() == 0 {
+		g.sampling = false
+		g.low = 0
+		g.lastRecv = recv
+		g.lastAt = now
+		g.healthMu.Unlock()
+		return
+	}
+	if !g.sampling {
+		g.sampling = true
+		g.low = 0
+		g.lastRecv = recv
+		g.lastAt = now
+		g.healthMu.Unlock()
+		return
+	}
+	elapsed := now.Sub(g.lastAt)
+	if elapsed < config.HealthCheckInterval {
+		g.healthMu.Unlock()
+		return
+	}
+	if elapsed > 2*config.HealthCheckInterval {
+		g.lastRecv = recv
+		g.lastAt = now
+		g.low = 0
+		g.healthMu.Unlock()
+		return
+	}
+	throughput = float64(recv-g.lastRecv) / elapsed.Seconds()
+	g.lastRecv = recv
+	g.lastAt = now
+	if throughput >= float64(config.DegradedThroughputThreshold) {
+		g.low = 0
+		g.healthMu.Unlock()
+		return
+	}
+	if !g.degraded.Load() {
+		g.low++
+		if g.low >= config.DegradedPersistCycles {
+			g.degraded.Store(true)
+			g.low = 0
+			became = true
+		}
+	}
+	g.healthMu.Unlock()
+	if became {
+		stats.RecordSlotDegraded()
+		log.Info("[TRANSPORT] slot degraded", "gen", g.id, "throughput_kb_s", int64(throughput)/1024)
+		p.retireDegraded(g)
+	}
+}
+
+func (p *pool) noteNoHeavy(g *generation) {
+	if g == nil || !p.cfg.EnableDegraded {
+		return
+	}
+	g.healthMu.Lock()
+	g.sampling = false
+	g.low = 0
+	g.lastRecv = g.recv
+	g.lastAt = p.clock.Now()
+	g.healthMu.Unlock()
 }
 
 // acquireFreshProbe 始终为路径确认创建一条新物理连接，不复用可疑代。
@@ -351,6 +485,9 @@ func (p *pool) launchCloseLocked(g *generation) {
 	}
 	g.closeCalled = true
 	g.state = genClosing
+	if g.retireDegraded {
+		stats.RecordSlotRetiredDegraded()
+	}
 	go func() {
 		err := g.rt.Close()
 		p.mu.Lock()
@@ -413,6 +550,19 @@ func (p *pool) retire(g *generation, force bool) {
 	if g.state != genClosed {
 		p.sealLocked(g)
 		if (force || g.leases == 0) && g.state == genDraining {
+			p.launchCloseLocked(g)
+		}
+		p.rescheduleLocked()
+	}
+	p.mu.Unlock()
+}
+
+func (p *pool) retireDegraded(g *generation) {
+	p.mu.Lock()
+	if g.state != genClosed {
+		g.retireDegraded = true
+		p.sealLocked(g)
+		if g.leases == 0 && g.state == genDraining {
 			p.launchCloseLocked(g)
 		}
 		p.rescheduleLocked()
@@ -539,6 +689,8 @@ type GenSnapshot struct {
 	Closing     bool
 	Connections int
 	Created     time.Time
+	Heavy       int32
+	Degraded    bool
 }
 
 type Snapshot struct {
@@ -562,6 +714,7 @@ func (p *pool) Snapshot() Snapshot {
 		items = append(items, item{g: g, s: GenSnapshot{
 			ID: g.id, Index: g.index, Active: g.business, Leases: g.leases,
 			Sealed: g.state != genActive, Closing: g.state == genClosing, Created: g.startedAt,
+			Heavy: g.heavy.Load(), Degraded: g.degraded.Load(),
 		}})
 		snap.Active += g.business
 		snap.Leases += g.leases

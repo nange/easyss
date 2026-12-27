@@ -1,6 +1,7 @@
 package genpool
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -385,6 +386,121 @@ func TestBuiltInProbePathUsesFreshGeneration(t *testing.T) {
 	require.NoError(t, next.AwaitResponse(context.Background()))
 	require.NoError(t, next.Close())
 	require.NoError(t, first.Close())
+}
+
+func TestStreamMarksHeavyGenerationAndReleasesIt(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		advance time.Duration
+		bytes   int
+	}{
+		{name: "fast threshold", bytes: config.HeavyStreamThresholdBytes},
+		{name: "slow threshold", advance: config.HeavyStreamMinAge, bytes: config.HeavyStreamSlowThresholdBytes},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := newFakeClock()
+			f := &scriptedFactory{newFn: func(int) *scriptedGeneration {
+				return newScriptedGeneration(func(req *http.Request) (*http.Response, error) {
+					go func() { _, _ = io.Copy(io.Discard, req.Body) }()
+					return okResponse(io.NopCloser(strings.NewReader(""))), nil
+				})
+			}}
+			trAny, err := NewH2(H2Config{
+				Priority: PoolConfig{
+					NewGeneration: f.New, MaxGenerations: 2, MaxLiveGenerations: 2, GrowAt: 10,
+					Clock: clock, EnableHeavy: true, EnableDegraded: true,
+				},
+				ServerURL: "https://example.test",
+			})
+			require.NoError(t, err)
+			tr := trAny.(*Transport)
+			t.Cleanup(func() { _ = tr.Close() })
+
+			attempt, err := tr.Open(context.Background(), transport.OpenRequest{Endpoint: config.EndpointTCP})
+			require.NoError(t, err)
+			stream := attempt.(*stream)
+			clock.Advance(tc.advance)
+			_, err = attempt.Write(bytes.Repeat([]byte{'x'}, tc.bytes))
+			require.NoError(t, err)
+			require.Equal(t, int32(1), stream.lease.gen.heavy.Load())
+
+			require.NoError(t, attempt.Close())
+			require.Eventually(t, func() bool { return stream.lease.gen.heavy.Load() == 0 },
+				time.Second, time.Millisecond, "heavy count must be released exactly once")
+		})
+	}
+}
+
+func TestReadMarksHeavyBeforeStartingHealthSamplingAndReleaseResetsIt(t *testing.T) {
+	t.Parallel()
+	clock := newFakeClock()
+	payload := bytes.Repeat([]byte{'r'}, config.HeavyStreamSlowThresholdBytes)
+	f := &scriptedFactory{newFn: func(int) *scriptedGeneration {
+		return newScriptedGeneration(func(*http.Request) (*http.Response, error) {
+			return okResponse(io.NopCloser(bytes.NewReader(payload))), nil
+		})
+	}}
+	trAny, err := NewH2(H2Config{
+		Priority: PoolConfig{
+			NewGeneration: f.New, MaxGenerations: 2, MaxLiveGenerations: 2, GrowAt: 10,
+			Clock: clock, EnableHeavy: true, EnableDegraded: true,
+		},
+		ServerURL: "https://example.test",
+	})
+	require.NoError(t, err)
+	tr := trAny.(*Transport)
+	t.Cleanup(func() { _ = tr.Close() })
+
+	attempt, err := tr.Open(context.Background(), transport.OpenRequest{Endpoint: config.EndpointTCP})
+	require.NoError(t, err)
+	require.NoError(t, attempt.AwaitResponse(context.Background()))
+	stream := attempt.(*stream)
+	gen := stream.lease.gen
+	clock.Advance(config.HeavyStreamMinAge)
+
+	got := make([]byte, len(payload))
+	_, err = io.ReadFull(attempt, got)
+	require.NoError(t, err)
+	require.Equal(t, int32(1), gen.heavy.Load(), "Read must mark heavy before AddReadBytes starts sampling")
+	gen.healthMu.Lock()
+	require.True(t, gen.sampling, "the first heavy read must establish a health baseline")
+	require.Zero(t, gen.low)
+	gen.healthMu.Unlock()
+
+	_, err = attempt.Read(make([]byte, 1))
+	require.ErrorIs(t, err, io.EOF)
+	require.Eventually(t, func() bool { return gen.heavy.Load() == 0 }, time.Second, time.Millisecond)
+	gen.healthMu.Lock()
+	require.False(t, gen.sampling, "releasing the last heavy stream must reset sampling state")
+	require.Zero(t, gen.low)
+	gen.healthMu.Unlock()
+}
+
+func TestH3DoesNotEnableHeavyOrDegraded(t *testing.T) {
+	t.Parallel()
+	f := &scriptedFactory{newFn: func(int) *scriptedGeneration {
+		return newScriptedGeneration(func(*http.Request) (*http.Response, error) {
+			return okResponse(io.NopCloser(strings.NewReader("ok"))), nil
+		})
+	}}
+	trAny, err := NewH3(Config{
+		Pool: PoolConfig{NewGeneration: f.New, MaxGenerations: 2, GrowAt: 10}, ServerURL: "https://example.test",
+	})
+	require.NoError(t, err)
+	tr := trAny.(*Transport)
+	t.Cleanup(func() { _ = tr.Close() })
+	require.False(t, tr.pools[0].pool.cfg.EnableHeavy)
+	require.False(t, tr.pools[0].pool.cfg.EnableDegraded)
+}
+
+func TestFormatStatusIncludesHeavyAndDegraded(t *testing.T) {
+	t.Parallel()
+	snap := Snapshot{Generations: []GenSnapshot{
+		{Index: 0, Active: 1, Heavy: 1},
+		{Index: 1, Active: 1, Degraded: true},
+	}}
+	require.Equal(t, "[0:1:heavy, 1:1:degraded]", formatStatus(snap))
 }
 
 func TestOpenRejectsAfterTransportClose(t *testing.T) {

@@ -115,39 +115,28 @@ const (
 	DefaultIPV6Rule          = "auto"
 	DefaultLogLevel          = "info"
 
-	// 满足任一条件即标记重流：承载它的槽位随即停止接受新流，交互流量不再被重传输拖累。
+	// 满足任一条件即把所在 h2 代标记为 heavy：新流优先避开，容量不足时仍可软回退复用。
 	// 慢速阈值只有配合最小存活时间才成立，劣质链路上的小传输也会持续很久。
 	HeavyStreamThresholdBytes     = 1 * 1024 * 1024 // 1MB
 	HeavyStreamSlowThresholdBytes = 300 * 1024      // 300KB
 	HeavyStreamMinAge             = 5 * time.Second
 
-	// 降级检测：承载重流的槽位连续若干健康周期吞吐低于阈值即被怀疑降级，并在自身连接上
-	// 主动探测确认。只在链路 RTT 不超过 DegradedMaxRTT 时运行，否则每条连接都会变慢。
+	// h2 简化降级：只对承载 heavy 流的代按读取事件采样下行吞吐，连续若干有效健康周期
+	// 低于阈值即确认并封存该代；读取长间隔不累计慢周期。
 	HealthCheckInterval         = 5 * time.Second
 	DegradedThroughputThreshold = 80 * 1024 // 80KB/s
 	DegradedPersistCycles       = 3
-	DegradedRecoverCycles       = 2
-	DegradedMaxRTT              = 800 * time.Millisecond
 
 	// 越界的 RTT 样本额外记 Warn，阈值只影响日志可见性，样本照常进入 EWMA。
 	SlowRTTWarnThreshold = 500 * time.Millisecond
 
-	// 被怀疑降级的槽位通过在自身连接上下载预生成的随机负载确认，因此只测客户端到服务端的
-	// 路径，慢源站或停滞的流不会引发误判。取值按"载荷/阈值 ≈ 1.6s ≪ ProbeTimeout"，改阈值
-	// 或超时需重算；客户端只把 64KB–1MB 当身份护栏，载荷大到必然超时时，截断判定让位于超时。
-	ProbePayloadSize    = 128 * 1024       // 默认/基础载荷，服务端启动时预生成
-	ProbeTimeout        = 3 * time.Second  // 单次探测超时（含透明重拨）
-	ProbeConfirmCycles  = 2                // 连续慢探测次数 → 标记 degraded
-	ProbeCooldown       = 15 * time.Second // 同一 slot 两次探测最小间隔
-	ProbeMaxPerInterval = 2                // 每个健康周期最多探测数
+	// /v3/probe 的质量与救援探测载荷；服务端启动时预生成。
+	ProbePayloadSize = 128 * 1024
+	ProbeTimeout     = 3 * time.Second
 	// ProbeMultiplierQueryParam 是 /v3/probe 的载荷倍率参数：缺省/非法为 1，上限 ProbeMaxMultiplier。
 	ProbeMultiplierQueryParam = "mult"
 	ProbeMaxMultiplier        = 8
 
-	// ProbeHoldWindow 是探测判定"该槽位无责"（连接健康）后的静默期：慢源站会稳定复现，
-	// 没有它会按 ProbeCooldown 的节拍无限重探；代价是真实劣化最多晚一个静默期才进入探测。
-	// 取 4 个被动起疑周期，与 HealthCheckInterval 一起缩放。
-	ProbeHoldWindow = 4 * DegradedPersistCycles * HealthCheckInterval
 	// ProbeMaxBackoff 是"探测得不出结论"时的最大重试间隔（按连续次数翻倍退避）。
 	ProbeMaxBackoff = 10 * time.Minute
 

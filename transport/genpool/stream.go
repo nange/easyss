@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/stats"
 	"github.com/nange/easyss/v3/transport"
 )
@@ -37,6 +38,11 @@ type stream struct {
 	releaseOnce   sync.Once
 
 	bootstrapSentAt atomic.Int64
+	startedAt       time.Time
+	transferred     atomic.Int64
+	heavyMu         sync.Mutex
+	heavyMarked     bool
+	heavyReleased   bool
 }
 
 func (s *stream) run() {
@@ -90,6 +96,7 @@ func (s *stream) maybeRelease() {
 		return
 	}
 	s.releaseOnce.Do(func() {
+		s.releaseHeavy()
 		s.lease.Release()
 		if !s.probe {
 			stats.RecordStreamClosed()
@@ -120,7 +127,8 @@ func (s *stream) Read(p []byte) (int, error) {
 	}
 	n, err := r.Read(p)
 	if n > 0 {
-		s.lease.AddBytes(int64(n))
+		s.trackTransferred(n)
+		s.lease.AddReadBytes(int64(n))
 	}
 	if err != nil {
 		err = s.t.observeStreamError(s.lease, err)
@@ -137,6 +145,7 @@ func (s *stream) Read(p []byte) (int, error) {
 func (s *stream) Write(p []byte) (int, error) {
 	n, err := s.pw.Write(p)
 	if n > 0 {
+		s.trackTransferred(n)
 		s.lease.AddBytes(int64(n))
 	}
 	if err != nil {
@@ -151,6 +160,48 @@ func (s *stream) Write(p []byte) (int, error) {
 		return n, err
 	}
 	return n, nil
+}
+
+func (s *stream) trackTransferred(n int) {
+	if s.probe || n <= 0 || s.lease == nil || s.lease.pool == nil || !s.lease.pool.cfg.EnableHeavy {
+		return
+	}
+	total := s.transferred.Add(int64(n))
+	fast := total >= config.HeavyStreamThresholdBytes
+	slow := total >= config.HeavyStreamSlowThresholdBytes &&
+		s.lease.pool.clock.Now().Sub(s.startedAt) >= config.HeavyStreamMinAge
+	if !fast && !slow {
+		return
+	}
+	s.heavyMu.Lock()
+	defer s.heavyMu.Unlock()
+	if s.heavyReleased || s.heavyMarked {
+		return
+	}
+	s.heavyMarked = true
+	s.lease.gen.heavy.Add(1)
+}
+
+func (s *stream) releaseHeavy() {
+	if s.lease == nil || s.lease.gen == nil {
+		return
+	}
+	s.heavyMu.Lock()
+	if s.heavyReleased {
+		s.heavyMu.Unlock()
+		return
+	}
+	s.heavyReleased = true
+	marked := s.heavyMarked
+	if marked {
+		s.lease.gen.heavy.Add(-1)
+	}
+	gen := s.lease.gen
+	pool := s.lease.pool
+	s.heavyMu.Unlock()
+	if marked && gen.heavy.Load() == 0 && pool != nil {
+		pool.noteNoHeavy(gen)
+	}
 }
 
 func (s *stream) roundTripError() error {

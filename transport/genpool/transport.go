@@ -173,7 +173,7 @@ func (t *Transport) newStream(ctx context.Context, lease *Lease, req transport.O
 	}
 	s := &stream{
 		t: t, lease: lease, req: httpReq, pw: pw, cancel: cancel, probe: req.Probe,
-		respReady: make(chan struct{}),
+		respReady: make(chan struct{}), startedAt: lease.pool.clock.Now(),
 	}
 	go s.run()
 	return s, nil
@@ -307,6 +307,11 @@ func formatStatus(snap Snapshot) string {
 		status := "idle"
 		if g.Active > 0 {
 			status = "active"
+		}
+		if g.Degraded {
+			status = "degraded"
+		} else if g.Heavy > 0 {
+			status = "heavy"
 		}
 		if g.Sealed {
 			status = "expiring"
