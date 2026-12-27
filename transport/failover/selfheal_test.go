@@ -146,7 +146,7 @@ func TestH3RescueCooldownEscalatesAndSuccessResets(t *testing.T) {
 	second := tr.ctl.st.h3RescueBackoff
 	tr.ctl.mu.Unlock()
 	{
-		want := min(first*2, config.HTTP3RescueCooldown)
+		want := min(first*2, config.HTTP3RescueCooldownMax)
 		require.Equal(t, want, second, "second rescue cooldown = %v, want %v", second, want)
 	}
 

@@ -112,6 +112,14 @@ func (t *Transport) pathProbe() func(context.Context) pathProbeOutcome {
 	return t.probePath
 }
 
+// ConfirmPath 让恢复任务触发或加入路径门的确认探针；路径门由本传输独占。
+func (t *Transport) ConfirmPath(ctx context.Context) bool {
+	if t.closed.Load() {
+		return false
+	}
+	return t.path.confirm(ctx)
+}
+
 func (t *Transport) Open(ctx context.Context, req transport.OpenRequest) (transport.Attempt, error) {
 	t.admitMu.Lock()
 	if t.closed.Load() {
@@ -453,3 +461,4 @@ func (t *Transport) probePath(ctx context.Context) pathProbeOutcome {
 
 var _ transport.Transport = (*Transport)(nil)
 var _ transport.ServerAddrDescriber = (*Transport)(nil)
+var _ transport.PathConfirmer = (*Transport)(nil)

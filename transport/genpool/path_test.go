@@ -158,3 +158,101 @@ func TestPathGuardCloseCancelsProbe(t *testing.T) {
 		require.FailNow(t, "Close did not cancel and wait for the confirmation probe")
 	}
 }
+
+func TestConfirmPathStartsRecoveryProbeWhenDown(t *testing.T) {
+	t.Parallel()
+	clock := newFakeClock()
+	calls, probe := newControlledProbe()
+	g := newPathGuard(pathConfig{
+		Clock: clock, Probe: probe, Timeout: time.Hour,
+		BackoffMin: 10 * time.Second, BackoffMax: 40 * time.Second, StableAfter: 30 * time.Second,
+	})
+	t.Cleanup(g.close)
+
+	g.noteFailure()
+	(<-calls) <- pathProbeUnreachable
+	require.Eventually(t, g.isDown, time.Second, time.Millisecond)
+
+	done := make(chan bool, 1)
+	go func() { done <- g.confirm(context.Background()) }()
+	(<-calls) <- pathProbeReachable
+	require.True(t, <-done)
+	require.True(t, g.isHealthy())
+
+	clock.Advance(time.Minute)
+	select {
+	case <-calls:
+		require.FailNow(t, "recovered path must not start another probe")
+	default:
+	}
+}
+
+func TestConfirmPathJoinsInFlightProbe(t *testing.T) {
+	t.Parallel()
+	calls, probe := newControlledProbe()
+	g := newPathGuard(pathConfig{Probe: probe, Timeout: time.Hour})
+	t.Cleanup(g.close)
+
+	g.noteFailure()
+	reply := <-calls
+
+	done := make(chan bool, 1)
+	go func() { done <- g.confirm(context.Background()) }()
+	select {
+	case <-calls:
+		require.FailNow(t, "confirm must join the in-flight confirmation probe")
+	case <-time.After(20 * time.Millisecond):
+	}
+	reply <- pathProbeReachable
+	require.True(t, <-done)
+}
+
+func TestConfirmPathHealthyDoesNotProbe(t *testing.T) {
+	t.Parallel()
+	calls, probe := newControlledProbe()
+	g := newPathGuard(pathConfig{Probe: probe, Timeout: time.Hour})
+	t.Cleanup(g.close)
+
+	require.True(t, g.confirm(context.Background()))
+	select {
+	case <-calls:
+		require.FailNow(t, "healthy path must not start a probe")
+	default:
+	}
+}
+
+func TestConfirmPathWithoutProbeDoesNotWaitForBackoff(t *testing.T) {
+	t.Parallel()
+	clock := newFakeClock()
+	g := newPathGuard(pathConfig{Clock: clock, BackoffMin: 10 * time.Second, BackoffMax: 40 * time.Second})
+	t.Cleanup(g.close)
+
+	g.noteFailure()
+	require.False(t, g.confirm(context.Background()))
+	clock.Advance(10 * time.Second)
+	require.NoError(t, g.beforeOpen(context.Background()))
+}
+
+func TestConfirmPathCanceledContextDoesNotStartProbe(t *testing.T) {
+	t.Parallel()
+	clock := newFakeClock()
+	calls, probe := newControlledProbe()
+	g := newPathGuard(pathConfig{
+		Clock: clock, Probe: probe, Timeout: time.Hour,
+		BackoffMin: 10 * time.Second, BackoffMax: 40 * time.Second,
+	})
+	t.Cleanup(g.close)
+
+	g.noteFailure()
+	(<-calls) <- pathProbeUnreachable
+	require.Eventually(t, g.isDown, time.Second, time.Millisecond)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	require.False(t, g.confirm(ctx))
+	select {
+	case <-calls:
+		require.FailNow(t, "canceled confirm must not start a probe")
+	default:
+	}
+}

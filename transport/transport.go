@@ -100,6 +100,13 @@ type ConnectionFailureNotifier interface {
 	OnConnectionFailure(fn func(error)) (stop func())
 }
 
+// PathConfirmer 是持有路径门的传输可选实现。恢复任务通过它立即发起或加入一次路径确认
+// 探针，而不是让普通 Open 被路径门以 ErrPathUnavailable 拒绝后当成探测失败。调用方负责
+// 退避节奏；返回值只表示路径当前是否可达。
+type PathConfirmer interface {
+	ConfirmPath(ctx context.Context) bool
+}
+
 // ErrPoolRetired 表示连接池这一代已退役，请求在池入口即被拒绝：请求体尚未被读取，引擎
 // 可安全地改投新一代重试。ClassifyDelivery 将其归为 DeliveryNotSent，不是路径故障。
 var ErrPoolRetired = errors.New("transport: pool retired")

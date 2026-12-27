@@ -155,6 +155,9 @@ func (r *autoRunner) probeIdle() bool {
 }
 
 func (r *autoRunner) probeLiveness(ctx context.Context, tr transport.Transport) bool {
+	if confirmer, ok := tr.(transport.PathConfirmer); ok && !confirmer.ConfirmPath(ctx) {
+		return false
+	}
 	timeout := r.t.cfg.RescueTimeout
 	if timeout <= 0 {
 		timeout = config.HTTP3RescueTimeout
