@@ -82,8 +82,9 @@ func TestUTLSDialNegotiatesHTTP2(t *testing.T) {
 }
 
 // dialCtx 是适配器自己的拨号预算：它先于调用方 ctx 到期时，即使底层拨号错误没有
-// 包装 ctx.Err()，错误链也必须带上 DeadlineExceeded，上层才能判为 h2 路径故障
-// 而不是调用方收尾。调用方 ctx 已结束时不做这种归一化。
+// 包装 ctx.Err()，错误链也必须带上 ErrInternalDialTimeout/DeadlineExceeded，上层才能
+// 不把它误归为调用方收尾，并交给传输层路径确认；最终 h2 是否不可用仍由探针确认。
+// 调用方 ctx 已结束时不做这种归一化。
 func TestInternalDialTimeoutCarriesDeadlineExceeded(t *testing.T) {
 	timeouts := config.Timeouts{Base: 3 * time.Second, Dial: 20 * time.Millisecond}.Normalize()
 	dialContext := func(ctx context.Context, network, addr string) (net.Conn, error) {

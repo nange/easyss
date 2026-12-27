@@ -174,12 +174,18 @@ func (s *stream) trackTransferred(n int) {
 		return
 	}
 	s.heavyMu.Lock()
-	defer s.heavyMu.Unlock()
 	if s.heavyReleased || s.heavyMarked {
+		s.heavyMu.Unlock()
 		return
 	}
 	s.heavyMarked = true
-	s.lease.gen.heavy.Add(1)
+	becameHeavy := s.lease.gen.heavy.Add(1) == 1
+	gen := s.lease.gen
+	pool := s.lease.pool
+	s.heavyMu.Unlock()
+	if becameHeavy && pool != nil {
+		pool.noteHeavy(gen)
+	}
 }
 
 func (s *stream) releaseHeavy() {

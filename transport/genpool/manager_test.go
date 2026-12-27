@@ -479,3 +479,104 @@ func TestFreshProbeBeyondLiveLimitMustBeRetiredBeforeAnother(t *testing.T) {
 	probe2.Release()
 	normal.Release()
 }
+
+func TestProbeDoesNotGrowBusyPool(t *testing.T) {
+	t.Parallel()
+	f := &fakeFactory{}
+	p := newPool(PoolConfig{NewGeneration: f.New, MaxGenerations: 2, MaxLiveGenerations: 2, GrowAt: 1})
+	t.Cleanup(func() { _ = p.Close(context.Background()) })
+
+	business, created, err := p.Acquire(context.Background(), false)
+	require.NoError(t, err)
+	require.True(t, created)
+
+	probe, created, err := p.Acquire(context.Background(), true)
+	require.NoError(t, err)
+	require.False(t, created, "a quality probe must reuse an existing generation instead of growing the pool")
+	require.Same(t, business.gen, probe.gen)
+	require.Len(t, f.snapshot(), 1)
+	business.Release()
+	probe.Release()
+}
+
+func TestFreshProbeIsHiddenFromBusinessUntilPromoted(t *testing.T) {
+	t.Parallel()
+	f := &fakeFactory{}
+	p := newPool(PoolConfig{NewGeneration: f.New, MaxGenerations: 2, MaxLiveGenerations: 2, GrowAt: 1})
+	t.Cleanup(func() { _ = p.Close(context.Background()) })
+
+	normal, _, err := p.Acquire(context.Background(), false)
+	require.NoError(t, err)
+	probe, err := p.acquireFreshProbe(context.Background())
+	require.NoError(t, err)
+
+	business, created, err := p.Acquire(context.Background(), false)
+	require.NoError(t, err)
+	require.False(t, created)
+	require.Same(t, normal.gen, business.gen, "an unconfirmed path-probe generation must not receive business traffic")
+	require.NotSame(t, probe.gen, business.gen)
+
+	require.True(t, p.promoteProbe(probe.gen))
+	require.False(t, probe.gen.probeOnly)
+	next, created, err := p.Acquire(context.Background(), false)
+	require.NoError(t, err)
+	require.False(t, created)
+	require.Same(t, probe.gen, next.gen, "a promoted generation may take business traffic")
+
+	normal.Release()
+	probe.Release()
+	business.Release()
+	next.Release()
+}
+
+func TestProbePromotionRespectsActiveLimit(t *testing.T) {
+	t.Parallel()
+	f := &fakeFactory{}
+	p := newPool(PoolConfig{NewGeneration: f.New, MaxGenerations: 1, MaxLiveGenerations: 2, GrowAt: 1})
+	t.Cleanup(func() { _ = p.Close(context.Background()) })
+
+	normal, _, err := p.Acquire(context.Background(), false)
+	require.NoError(t, err)
+	probe, err := p.acquireFreshProbe(context.Background())
+	require.NoError(t, err)
+
+	require.False(t, p.promoteProbe(probe.gen), "promoting the probe generation must not exceed MaxGenerations")
+	require.True(t, probe.gen.probeOnly)
+	normal.Release()
+	probe.Release()
+}
+
+func TestProbePromotionWakesBusinessWaiter(t *testing.T) {
+	t.Parallel()
+	f := &fakeFactory{}
+	p := newPool(PoolConfig{NewGeneration: f.New, MaxGenerations: 1, MaxLiveGenerations: 1, GrowAt: 1})
+	t.Cleanup(func() { _ = p.Close(context.Background()) })
+
+	probe, err := p.acquireFreshProbe(context.Background())
+	require.NoError(t, err)
+	waiting := make(chan *Lease, 1)
+	go func() {
+		lease, _, err := p.Acquire(context.Background(), false)
+		if err != nil {
+			waiting <- nil
+			return
+		}
+		waiting <- lease
+	}()
+	select {
+	case <-waiting:
+		require.FailNow(t, "business Acquire did not wait for an unconfirmed probe generation")
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	require.True(t, p.promoteProbe(probe.gen))
+	select {
+	case lease := <-waiting:
+		require.NotNil(t, lease)
+		require.Same(t, probe.gen, lease.gen)
+		lease.Release()
+	case <-time.After(time.Second):
+		require.FailNow(t, "promoting a probe generation did not wake the business waiter")
+	}
+	probe.Release()
+}

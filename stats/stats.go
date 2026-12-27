@@ -41,13 +41,8 @@ type stats struct {
 
 	priorityStreamsOpened atomic.Int64
 	bulkStreamsOpened     atomic.Int64
-	priorityFallback      atomic.Int64
-	bulkFallback          atomic.Int64
 
-	tierExpiringScheduled atomic.Int64
-	tierHeavyScheduled    atomic.Int64
-	tierDegradedScheduled atomic.Int64
-	tierRetiringSkipped   atomic.Int64
+	tierHeavyScheduled atomic.Int64
 
 	slotDegraded         atomic.Int64
 	slotRetiredDegraded  atomic.Int64
@@ -57,19 +52,13 @@ type stats struct {
 	slotProbeHead        atomic.Int64
 	slotProbeSlow        atomic.Int64
 	slotProbeUnsupported atomic.Int64
-	// slotGrownPriority/slotGrownBulk 统计 h2 每个池的槽位扩容次数（懒加载调度器激活的新存活
-	// 连接）；slotGrownH3 统计 h3 调度器内部（拥挤/轮换）的生长次数。
+	// slotGrownPriority/slotGrownBulk 统计 h2 每个池的新 generation 创建次数；slotGrownH3 统计
+	// h3 的新 generation 创建次数。业务流首次建代与轮换替换同样计入；质量探针不计入。
 	slotGrownPriority atomic.Int64
 	slotGrownBulk     atomic.Int64
 	slotGrownH3       atomic.Int64
-	// streamsDrained 统计被 relay 排空机制提前关闭的流数：待驱逐槽位上的空闲流在完整空闲超时前被关闭。
+	// streamsDrained 统计被 relay 排空机制提前关闭的流数：已封存代上的空闲流在完整空闲超时前被关闭。
 	streamsDrained atomic.Int64
-	// streamVerdictTimeouts 统计等待连接终态的保留窗口到期、仍未获得结论的流数。
-	streamVerdictTimeouts atomic.Int64
-	// secondConnInGeneration 统计 net/http 在同一代连接池里再拨一条连接的次数（达到服务端并发流
-	// 上限时它会让出 MaxConnsPerHost 计数）。非 0 表示这一代发生过身份顶替，判死必须按流记下的
-	// GotConn 身份而不是这一代的当前身份。
-	secondConnInGeneration atomic.Int64
 	// HTTP/3 降级与救援：h2 判死、救援尝试与结果、服务端不支持 h3 的负缓存、h2 恢复。
 	h2Down        atomic.Int64
 	h3Rescue      atomic.Int64
@@ -81,11 +70,6 @@ type stats struct {
 	h3CCSwitches     atomic.Int64
 	h3CCSwitchBrutal atomic.Int64
 	h3CCSwitchBBR    atomic.Int64
-
-	// 挂起复核：识别只把槽位标记为待复核，结论由开流前的一次往返判活给出。
-	suspendDetected         atomic.Int64
-	suspendReverifyAlive    atomic.Int64
-	suspendReverifyReplaced atomic.Int64
 
 	rttMu    sync.Mutex
 	rttEWMA  int64 // 纳秒，EWMA 平滑的纯路径 RTT
@@ -128,12 +112,7 @@ func RecordRecordWritten()     { g.recordsWritten.Add(1) }
 
 func RecordStreamOpenedPriority() { g.priorityStreamsOpened.Add(1) }
 func RecordStreamOpenedBulk()     { g.bulkStreamsOpened.Add(1) }
-func RecordPriorityFallback()     { g.priorityFallback.Add(1) }
-func RecordBulkFallback()         { g.bulkFallback.Add(1) }
-func RecordTierExpiring()         { g.tierExpiringScheduled.Add(1) }
 func RecordTierHeavy()            { g.tierHeavyScheduled.Add(1) }
-func RecordTierDegraded()         { g.tierDegradedScheduled.Add(1) }
-func RecordTierRetiringSkipped()  { g.tierRetiringSkipped.Add(1) }
 
 // HTTP/3 降级/救援计数：h2 判死只发生一次，救援与恢复是事件而不是样本。
 func RecordH2Down()        { g.h2Down.Add(1) }
@@ -158,7 +137,7 @@ func RecordSlotDegraded()        { g.slotDegraded.Add(1) }
 func RecordSlotRetiredDegraded() { g.slotRetiredDegraded.Add(1) }
 func RecordConnRotated()         { g.connRotated.Add(1) }
 
-// 槽位探测按 HTTP 方法分别计数，slotProbes 始终是两者之和。
+// slotProbes 是 GET+HEAD 探测总数；GET 用于 degraded 主动确认，HEAD 用于路径/判活。
 func RecordSlotProbeGet() {
 	g.slotProbes.Add(1)
 	g.slotProbeGet.Add(1)
@@ -169,21 +148,13 @@ func RecordSlotProbeHead() {
 	g.slotProbeHead.Add(1)
 }
 
-func RecordSlotProbeSlow() { g.slotProbeSlow.Add(1) }
-func RecordSlotProbeUnsupported() {
-	g.slotProbeUnsupported.Add(1)
-}
-func RecordSlotGrownPriority()    { g.slotGrownPriority.Add(1) }
-func RecordSlotGrownBulk()        { g.slotGrownBulk.Add(1) }
-func RecordSlotGrownH3()          { g.slotGrownH3.Add(1) }
-func RecordStreamDrained()        { g.streamsDrained.Add(1) }
-func RecordStreamVerdictTimeout() { g.streamVerdictTimeouts.Add(1) }
+func RecordSlotProbeSlow()        { g.slotProbeSlow.Add(1) }
+func RecordSlotProbeUnsupported() { g.slotProbeUnsupported.Add(1) }
 
-func RecordSecondConnInGeneration() { g.secondConnInGeneration.Add(1) }
-
-func RecordSuspendDetected()         { g.suspendDetected.Add(1) }
-func RecordSuspendReverifyAlive()    { g.suspendReverifyAlive.Add(1) }
-func RecordSuspendReverifyReplaced() { g.suspendReverifyReplaced.Add(1) }
+func RecordSlotGrownPriority() { g.slotGrownPriority.Add(1) }
+func RecordSlotGrownBulk()     { g.slotGrownBulk.Add(1) }
+func RecordSlotGrownH3()       { g.slotGrownH3.Add(1) }
+func RecordStreamDrained()     { g.streamsDrained.Add(1) }
 
 const rttAlpha = 0.35
 
@@ -255,19 +226,13 @@ var counters = []counter{
 
 	{&g.priorityStreamsOpened, func(s *Snapshot) *int64 { return &s.PriorityStreamsOpened }},
 	{&g.bulkStreamsOpened, func(s *Snapshot) *int64 { return &s.BulkStreamsOpened }},
-	{&g.priorityFallback, func(s *Snapshot) *int64 { return &s.PriorityFallback }},
-	{&g.bulkFallback, func(s *Snapshot) *int64 { return &s.BulkFallback }},
 
 	{&g.rttCount, func(s *Snapshot) *int64 { return &s.RTTCount }},
 
-	{&g.tierExpiringScheduled, func(s *Snapshot) *int64 { return &s.TierExpiringScheduled }},
 	{&g.tierHeavyScheduled, func(s *Snapshot) *int64 { return &s.TierHeavyScheduled }},
-	{&g.tierDegradedScheduled, func(s *Snapshot) *int64 { return &s.TierDegradedScheduled }},
-	{&g.tierRetiringSkipped, func(s *Snapshot) *int64 { return &s.TierRetiringSkipped }},
 	{&g.slotDegraded, func(s *Snapshot) *int64 { return &s.SlotDegraded }},
 	{&g.slotRetiredDegraded, func(s *Snapshot) *int64 { return &s.SlotRetiredDegraded }},
 	{&g.connRotated, func(s *Snapshot) *int64 { return &s.ConnRotated }},
-	{&g.secondConnInGeneration, func(s *Snapshot) *int64 { return &s.SecondConnInGeneration }},
 	{&g.slotProbes, func(s *Snapshot) *int64 { return &s.SlotProbes }},
 	{&g.slotProbeGet, func(s *Snapshot) *int64 { return &s.SlotProbeGet }},
 	{&g.slotProbeHead, func(s *Snapshot) *int64 { return &s.SlotProbeHead }},
@@ -277,7 +242,6 @@ var counters = []counter{
 	{&g.slotGrownBulk, func(s *Snapshot) *int64 { return &s.SlotGrownBulk }},
 	{&g.slotGrownH3, func(s *Snapshot) *int64 { return &s.SlotGrownH3 }},
 	{&g.streamsDrained, func(s *Snapshot) *int64 { return &s.StreamsDrained }},
-	{&g.streamVerdictTimeouts, func(s *Snapshot) *int64 { return &s.StreamVerdictTimeouts }},
 	{&g.h2Down, func(s *Snapshot) *int64 { return &s.H2Down }},
 	{&g.h3Rescue, func(s *Snapshot) *int64 { return &s.H3Rescue }},
 	{&g.h3RescueOK, func(s *Snapshot) *int64 { return &s.H3RescueOK }},
@@ -287,9 +251,6 @@ var counters = []counter{
 	{&g.h3CCSwitches, func(s *Snapshot) *int64 { return &s.H3CCSwitches }},
 	{&g.h3CCSwitchBrutal, func(s *Snapshot) *int64 { return &s.H3CCSwitchToBrutal }},
 	{&g.h3CCSwitchBBR, func(s *Snapshot) *int64 { return &s.H3CCSwitchToBBR }},
-	{&g.suspendDetected, func(s *Snapshot) *int64 { return &s.SuspendDetected }},
-	{&g.suspendReverifyAlive, func(s *Snapshot) *int64 { return &s.SuspendReverifyAlive }},
-	{&g.suspendReverifyReplaced, func(s *Snapshot) *int64 { return &s.SuspendReverifyReplaced }},
 
 	{&g.serverTCPStreams, func(s *Snapshot) *int64 { return &s.ServerTCPStreams }},
 	{&g.serverUDPStreams, func(s *Snapshot) *int64 { return &s.ServerUDPStreams }},
@@ -349,43 +310,36 @@ type SpeedStats struct {
 	PeakDownloadSpeedHuman string `json:"peak_download_speed_human"`
 }
 
-// DispatchStats 是分档调度的结果（仅客户端侧）。
+// DispatchStats 是 priority/bulk 分池的业务流计数（仅客户端侧）。
 type DispatchStats struct {
 	PriorityStreamsOpened int64 `json:"priority_streams_opened"`
 	BulkStreamsOpened     int64 `json:"bulk_streams_opened"`
-	PriorityFallback      int64 `json:"priority_fallback"`
-	BulkFallback          int64 `json:"bulk_fallback"`
 }
 
-// RTTStats 是纯路径 RTT。除计数器外还有健康循环的判据（AvgRTT），不是纯诊断数据。
+// RTTStats 来自业务流 bootstrap 响应，仅用于展示与日志，不参与传输健康判定。
 type RTTStats struct {
 	RTTCount int64   `json:"rtt_count"`
 	RTTEWMA  int64   `json:"rtt_ewma_ns"`
 	AvgRTTMs float64 `json:"avg_rtt_ms"`
 }
 
-// TransportHealthStats 是客户端传输层启发式的内部仪表盘（tier 选择、槽位探测/退役、轮换、
-// 挂起复核与同代重拨）。它们只描述本进程的判断过程，字段名不承诺兼容。
+// TransportHealthStats 是客户端传输层启发式的内部仪表盘（heavy/degraded 调度、探测、轮换、
+// h3 救援与拥塞控制切换）。它们只描述本进程的判断过程，字段名不承诺兼容。
 type TransportHealthStats struct {
-	TierExpiringScheduled int64 `json:"tier_expiring_scheduled"`
-	TierHeavyScheduled    int64 `json:"tier_heavy_scheduled"`
-	TierDegradedScheduled int64 `json:"tier_degraded_scheduled"`
-	TierRetiringSkipped   int64 `json:"tier_retiring_skipped"`
+	TierHeavyScheduled int64 `json:"tier_heavy_scheduled"`
 
-	SlotDegraded           int64 `json:"slot_degraded"`
-	SlotRetiredDegraded    int64 `json:"slot_retired_degraded"`
-	ConnRotated            int64 `json:"conn_rotated"`
-	SecondConnInGeneration int64 `json:"second_conn_in_generation"`
-	SlotProbes             int64 `json:"slot_probes"`
-	SlotProbeGet           int64 `json:"slot_probe_get"`
-	SlotProbeHead          int64 `json:"slot_probe_head"`
-	SlotProbeSlow          int64 `json:"slot_probe_slow"`
-	SlotProbeUnsupported   int64 `json:"slot_probe_unsupported"`
-	SlotGrownPriority      int64 `json:"slot_grown_priority"`
-	SlotGrownBulk          int64 `json:"slot_grown_bulk"`
-	SlotGrownH3            int64 `json:"slot_grown_h3"`
-	StreamsDrained         int64 `json:"streams_drained"`
-	StreamVerdictTimeouts  int64 `json:"stream_verdict_timeouts"`
+	SlotDegraded         int64 `json:"slot_degraded"`
+	SlotRetiredDegraded  int64 `json:"slot_retired_degraded"`
+	ConnRotated          int64 `json:"conn_rotated"`
+	SlotProbes           int64 `json:"slot_probes"`
+	SlotProbeGet         int64 `json:"slot_probe_get"`
+	SlotProbeHead        int64 `json:"slot_probe_head"`
+	SlotProbeSlow        int64 `json:"slot_probe_slow"`
+	SlotProbeUnsupported int64 `json:"slot_probe_unsupported"`
+	SlotGrownPriority    int64 `json:"slot_grown_priority"`
+	SlotGrownBulk        int64 `json:"slot_grown_bulk"`
+	SlotGrownH3          int64 `json:"slot_grown_h3"`
+	StreamsDrained       int64 `json:"streams_drained"`
 
 	// HTTP/3 降级与救援。
 	H2Down        int64 `json:"h2_down,omitempty"`
@@ -399,10 +353,6 @@ type TransportHealthStats struct {
 	H3CCSwitches       int64 `json:"h3_cc_switches,omitempty"`
 	H3CCSwitchToBrutal int64 `json:"h3_cc_switch_to_brutal,omitempty"`
 	H3CCSwitchToBBR    int64 `json:"h3_cc_switch_to_bbr,omitempty"`
-
-	SuspendDetected         int64 `json:"suspend_detected"`
-	SuspendReverifyAlive    int64 `json:"suspend_reverify_alive"`
-	SuspendReverifyReplaced int64 `json:"suspend_reverify_replaced"`
 }
 
 // ServerStats 只在服务端有值。

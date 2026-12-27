@@ -460,10 +460,6 @@ func TestAwaitResponseHealthyClearsH3Failures(t *testing.T) {
 	secondary := &fakeTransport{stream: &fakeStream{}}
 	tr := newTestTransport(primary, secondary, []time.Duration{time.Hour})
 	t.Cleanup(func() { _ = tr.Close() })
-	{
-		_, err := tr.Open(context.Background(), transport.OpenRequest{})
-		require.Error(t, err, "expected the h2 open error")
-	}
 	tr.ctl.updateState(func(s *state) { s.h3Failures = 1 })
 	stream, err := tr.Open(context.Background(), transport.OpenRequest{})
 	require.NoError(t, err, "rescue Open")
@@ -488,10 +484,6 @@ func TestAbortNegativeIsOneShotPerAttempt(t *testing.T) {
 			secondary := &fakeTransport{stream: &fakeStream{}}
 			tr := newTestTransport(primary, secondary, []time.Duration{time.Hour})
 			t.Cleanup(func() { _ = tr.Close() })
-			{
-				_, err := tr.Open(context.Background(), transport.OpenRequest{})
-				require.Error(t, err, "expected the h2 open error")
-			}
 			stream, err := tr.Open(context.Background(), transport.OpenRequest{})
 			require.NoError(t, err, "rescue Open")
 			require.True(t, stream.Abort(tc.disposition), "Abort handled = false, want true")
@@ -537,10 +529,6 @@ func TestRepeatedAbortAcrossH3AttemptsKeepsEachAttemptFirstResult(t *testing.T) 
 	secondary := &fakeTransport{stream: &fakeStream{}}
 	tr := newTestTransport(primary, secondary, nil)
 	t.Cleanup(func() { _ = tr.Close() })
-	{
-		_, err := tr.Open(context.Background(), transport.OpenRequest{})
-		require.Error(t, err, "first h2 Open must fail")
-	}
 
 	first, err := tr.Open(context.Background(), transport.OpenRequest{})
 	require.NoError(t, err, "first rescue Open")
@@ -638,21 +626,36 @@ func TestStatsCarriesH3SlotStatus(t *testing.T) {
 	require.Equal(t, "[0:1:active]", got.PriorityConnsStatus, "primary slot status = %q, must stay the h2 pool's", got.PriorityConnsStatus)
 }
 
-// 开流阶段失败同样说明 h2 不可用：本次如实报错，下一次直接走 h3。
-func TestPrimaryOpenErrorSwitchesNextRequest(t *testing.T) {
+// 开流阶段探针已确认 h2 不可用时，当前请求尚未写出 bootstrap，直接改走 h3 救援。
+func TestPrimaryOpenErrorFallsBackToSecondaryInSameRequest(t *testing.T) {
 	primary := &fakeTransport{openErr: errors.New("tcp blocked")}
 	secondary := &fakeTransport{}
 	tr := newTestTransport(primary, secondary, nil)
 
 	{
-		_, err := tr.Open(context.Background(), transport.OpenRequest{})
-		require.Error(t, err, "the first request must surface the h2 error")
+		stream, err := tr.Open(context.Background(), transport.OpenRequest{})
+		require.NoError(t, err, "the first request must fall back to h3 in the same Open")
+		require.NotNil(t, stream)
+		_ = stream.Close()
 	}
 	{
-		_, err := tr.Open(context.Background(), transport.OpenRequest{})
+		stream, err := tr.Open(context.Background(), transport.OpenRequest{})
 		require.NoError(t, err, "second Open")
+		_ = stream.Close()
 	}
-	require.EqualValues(t, 1, secondary.opened.Load(), "h3 opened %d times, want 1", secondary.opened.Load())
+	require.EqualValues(t, 2, secondary.opened.Load(), "h3 opened %d times, want 2", secondary.opened.Load())
+}
+
+func TestUpgradeFallbackDoesNotRetryH3OnH2PathUnavailable(t *testing.T) {
+	h := newUpgradeHarness(t)
+	h.startUpgraded(t, time.Now())
+	h.secondary.openErr = errors.New("udp blocked")
+	h.primary.openErr = errors.New("tcp blocked")
+
+	_, err := h.tr.Open(context.Background(), transport.OpenRequest{})
+	require.Error(t, err, "both transports failed")
+	require.EqualValues(t, 1, h.secondary.opened.Load(), "h3 must be attempted only once in this request")
+	require.True(t, h.tr.ctl.stateSnapshot().h2Down, "the confirmed h2 path failure must be recorded")
 }
 
 // 服务端明确拒绝（口令/端点错）不是传输层失败：它会由代理层分类，绝不能切换协议。
@@ -789,17 +792,13 @@ func TestLateWriteDoesNotJudgeH2(t *testing.T) {
 	require.EqualValues(t, 0, secondary.opened.Load(), "the next request must still use h2")
 }
 
-// h3 的连接换代由连接池自己重拨：单条 QUIC 连接死掉不能被记成"服务端不支持 h3"。
+// h3 的连接换代由 genpool 封存旧代并新建代完成：单条 QUIC 连接死掉不能被记成"服务端不支持 h3"。
 func TestH3StreamDeathDoesNotDisableH3(t *testing.T) {
 	primary := &fakeTransport{openErr: errors.New("tcp blocked")}
 	h3Stream := &fakeStream{}
 	secondary := &fakeTransport{stream: h3Stream}
 	tr := newTestTransport(primary, secondary, nil)
 
-	{
-		_, err := tr.Open(context.Background(), transport.OpenRequest{})
-		require.Error(t, err, "the first request must surface the h2 error")
-	}
 	stream, err := tr.Open(context.Background(), transport.OpenRequest{})
 	require.NoError(t, err, "rescue Open")
 	require.True(t, abortDead(stream), "proxy invalidate should succeed")
@@ -812,7 +811,7 @@ func TestH3StreamDeathDoesNotDisableH3(t *testing.T) {
 	require.EqualValues(t, 2, secondary.opened.Load(), "h3 opened %d times, want 2", secondary.opened.Load())
 }
 
-// h3 流不带 onDead（连接换代由池重拨）：兄弟流判死让整代作废后，其余流读到的
+// h3 流不带 onDead（连接换代由 genpool 管理）：兄弟流判死让整代作废后，其余流读到的
 // 显式连接故障必须只是错误，不能让客户端 panic。
 func TestH3RetiredReadDoesNotPanic(t *testing.T) {
 	primary := &fakeTransport{openErr: errors.New("tcp blocked")}
@@ -820,10 +819,6 @@ func TestH3RetiredReadDoesNotPanic(t *testing.T) {
 	secondary := &fakeTransport{stream: retired}
 	tr := newTestTransport(primary, secondary, nil)
 
-	{
-		_, err := tr.Open(context.Background(), transport.OpenRequest{})
-		require.Error(t, err, "the first request must surface the h2 error")
-	}
 	stream, err := tr.Open(context.Background(), transport.OpenRequest{})
 	require.NoError(t, err, "rescue Open")
 	{

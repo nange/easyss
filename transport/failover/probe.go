@@ -30,8 +30,9 @@ type probeOutcome struct {
 }
 
 // probeTransport 用 /v3/probe 的质量测量载荷（H3UpgradeProbeMultiplier）测量一条传输的 TTFB
-// 与 goodput（首块不计时，放大载荷降低首块占比）。它走传输层 Open 而不是 slotProber：h2/h3
-// 共用同一路径与同一请求形态，OpenRequest.Probe 标记使探针流量不进入槽位统计。
+// 与 goodput（首块不计时，放大载荷降低首块占比）。它走传输层 Open：h2/h3 共用同一路径与
+// 同一请求形态，OpenRequest.Probe 标记使探针流量不进入 heavy/degraded、代字节与业务统计，
+// 也不在已有活跃代之间触发扩容。
 func probeTransport(ctx context.Context, tr transport.Transport, endpoint, token string) probeOutcome {
 	return probeTransportMultiplier(ctx, tr, endpoint, token, config.H3UpgradeProbeMultiplier)
 }

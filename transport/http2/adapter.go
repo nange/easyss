@@ -222,8 +222,8 @@ var (
 	errHTTP2DialRetired = fmt.Errorf("%w: %w", transport.ErrDialRetired, net.ErrClosed)
 )
 
-// netHTTPPool is a genpool.Generation. net/http owns all physical connection
-// reuse and redial inside it.
+// netHTTPPool is a genpool.Generation. net/http owns connection reuse inside the
+// generation; dialGate rejects any second physical connection.
 type netHTTPPool struct {
 	t    *http.Transport
 	gate *dialGate
@@ -235,6 +235,9 @@ func (p *netHTTPPool) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	resp, err := p.t.RoundTrip(req)
 	if err != nil {
+		if errors.Is(err, transport.ErrPoolRetired) || errors.Is(err, transport.ErrDialRetired) {
+			return nil, err
+		}
 		if p.gate != nil && req.Context().Err() == nil {
 			if cause := p.gate.failureCause(); cause != nil {
 				return nil, &transport.ConnectionFailureError{Cause: err}
@@ -270,6 +273,9 @@ type gateBody struct {
 func (b *gateBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
 	if err != nil && err != io.EOF && b.gate != nil && (b.ctx == nil || b.ctx.Err() == nil) {
+		if errors.Is(err, transport.ErrPoolRetired) || errors.Is(err, transport.ErrDialRetired) {
+			return n, err
+		}
 		if b.gate.failureCause() != nil {
 			return n, &transport.ConnectionFailureError{Cause: err}
 		}

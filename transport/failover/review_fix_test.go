@@ -15,9 +15,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// bootstrap 首写期间错误链里的 DeadlineExceeded 若来自传输内部（例如 http2 的 dialCtx
-// 预算到期）且调用方 ctx 仍存活，就是 h2 路径故障：必须判死并让重试落到 h3。
-func TestBootstrapWriteInternalDeadlineMarksH2Down(t *testing.T) {
+// bootstrap 首写期间传输层已给出 ErrPathUnavailable 时，failover 必须判死 h2 并让重试落到 h3。
+func TestBootstrapWritePathUnavailableMarksH2Down(t *testing.T) {
 	primary := &fakeTransport{stream: &fakeStream{
 		writeErr: fmt.Errorf("%w: %w", io.ErrClosedPipe, context.DeadlineExceeded),
 	}}
@@ -86,11 +85,12 @@ func TestBootstrapWriteCallerContextDoneDoesNotMarkH2Down(t *testing.T) {
 	}
 }
 
-// 内部拨号超时的来源标记不受调用方 ctx 何时到期影响：即使处理写错误时调用方也已结束，
-// 仍必须判 h2 down，避免下一次请求重新撞上同一个已耗尽的内部拨号预算。
-func TestBootstrapWriteInternalDeadlineSurvivesCallerContextExpiry(t *testing.T) {
+// 内部拨号超时的来源标记不受调用方 ctx 何时到期影响：它不是调用方收尾；但 failover 仍只消费
+// 探针确认后的 ErrPathUnavailable，不凭单个连接级错误直接判死 h2。
+func TestBootstrapWriteInternalDeadlineWaitsForPathConfirmation(t *testing.T) {
 	primary := &fakeTransport{stream: &fakeStream{
-		writeErr: fmt.Errorf("%w: %w: %w", io.ErrClosedPipe, transport.ErrInternalDialTimeout, context.DeadlineExceeded),
+		rawWriteErr: true,
+		writeErr:    fmt.Errorf("%w: %w: %w", io.ErrClosedPipe, transport.ErrInternalDialTimeout, context.DeadlineExceeded),
 	}}
 	secondary := &fakeTransport{}
 	tr := newTestTransport(primary, secondary, []time.Duration{time.Hour})
@@ -102,14 +102,29 @@ func TestBootstrapWriteInternalDeadlineSurvivesCallerContextExpiry(t *testing.T)
 	require.NoError(t, err, "Open")
 	{
 		_, err := stream.Write([]byte("bootstrap"))
+		require.ErrorIs(t, err, transport.ErrInternalDialTimeout, "write error = %v, want the internal timeout source preserved", err)
 		require.ErrorIs(t, err, context.DeadlineExceeded, "write error = %v, want DeadlineExceeded preserved", err)
 	}
-	require.True(t, tr.ctl.stateSnapshot().h2Down, "internal dial timeout must mark h2 down even if the caller ctx ended before handling")
-	{
-		_, err := tr.Open(context.Background(), transport.OpenRequest{})
-		require.NoError(t, err, "rescue Open")
-	}
-	require.EqualValues(t, 1, secondary.opened.Load(), "secondary opened %d times, want rescue probe stream on h3", secondary.opened.Load())
+	require.False(t, tr.ctl.stateSnapshot().h2Down, "without probe-confirmed ErrPathUnavailable the controller must keep h2")
+	next, err := tr.Open(context.Background(), transport.OpenRequest{})
+	require.NoError(t, err, "Open after internal timeout")
+	_ = next.Close()
+	require.Zero(t, secondary.opened.Load(), "the next Open must stay on h2 until the transport path probe confirms failure")
+
+	primary.openErr = errors.New("probe confirmed path unavailable")
+	next, err = tr.Open(context.Background(), transport.OpenRequest{})
+	require.NoError(t, err, "probe-confirmed h2 failure must fall back to h3 in the same Open")
+	require.NotNil(t, next)
+	_ = next.Close()
+	require.True(t, tr.ctl.stateSnapshot().h2Down, "a probe-confirmed path failure must mark h2 down")
+	require.EqualValues(t, 1, secondary.opened.Load(), "h3 opened %d times, want 1", secondary.opened.Load())
+}
+
+func TestInternalDialTimeoutIsNotCallerTeardown(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	attempt := &watchAttempt{callerCtx: ctx}
+	require.False(t, attempt.isTeardown(fmt.Errorf("%w: %w", io.ErrClosedPipe, transport.ErrInternalDialTimeout)))
 }
 
 // 等待窗口超时后，ConnAlive 的 known 结果是这条流真正拿到首个路径结论的时机：
@@ -122,10 +137,6 @@ func TestConnAliveReportsRescueResult(t *testing.T) {
 	tr := newTestTransport(primary, secondary, []time.Duration{time.Hour})
 	t.Cleanup(func() { _ = tr.Close() })
 
-	{
-		_, err := tr.Open(context.Background(), transport.OpenRequest{})
-		require.Error(t, err, "expected the h2 open error")
-	}
 	connAlive := func() (bool, bool) {
 		t.Helper()
 		stream, err := tr.Open(context.Background(), transport.OpenRequest{})
@@ -157,10 +168,6 @@ func TestConnAliveReportsRescueResult(t *testing.T) {
 		[]time.Duration{time.Hour},
 	)
 	t.Cleanup(func() { _ = tr2.Close() })
-	{
-		_, err := tr2.Open(context.Background(), transport.OpenRequest{})
-		require.Error(t, err, "expected the h2 open error")
-	}
 	first, err := tr2.Open(context.Background(), transport.OpenRequest{})
 	require.NoError(t, err, "rescue Open")
 	{
@@ -293,10 +300,6 @@ func TestBootstrapAwaitDeadlineDependsOnWaitContext(t *testing.T) {
 		secondary := &fakeTransport{stream: &fakeStream{awaitErr: context.DeadlineExceeded}}
 		tr := newTestTransport(primary, secondary, []time.Duration{time.Hour})
 		t.Cleanup(func() { _ = tr.Close() })
-		{
-			_, err := tr.Open(context.Background(), transport.OpenRequest{})
-			require.Error(t, err, "expected the h2 open error")
-		}
 		stream, err := tr.Open(context.Background(), transport.OpenRequest{})
 		require.NoError(t, err, "rescue Open")
 		expired, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
@@ -673,10 +676,6 @@ func TestConnAliveExpiredContextDoesNotReportFailure(t *testing.T) {
 	secondary := &fakeTransport{stream: &fakeStream{aliveSet: true, alive: false, aliveKnown: true}}
 	tr := newTestTransport(primary, secondary, []time.Duration{time.Hour})
 	t.Cleanup(func() { _ = tr.Close() })
-	{
-		_, err := tr.Open(context.Background(), transport.OpenRequest{})
-		require.Error(t, err, "expected the h2 open error")
-	}
 	stream, err := tr.Open(context.Background(), transport.OpenRequest{})
 	require.NoError(t, err, "rescue Open")
 	expired, cancel := context.WithCancel(context.Background())
@@ -741,10 +740,6 @@ func TestAwaitResponsePoolRetiredDoesNotReportFailure(t *testing.T) {
 			secondary := &fakeTransport{stream: &fakeStream{writeErr: tc.err, awaitErr: tc.err}}
 			tr := newTestTransport(primary, secondary, []time.Duration{time.Hour})
 			t.Cleanup(func() { _ = tr.Close() })
-			{
-				_, err := tr.Open(context.Background(), transport.OpenRequest{})
-				require.Error(t, err, "expected the h2 open error")
-			}
 			stream, err := tr.Open(context.Background(), transport.OpenRequest{})
 			require.NoError(t, err, "rescue Open")
 			{

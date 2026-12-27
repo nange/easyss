@@ -9,14 +9,14 @@ import (
 	"time"
 
 	"github.com/nange/easyss/v3/config"
-	"github.com/nange/easyss/v3/log"
 	"github.com/nange/easyss/v3/stats"
 )
 
 var errPoolClosed = errors.New("genpool: generation pool is closed")
 
 // Generation is a logical connection pool owned by an adapter. Its physical
-// connections, redials and idle cleanup stay inside the adapter.
+// connection and socket cleanup stay inside the adapter; one generation permits
+// one physical connection.
 type Generation interface {
 	http.RoundTripper
 	Close() error
@@ -71,6 +71,7 @@ type generation struct {
 
 	state       genState
 	sealed      atomic.Bool
+	probeOnly   bool // 路径确认探针创建；确认成功前不参与普通业务调度。
 	leases      int
 	business    int
 	probes      int
@@ -91,6 +92,15 @@ type generation struct {
 	lastRecv int64
 	lastAt   time.Time
 	low      int
+	suspect  bool
+
+	probeInFlight  bool
+	probeSlow      int
+	probeBackoff   int
+	lastProbeAt    time.Time
+	probeHoldUntil time.Time
+	stallTimer     Timer
+	stallSeq       uint64
 }
 
 // Lease pins one stream to one logical generation. A lease is acquired before
@@ -158,12 +168,16 @@ type pool struct {
 	// changed 在存活代集合变化时关闭并重建，Acquire 在达到硬上限时等待它。
 	changed chan struct{}
 
-	gens     []*generation
-	closed   bool
-	nextID   uint64
-	timer    Timer
-	timerSeq uint64
-	closeErr error
+	gens   []*generation
+	closed bool
+	nextID uint64
+	// degradedProbe 由 h2 Transport 注入；nil 表示无法主动确认，不得仅凭被动采样降级。
+	degradedProbe            degradedProbeFunc
+	degradedProbeUnsupported atomic.Bool
+	probeWG                  sync.WaitGroup
+	timer                    Timer
+	timerSeq                 uint64
+	closeErr                 error
 }
 
 func newPool(cfg PoolConfig) *pool {
@@ -214,33 +228,28 @@ func (p *pool) Acquire(ctx context.Context, probe bool) (*Lease, bool, error) {
 			chosen = p.newGenerationLocked()
 			created = true
 		} else {
-			var room, healthyBusy, fallback *generation
-			fallbackRank := int(^uint(0) >> 1)
+			var room, healthyBusy, heavyFallback *generation
 			for _, g := range active {
-				heavy := !probe && p.cfg.EnableHeavy && g.heavy.Load() > 0
 				degraded := !probe && p.cfg.EnableDegraded && g.degraded.Load()
-				if !heavy && !degraded {
-					if g.business < p.cfg.GrowAt {
-						if room == nil || g.leases < room.leases {
-							room = g
-						}
-					} else if healthyBusy == nil || g.leases < healthyBusy.leases {
-						healthyBusy = g
+				if degraded {
+					continue
+				}
+				heavy := !probe && p.cfg.EnableHeavy && g.heavy.Load() > 0
+				if heavy {
+					if heavyFallback == nil || g.leases < heavyFallback.leases {
+						heavyFallback = g
 					}
 					continue
 				}
-				rank := 0
-				if degraded {
-					rank += 2
-				}
-				if heavy {
-					rank++
-				}
-				if fallback == nil || rank < fallbackRank || (rank == fallbackRank && g.leases < fallback.leases) {
-					fallback, fallbackRank = g, rank
+				if g.business < p.cfg.GrowAt {
+					if room == nil || g.leases < room.leases {
+						room = g
+					}
+				} else if healthyBusy == nil || g.leases < healthyBusy.leases {
+					healthyBusy = g
 				}
 			}
-			canGrow := len(active) < p.cfg.MaxGenerations && len(p.gens) < p.cfg.MaxLiveGenerations
+			canGrow := !probe && len(active) < p.cfg.MaxGenerations && len(p.gens) < p.cfg.MaxLiveGenerations
 			switch {
 			case room != nil:
 				chosen = room
@@ -250,19 +259,21 @@ func (p *pool) Acquire(ctx context.Context, probe bool) (*Lease, bool, error) {
 			case healthyBusy != nil:
 				chosen = healthyBusy
 			default:
-				chosen = fallback
-				if fallback != nil {
-					if fallbackRank&2 != 0 {
-						stats.RecordTierDegraded()
-					} else {
-						stats.RecordTierHeavy()
-					}
+				chosen = heavyFallback
+				if heavyFallback != nil {
+					stats.RecordTierHeavy()
 				}
 			}
 		}
 		if chosen == nil {
+			changed := p.changed
 			p.mu.Unlock()
-			return nil, false, errPoolClosed
+			select {
+			case <-ctx.Done():
+				return nil, false, ctx.Err()
+			case <-changed:
+				continue
+			}
 		}
 		p.takeLeaseLocked(chosen, probe)
 		p.mu.Unlock()
@@ -284,24 +295,33 @@ func (p *pool) takeLeaseLocked(g *generation, probe bool) {
 }
 
 // noteRead 是 h2 专用的保守降级采样：只在有 heavy 流、读取持续发生且相邻样本间隔
-// 不超过两个健康周期时评估吞吐。读取停顿或长间隔直接重设基线，不把慢源站或空闲当成慢连接。
+// 不超过两个健康周期时评估吞吐。读取停顿或长间隔直接重设基线；低吞吐只产生怀疑，
+// 必须由同代 /v3/probe 主动确认，不能仅凭应用层吞吐判定连接劣化。
 func (p *pool) noteRead(g *generation, n int64) {
 	if g == nil || !p.cfg.EnableDegraded || n <= 0 {
 		return
 	}
 	now := p.clock.Now()
-	var became bool
-	var throughput float64
+	var startProbe bool
 	g.healthMu.Lock()
 	g.recv += n
 	recv := g.recv
-	if g.sealed.Load() {
+	if g.sealed.Load() || p.degradedProbeUnsupported.Load() {
+		g.stopStallTimerLocked()
+		g.sampling = false
+		g.low = 0
+		g.suspect = false
+		g.lastRecv = recv
+		g.lastAt = now
 		g.healthMu.Unlock()
 		return
 	}
 	if g.heavy.Load() == 0 {
+		g.stopStallTimerLocked()
 		g.sampling = false
 		g.low = 0
+		g.suspect = false
+		g.probeSlow = 0
 		g.lastRecv = recv
 		g.lastAt = now
 		g.healthMu.Unlock()
@@ -312,9 +332,11 @@ func (p *pool) noteRead(g *generation, n int64) {
 		g.low = 0
 		g.lastRecv = recv
 		g.lastAt = now
+		p.ensureStallTimerLocked(g)
 		g.healthMu.Unlock()
 		return
 	}
+	p.ensureStallTimerLocked(g)
 	elapsed := now.Sub(g.lastAt)
 	if elapsed < config.HealthCheckInterval {
 		g.healthMu.Unlock()
@@ -327,27 +349,41 @@ func (p *pool) noteRead(g *generation, n int64) {
 		g.healthMu.Unlock()
 		return
 	}
-	throughput = float64(recv-g.lastRecv) / elapsed.Seconds()
+	throughput := float64(recv-g.lastRecv) / elapsed.Seconds()
 	g.lastRecv = recv
 	g.lastAt = now
 	if throughput >= float64(config.DegradedThroughputThreshold) {
 		g.low = 0
+		g.suspect = false
+		g.probeSlow = 0
+		g.probeBackoff = 0
 		g.healthMu.Unlock()
 		return
 	}
-	if !g.degraded.Load() {
+	if g.degraded.Load() {
+		g.healthMu.Unlock()
+		return
+	}
+	if now.Before(g.probeHoldUntil) {
+		g.low = 0
+		g.healthMu.Unlock()
+		return
+	}
+	if g.low < config.DegradedPersistCycles {
 		g.low++
-		if g.low >= config.DegradedPersistCycles {
-			g.degraded.Store(true)
-			g.low = 0
-			became = true
-		}
+	}
+	if g.low >= config.DegradedPersistCycles {
+		g.low = 0
+		g.suspect = true
+	}
+	if g.suspect && !g.probeInFlight && now.Sub(g.lastProbeAt) >= degradedProbeCooldown(g.probeBackoff) {
+		g.probeInFlight = true
+		g.lastProbeAt = now
+		startProbe = true
 	}
 	g.healthMu.Unlock()
-	if became {
-		stats.RecordSlotDegraded()
-		log.Info("[TRANSPORT] slot degraded", "gen", g.id, "throughput_kb_s", int64(throughput)/1024)
-		p.retireDegraded(g)
+	if startProbe {
+		p.startDegradedProbe(g)
 	}
 }
 
@@ -356,10 +392,41 @@ func (p *pool) noteNoHeavy(g *generation) {
 		return
 	}
 	g.healthMu.Lock()
+	if g.heavy.Load() != 0 {
+		g.healthMu.Unlock()
+		return
+	}
+	g.stopStallTimerLocked()
 	g.sampling = false
 	g.low = 0
+	g.suspect = false
+	g.probeSlow = 0
 	g.lastRecv = g.recv
 	g.lastAt = p.clock.Now()
+	g.healthMu.Unlock()
+}
+
+// noteHeavy 在第一条 heavy 流标记时启动停滞检查；写流量也可能先触发 heavy，
+// 此时若响应体在首字节前停滞，不能等待永远不会到来的 Read 事件。
+func (p *pool) noteHeavy(g *generation) {
+	if g == nil || !p.cfg.EnableDegraded {
+		return
+	}
+	now := p.clock.Now()
+	g.healthMu.Lock()
+	if g.sealed.Load() || g.degraded.Load() || p.degradedProbeUnsupported.Load() || g.heavy.Load() == 0 {
+		g.healthMu.Unlock()
+		return
+	}
+	if !g.sampling {
+		g.sampling = true
+		g.low = 0
+		g.suspect = false
+		g.probeSlow = 0
+		g.lastRecv = g.recv
+		g.lastAt = now
+	}
+	p.ensureStallTimerLocked(g)
 	g.healthMu.Unlock()
 }
 
@@ -377,6 +444,7 @@ func (p *pool) acquireFreshProbe(ctx context.Context) (*Lease, error) {
 		return nil, errPoolClosed
 	}
 	g := p.newGenerationLocked()
+	g.probeOnly = true
 	p.takeLeaseLocked(g, true)
 	return &Lease{pool: p, gen: g, probe: true}, nil
 }
@@ -384,7 +452,35 @@ func (p *pool) acquireFreshProbe(ctx context.Context) (*Lease, error) {
 func (p *pool) overLiveLimit() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	return p.overLiveLimitLocked()
+}
+
+func (p *pool) overLiveLimitLocked() bool {
 	return len(p.gens) > p.cfg.MaxLiveGenerations
+}
+
+// promoteProbe 在路径探针成功后把临时代转为普通代；若普通活跃代已满，保留探针代只会
+// 让业务调度越过 MaxGenerations，因此返回 false，由调用方退役该代。
+func (p *pool) promoteProbe(g *generation) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if g == nil || g.state != genActive || !g.probeOnly {
+		return false
+	}
+	active := 0
+	for _, other := range p.gens {
+		if other != g && other.state == genActive && !other.probeOnly {
+			active++
+		}
+	}
+	if active >= p.cfg.MaxGenerations || p.overLiveLimitLocked() {
+		return false
+	}
+	g.probeOnly = false
+	close(p.changed)
+	p.changed = make(chan struct{})
+	p.rescheduleLocked()
+	return true
 }
 
 func (p *pool) newGenerationLocked() *generation {
@@ -417,7 +513,7 @@ func (p *pool) newGenerationLocked() *generation {
 func (p *pool) activeLocked() []*generation {
 	out := make([]*generation, 0, len(p.gens))
 	for _, g := range p.gens {
-		if g.state == genActive {
+		if g.state == genActive && !g.probeOnly {
 			out = append(out, g)
 		}
 	}
@@ -475,6 +571,11 @@ func (p *pool) sealLocked(g *generation) {
 	}
 	g.state = genDraining
 	g.sealed.Store(true)
+	g.healthMu.Lock()
+	g.stopStallTimerLocked()
+	g.healthMu.Unlock()
+	close(p.changed)
+	p.changed = make(chan struct{})
 }
 
 // launchCloseLocked starts the adapter's single Close outside the lock. The
@@ -625,6 +726,16 @@ func (p *pool) Close(ctx context.Context) error {
 			return ctx.Err()
 		}
 	}
+	probeDone := make(chan struct{})
+	go func() {
+		p.probeWG.Wait()
+		close(probeDone)
+	}()
+	select {
+	case <-probeDone:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.closeErr
@@ -731,12 +842,20 @@ func (p *pool) Snapshot() Snapshot {
 	return snap
 }
 
+// runtimes 返回全部存活代，active 代在前，供诊断优先读取当前连接。
 func (p *pool) runtimes() []Generation {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	out := make([]Generation, 0, len(p.gens))
 	for _, g := range p.gens {
-		out = append(out, g.rt)
+		if g.state == genActive {
+			out = append(out, g.rt)
+		}
+	}
+	for _, g := range p.gens {
+		if g.state != genActive {
+			out = append(out, g.rt)
+		}
 	}
 	return out
 }

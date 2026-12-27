@@ -120,7 +120,7 @@ func handshakeTimeout(dial time.Duration) time.Duration {
 }
 
 // managedQuicConn 是一条已拨出的 QUIC 连接及其独占的 quic.Transport/UDP socket。
-// 连接身份随连接结束作废；换代只让槽位不再选中这一代，不关闭仍在承载旧流的连接。
+// 连接身份随连接结束作废；换代只让调度不再选中这一代，不关闭仍在承载旧流的连接。
 type managedQuicConn struct {
 	pool *quicPool
 	qt   *quic.Transport
@@ -129,7 +129,7 @@ type managedQuicConn struct {
 	// localAddr 把 GotConn 回报的 fakeConn 映射回代内连接，仅用于请求引用计数。
 	localAddr string
 	// inflight 是仍实际使用这条连接的请求数（含响应体读取）；旧连接靠它独立排空，
-	// 不能被同代新连接上的长流拖住。state 由 pool.mu 保护，所有转换经同一入口。
+	// 不能被其他代连接上的长流拖住。state 由 pool.mu 保护，所有转换经同一入口。
 	inflight atomic.Int64
 	state    connState
 	// cc 与 peerBPS 归连接所有，避免旧连接的协商改到替代连接。peerMu 串行化同一连接
@@ -152,7 +152,7 @@ const (
 	connClosed
 )
 
-// Close 是 Gen 持有的连接身份：按身份关闭只影响这一条连接，同代更新的连接不会被连带关闭。
+// Close 是 Gen 持有的连接身份：按身份关闭只影响这一条连接，其他代的新连接不会被连带关闭。
 func (m *managedQuicConn) Close() error {
 	if m.pool != nil {
 		p := m.pool
@@ -209,8 +209,8 @@ func (p *quicPool) transitionConnLocked(m *managedQuicConn, next connState, forc
 	return true
 }
 
-// quicPool 是一代 QUIC 连接池：一个 http3.Transport（每 host 一条当前连接），但同代内可因
-// 重试并存多条连接，每条连接各自持有一套 quic.Transport/UDP socket，直到该连接结束。
+// quicPool 是一代 QUIC 连接池：一个 http3.Transport（每 host 一条当前连接）；拨号闸门
+// 保证同代只允许一条物理连接，重拨请求被拒绝。
 type quicPool struct {
 	cfg       Config
 	timeouts  config.Timeouts
@@ -246,7 +246,7 @@ type quicPool struct {
 	// 这类请求仍可能被 http3.Transport 选中，存在时 closeDrained 不回收连接。
 	unbound int
 	// selecting 是已收到上游 GetConn、尚未收到 GotConn 的选择次数，由 p.mu 保护。
-	// 重试请求仍把引用记在旧连接上，这段窗口必须单独保护它即将绑定的连接。
+	// 重试请求仍把引用记在已选连接上，这段窗口必须单独保护它即将绑定的连接。
 	selecting int
 }
 
@@ -294,7 +294,9 @@ func (p *quicPool) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 		stopCancel()
 		release()
-		if p.failureCause() != nil {
+		if err != nil && req.Context().Err() == nil &&
+			!errors.Is(err, transport.ErrPoolRetired) && !errors.Is(err, transport.ErrDialRetired) &&
+			p.failureCause() != nil {
 			return nil, &transport.ConnectionFailureError{Cause: err}
 		}
 		return resp, err
@@ -324,6 +326,9 @@ type quicFailureBody struct {
 func (b *quicFailureBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
 	if err != nil && err != io.EOF && b.pool != nil && (b.ctx == nil || b.ctx.Err() == nil) && b.pool.failureCause() != nil {
+		if errors.Is(err, transport.ErrPoolRetired) || errors.Is(err, transport.ErrDialRetired) {
+			return n, err
+		}
 		return n, &transport.ConnectionFailureError{Cause: err}
 	}
 	return n, err
@@ -367,8 +372,8 @@ func (p *quicPool) Available() bool {
 // errH3PoolRetired 只用于 RoundTrip 入口拒绝：请求体未被读取，引擎可换新一代重试。
 var errH3PoolRetired = fmt.Errorf("%w: %w", transport.ErrPoolRetired, net.ErrClosed)
 
-// requestConnTracker 首次绑定把请求从池级 unbound 转给实际连接；同一次 RoundTrip 因
-// quic-go 内部重试改换连接时，引用从旧连接转给新连接。
+// requestConnTracker 首次绑定把请求从池级 unbound 转给实际连接；同一次 RoundTrip 内若
+// quic-go 重新上报连接，引用按连接身份转移；同代第二次拨号会被闸门拒绝。
 type requestConnTracker struct {
 	pool     *quicPool
 	mu       sync.Mutex
@@ -630,7 +635,7 @@ func (p *quicPool) finishConn(m *managedQuicConn) {
 	p.closeDrained()
 }
 
-// closeDrained 回收已被顶替且自身已排空的旧连接。
+// closeDrained 回收已标记 draining 且自身已排空的连接。
 // unbound 未归零时可能仍有请求已选中某条连接但尚未触发 GotConn，不能关闭任何连接。
 func (p *quicPool) closeDrained() {
 	p.mu.Lock()
@@ -674,7 +679,7 @@ func (p *quicPool) beginDial() (context.Context, error) {
 }
 
 // dial 是 http3.Transport 的拨号钩子：每个候选地址一个 UDP socket，失败立刻回收，
-// 保证 UDP 文件描述符不随重拨泄漏。
+// 保证 UDP 文件描述符不随失败拨号泄漏。
 func (p *quicPool) dial(ctx context.Context, addr string, tlsCfg *tls.Config, quicCfg *quic.Config) (out *quic.Conn, err error) {
 	baseCtx, err := p.beginDial()
 	if err != nil {
@@ -729,7 +734,7 @@ func (p *quicPool) dial(ctx context.Context, addr string, tlsCfg *tls.Config, qu
 		if p.ccFactory != nil {
 			connCC = p.ccFactory.NewConn()
 			connCC.Install(conn)
-			// 每条连接打一条：轮换或同代重拨后，auto 的起始算法与本端目标都会重新开始。
+			// 每条连接打一条：轮换后，auto 的起始算法与本端目标都会重新开始。
 			snap := connCC.Snapshot()
 			log.Info("[TRANSPORT] h3 congestion installed",
 				"mode", snap.Mode,

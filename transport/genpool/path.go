@@ -174,6 +174,12 @@ func (g *pathGuard) isDown() bool {
 	return g.state == pathDown
 }
 
+func (g *pathGuard) isHealthy() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.state == pathHealthy
+}
+
 func (g *pathGuard) startProbeLocked() {
 	g.state = pathProbing
 	g.probeAttempts++

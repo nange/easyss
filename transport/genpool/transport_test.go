@@ -16,6 +16,7 @@ import (
 
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/transport"
+	"github.com/nange/easyss/v3/transport/diag"
 )
 
 type scriptedGeneration struct {
@@ -490,6 +491,7 @@ func TestH3DoesNotEnableHeavyOrDegraded(t *testing.T) {
 	require.NoError(t, err)
 	tr := trAny.(*Transport)
 	t.Cleanup(func() { _ = tr.Close() })
+	require.Nil(t, tr.pools[0].pool.degradedProbe, "h3 must not wire the h2 degraded confirmation probe")
 	require.False(t, tr.pools[0].pool.cfg.EnableHeavy)
 	require.False(t, tr.pools[0].pool.cfg.EnableDegraded)
 }
@@ -499,8 +501,11 @@ func TestFormatStatusIncludesHeavyAndDegraded(t *testing.T) {
 	snap := Snapshot{Generations: []GenSnapshot{
 		{Index: 0, Active: 1, Heavy: 1},
 		{Index: 1, Active: 1, Degraded: true},
+		{Index: 2, Active: 0, Heavy: 1, Sealed: true},
+		{Index: 3, Active: 0, Degraded: true, Sealed: true},
+		{Index: 4, Active: 0, Heavy: 1, Degraded: true, Sealed: true},
 	}}
-	require.Equal(t, "[0:1:heavy, 1:1:degraded]", formatStatus(snap))
+	require.Equal(t, "[0:1:heavy, 1:1:degraded, 2:0:heavy+expiring, 3:0:degraded+expiring, 4:0:heavy+degraded+expiring]", formatStatus(snap))
 }
 
 func TestOpenRejectsAfterTransportClose(t *testing.T) {
@@ -570,6 +575,7 @@ func TestRoundTripErrorFlowsToWriterAndReader(t *testing.T) {
 	require.NoError(t, err)
 	tr := trAny.(*Transport)
 	t.Cleanup(func() { _ = tr.Close() })
+	require.NotNil(t, tr.pools[0].pool.degradedProbe, "h2 must wire same-generation degraded confirmation")
 
 	attempt, err := tr.Open(context.Background(), transport.OpenRequest{Endpoint: config.EndpointTCP})
 	require.NoError(t, err)
@@ -622,4 +628,226 @@ func TestConnAliveProbesSameLogicalGeneration(t *testing.T) {
 	_, known = other.ConnAlive(context.Background())
 	require.False(t, known)
 	require.NoError(t, other.Close())
+}
+
+type congestionGeneration struct {
+	id     uint64
+	sealed atomic.Bool
+}
+
+func (g *congestionGeneration) RoundTrip(*http.Request) (*http.Response, error) {
+	return okResponse(io.NopCloser(strings.NewReader("ok"))), nil
+}
+
+func (g *congestionGeneration) Close() error {
+	g.sealed.Store(true)
+	return nil
+}
+
+func (g *congestionGeneration) CongestionStats() (diag.CongestionStats, bool) {
+	return diag.CongestionStats{TargetBPS: g.id}, true
+}
+
+func TestQualityProbeOpenDoesNotRecordGrowEvent(t *testing.T) {
+	t.Parallel()
+	f := &scriptedFactory{newFn: func(int) *scriptedGeneration {
+		return newScriptedGeneration(func(*http.Request) (*http.Response, error) {
+			return okResponse(io.NopCloser(strings.NewReader("ok"))), nil
+		})
+	}}
+	trAny, err := NewH2(H2Config{
+		Priority: PoolConfig{
+			NewGeneration: f.New, MaxGenerations: 2, MaxLiveGenerations: 2, GrowAt: 1,
+		},
+		ServerURL: "https://example.test",
+	})
+	require.NoError(t, err)
+	tr := trAny.(*Transport)
+	t.Cleanup(func() { _ = tr.Close() })
+
+	attempt, err := tr.Open(context.Background(), transport.OpenRequest{
+		Endpoint: config.EndpointTCP, Probe: true,
+	})
+	require.NoError(t, err)
+	require.NoError(t, attempt.Close())
+	require.Empty(t, tr.Stats().GrowEvents, "a quality probe must not emit a growth event")
+}
+
+func TestH3CongestionPrefersActiveGeneration(t *testing.T) {
+	t.Parallel()
+	var next atomic.Uint64
+	trAny, err := NewH3(Config{
+		Pool: PoolConfig{
+			NewGeneration:  func() Generation { return &congestionGeneration{id: next.Add(1)} },
+			MaxGenerations: 2, MaxLiveGenerations: 2,
+		},
+		ServerURL: "https://example.test",
+	})
+	require.NoError(t, err)
+	tr := trAny.(*Transport)
+	t.Cleanup(func() { _ = tr.Close() })
+
+	old, err := tr.Open(context.Background(), transport.OpenRequest{Endpoint: config.EndpointTCP})
+	require.NoError(t, err)
+	old.(*stream).lease.Retire(false)
+	current, err := tr.Open(context.Background(), transport.OpenRequest{Endpoint: config.EndpointTCP})
+	require.NoError(t, err)
+
+	cc := tr.Stats().H3Congestion
+	require.NotNil(t, cc)
+	require.Equal(t, uint64(2), cc.TargetBPS, "H3Congestion must prefer the active generation over a draining one")
+	_ = old.Close()
+	_ = current.Close()
+}
+
+func TestPathProbePromotesGenerationWhenCapacityAvailable(t *testing.T) {
+	t.Parallel()
+	var next atomic.Uint64
+	trAny, err := NewH3(Config{
+		Pool: PoolConfig{
+			NewGeneration:  func() Generation { return &congestionGeneration{id: next.Add(1)} },
+			MaxGenerations: 2, MaxLiveGenerations: 2,
+		},
+		ServerURL: "https://example.test", ProbeToken: "token",
+	})
+	require.NoError(t, err)
+	tr := trAny.(*Transport)
+	t.Cleanup(func() { _ = tr.Close() })
+
+	attempt, err := tr.Open(context.Background(), transport.OpenRequest{Endpoint: config.EndpointTCP})
+	require.NoError(t, err)
+	require.Equal(t, pathProbeReachable, tr.probePath(context.Background()))
+
+	pool := tr.pools[0].pool
+	pool.mu.Lock()
+	require.Len(t, pool.gens, 2)
+	probeGen := pool.gens[1]
+	pool.mu.Unlock()
+	require.False(t, probeGen.probeOnly, "a successful probe may become a normal generation when capacity allows")
+	require.False(t, probeGen.sealed.Load())
+	_ = attempt.Close()
+}
+
+func TestPathProbeRetiresGenerationWhenActiveLimitReached(t *testing.T) {
+	t.Parallel()
+	var next atomic.Uint64
+	var mu sync.Mutex
+	var gens []*congestionGeneration
+	trAny, err := NewH3(Config{
+		Pool: PoolConfig{
+			NewGeneration: func() Generation {
+				g := &congestionGeneration{id: next.Add(1)}
+				mu.Lock()
+				gens = append(gens, g)
+				mu.Unlock()
+				return g
+			},
+			MaxGenerations: 1, MaxLiveGenerations: 3,
+		},
+		ServerURL: "https://example.test", ProbeToken: "token",
+	})
+	require.NoError(t, err)
+	tr := trAny.(*Transport)
+	t.Cleanup(func() { _ = tr.Close() })
+
+	old, err := tr.Open(context.Background(), transport.OpenRequest{Endpoint: config.EndpointTCP})
+	require.NoError(t, err)
+	old.(*stream).lease.Retire(false)
+	current, err := tr.Open(context.Background(), transport.OpenRequest{Endpoint: config.EndpointTCP})
+	require.NoError(t, err)
+	require.Equal(t, pathProbeReachable, tr.probePath(context.Background()))
+
+	mu.Lock()
+	require.Len(t, gens, 3)
+	probeGen := gens[2]
+	mu.Unlock()
+	require.Eventually(t, probeGen.sealed.Load, time.Second, time.Millisecond,
+		"a successful probe must retire when normal active capacity is already full")
+	_ = old.Close()
+	_ = current.Close()
+}
+
+func TestPathProbeRequestErrorRetiresGeneration(t *testing.T) {
+	t.Parallel()
+	var next atomic.Uint64
+	var mu sync.Mutex
+	var gens []*congestionGeneration
+	trAny, err := NewH3(Config{
+		Pool: PoolConfig{
+			NewGeneration: func() Generation {
+				g := &congestionGeneration{id: next.Add(1)}
+				mu.Lock()
+				gens = append(gens, g)
+				mu.Unlock()
+				return g
+			},
+			MaxGenerations: 1, MaxLiveGenerations: 2,
+		},
+		ServerURL: "://bad", ProbeToken: "token",
+	})
+	require.NoError(t, err)
+	tr := trAny.(*Transport)
+	t.Cleanup(func() { _ = tr.Close() })
+
+	require.Equal(t, pathProbeInconclusive, tr.probePath(context.Background()))
+	mu.Lock()
+	require.Len(t, gens, 1)
+	probeGen := gens[0]
+	mu.Unlock()
+	require.Eventually(t, probeGen.sealed.Load, time.Second, time.Millisecond,
+		"a probe generation must be retired even when building the probe request fails")
+}
+
+func TestInternalDialTimeoutTriggersPathProbe(t *testing.T) {
+	t.Parallel()
+	f := &scriptedFactory{newFn: func(int) *scriptedGeneration {
+		return newScriptedGeneration(func(*http.Request) (*http.Response, error) {
+			return okResponse(io.NopCloser(strings.NewReader("ok"))), nil
+		})
+	}}
+	trAny, err := NewH2(H2Config{
+		Priority:  PoolConfig{NewGeneration: f.New, MaxGenerations: 1},
+		ServerURL: "https://example.test",
+	})
+	require.NoError(t, err)
+	tr := trAny.(*Transport)
+	t.Cleanup(func() { _ = tr.Close() })
+
+	lease, _, err := tr.pools[0].pool.Acquire(context.Background(), false)
+	require.NoError(t, err)
+	err = tr.observeStreamError(lease, transport.ErrInternalDialTimeout)
+	require.ErrorIs(t, err, transport.ErrInternalDialTimeout)
+	require.True(t, lease.gen.sealed.Load(), "an internal dial timeout is connection-level evidence and must retire the generation")
+	tr.path.mu.Lock()
+	state := tr.path.state
+	tr.path.mu.Unlock()
+	require.Equal(t, pathCooldown, state, "without a probe token the path must enter bounded cooldown")
+	lease.Release()
+}
+
+func TestRetiredSentinelTakesPrecedenceOverConnectionFailureWrapper(t *testing.T) {
+	t.Parallel()
+	f := &scriptedFactory{newFn: func(int) *scriptedGeneration {
+		return newScriptedGeneration(func(*http.Request) (*http.Response, error) {
+			return okResponse(io.NopCloser(strings.NewReader("ok"))), nil
+		})
+	}}
+	trAny, err := NewH2(H2Config{
+		Priority:  PoolConfig{NewGeneration: f.New, MaxGenerations: 1},
+		ServerURL: "https://example.test",
+	})
+	require.NoError(t, err)
+	tr := trAny.(*Transport)
+	t.Cleanup(func() { _ = tr.Close() })
+
+	lease, _, err := tr.pools[0].pool.Acquire(context.Background(), false)
+	require.NoError(t, err)
+	err = tr.observeStreamError(lease, &transport.ConnectionFailureError{Cause: transport.ErrPoolRetired})
+	require.ErrorIs(t, err, transport.ErrPoolRetired)
+	require.True(t, lease.gen.sealed.Load())
+	tr.path.mu.Lock()
+	state := tr.path.state
+	tr.path.mu.Unlock()
+	require.Equal(t, pathHealthy, state, "pool retirement is not connection-level evidence")
+	lease.Release()
 }

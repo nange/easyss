@@ -201,9 +201,15 @@ func TestSlotProbeCountersSplitByMethod(t *testing.T) {
 	RecordSlotProbeGet()
 	RecordSlotProbeGet()
 	RecordSlotProbeHead()
+	RecordSlotProbeSlow()
+	RecordSlotProbeUnsupported()
 
 	snap := Collect()
-	require.False(t, snap.SlotProbes != 3 || snap.SlotProbeGet != 2 || snap.SlotProbeHead != 1, "slot probes total/get/head = %d/%d/%d, want 3/2/1", snap.SlotProbes, snap.SlotProbeGet, snap.SlotProbeHead)
+	require.Equal(t, int64(3), snap.SlotProbes)
+	require.Equal(t, int64(2), snap.SlotProbeGet)
+	require.Equal(t, int64(1), snap.SlotProbeHead)
+	require.Equal(t, int64(1), snap.SlotProbeSlow)
+	require.Equal(t, int64(1), snap.SlotProbeUnsupported)
 }
 
 // TestSnapshotJSONKeys 锁住 /stats 的对外键集合：分段只是代码组织方式，任何键名增删改
@@ -243,7 +249,6 @@ func TestSnapshotJSONKeys(t *testing.T) {
 		"bulk_active_streams",
 		"bulk_conns",
 		"bulk_conns_status",
-		"bulk_fallback",
 		"bulk_streams_opened",
 		"bytes_recv",
 		"bytes_sent",
@@ -262,7 +267,6 @@ func TestSnapshotJSONKeys(t *testing.T) {
 		"priority_active_streams",
 		"priority_conns",
 		"priority_conns_status",
-		"priority_fallback",
 		"priority_streams_opened",
 		"raw_bytes_recv",
 		"raw_bytes_sent",
@@ -270,7 +274,6 @@ func TestSnapshotJSONKeys(t *testing.T) {
 		"recent_grow_events",
 		"rtt_count",
 		"rtt_ewma_ns",
-		"second_conn_in_generation",
 		"server_fallback_pages",
 		"server_handshake_errors",
 		"server_icmp_streams",
@@ -290,15 +293,8 @@ func TestSnapshotJSONKeys(t *testing.T) {
 		"slot_retired_degraded",
 		"start_time",
 		"streams_drained",
-		"stream_verdict_timeouts",
-		"suspend_detected",
-		"suspend_reverify_alive",
-		"suspend_reverify_replaced",
 		"tcp_connections",
-		"tier_degraded_scheduled",
-		"tier_expiring_scheduled",
 		"tier_heavy_scheduled",
-		"tier_retiring_skipped",
 		"total_streams_closed",
 		"total_streams_opened",
 		"udp_associations",

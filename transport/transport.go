@@ -114,7 +114,7 @@ var ErrDialRetired = errors.New("transport: pool retired during dial")
 var ErrPathUnavailable = errors.New("transport: path unavailable after probe")
 
 // ErrInternalDialTimeout 标记传输层自己的拨号预算先于调用方上下文到期。
-// 上层据此仍把这次写失败归为路径故障，即使调用方 ctx 在错误送达前也已经结束。
+// 它只用于避免把这次失败误归为调用方收尾；是否构成路径故障仍由传输层探针确认。
 var ErrInternalDialTimeout = errors.New("transport: internal dial timeout")
 
 type Stream interface {
@@ -148,10 +148,11 @@ type Attempt interface {
 	// ConnAlive 在本流所在连接上做存活探测；ok=false 表示实现无法把结果可靠归因到同一
 	// 物理连接，调用方按原样返回超时错误。
 	ConnAlive(ctx context.Context) (alive, known bool)
-	// Draining 报告槽位是否即将被驱逐，中继据此提前排空空闲流。
+	// Draining 报告本流所在代是否已封存并进入排空，中继据此提前排空空闲流。
 	Draining() bool
-	// Abort 封存本流所在代并触发路径确认探针。只有路径已被探针确认不可用时才返回
-	// handled=true；探针尚未完成或未配置时返回 false，由会话层按未处理收尾。
+	// AbortUnresponsive 只封存本流所在代；AbortDead 封存本代并报告一次连接级故障，
+	// 由传输层决定是否触发路径确认探针。只有路径已被探针确认不可用时才返回 handled=true；
+	// 探针尚未完成或未配置时返回 false，由会话层按未处理收尾。
 	Abort(disposition AbortDisposition) bool
 }
 
@@ -159,10 +160,11 @@ type OpenRequest struct {
 	Endpoint     string
 	Salt         string
 	HighPriority bool
-	// Probe 标记质量探针流：不进入槽位健康、重流、槽位字节与业务统计，不触发扩容，
-	// 只占用槽位防止回收并用于路径测量；200 响应须为 application/octet-stream，否则按端点不可用报错。
+	// Probe 标记质量探针流：不进入 heavy/degraded、代字节与业务统计，不在已有活跃代之间
+	// 触发扩容，只占用一个代防止回收并用于路径测量；200 响应须为 application/octet-stream，
+	// 否则按端点不可用报错。
 	Probe bool
-	// Target 是目标地址 "host:port"，从不参与调度，只用于把槽位增长事件归因到触发它的请求。
+	// Target 是目标地址 "host:port"，从不参与调度，只用于把新 generation 创建事件归因到触发它的请求。
 	Target string
 }
 
@@ -171,15 +173,16 @@ type OpenRequest struct {
 const MaxGrowEvents = 16
 
 type TransportStats struct {
-	// Conns 是当前代确实有连接信号的槽位数，不含已扩容但尚未拨号的空槽。
+	// Conns 是所有存活代（active/draining/closing）当前确实有连接信号的物理连接总数；
+	// 包含正在排空的旧代，不等于活跃代数量。
 	Conns                 int `json:"conns"`
 	ActiveStreams         int `json:"active_streams"`
 	PriorityActiveStreams int `json:"priority_active_streams"`
 	BulkActiveStreams     int `json:"bulk_active_streams"`
 	PriorityConns         int `json:"priority_conns"`
 	BulkConns             int `json:"bulk_conns"`
-	// PriorityConnsStatus 是 priority 池存活槽位状态摘要，元素形如 "<index>:<active>:<status>"；
-	// 列出全部 Live 槽位（可能多于 PriorityConns），不得用来推导 Conns。
+	// PriorityConnsStatus 是 priority 池全部存活代的状态摘要，元素形如 "<index>:<active>:<status>"；
+	// 包含正在排空的旧代，状态可组合为 "heavy+degraded+expiring"，不得用来推导 Conns。
 	PriorityConnsStatus string `json:"priority_conns_status,omitempty"`
 	// BulkConnsStatus 与 PriorityConnsStatus 同口径。
 	BulkConnsStatus string `json:"bulk_conns_status,omitempty"`
@@ -190,14 +193,14 @@ type TransportStats struct {
 	H3Conns         int          `json:"h3_conns,omitempty"`
 	H3ActiveStreams int          `json:"h3_active_streams,omitempty"`
 	H3State         diag.H3State `json:"h3_state,omitempty"`
-	// H3ConnsStatus 是 h3 存活槽位的状态摘要，元素形如 "<index>:<active>:<status>"；没有 h3 池时省略。
+	// H3ConnsStatus 是 h3 全部存活代的状态摘要，元素形如 "<index>:<active>:<status>"；没有 h3 池时省略。
 	H3ConnsStatus string `json:"h3_conns_status,omitempty"`
-	// H3Congestion 是当前存活 QUIC 连接上拥塞控制器的时点快照，h3 没建连接时为 nil。
+	// H3Congestion 是当前存活 QUIC 连接上拥塞控制器的时点快照，优先取 active 未封存代；h3 没建连接时为 nil。
 	H3Congestion *diag.CongestionStats `json:"h3_congestion,omitempty"`
 	// H3Upgrade 是 auto 模式 h3 升级判定的时点依据；显式 h2/h3 模式没有该快照。
 	H3Upgrade *diag.H3UpgradeStats `json:"h3_upgrade,omitempty"`
-	// GrowEvents 是最近的槽位增长事件，最新在前且至多 MaxGrowEvents 条，使连接数的突然
-	// 跳升可以归因到触发它的流量。
+	// GrowEvents 是最近的新 generation 创建事件，最新在前且至多 MaxGrowEvents 条；包含业务流
+	// 首次建代与轮换替换，不包含质量探针，使连接数的突然跳升可以归因到触发它的流量。
 	GrowEvents []diag.GrowEvent `json:"recent_grow_events,omitempty"`
 }
 

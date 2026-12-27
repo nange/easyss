@@ -2,7 +2,9 @@ package genpool
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -68,15 +70,26 @@ func TestDegradedGenerationIsSealedAndNewStreamUsesSuccessor(t *testing.T) {
 	})
 	t.Cleanup(func() { _ = p.Close(context.Background()) })
 
+	var calls atomic.Int32
+	p.degradedProbe = func(context.Context, *Lease) degradedProbeResult {
+		calls.Add(1)
+		return degradedProbeResult{verdict: degradedProbeSlow, speedBPS: 1}
+	}
 	first, _, err := p.Acquire(context.Background(), false)
 	require.NoError(t, err)
 	first.gen.heavy.Add(1)
 	first.AddReadBytes(1)
 	for range config.DegradedPersistCycles {
-		clock.Advance(config.HealthCheckInterval)
-		first.AddReadBytes(300 * 1024)
+		addLowThroughputSample(clock, first)
 	}
-	require.True(t, first.Draining(), "a degraded generation must stop taking new leases immediately")
+	waitDegradedProbeIdle(t, first.gen)
+	require.False(t, first.gen.degraded.Load(), "passive low throughput alone must not degrade")
+	require.EqualValues(t, 1, calls.Load())
+	advanceToNextSlowProbe(clock, first)
+	waitDegradedProbeIdle(t, first.gen)
+	require.Eventually(t, first.Draining, time.Second, time.Millisecond, "a degraded generation must stop taking new leases immediately")
+	require.True(t, first.gen.degraded.Load())
+	require.EqualValues(t, 2, calls.Load())
 
 	second, created, err := p.Acquire(context.Background(), false)
 	require.NoError(t, err)
@@ -89,7 +102,7 @@ func TestDegradedGenerationIsSealedAndNewStreamUsesSuccessor(t *testing.T) {
 	require.Equal(t, int32(1), first.gen.rt.(*fakeGeneration).closes.Load())
 }
 
-func TestDegradedNeedsSustainedLowThroughput(t *testing.T) {
+func TestDegradedNeedsActiveProbeConfirmation(t *testing.T) {
 	t.Parallel()
 	clock := newFakeClock()
 	f := &fakeFactory{}
@@ -99,26 +112,29 @@ func TestDegradedNeedsSustainedLowThroughput(t *testing.T) {
 	})
 	t.Cleanup(func() { _ = p.Close(context.Background()) })
 
+	var calls atomic.Int32
+	p.degradedProbe = func(context.Context, *Lease) degradedProbeResult {
+		calls.Add(1)
+		return degradedProbeResult{verdict: degradedProbeSlow, speedBPS: 1}
+	}
 	lease, _, err := p.Acquire(context.Background(), false)
 	require.NoError(t, err)
 	gen := lease.gen
-	gen.heavy.Add(1)
-	lease.AddReadBytes(1) // first heavy read establishes the sampling baseline
-	for i := range config.DegradedPersistCycles {
-		clock.Advance(config.HealthCheckInterval)
-		lease.AddReadBytes(300 * 1024)
-		if i+1 < config.DegradedPersistCycles {
-			require.False(t, gen.degraded.Load(), "one or two low intervals are not enough")
-		}
-	}
-	require.True(t, gen.degraded.Load(), "three sustained sub-threshold intervals must mark degraded")
-	require.True(t, gen.sealed.Load())
+	startSustainedLowThroughput(clock, lease)
+	require.False(t, gen.degraded.Load(), "three low passive intervals alone must not mark degraded")
+	waitDegradedProbeIdle(t, gen)
+	require.False(t, gen.degraded.Load(), "one slow active probe is not enough")
+	require.EqualValues(t, 1, calls.Load())
+	advanceToNextSlowProbe(clock, lease)
+	waitDegradedProbeIdle(t, gen)
+	require.True(t, gen.degraded.Load(), "two consecutive slow active probes must confirm degraded")
+	require.Eventually(t, gen.sealed.Load, time.Second, time.Millisecond)
 	lease.Release()
 	waitDone(t, gen)
 	require.Equal(t, int32(1), gen.rt.(*fakeGeneration).closes.Load())
 }
 
-func TestDegradedIgnoresReadGaps(t *testing.T) {
+func TestLongReadGapResetsPassiveLowCount(t *testing.T) {
 	t.Parallel()
 	clock := newFakeClock()
 	f := &fakeFactory{}
@@ -128,6 +144,9 @@ func TestDegradedIgnoresReadGaps(t *testing.T) {
 	})
 	t.Cleanup(func() { _ = p.Close(context.Background()) })
 
+	p.degradedProbe = func(context.Context, *Lease) degradedProbeResult {
+		return degradedProbeResult{verdict: degradedProbeFast, speedBPS: 1 << 20}
+	}
 	lease, _, err := p.Acquire(context.Background(), false)
 	require.NoError(t, err)
 	gen := lease.gen
@@ -143,6 +162,7 @@ func TestDegradedIgnoresReadGaps(t *testing.T) {
 
 	clock.Advance(3 * config.HealthCheckInterval)
 	lease.AddReadBytes(100 * 1024)
+	waitDegradedProbeIdle(t, gen)
 
 	gen.healthMu.Lock()
 	require.Zero(t, gen.low, "a long read gap must reset the baseline instead of counting as slow")

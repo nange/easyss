@@ -134,12 +134,12 @@ func (t *Transport) Open(ctx context.Context, req transport.OpenRequest) (transp
 	if dec.target == routeSecondary {
 		return t.openSecondary(ctx, req, dec)
 	}
-	return t.openPrimary(ctx, req, dec.stamp)
+	return t.openPrimary(ctx, req, dec.stamp, false)
 }
 
-// openPrimary 在 h2 上开流：开流阶段失败就是 h2 不可用，本次把错误如实返回，会话层按自己的
-// 重试预算重来时会直接走 h3。
-func (t *Transport) openPrimary(ctx context.Context, req transport.OpenRequest, stamp routeStamp) (transport.Attempt, error) {
+// openPrimary 在 h2 上开流：探针已确认 h2 路径不可用时，本次请求尚未写出 bootstrap，
+// 在本次尚未尝试过 h3 且重新路由给出救援时直接尝试 h3；其余错误如实返回。
+func (t *Transport) openPrimary(ctx context.Context, req transport.OpenRequest, stamp routeStamp, secondaryTried bool) (transport.Attempt, error) {
 	if t.closing() {
 		return nil, errClosed
 	}
@@ -151,6 +151,16 @@ func (t *Transport) openPrimary(ctx context.Context, req transport.OpenRequest, 
 		// 传输层的连接级错误只触发它自己的路径探针；failover 只消费探针确认后的结论。
 		if errors.Is(err, transport.ErrPathUnavailable) {
 			t.ctl.reportH2Failure(stamp, err)
+			if secondaryTried {
+				return nil, err
+			}
+			next := t.ctl.Route()
+			if next.err != nil {
+				return nil, next.err
+			}
+			if next.target == routeSecondary && next.rescue {
+				return t.openSecondary(ctx, req, next)
+			}
 		}
 		return nil, err
 	}
@@ -215,7 +225,7 @@ func (t *Transport) openSecondary(ctx context.Context, req transport.OpenRequest
 		}
 		t.ctl.reportH3Unavailable(err)
 		t.ctl.abandonUpgrade(stamp.upgradeEpoch, "h3 transport unavailable")
-		return t.openPrimary(ctx, req, stamp)
+		return t.openPrimary(ctx, req, stamp, true)
 	}
 	t.warnH3Once()
 	if t.closing() {
@@ -227,7 +237,7 @@ func (t *Transport) openSecondary(ctx context.Context, req transport.OpenRequest
 			return nil, err
 		}
 		t.ctl.reportUpgradeResult(stamp, false)
-		return t.openPrimary(ctx, req, stamp)
+		return t.openPrimary(ctx, req, stamp, true)
 	}
 	attempt := &watchAttempt{
 		Attempt:   stream,
@@ -425,7 +435,7 @@ func (s *watchAttempt) Write(p []byte) (int, error) {
 		}
 		s.reportRescue(false)
 		// 首记录都写不出去，说明这一代连接建不起来。报成 io.ErrClosedPipe 让会话层换一条流
-		// 重试，而 h2 已判死，重试自然落到 h3。错误原文保留在包装里。
+		// 重试；是否切到 h3 由传输层路径探针与 failover 决定。错误原文保留在包装里。
 		return n, fmt.Errorf("%w: %w", io.ErrClosedPipe, err)
 	}
 	s.observe(err)
@@ -445,7 +455,7 @@ func (s *watchAttempt) isTeardown(err error) bool {
 		return true
 	}
 	// 来源标记优先于调用方 ctx 的当前状态：拨号预算已先到期时，即使调用方随后也到期，
-	// 这次失败仍属于 h2 路径故障，不能因处理得晚而丢失。
+	// 也不能把这次失败当作调用方收尾；传输层已据此触发路径确认。
 	if errors.Is(err, transport.ErrInternalDialTimeout) {
 		return false
 	}
@@ -471,8 +481,8 @@ func (s *watchAttempt) observe(err error) {
 	if errors.Is(err, io.EOF) {
 		return
 	}
-	// onDead 为 nil 表示这一侧没有降级动作（h3 救援路径）：连接换代由连接池自己重拨，
-	// 这里什么都不做，绝不能对 nil 求值。
+	// onDead 为 nil 表示这一侧没有降级动作（h3 救援路径）：连接换代由 genpool 封存
+	// 当前代并新建代完成，这里什么都不做，绝不能对 nil 求值。
 	if s.onDead != nil && errors.Is(err, transport.ErrPathUnavailable) &&
 		!errors.Is(err, transport.ErrPoolRetired) && !errors.Is(err, transport.ErrDialRetired) {
 		s.reportConnectionFailure(err)

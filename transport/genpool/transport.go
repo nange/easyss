@@ -49,7 +49,8 @@ type namedPool struct {
 }
 
 // Transport implements transport.Transport with logical generations. Physical
-// connections, redials and socket teardown belong to the generation adapter.
+// connections and socket teardown belong to the generation adapter; one
+// generation permits one physical connection.
 type Transport struct {
 	serverURL  string
 	userAgent  string
@@ -84,6 +85,9 @@ func NewH2(cfg H2Config) (transport.Transport, error) {
 		protocol: config.ProtocolH2, onResponse: cfg.OnResponse, pools: pools, closeDone: make(chan struct{}),
 	}
 	t.path = newPathGuard(pathConfig{Clock: cfg.Priority.Clock, Probe: t.pathProbe()})
+	for i := range t.pools {
+		t.pools[i].pool.degradedProbe = t.probeDegraded
+	}
 	return t, nil
 }
 
@@ -133,7 +137,7 @@ func (t *Transport) Open(ctx context.Context, req transport.OpenRequest) (transp
 		}
 		return nil, err
 	}
-	if created {
+	if created && !req.Probe {
 		t.recordGrow(np.name, len(np.pool.Snapshot().Generations), req)
 	}
 	if !req.Probe {
@@ -304,17 +308,22 @@ func formatStatus(snap Snapshot) string {
 		if i > 0 {
 			b.WriteString(", ")
 		}
+		var flags []string
+		if g.Heavy > 0 {
+			flags = append(flags, "heavy")
+		}
+		if g.Degraded {
+			flags = append(flags, "degraded")
+		}
+		if g.Sealed {
+			flags = append(flags, "expiring")
+		}
 		status := "idle"
 		if g.Active > 0 {
 			status = "active"
 		}
-		if g.Degraded {
-			status = "degraded"
-		} else if g.Heavy > 0 {
-			status = "heavy"
-		}
-		if g.Sealed {
-			status = "expiring"
+		if len(flags) > 0 {
+			status = strings.Join(flags, "+")
 		}
 		b.WriteString(strconv.Itoa(g.Index))
 		b.WriteByte(':')
@@ -367,7 +376,11 @@ func (t *Transport) observeStreamError(lease *Lease, err error) error {
 	if err == nil {
 		return nil
 	}
-	if transport.IsConnectionFailure(err) {
+	if errors.Is(err, transport.ErrPoolRetired) || errors.Is(err, transport.ErrDialRetired) {
+		lease.Retire(false)
+		return err
+	}
+	if transport.IsConnectionFailure(err) || errors.Is(err, transport.ErrInternalDialTimeout) {
 		t.path.noteFailure()
 		lease.Retire(false)
 		var cf *transport.ConnectionFailureError
@@ -379,15 +392,12 @@ func (t *Transport) observeStreamError(lease *Lease, err error) error {
 		}
 		return err
 	}
-	if errors.Is(err, transport.ErrPoolRetired) || errors.Is(err, transport.ErrDialRetired) {
-		lease.Retire(false)
-	}
 	return err
 }
 
 // connAlive checks whether the same logical generation can still complete a
-// request. It deliberately does not claim anything about one physical socket
-// when the adapter may redial internally.
+// request; with one physical connection per generation the result is attributed
+// to that generation.
 func (t *Transport) connAlive(ctx context.Context, lease *Lease) (alive, ok bool) {
 	if t.probeToken == "" || ctx.Err() != nil {
 		return false, false
@@ -421,6 +431,7 @@ func (t *Transport) probePath(ctx context.Context) pathProbeOutcome {
 	defer lease.Release()
 	req, err := probeutil.HTTPRequest(ctx, http.MethodHead, t.serverURL, config.EndpointProbe, t.probeToken, t.userAgent)
 	if err != nil {
+		_ = lease.Retire(false)
 		return pathProbeInconclusive
 	}
 	stats.RecordSlotProbeHead()
@@ -434,7 +445,7 @@ func (t *Transport) probePath(ctx context.Context) pathProbeOutcome {
 		return pathProbeUnreachable
 	}
 	_ = resp.Body.Close()
-	if t.pools[0].pool.overLiveLimit() {
+	if !t.pools[0].pool.promoteProbe(lease.gen) {
 		_ = lease.Retire(false)
 	}
 	return pathProbeReachable
