@@ -17,9 +17,12 @@ import (
 	clientconfig "github.com/nange/easyss/v3/client/config"
 	"github.com/nange/easyss/v3/client/dns"
 	"github.com/nange/easyss/v3/client/router"
+	"github.com/nange/easyss/v3/client/session"
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/crypto"
 	"github.com/nange/easyss/v3/log"
+	"github.com/nange/easyss/v3/protocol"
+	"github.com/nange/easyss/v3/shaper"
 	utls "github.com/refraction-networking/utls"
 
 	"github.com/nange/easyss/v3/transport"
@@ -36,19 +39,15 @@ type Client struct {
 	router        *router.Router
 	transport     transport.Transport
 	masterKey     []byte
+	method        protocol.Method
 	dialer        atomic.Pointer[dialer.Dialer]
 	bound         atomic.Value // boundIface：直连拨号器当前绑定的接口
 	closeIdleDone chan struct{}
 	closeOnce     sync.Once
 	closed        atomic.Bool
 
-	// tunMode 是"路由表可能指向 TUN"：直连拨号据此绑定物理接口，未绑定就会回环进隧道。
-	// 它从 adopt 起为 true、拆除删完路由才清，比"引擎已开始转发"宽一个启停窗口。
-	tunMode atomic.Bool
-
-	// tunForwarding 是"引擎已开始转发"：forward DNS 只在它成立时放行上游查询，
-	// 否则查询只能从物理网卡直连解析。与 tunMode 的安全方向相反，不能合并。
-	tunForwarding atomic.Bool
+	// tunState 是单一运行期状态：Off/Armed/Forwarding 的转换由 SetTunState 校验。
+	tunState atomic.Uint32
 
 	// serverDomain 是服务端域名（字面 IP 时为空）；serverIPs 是 runner 预解析后注入的地址，
 	// dialWithConfig 优先拨它们，系统 DNS 坏掉或被污染时也能连上。
@@ -67,6 +66,16 @@ type boundIface struct {
 	name  string
 	index int
 }
+
+type TunState uint8
+
+const (
+	TunOff TunState = iota
+	// TunArmed：路由表可能指向 TUN，直连拨号必须绑定物理接口，但引擎尚未转发。
+	TunArmed
+	// TunForwarding：引擎已开始转发，forward DNS 可以放行上游查询。
+	TunForwarding
+)
 
 // 探测目标取 0.0.0.1 而非公网地址：TUN 的路由从 1.0.0.0/8 起，该网段永远路由到物理
 // 接口，绑到 TUN 设备会形成环路。
@@ -297,14 +306,22 @@ func New(cfg *clientconfig.ClientConfig) (*Client, error) {
 		cfg:           cfg,
 		router:        rt,
 		masterKey:     masterKey,
+		method:        protocol.MethodFromString(cfg.DefaultServer().Method),
 		serverDomain:  serverDomain,
 		fileWarn:      rt.CustomFileError(),
 		closeIdleDone: make(chan struct{}),
 	}
+	if client.method == 0 {
+		client.method = protocol.MethodAES256GCM
+	}
 	client.bound.Store(boundIface{})
-	// 播种直连拨号器的 TUN 状态：mobile 直接调用 runner.Run，没有托盘开关调 SetTunMode。
-	// tunForwarding 刻意不播种：没有会话发布"引擎已转发"时，forward DNS 必须保持拒答。
-	client.SetTunMode(cfg.Local.EnableTun2socks)
+	// mobile 直接调用 runner.Run，没有桌面会话发布 TUN 生命周期；按配置保守播种 Armed，
+	// 绝不播种 Forwarding（没有引擎时 forward DNS 必须拒答）。
+	initialTunState := TunOff
+	if cfg.Local.EnableTun2socks {
+		initialTunState = TunArmed
+	}
+	client.tunState.Store(uint32(initialTunState))
 
 	directIface := client.initDirectDialer()
 
@@ -785,20 +802,20 @@ func (c *Client) StartupWarning() error {
 	return c.fileWarn
 }
 
-func (c *Client) Transport() transport.Transport {
-	return c.transport
+func (c *Client) Method() protocol.Method {
+	return c.method
+}
+
+func (c *Client) NewSessionOpener(shaperCfg shaper.Config) *session.Opener {
+	return session.NewOpener(c.transport, c.masterKey, shaperCfg)
+}
+
+func (c *Client) TransportStats() transport.TransportStats {
+	return c.transport.Stats()
 }
 
 func (c *Client) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	return c.dialWithConfig(ctx, network, addr)
-}
-
-func (c *Client) MasterKey() []byte {
-	return c.masterKey
-}
-
-func (c *Client) Config() *clientconfig.ClientConfig {
-	return c.cfg
 }
 
 // 传输层无法重新打开，因此 Client 不能重启；调用方必须先关掉所有借用它的本地代理服务器。
@@ -832,24 +849,46 @@ func (c *Client) SetProxyRule(rule string) {
 	c.router.SetProxyRule(pr)
 }
 
-// SetTunMode 发布"路由表可能指向 TUN"：引擎建立之前就要置位，拆除删完路由之后才清。
-// 桌面端由 session 在 tunMu 内按实际安装的引擎发布，不要再从配置快照读偏好覆盖它。
-func (c *Client) SetTunMode(on bool) {
-	c.tunMode.Store(on)
+// SetTunState 只接受 Off→Armed→Forwarding→Armed→Off 的相邻转换；相同状态幂等。
+func (c *Client) SetTunState(state TunState) error {
+	for {
+		current := c.TunState()
+		if current == state {
+			return nil
+		}
+		if !validTunTransition(current, state) {
+			return fmt.Errorf("client: invalid TUN state transition %d -> %d", current, state)
+		}
+		if c.tunState.CompareAndSwap(uint32(current), uint32(state)) {
+			return nil
+		}
+	}
+}
+
+func validTunTransition(from, to TunState) bool {
+	switch from {
+	case TunOff:
+		return to == TunArmed
+	case TunArmed:
+		return to == TunOff || to == TunForwarding
+	case TunForwarding:
+		return to == TunArmed
+	default:
+		return false
+	}
+}
+
+func (c *Client) TunState() TunState {
+	return TunState(c.tunState.Load())
 }
 
 // TunModeEnabled 报告直连拨号是否必须绑定物理接口（不是引擎状态，也不是配置开关）。
 func (c *Client) TunModeEnabled() bool {
-	return c.tunMode.Load()
-}
-
-// SetTunForwarding 发布"引擎已开始转发"；只有 session 在 Manager.Start 成功后才置位。
-func (c *Client) SetTunForwarding(on bool) {
-	c.tunForwarding.Store(on)
+	return c.TunState() != TunOff
 }
 
 // TunForwardingEnabled 报告 TUN 是否真的在承载流量。forward DNS 读它：不成立时上游查询
 // 只能从物理网卡直连解析（DNS 泄漏），必须拒答而不是降级。
 func (c *Client) TunForwardingEnabled() bool {
-	return c.tunForwarding.Load()
+	return c.TunState() == TunForwarding
 }

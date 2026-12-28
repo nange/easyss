@@ -14,6 +14,7 @@ import (
 	"github.com/nange/easyss/v3/protocol"
 	"github.com/nange/easyss/v3/shaper"
 	"github.com/nange/easyss/v3/transport"
+	"github.com/nange/easyss/v3/tunnel"
 )
 
 // 自愈参数：测试可通过 Opener 字段把窗口缩到毫秒级；liveness 探测区分"连接已死"与
@@ -26,11 +27,9 @@ const (
 	bootstrapSettleTimeout   = 100 * time.Millisecond
 )
 
-// Session 是一次已建立的逻辑会话：调用方拿到数据面流和本会话密钥，后续加密读写、整形与
-// 中继由调用方完成。连接身份留在会话层内部，调用方只能问它是否即将被排空。
+// Session 是一次已建立的逻辑会话：加密记录、整形和中继所需的关闭能力都收在 Stream 内。
 type Session struct {
-	Stream transport.Stream
-	Keys   *crypto.StreamKeys
+	Stream *tunnel.ClientStream
 
 	attempt transport.Attempt
 }
@@ -45,6 +44,7 @@ func (s *Session) Draining() bool {
 type Opener struct {
 	tr        transport.Transport
 	masterKey []byte
+	shaperCfg shaper.Config
 	sendFault *sendFaultBreaker
 
 	maxAttempts     int
@@ -55,10 +55,11 @@ type Opener struct {
 	settleTimeout   time.Duration
 }
 
-func NewOpener(tr transport.Transport, masterKey []byte) *Opener {
+func NewOpener(tr transport.Transport, masterKey []byte, shaperCfg shaper.Config) *Opener {
 	return &Opener{
 		tr:              tr,
 		masterKey:       masterKey,
+		shaperCfg:       shaperCfg,
 		sendFault:       newSendFaultBreaker(),
 		maxAttempts:     bootstrapMaxAttempts,
 		faultRetries:    sendFaultRetries,
@@ -67,6 +68,17 @@ func NewOpener(tr transport.Transport, masterKey []byte) *Opener {
 		livenessTimeout: bootstrapLivenessTimeout,
 		settleTimeout:   bootstrapSettleTimeout,
 	}
+}
+
+func (o *Opener) TransportStats() transport.TransportStats {
+	return o.tr.Stats()
+}
+
+func (o *Opener) ServerAddr() string {
+	if d, ok := o.tr.(transport.ServerAddrDescriber); ok {
+		return d.ServerAddr()
+	}
+	return ""
 }
 
 // 手工拼装不经过整形器的预冲刷边界，必须自己校验额外帧的线上总长，保证明文能被 WriteRecord 接受。
@@ -248,7 +260,20 @@ func (o *Opener) Open(ctx context.Context, req Request) (*Session, error) {
 				log.Info("[STREAM] bootstrap recovered on a new connection",
 					"target", req.Target, "attempts", attempt)
 			}
-			return &Session{Stream: att, Keys: sk, attempt: att}, nil
+			shaperCfg := o.shaperCfg
+			if req.BatchWindowMS > 0 {
+				shaperCfg.BatchWindowMS = req.BatchWindowMS
+			}
+			stream, err := tunnel.NewClient(att, sk, tunnel.Config{
+				Method: req.Method,
+				Proto:  req.Proto,
+				Shaper: shaperCfg,
+			})
+			if err != nil {
+				_ = att.Close()
+				return nil, fmt.Errorf("tunnel client: %w", err)
+			}
+			return &Session{Stream: stream, attempt: att}, nil
 		}
 		lastErr = err
 		outcome := transport.ClassifyDelivery(err, connDead)

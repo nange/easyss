@@ -53,7 +53,7 @@ func TestDecodeXESRejectsBeforeDecoding(t *testing.T) {
 func TestOversizedXESHeaderFallsBack(t *testing.T) {
 	huge := strings.Repeat("A", config.ServerMaxHeaderBytes)
 
-	proxy := NewProxyHandler(ProxyHandlerConfig{
+	proxy := mustNewProxyHandler(t, ProxyHandlerConfig{
 		MasterKey: masterKeyForTest(),
 		Timeouts:  config.NewTimeouts(time.Second),
 	})

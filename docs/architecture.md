@@ -14,7 +14,8 @@
 
 - `App` 持有不可变配置快照和串行化的服务生命周期；实际 TUN 状态等运行期信息不能写回配置。服务器切换的停止、启动与回滚由同一路径串行处理，托盘只读会话状态。
 - 服务端域名预解析失败不阻止进程监听和重试；TUN 启动以预解析就绪为前提。重试和 helper 启动前需清 DNS 熔断/发现缓存；拨号优先使用预解析 IP，TLS 仍用原域名。
-- `transport` 包定义 `Transport`（`Open`/`CloseIdle`/`Stats`/`Close`）与 `Stream`、`Attempt` 接口：`Stream` 只含数据面读写、半关闭与关闭；`Attempt` 在 `Stream` 之上暴露 bootstrap 标记、响应等待、判活、排空提示与 `Abort(AbortDisposition)`。`ClassifyDelivery` 将 bootstrap 失败归类为 `DeliveryOutcome`，由 `client/session` 决定安全重试；`client/proxy` 只做接入、加密读写、整形与中继。诊断快照类型归属 `transport/diag`，`TransportStats` 只持有核心统计与诊断快照引用。
+- `transport` 包定义 `Transport`（`Open`/`CloseIdle`/`Stats`/`Close`）与 `Stream`、`Attempt` 接口：`Stream` 只含数据面读写、半关闭与关闭；`Attempt` 在 `Stream` 之上暴露 bootstrap 标记、响应等待、判活、排空提示与 `Abort(AbortDisposition)`。`ClassifyDelivery` 将 bootstrap 失败归类为 `DeliveryOutcome`，由 `client/session` 决定安全重试；`client/proxy` 只做接入、本地协议与中继，握手后的记录加密、整形和语义帧过滤由 `tunnel` 组合。诊断快照类型归属 `transport/diag`，`TransportStats` 只持有核心统计与诊断快照引用。
+- `client.Client` 只暴露运行能力：有效加密方法、会话 opener、传输统计、路由/拨号与 TUN 查询；密钥和底层 transport 不离开 Client。TUN 运行期状态只有 `Off`/`Armed`/`Forwarding`，只允许相邻转换，`Forwarding` 必须从 `Armed` 进入。
 - 传输生命周期只由 `transport/genpool` 与各协议适配器承担。`genpool` 的逻辑代是容量、回收和物理连接单位：**一代只允许一条物理连接，禁止代内第二次拨号或透明重拨**；supervisor 在单把锁内拥有当前代、租约、拨号准入、期限、总存活代上限与关闭状态。`Acquire` 与封存原子，租约固定绑定一代直到适配器 `RoundTrip` 返回且响应体读完或关闭；`Retire` 只停止新租约并让旧租约自然排空，租约归零后适配器 `Close` 恰调用一次；停服强制关闭全部代并等待 `Done`。空闲、寿命或字节预算到期只封存当前代，后继代承接新流；适配器标记 `Available=false` 的代不再发新租约。`MaxLiveGenerations` 同时统计 active、draining 与 closing 的普通代，达到硬上限后新请求等待容量，不继续拨号；单飞探针创建临时代，确认成功前不参与普通业务调度，成功后若普通活跃代已满或超过存活上限就立即退役，不把额外连接留作正常代。`CloseIdle` 只是可忽略的即时回收提示，注入时钟的期限驱动是正常回收路径。
 - 计划轮换在 h2/h3 共用同一语义：空闲、寿命或字节预算到期封存当前代，后继代承接新流，旧代在租约归零后关闭；`/stats` 将已封存代显示为 `expiring`（可与 `heavy`/`degraded` 组合），它不是独立调度状态。h2 额外启用 heavy/degraded 软调度：单条业务流累计读写达到 1MB，或达到 300KB 且存活至少 5 秒，就把所在代标记为 heavy；新流优先使用非 heavy 且未 degraded 的活跃代，有余量时增长新代，达到容量上限时 heavy 仍可回退复用。degraded 只评估承载 heavy 流的 h2 代：按读取事件采样下行吞吐，仅当相邻样本间隔在 5–10 秒时计入，连续 3 个周期低于 80KB/s 只产生怀疑；随后在同一代连接上 GET `/v3/probe` 下载服务端预生成载荷并测响应体 goodput。探测 fast 不降级，进入静默窗口并暂停停滞检查，直到新的读取事件重新启动采样；连续 2 次 slow 才确认并封存该代，旧流继续、最后一个租约释放后退役；无结论按退避重试。收到合法探测响应后，超时或未读完载荷按 slow，完整载荷才按 goodput 判 fast/slow；非 EOF 的读取错误仍按无结论处理。读取长间隔重设基线；尚未被 fast 探测确认时，同一代仍有 heavy 流的情况下由定时检查发现无读事件的停滞并触发同一主动确认。探测不可用或服务端不支持时不自动 degraded，只保留 heavy 隔离。degraded 不触发路径探针、不切 h3；业务新流不会选择 degraded 代，容量不足时等待而不是复用 degraded 连接。h3 不启用 heavy/degraded，继续使用 QUIC 自身拥塞控制。
 - 协议默认 `auto`：从 HTTP/2 起步，启动后按服务端 Alt-Svc 与 `/v3/probe` 质量做一次成对判定；升级到 h3 后不再周期复核，仅 h3 不可用时经故障归因探测回退，h2 判死时由 h3 救援。判定保持 h2 时，off 常态只周期测 h2，h2 goodput 低于 256KiB/s 或探针失败才在同一探针任务内追加 h3，h3 达到质量条件则试用升级。h2 `Open` 拿到探针确认的 `ErrPathUnavailable` 时，会在当前请求内按新路由尝试 h3 救援（此时尚未写出 bootstrap），不把失败留给下一次请求；其他错误不切换。探针、冷却、升级相位与恢复任务只由 `failover` 控制器独占，使用单个管理循环与状态锁推进；结果按任务 ID 与路由戳校验，迟到结果不改变当前相位。路径恢复先原子切换新流路由并封存旧范围的代，不等待旧代物理关闭；仍承担服务的 fallback 不纳入旧范围。关闭命令错误、明确取消和未知结果不直接计为路径故障。
@@ -26,17 +27,19 @@
 
 - 应用帧在 HTTP/2 或 HTTP/3 stream 内传输，类型为 `HANDSHAKE`、`DATA`、`DATAGRAM`、`FIN`、`RST`、`PADDING`、`COVER`；`CryptoRecord` 是 `cipher_len + ciphertext` 的加密记录边界。帧与记录格式属于双端线格式契约，修改时需同步两端实现和测试。
 - 握手先用主密钥派生的 bootstrap 密钥（AES-256-GCM），再协商会话 AEAD；会话按方向用 HKDF 派生独立密钥和计数器 nonce。认证失败不得进入业务处理。
+- 握手完成后的应用帧流由 `tunnel` 独占：调用方只收发语义帧（`DATA`/`DATAGRAM`/`FIN`/`RST`），`PADDING`/`COVER` 在内部过滤，并按 TCP/UDP/ICMP 校验帧类型；`Authenticated` 报告是否已成功认证过记录。关闭写入器会 flush 并等待已分配写入，关闭底层流负责解除阻塞，两者是独立动作。`StreamKeys` 按 phase、direction 与读写角色一次性占用，重复构造同一计数器返回错误。
 - `shaper` 只做分桶填充、cover 流量与批量写出，不改变帧语义；其配置和其它跨端配置共用同一类型与归一化入口。
 
 ## 服务端、端点与回落
 
 - 业务端点是 `POST /v3/tcp`、`/v3/udp`、`/v3/icmp`，要求 HTTP/2 及以上（拒绝 HTTP/1.1）；`GET/POST /v3/probe` 需要能力令牌，成功返回 `application/octet-stream`，供路径质量探测。其余请求由 fallback 作为普通静态站/反代响应，允许 HTTP/1.1。HTTP 服务端在 TCP 与 H3 入口统一发送 `Server: Caddy`；H1、H2、H3 的请求头大小配置均为 Caddy 默认的 16KiB，Go 对 H1/H2 附加的协议余量保持不变。
-- fallback 对同一路径的未认证失败必须共用同一响应，不能按失败原因泄露可区分状态；只有已证明持有主密钥的拒绝，或普通静态站也会给出的状态，才可使用真实错误码。握手 404 同时可能来自未认证回落与已认证端点不匹配，客户端不得据此断言口令正确。服务端自己生成的默认错误响应遵循 Caddy：只有状态码和空正文，静态文件的方法限制另带 `Allow`。自动生成页面按 Caddy clean-URL 站点（`try_files {path} {path}.html`）模型处理：资源存在性先于方法检查，已知资源只接受 GET/HEAD，非根尾斜杠与未知路径返回 404；普通文件直出的 Linux 308 / Windows 400 不属于该模型。文件头、条件请求、Range、multipart 和 416 由 Go 的 `http.ServeContent` 产生，ETag 使用 Caddy 的 base36 时间戳与长度格式。客户端把探针端点的 404/405 判为探针不可用，429 单独归为限流；200 响应只有 `application/octet-stream` 才是有效载荷，其余非 200 不据此判定端点不存在。`/v3/probe` 的载荷尺寸由服务端决定，客户端按媒体类型而非固定长度识别。
+- fallback 对同一路径的未认证失败必须共用同一响应，不能按失败原因泄露可区分状态；只有已证明持有主密钥的拒绝，或普通静态站也会给出的状态，才可使用真实错误码。握手 404 同时可能来自未认证回落与已认证端点不匹配，客户端不得据此断言口令正确。服务端自己生成的默认错误响应遵循 Caddy：只有状态码和空正文，静态文件的方法限制另带 `Allow`。自动生成页面按 Caddy clean-URL 站点（`try_files {path} {path}.html`）模型处理：资源存在性先于方法检查，已知资源只接受 GET/HEAD，非根尾斜杠与未知路径返回 404；普通文件直出的 Linux 308 / Windows 400 不属于该模型。文件头、条件请求、Range、multipart 和 416 由 Go 的 `http.ServeContent` 产生，ETag 使用 Caddy 的 base36 时间戳与长度格式。客户端把探针端点的 404/405 判为探针不可用，429 单独归为限流；200 响应只有 `application/octet-stream` 才是有效载荷，其余非 200 不据此判定端点不存在。`/v3/probe` 的载荷尺寸由服务端决定，客户端按媒体类型而非固定长度识别。fallback 由服务端组合根显式创建并传入代理与探针 handler，不设包级内置实例。
 - 服务端在握手阶段解析并校验目标地址，成功时后续只拨已校验的 IP；解析失败时由拨号层重新解析并再次校验。两条路径都拒绝私网、环回和保留地址，避免 DNS rebinding；`next_proxy` 把域名交给上游解析是已接受的例外。
 
 ## DNS 与规则
 
 - 客户端 DNS 拦截统一决定屏蔽、IPv6 策略、缓存、直连或代理，UDP/TCP 仅在投递方式上不同。缓存只覆盖完整、可复用的 A/AAAA 应答；IPv6 被禁用时 AAAA 在本地返回 NODATA，不走上游也不写缓存；截断、缺少权威依据或非正常 Rcode 的结果不缓存。
+- 在线 DNS 查询的上游选择由 `client/dns.Upstreams` 独占：内置优先/系统兜底、并发竞速、超时、EDNS0 规范化、熔断和应答分类只实现一次。熔断三态为：健康时内置优先；熔断且有系统兜底时跳过内置；熔断且无兜底时重试内置。转发路径只接受 `NOERROR`/`NXDOMAIN` 并优先正应答；直连路径可以返回任意格式正确应答，但只有 `NOERROR`/`NXDOMAIN` 清除熔断，非权威应答不改变健康状态；系统 DNS 失效只在兜底列表按当前策略没有可用应答时触发。每次请求变化的解析器列表不参与全局熔断。预解析与服务器 IPv6 发现仍按“应答含所需记录”串行判定，不进入在线查询的竞速池。
 - 上游 DNS 路由按 QNAME 判断，不按解析器地址，也不只针对 A/AAAA。同一会话换域名时可重新选路，但先建立新连接成功后再替换旧连接。`next_proxy` 可从 DNS 应答学习域名与 IP。
 - `enable_forward_dns` 只用于路由器透明代理，启动期要求存在本地 SOCKS5 入口，但不要求当时开启 TUN。转发器把 LAN 查询送回 TUN，自身不做屏蔽或缓存；只有 TUN 正在转发时才应答，否则返回 REFUSED。它的系统 DNS 回退必须排除自身以免递归；移动端没有 TUN 会话，应拒绝该选项。
 - 内置 DNS 熔断只在存在系统 DNS 兜底时跳过内置池；网络变化后要能丢弃旧的系统 DNS 发现结果，重新发现当前可用的解析器。

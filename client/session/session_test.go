@@ -12,6 +12,7 @@ import (
 
 	"github.com/nange/easyss/v3/crypto"
 	"github.com/nange/easyss/v3/protocol"
+	"github.com/nange/easyss/v3/shaper"
 	"github.com/nange/easyss/v3/transport"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -248,7 +249,7 @@ func TestOpen_NotDeliveredErrorRetriesOnFreshStream(t *testing.T) {
 
 			bs, err := o.Open(context.Background(), testTCPRequest("example.com:443"))
 			require.NoError(t, err, "expected success after retry, got")
-			defer bs.Stream.Close() //nolint:errcheck
+			defer closeTestSession(bs)
 
 			assert.Equal(t, 2, tr.openCalls(), "Open calls = %d, want 2 (a request proven not delivered may retry)", tr.openCalls())
 			{
@@ -277,7 +278,7 @@ func TestOpen_LateResponseKeepsAliveConnection(t *testing.T) {
 
 	bs, err := o.Open(context.Background(), testTCPRequest("example.com:443"))
 	require.NoError(t, err, "expected the alive connection to be kept, got")
-	defer bs.Stream.Close() //nolint:errcheck
+	defer closeTestSession(bs)
 
 	assert.Equal(t, 1, tr.openCalls(), "expected 1 Open call (no retry for an alive connection), got %d", tr.openCalls())
 	{
@@ -492,8 +493,8 @@ func TestSessionDrainingForwardsAttemptSignal(t *testing.T) {
 		bs, err := o.Open(context.Background(), testTCPRequest("example.com:443"))
 		require.NoError(t, err, "unexpected error")
 		require.Equal(t, draining, bs.Draining(), "Draining() = %v, want %v", bs.Draining(), draining)
-		require.Same(t, first, bs.Stream, "Session.Stream must be the established attempt")
-		_ = bs.Stream.Close()
+		require.Same(t, first, bs.attempt, "Session must retain the established attempt")
+		closeTestSession(bs)
 	}
 }
 
@@ -504,7 +505,7 @@ func TestOpen_ResponseReadyNoRetry(t *testing.T) {
 
 	bs, err := o.Open(context.Background(), testTCPRequest("example.com:443"))
 	require.NoError(t, err, "unexpected error")
-	defer bs.Stream.Close() //nolint:errcheck
+	defer closeTestSession(bs)
 
 	assert.Equal(t, 1, tr.openCalls(), "expected 1 Open call, got %d", tr.openCalls())
 	{
@@ -565,7 +566,7 @@ func TestOpen_WriteFailureFallbackSettlesBeforeCloseIdle(t *testing.T) {
 
 	bs, err := o.Open(context.Background(), testTCPRequest("example.com:443"))
 	require.NoError(t, err, "expected success after retry, got")
-	defer bs.Stream.Close() //nolint:errcheck
+	defer closeTestSession(bs)
 
 	assert.Equal(t, 2, tr.openCalls(), "Open calls = %d, want 2", tr.openCalls())
 	{
@@ -670,7 +671,12 @@ func newTestOpener(tr transport.Transport) *Opener {
 	for i := range key {
 		key[i] = byte(i + 1)
 	}
-	return NewOpener(tr, key)
+	return NewOpener(tr, key, shaper.Config{})
+}
+
+func closeTestSession(s *Session) {
+	_ = s.Stream.CloseWriter()
+	_ = s.Stream.CloseTransport()
 }
 
 func testTCPRequest(target string) Request {
@@ -689,7 +695,7 @@ func TestOpen_SuccessFirstTry(t *testing.T) {
 	require.NoError(t, err, "unexpected error")
 	require.NotNil(t, bs, "expected non-nil Session")
 	assert.Equal(t, 1, tr.openCalls(), "expected 1 Open call, got %d", tr.openCalls())
-	defer bs.Stream.Close() //nolint:errcheck
+	defer closeTestSession(bs)
 }
 
 // TestOpen_BootstrapWriteTimeout 验证满载导致首记录写被流额度堵住时会在写超时内返回：
@@ -727,7 +733,7 @@ func TestOpen_RetryOnErrClosedPipe(t *testing.T) {
 	require.NoError(t, err, "expected success after retry, got")
 	require.NotNil(t, bs, "expected non-nil Session")
 	assert.Equal(t, 2, tr.openCalls(), "expected 2 Open calls, got %d", tr.openCalls())
-	defer bs.Stream.Close() //nolint:errcheck
+	defer closeTestSession(bs)
 }
 
 // TestOpen_WriteFailureRetiresGenerationWithoutClosingConnection 验证写失败
@@ -740,7 +746,7 @@ func TestOpen_WriteFailureRetiresGenerationWithoutClosingConnection(t *testing.T
 
 	bs, err := o.Open(context.Background(), testTCPRequest("example.com:443"))
 	require.NoError(t, err, "expected success after retry, got")
-	defer bs.Stream.Close() //nolint:errcheck
+	defer closeTestSession(bs)
 
 	assert.Equal(t, 2, tr.openCalls(), "Open calls = %d, want 2", tr.openCalls())
 	{
@@ -776,7 +782,7 @@ func TestOpen_WriteFailureFromRetiredPoolRetriesWithoutRetire(t *testing.T) {
 
 			bs, err := o.Open(context.Background(), testTCPRequest("example.com:443"))
 			require.NoError(t, err, "expected success after retry, got")
-			defer bs.Stream.Close() //nolint:errcheck
+			defer closeTestSession(bs)
 
 			assert.Equal(t, 2, tr.openCalls(), "Open calls = %d, want 2", tr.openCalls())
 			{
@@ -951,7 +957,7 @@ func TestOpen_FreshSaltPerAttempt(t *testing.T) {
 
 	bs, err := o.Open(context.Background(), testTCPRequest("example.com:443"))
 	require.NoError(t, err, "unexpected error")
-	defer bs.Stream.Close() //nolint:errcheck
+	defer closeTestSession(bs)
 
 	wrapped.mu.Lock()
 	defer wrapped.mu.Unlock()

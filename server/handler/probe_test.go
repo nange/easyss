@@ -36,7 +36,7 @@ func newTestProbeHandler(t *testing.T) (*ProbeHandler, string, []byte) {
 		_, err := io.ReadFull(rand.Reader, payload)
 		require.NoError(t, err)
 	}
-	h, err := NewProbeHandler(masterKey, payload, nil)
+	h, err := NewProbeHandler(masterKey, payload, newTestFallback(t))
 	require.NoError(t, err)
 	return h, token, payload
 }

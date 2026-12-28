@@ -404,7 +404,7 @@ func (s *Server) Start() error {
 		log.Info("[SERVER] next proxy configured", "url", cfg.NextProxy.URL, "udp", cfg.NextProxy.EnableUDP, "all_host", cfg.NextProxy.AllHost)
 	}
 
-	proxyHandler := handler.NewProxyHandler(handler.ProxyHandlerConfig{
+	proxyHandler, err := handler.NewProxyHandler(handler.ProxyHandlerConfig{
 		MasterKey:             masterKey,
 		AllowedMethods:        srvCfg.GetAllowedMethods(),
 		Timeouts:              timeouts,
@@ -413,6 +413,9 @@ func (s *Server) Start() error {
 		Fallback:              fallback,
 		DisableFailurePenalty: srvCfg.DisableFailurePenalty,
 	})
+	if err != nil {
+		return fmt.Errorf("proxy handler: %w", err)
+	}
 
 	probePayload := make([]byte, config.ProbePayloadSize)
 	if _, err := io.ReadFull(rand.Reader, probePayload); err != nil {

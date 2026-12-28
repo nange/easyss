@@ -350,35 +350,6 @@ func NewFallback(cfg FallbackConfig, opts ...FallbackOption) (*Fallback, error) 
 	return fb, nil
 }
 
-// 生产路径下只由 builtinFallback 在 sync.Once 内写一次，测试用 setBuiltinFallbackForTest
-// 注入固定种子的实例。
-var (
-	builtinFallbackOnce sync.Once
-	builtinFallbackPtr  *Fallback
-)
-
-// 供未注入 Fallback 的 handler（例如零值 ProxyHandler）兜底使用，保证一个进程内只诞生
-// 一次身份。
-func builtinFallback() *Fallback {
-	builtinFallbackOnce.Do(func() {
-		if builtinFallbackPtr == nil {
-			fb, err := NewFallback(FallbackConfig{})
-			if err != nil {
-				// FallbackConfig{} 只会在内嵌资源损坏时失败，不能静默降级。
-				panic(fmt.Sprintf("fallback builtin init: %v", err))
-			}
-			builtinFallbackPtr = fb
-		}
-	})
-	return builtinFallbackPtr
-}
-
-// 必须在没有并发调用 builtinFallback 时调用。
-func setBuiltinFallbackForTest(fb *Fallback) {
-	builtinFallbackOnce = sync.Once{}
-	builtinFallbackPtr = fb
-}
-
 const (
 	// 达到上限后新路径直接渲染而不缓存，缓存因此不会无限增长。
 	maxCachedFallbackPages = 320

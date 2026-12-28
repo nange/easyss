@@ -233,7 +233,7 @@ func TestUDPProxyRelayTunnelsEachPayloadOnce(t *testing.T) {
 	ue, ok := srv.udp.exchangeFor(key)
 	require.True(t, ok, "exchange was not registered")
 	{
-		err := ue.tx.Flush()
+		err := ue.sess.Stream.Flush()
 		require.NoError(t, err, "flush shaper")
 	}
 

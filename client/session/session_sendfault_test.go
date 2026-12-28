@@ -40,7 +40,7 @@ func TestOpen_LocalSendFaultRetiresAndBacksOff(t *testing.T) {
 	start := time.Now()
 	bs, err := o.Open(context.Background(), testTCPRequest("example.com:443"))
 	require.NoError(t, err, "expected success after the fault window, got")
-	defer bs.Stream.Close() //nolint:errcheck
+	defer closeTestSession(bs)
 
 	{
 		elapsed := time.Since(start)
@@ -99,7 +99,7 @@ func TestOpen_LocalSendFaultFallsBackToCloseIdle(t *testing.T) {
 
 	bs, err := o.Open(context.Background(), testTCPRequest("example.com:443"))
 	require.NoError(t, err, "expected success after retry, got")
-	defer bs.Stream.Close() //nolint:errcheck
+	defer closeTestSession(bs)
 
 	{
 		got := tr.closeIdleCalls()
@@ -116,7 +116,7 @@ func TestOpen_RetireNoOpFallsBackToCloseIdle(t *testing.T) {
 
 	bs, err := o.Open(context.Background(), testTCPRequest("example.com:443"))
 	require.NoError(t, err, "expected success after retry, got")
-	defer bs.Stream.Close() //nolint:errcheck
+	defer closeTestSession(bs)
 
 	{
 		got := tr.closeIdleCalls()
@@ -165,7 +165,7 @@ func TestOpen_WaitsOutSharedFaultWindow(t *testing.T) {
 	start := time.Now()
 	bs, err := o.Open(context.Background(), testTCPRequest("example.com:443"))
 	require.NoError(t, err, "unexpected error")
-	defer bs.Stream.Close() //nolint:errcheck
+	defer closeTestSession(bs)
 
 	{
 		elapsed := time.Since(start)
@@ -188,7 +188,7 @@ func TestOpen_RecoveryReleasesWaitingStream(t *testing.T) {
 		go func() {
 			bs, err := o.Open(context.Background(), testTCPRequest("example.com:443"))
 			if err == nil {
-				bs.Stream.Close() //nolint:errcheck
+				closeTestSession(bs)
 			}
 			done <- err
 		}()
@@ -234,7 +234,7 @@ func TestOpen_UnclassifiedWriteErrorKeepsGlobalFallback(t *testing.T) {
 
 	bs, err := o.Open(context.Background(), testTCPRequest("example.com:443"))
 	require.NoError(t, err, "expected success after retry, got")
-	defer bs.Stream.Close() //nolint:errcheck
+	defer closeTestSession(bs)
 
 	{
 		got := tr.closeIdleCalls()
@@ -306,7 +306,7 @@ func runBootstrapBurst(t *testing.T, o *Opener, tr *sendFaultBurstTransport, wav
 		wg.Go(func() {
 			bs, err := o.Open(context.Background(), testTCPRequest("example.com:443"))
 			if err == nil {
-				bs.Stream.Close() //nolint:errcheck
+				closeTestSession(bs)
 			}
 			errs <- err
 		})
@@ -424,7 +424,7 @@ func TestOpen_SendFaultOutlastsShortOutage(t *testing.T) {
 		wg.Go(func() {
 			bs, err := o.Open(context.Background(), testTCPRequest("example.com:443"))
 			if err == nil {
-				bs.Stream.Close() //nolint:errcheck
+				closeTestSession(bs)
 			}
 			errs <- err
 		})

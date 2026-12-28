@@ -143,7 +143,7 @@ func TestUDPExchangeNoTimeoutWhenDisabled(t *testing.T) {
 // Send 只会得到 ErrClosed，查询被静默丢弃。
 func TestUDPResponseTimeoutSkipsFreshExchange(t *testing.T) {
 	const timeout = time.Second
-	ue := &UDPExchange{stream: newBlockingStream()}
+	ue := newUDPExchangeForTest(newBlockingStream())
 	var lastRecv atomic.Int64
 
 	lastRecv.Store(time.Now().UnixNano())

@@ -19,12 +19,12 @@ import (
 // 在复用的交换上再发一次。
 func TestCreateExchangeReusesRegisteredEntry(t *testing.T) {
 	existingStream := newBlockingStream()
-	existing := &UDPExchange{stream: existingStream}
+	existing := newUDPExchangeForTest(existingStream)
 	var opens atomic.Int32
 	p := newUDPPool(udpPoolOptions{
 		OpenExchange: func(context.Context, string, []byte) (*UDPExchange, error) {
 			opens.Add(1)
-			return &UDPExchange{stream: newBlockingStream()}, nil
+			return newUDPExchangeForTest(newBlockingStream()), nil
 		},
 	})
 	p.exchanges["client_target"] = existing
@@ -45,12 +45,12 @@ func TestCreateExchangeReusesRegisteredEntry(t *testing.T) {
 // receiveLoop。入口快路径会遮蔽复用分支，所以这里直接走 acquireExchangeFlight。
 func TestAcquireExchangeFlightReuseIsNotCreated(t *testing.T) {
 	existingStream := newBlockingStream()
-	existing := &UDPExchange{stream: existingStream}
+	existing := newUDPExchangeForTest(existingStream)
 	var opens atomic.Int32
 	p := newUDPPool(udpPoolOptions{
 		OpenExchange: func(context.Context, string, []byte) (*UDPExchange, error) {
 			opens.Add(1)
-			return &UDPExchange{stream: newBlockingStream()}, nil
+			return newUDPExchangeForTest(newBlockingStream()), nil
 		},
 	})
 	p.exchanges["client_target"] = existing
@@ -71,7 +71,7 @@ func TestAcquireExchangeFlightReuseIsNotCreated(t *testing.T) {
 // 丢弃的流上发过一遍；两者都不能做，关掉新交换并报错。
 func TestCreateExchangeRefusesRegistrationDuringFlight(t *testing.T) {
 	existingStream := newBlockingStream()
-	existing := &UDPExchange{stream: existingStream}
+	existing := newUDPExchangeForTest(existingStream)
 	freshStream := newBlockingStream()
 
 	p := newUDPPool(udpPoolOptions{})
@@ -79,7 +79,7 @@ func TestCreateExchangeRefusesRegistrationDuringFlight(t *testing.T) {
 		p.mu.Lock()
 		p.exchanges["client_target"] = existing
 		p.mu.Unlock()
-		return &UDPExchange{stream: freshStream}, nil
+		return newUDPExchangeForTest(freshStream), nil
 	}
 
 	_, err := p.createExchange(context.Background(), "client_target", "target:53", []byte("q"), new(int))
@@ -102,7 +102,7 @@ func TestAcquireExchangeSharedFlightCreatesOnce(t *testing.T) {
 			OpenExchange: func(context.Context, string, []byte) (*UDPExchange, error) {
 				opens.Add(1)
 				<-releaseOpen
-				return &UDPExchange{stream: newBlockingStream()}, nil
+				return newUDPExchangeForTest(newBlockingStream()), nil
 			},
 		})
 
@@ -155,7 +155,7 @@ func TestAcquireExchangeRefusesAfterClose(t *testing.T) {
 	stream := newBlockingStream()
 	p := newUDPPool(udpPoolOptions{
 		OpenExchange: func(context.Context, string, []byte) (*UDPExchange, error) {
-			return &UDPExchange{stream: stream}, nil
+			return newUDPExchangeForTest(stream), nil
 		},
 	})
 	p.close()
@@ -275,9 +275,9 @@ func TestRemoveExchangeKeepsReplacement(t *testing.T) {
 	p := newUDPPool(udpPoolOptions{})
 
 	oldStream := newBlockingStream()
-	old := &UDPExchange{stream: oldStream}
+	old := newUDPExchangeForTest(oldStream)
 	replacementStream := newBlockingStream()
-	replacement := &UDPExchange{stream: replacementStream}
+	replacement := newUDPExchangeForTest(replacementStream)
 
 	p.exchanges["client_target"] = replacement
 	p.removeExchange("client_target", old)
@@ -303,7 +303,7 @@ func TestAddUDPRelayRefusesAfterClose(t *testing.T) {
 func TestRemoveExchangeDeletesOwnEntry(t *testing.T) {
 	p := newUDPPool(udpPoolOptions{})
 	stream := newBlockingStream()
-	ue := &UDPExchange{stream: stream}
+	ue := newUDPExchangeForTest(stream)
 	p.exchanges["client_target"] = ue
 
 	p.removeExchange("client_target", ue)

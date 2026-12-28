@@ -66,6 +66,10 @@ func (s *teardownTestShaper) Close() error {
 	return nil
 }
 
+func (s *teardownTestShaper) CloseWriter() error {
+	return s.Close()
+}
+
 // TestTeardownSessionLeavesFastTeardownAlone 固定正常收尾不设写截止时间：reset 会让
 // 已经排队但尚未送达的响应尾部被截断。
 func TestTeardownSessionLeavesFastTeardownAlone(t *testing.T) {
@@ -178,7 +182,7 @@ func TestServeHTTP_HandlerExitsWhenResponseIsNotRead(t *testing.T) {
 	deps.resolve = func(context.Context, string) ([]netip.Addr, error) {
 		return []netip.Addr{netip.MustParseAddr(testPublicV4)}, nil
 	}
-	h := newProxyHandlerWithDeps(ProxyHandlerConfig{
+	h := mustNewProxyHandlerWithDeps(t, ProxyHandlerConfig{
 		MasterKey:        masterKey,
 		AllowedMethods:   []string{protocol.MethodAES256GCM.String()},
 		Timeouts:         config.Timeouts{Base: time.Second, StreamIdle: idleTimeout},
@@ -242,20 +246,21 @@ func TestDialFailureWithEOFStillRequestsRST(t *testing.T) {
 		require.NoError(t, err)
 		s2cWriter, err := sk.NewWriter(io.Discard, crypto.DirS2C, protocol.MethodAES256GCM)
 		require.NoError(t, err)
+		stream := &testFrameStream{reader: dr, writer: shaper.New(s2cWriter, shaper.Config{})}
 
 		h := newTCPHandler(config.Timeouts{Base: time.Second, StreamIdle: time.Second}, nil, defaultOutboundDeps())
 		h.dialContext = func(context.Context, string, string) (net.Conn, error) { return nil, io.EOF }
 
-		res := h.Handle(t.Context(), dr, shaper.New(s2cWriter, shaper.Config{}), testPublicV4+":443", func() {})
+		res := h.Handle(t.Context(), stream, testPublicV4+":443", func() {})
 		assertDialFailureWantsRST(t, res)
 	})
 
 	t.Run("udp", func(t *testing.T) {
 		h := newUDPHandler(config.Timeouts{Base: time.Second, UDPIdle: time.Second}, nil, defaultOutboundDeps())
 		h.dial.direct = func(context.Context, string, string) (net.Conn, error) { return nil, io.EOF }
-		dr, s2c := newClientStream(t, bytes.NewReader(nil), io.Discard)
+		stream := newClientStream(t, bytes.NewReader(nil), io.Discard)
 
-		res := h.Handle(t.Context(), dr, s2c, testPublicV4+":443", func() {})
+		res := h.Handle(t.Context(), stream, testPublicV4+":443", func() {})
 		assertDialFailureWantsRST(t, res)
 	})
 }

@@ -8,11 +8,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nange/easyss/v3/client/session"
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/crypto"
 	"github.com/nange/easyss/v3/protocol"
 	"github.com/nange/easyss/v3/shaper"
 	"github.com/nange/easyss/v3/transport"
+	"github.com/nange/easyss/v3/tunnel"
 	"github.com/stretchr/testify/require"
 )
 
@@ -93,17 +95,35 @@ func (s *recordingStream) bytes() []byte {
 
 func newTestUDPExchange(t *testing.T, stream transport.Stream) (*UDPExchange, *crypto.StreamKeys) {
 	t.Helper()
+	ue := newUDPExchangeForTest(stream)
 	masterKey, err := crypto.DeriveMasterKey("udp-close-test")
 	require.NoError(t, err, "DeriveMasterKey")
+	readerKeys, err := crypto.NewStreamKeys(masterKey, []byte("1234567890123456"), config.EndpointUDP)
+	require.NoError(t, err, "NewStreamKeys for reader")
+	return ue, readerKeys
+}
+
+func newUDPExchangeForTest(stream transport.Stream) *UDPExchange {
+	masterKey, err := crypto.DeriveMasterKey("udp-close-test")
+	if err != nil {
+		panic(err)
+	}
 	sk, err := crypto.NewStreamKeys(masterKey, []byte("1234567890123456"), config.EndpointUDP)
-	require.NoError(t, err, "NewStreamKeys")
-	rw, err := sk.NewWriter(stream, crypto.DirC2S, protocol.MethodAES256GCM)
-	require.NoError(t, err, "NewWriter")
+	if err != nil {
+		panic(err)
+	}
+	tunnelStream, err := tunnel.NewClient(stream, sk, tunnel.Config{
+		Method: protocol.MethodAES256GCM,
+		Proto:  protocol.ProtoUDP,
+		Shaper: shaper.Config{BatchWindowMS: 10},
+	})
+	if err != nil {
+		panic(err)
+	}
 	return &UDPExchange{
-		stream: stream,
-		tx:     shaper.New(rw, shaper.Config{BatchWindowMS: 10}),
+		sess:   &session.Session{Stream: tunnelStream},
 		target: "example.com:53",
-	}, sk
+	}
 }
 
 // 传输层背压时写记录会占住 shaper 的写锁；Close 不能等它排空，且关流本身也可能

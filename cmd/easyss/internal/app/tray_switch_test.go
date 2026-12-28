@@ -304,7 +304,7 @@ func TestRestartServiceRollbackKeepsMenuChanges(t *testing.T) {
 
 	errBoom := errors.New("new server failed")
 	prevRunCore := a.deps.runCore
-	a.deps.runCore = func(cfg *clientconfig.ClientConfig) (*runner.Core, error) {
+	a.deps.runCore = func(cfg *clientconfig.ClientConfig, _ ...runner.RunOption) (*runner.Core, error) {
 		if cfg.DefaultServerAddr() == "b.example:443" {
 			// 新服务器起不来的这一刻，用户改了日志级别。
 			a.updateConfig(func(c *clientconfig.ClientConfig) { c.Log.Level = "debug" })

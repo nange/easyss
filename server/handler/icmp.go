@@ -9,10 +9,8 @@ import (
 	"time"
 
 	"github.com/nange/easyss/v3/config"
-	"github.com/nange/easyss/v3/crypto"
 	"github.com/nange/easyss/v3/log"
 	"github.com/nange/easyss/v3/protocol"
-	"github.com/nange/easyss/v3/shaper"
 	"github.com/nange/easyss/v3/util/bytespool"
 	"golang.org/x/net/icmp"
 	"golang.org/x/net/ipv4"
@@ -68,8 +66,8 @@ func newICMPHandler(timeouts config.Timeouts, deps *outboundDeps) *icmpHandler {
 
 // Handle 完成一次 ICMP 回显交换：读一个回显请求，以回显应答加 FIN 回复。签名与 TCP/UDP handler
 // 不对称（没有 context 与 cancelRead）是刻意的：交换是自包含的，由自身的读取截止时间限定。
-func (h *icmpHandler) Handle(dr *crypto.DecryptedReader, s2c shaper.Shaper, target string) streamResult {
-	frame, done, err := nextClientFrame(dr)
+func (h *icmpHandler) Handle(stream frameStream, target string) streamResult {
+	frame, done, err := nextClientFrame(stream)
 	if err != nil {
 		return streamResult{Err: err}
 	}
@@ -84,9 +82,9 @@ func (h *icmpHandler) Handle(dr *crypto.DecryptedReader, s2c shaper.Shaper, targ
 
 	dataFrame := protocol.NewFrameDATA(replyPayload)
 	finFrame := protocol.NewFrameFIN()
-	_ = s2c.PushFrame(dataFrame)
-	_ = s2c.PushFrame(finFrame)
-	_ = s2c.Flush()
+	_ = stream.PushFrame(dataFrame)
+	_ = stream.PushFrame(finFrame)
+	_ = stream.Flush()
 	return streamResult{Remote: remote, Bytes: int64(len(replyPayload))}
 }
 

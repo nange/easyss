@@ -23,21 +23,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// depState 是 withDeployment 最近构造出的实例的部署身份，仅用于断言。
-var depState *deployment
-
-// withDeployment 用固定种子/主题构造独立实例并设为包级内置实例
-// （serveProbe 与零值 ProxyHandler 也拿到同一套身份），测试结束清空。
+// withDeployment 用固定种子/主题构造独立实例。
 func withDeployment(t *testing.T, seed []byte, theme string) *Fallback {
 	t.Helper()
 	fb, err := NewFallback(FallbackConfig{}, WithSeed(seed), WithTheme(theme))
 	require.NoError(t, err, "NewFallback")
-	setBuiltinFallbackForTest(fb)
-	depState = fb.dep
-	t.Cleanup(func() {
-		setBuiltinFallbackForTest(nil)
-		depState = nil
-	})
 	return fb
 }
 
@@ -71,39 +61,40 @@ func TestFallbackInstance_Isolated(t *testing.T) {
 	assert.Equal(t, firstHome, first.renderPage("/"), "an instance changed its own rendering after another instance was constructed")
 }
 
-// 包级内置实例的惰性构造在并发下安全，且所有调用者拿到同一个实例。
-func TestBuiltinFallback_ConcurrentInit(t *testing.T) {
+// 显式注入的实例可以安全地被多个 handler 共享，身份和缓存保持一致。
+func TestExplicitFallbackSharedByHandlers(t *testing.T) {
 	fb, err := NewFallback(FallbackConfig{}, WithSeed(seedOf(4)))
 	require.NoError(t, err, "NewFallback")
-	setBuiltinFallbackForTest(fb)
-	t.Cleanup(func() { setBuiltinFallbackForTest(nil) })
 
 	var wg sync.WaitGroup
-	results := make([]*Fallback, 50)
+	results := make([]*ProxyHandler, 50)
+	errs := make([]error, 50)
 	for i := range 50 {
-		wg.Go(func() { results[i] = builtinFallback() })
+		wg.Go(func() {
+			results[i], errs[i] = NewProxyHandler(ProxyHandlerConfig{Fallback: fb})
+		})
 	}
 	wg.Wait()
 
-	require.NotNil(t, results[0], "deployment not initialized")
-	for i, got := range results {
-		require.Same(t, results[0], got, "call %d got a different builtin instance", i)
+	for i, h := range results {
+		require.NoError(t, errs[i])
+		require.NotNil(t, h)
+		require.Same(t, fb, h.fallback, "handler %d got a different fallback instance", i)
 	}
-	require.NotNil(t, results[0].dep, "builtin instance has no deployment identity")
+	require.NotNil(t, fb.dep, "fallback instance has no deployment identity")
 }
 
 // 不同部署的首页字节差异率要足够高，站点名与 Last-Modified 也要不同。
 func TestInitFallback_DifferentSeedsDiffer(t *testing.T) {
 	a := renderAll(t, seedOf(10))
-	depA := depState.site.Name
-	modA := depState.lastModified
-
 	b := renderAll(t, seedOf(11))
+	fbA := withDeployment(t, seedOf(10), "")
+	fbB := withDeployment(t, seedOf(11), "")
 
 	bodyA, bodyB := a["/"], b["/"]
 	require.NotEqual(t, bodyA, bodyB, "two seeds produced identical home pages")
-	assert.NotEqual(t, depA, depState.site.Name, "two seeds produced the same site name %q", depA)
-	assert.False(t, modA.Equal(depState.lastModified), "two seeds produced the same Last-Modified")
+	assert.NotEqual(t, fbA.dep.site.Name, fbB.dep.site.Name, "two seeds produced the same site name %q", fbA.dep.site.Name)
+	assert.False(t, fbA.dep.lastModified.Equal(fbB.dep.lastModified), "two seeds produced the same Last-Modified")
 
 	diff := byteDiffRatio(bodyA, bodyB)
 	assert.GreaterOrEqual(t, diff, 0.30, "home page byte difference ratio = %.3f, want >= 0.30", diff)
@@ -435,7 +426,7 @@ func TestClientRequestShapes_UnknownEndpoints404(t *testing.T) {
 	}
 
 	// 带有效 x-es 的解密失败路径由 reject_test.go 覆盖（同样断言空 404）。
-	h := NewProxyHandler(ProxyHandlerConfig{
+	h := mustNewProxyHandler(t, ProxyHandlerConfig{
 		MasterKey: masterKeyForTest(),
 		Timeouts:  config.NewTimeouts(time.Second),
 	})
@@ -471,7 +462,7 @@ func TestEndpointRoutingContract(t *testing.T) {
 	fb := withDeployment(t, seedOf(812), "")
 
 	mux := http.NewServeMux()
-	proxy := &ProxyHandler{} // 非 HTTP/2 请求会走内置 fallback，不解引用任何字段
+	proxy := mustNewProxyHandler(t, ProxyHandlerConfig{Fallback: fb})
 	mux.Handle("/v3/tcp", proxy)
 	mux.Handle("/v3/udp", proxy)
 	mux.Handle("/v3/icmp", proxy)

@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"errors"
 	"net"
 	"net/http"
 	"net/netip"
@@ -14,8 +15,7 @@ import (
 	"github.com/nange/easyss/v3/util"
 )
 
-// 三个会话 handler 各自持有其路由所用的代理，因此路由只有一个所有者；
-// fallback 为 nil 时回落到包级内置实例，零值 ProxyHandler 也能服务回退页面。
+// 三个会话 handler 各自持有其路由所用的代理，因此路由只有一个所有者。
 type ProxyHandler struct {
 	masterKey        []byte
 	allowedMethods   map[protocol.Method]bool
@@ -63,11 +63,14 @@ type ProxyHandlerConfig struct {
 
 // NewProxyHandler 组装代理 handler。未知的 AllowedMethods 被保留在 map 之外，由调用方在配置
 // 加载阶段拒绝（见 server/config.validateAllowedMethods），这里不做"全部非法就放行"的兜底。
-func NewProxyHandler(cfg ProxyHandlerConfig) *ProxyHandler {
+func NewProxyHandler(cfg ProxyHandlerConfig) (*ProxyHandler, error) {
 	return newProxyHandlerWithDeps(cfg, newOutboundDeps(cfg.Timeouts))
 }
 
-func newProxyHandlerWithDeps(cfg ProxyHandlerConfig, deps *outboundDeps) *ProxyHandler {
+func newProxyHandlerWithDeps(cfg ProxyHandlerConfig, deps *outboundDeps) (*ProxyHandler, error) {
+	if cfg.Fallback == nil {
+		return nil, errors.New("handler: fallback is required")
+	}
 	allowed := make(map[protocol.Method]bool)
 	for _, m := range cfg.AllowedMethods {
 		if method := protocol.MethodFromString(m); method != 0 {
@@ -113,20 +116,12 @@ func newProxyHandlerWithDeps(cfg ProxyHandlerConfig, deps *outboundDeps) *ProxyH
 		deps:                  deps,
 		penaltyEligible:       penaltyEligible,
 		disableFailurePenalty: cfg.DisableFailurePenalty,
-	}
-}
-
-// fallbackFor 返回本 handler 使用的回退实例，未注入时回落到包级内置实例。
-func (h *ProxyHandler) fallbackFor() *Fallback {
-	if h.fallback != nil {
-		return h.fallback
-	}
-	return builtinFallback()
+	}, nil
 }
 
 // serveFallback 向响应写出一张伪装回退页面。
 func (h *ProxyHandler) serveFallback(w http.ResponseWriter, r *http.Request) {
-	h.fallbackFor().Serve(w, r)
+	h.fallback.Serve(w, r)
 }
 
 // maxHandshakeTimeout 限制应答 408 之前等待第一个加密记录的时长（见 NewProxyHandler）。

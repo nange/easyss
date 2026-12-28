@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/nange/easyss/v3/config"
-	"github.com/nange/easyss/v3/shaper"
 	"github.com/nange/easyss/v3/transport"
 	"github.com/nange/easyss/v3/transport/diag"
 	"github.com/stretchr/testify/require"
@@ -43,9 +42,9 @@ func TestStatsRecentGrowEventsRequireDetail(t *testing.T) {
 
 			s := &HTTPProxyServer{
 				listenAddr: "127.0.0.1:4321",
-				handler: NewStreamHandler(&mockTransport{transportStats: transport.TransportStats{
+				handler: newTestStreamHandler(&mockTransport{transportStats: transport.TransportStats{
 					GrowEvents: []diag.GrowEvent{event},
-				}}, nil, shaper.Config{}, config.Timeouts{}),
+				}}),
 			}
 			r := httptest.NewRequest(http.MethodGet, "/stats"+tc.query, nil)
 			r.RemoteAddr = "127.0.0.1:4321"

@@ -295,7 +295,7 @@ func TestNewProxyHandlerResolveCacheTTL(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			h := NewProxyHandler(ProxyHandlerConfig{Timeouts: config.Timeouts{Base: tt.base}})
+			h := mustNewProxyHandler(t, ProxyHandlerConfig{Timeouts: config.Timeouts{Base: tt.base}})
 			require.NotNil(t, h.deps.resolveCache, "expected a resolve cache")
 			{
 				got := h.deps.resolveCache.ttl

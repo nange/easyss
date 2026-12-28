@@ -545,7 +545,10 @@ func newTestHarnessWith(t *testing.T, opts harnessOptions) *testHarness {
 	method := protocol.MethodFromString("aes-256-gcm")
 
 	timeouts := config.NewTimeouts(clientCfg.TimeoutDuration())
-	handler := proxy.NewStreamHandler(cli.Transport(), cli.MasterKey(), clientCfg.Shaper, timeouts)
+	handler := proxy.NewStreamHandler(proxy.StreamHandlerConfig{
+		Opener:   cli.NewSessionOpener(clientCfg.Shaper),
+		Timeouts: timeouts,
+	})
 
 	socksServer, err := proxy.NewSocks5Server(proxy.Socks5Options{
 		ListenAddr:        h.socksAddr,
@@ -932,7 +935,7 @@ func testH3EndToEnd(t *testing.T, opts harnessOptions) {
 	t.Logf("h3 proxy response: %d bytes", len(body))
 
 	// 该模式下客户端只有 h3 传输，因此 h3 连接数就是"流量确实落在 QUIC 上"的黑盒证据。
-	require.Positive(t, h.cli.Transport().Stats().H3Conns, "the request must be carried over QUIC")
+	require.Positive(t, h.cli.TransportStats().H3Conns, "the request must be carried over QUIC")
 }
 
 // auto 是默认协议：Open 不得等待响应头——Open 一旦阻塞，代理层的 bootstrap（写记录 → 等响应头）

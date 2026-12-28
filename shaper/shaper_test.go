@@ -672,13 +672,13 @@ func TestBatchShaperConcurrentFlushNoNonceDesync(t *testing.T) {
 	require.NoError(t, err)
 	salt := []byte("1234567890123456")
 	endpoint := "/v3/tcp"
-	sk, err := easycrypto.NewStreamKeys(masterKey, salt, endpoint)
-	require.NoError(t, err)
 
 	totalPushes := goroutines * pushesPerGoroutine
 
 	for round := range rounds {
 		t.Run(fmt.Sprintf("round_%d", round), func(t *testing.T) {
+			sk, err := easycrypto.NewStreamKeys(masterKey, salt, endpoint)
+			require.NoError(t, err)
 
 			out := &lockedBuffer{}
 			bs := New(newTestWriter(t, sk, out), Config{
@@ -925,12 +925,11 @@ func TestBatchShaperNoWriteAfterClose(t *testing.T) {
 	require.NoError(t, err)
 	salt := []byte("1234567890123456")
 	endpoint := "/v3/tcp"
-	sk, err := easycrypto.NewStreamKeys(masterKey, salt, endpoint)
-	require.NoError(t, err)
-
 	payload := make([]byte, 256)
 
 	for i := range 100 {
+		sk, err := easycrypto.NewStreamKeys(masterKey, salt, endpoint)
+		require.NoError(t, err)
 
 		cw := &countingWriter{inner: &lockedBuffer{}}
 		rw := newTestWriter(t, sk, cw)
@@ -1128,13 +1127,13 @@ func TestCloseFlushesEveryAllocatedSequence(t *testing.T) {
 
 	masterKey, err := easycrypto.DeriveMasterKey("close-drains-allocated-seqs")
 	require.NoError(t, err)
-	sk, err := easycrypto.NewStreamKeys(masterKey, []byte("1234567890123456"), "/v3/tcp")
-	require.NoError(t, err)
 
 	totalPushes := goroutines * pushesPerGoroutine
 
 	for round := range rounds {
 		t.Run(fmt.Sprintf("round_%d", round), func(t *testing.T) {
+			sk, err := easycrypto.NewStreamKeys(masterKey, []byte("1234567890123456"), "/v3/tcp")
+			require.NoError(t, err)
 			out := &lockedBuffer{}
 			bs := New(newTestWriter(t, sk, out), Config{
 				// 1ms 窗口让定时器冲刷与 Close 频繁交错，正是缺陷的触发条件。

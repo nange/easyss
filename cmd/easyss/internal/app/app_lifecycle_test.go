@@ -15,7 +15,9 @@ import (
 // stubRunCore 注入零值核心，使测试能并发驱动真实的 App.Start/App.Stop 而不监听端口。
 // 零值核心对 Stop 安全：runner.Core.cleanup 每一步都有 nil 守卫。
 func stubRunCore(a *App) {
-	a.deps.runCore = func(*clientconfig.ClientConfig) (*runner.Core, error) { return &runner.Core{}, nil }
+	a.deps.runCore = func(*clientconfig.ClientConfig, ...runner.RunOption) (*runner.Core, error) {
+		return &runner.Core{}, nil
+	}
 }
 
 // TestAppStartStopIsRaceFree 固定"核心读写拿到的是一致快照"：两次独立的非原子读之间被

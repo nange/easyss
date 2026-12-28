@@ -79,21 +79,6 @@ func BuildSimpleConfig(s *config.SimpleConfig) (*ClientConfig, error) {
 		Timeout: s.Timeout,
 	}
 
-	if cfg.Servers[0].Port == 0 {
-		cfg.Servers[0].Port = config.DefaultServerPort
-	}
-	if cfg.Servers[0].Method == "" {
-		cfg.Servers[0].Method = config.DefaultMethod
-	}
-	if cfg.Log.Level == "" {
-		cfg.Log.Level = config.DefaultLogLevel
-	}
-	if cfg.Routing.ProxyRule == "" {
-		cfg.Routing.ProxyRule = config.DefaultProxyRule
-	}
-	if cfg.Routing.IPV6Rule == "" {
-		cfg.Routing.IPV6Rule = config.DefaultIPV6Rule
-	}
 	// http_port 的推导（socks_port + DefaultHTTPPortOffset）在 applyDefaults 里，
 	// 两种模式共用同一实现；这里显式传进来的 HTTPPort 优先，不会被推导覆盖。
 

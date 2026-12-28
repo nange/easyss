@@ -33,7 +33,7 @@ func TestPreflightAppliesPeerRXOnlyAfterAuthentication(t *testing.T) {
 	t.Parallel()
 
 	masterKey := bytes.Repeat([]byte{0x42}, 32)
-	h := newProxyHandlerWithDeps(ProxyHandlerConfig{
+	h := mustNewProxyHandlerWithDeps(t, ProxyHandlerConfig{
 		MasterKey:      masterKey,
 		AllowedMethods: []string{protocol.MethodAES256GCM.String()},
 		Timeouts:       config.NewTimeouts(5 * time.Second),
