@@ -44,7 +44,7 @@ WORKTREE_DIR := .agents/worktrees
 # 注意：本行只是 .PHONY 声明。不要把 `make .PHONY` 当作目标使用——那会把下面
 # 所有目标（format/lint/test/全部构建）当成前置目标跑一遍。CI 只调用明确的
 # build / verify / dist 目标。
-.PHONY: echo format lint test test-race test-headless test-race-headless test-race-lifecycle verify clean worktree-clean \
+.PHONY: echo format lint lint-cross test test-race test-headless test-race-headless test-race-lifecycle verify clean worktree-clean \
         easyss easyss-headless easyss-windows easyss-server easyss-server-windows \
         easyss-mac-app easyss-android-aar icons syso \
         build build-linux-amd64 build-linux-arm64 build-windows-amd64 build-windows-arm64 \
@@ -244,3 +244,21 @@ lint:
 		echo "$$diff"; \
 		exit 1; \
 	fi
+
+# 平台专属文件只在对应 GOOS 下加载。`go tool golangci-lint` 会按 GOOS 重新构建
+# 工具本身导致无法在宿主机执行，因此这里直接调用 `go tool -n` 返回的宿主机构建产物。
+lint-cross:
+	@bin="$$(go tool -n golangci-lint)"; \
+	host="$$(go env GOHOSTOS)"; \
+	for goos in linux windows darwin; do \
+		[ "$$goos" = "$$host" ] && continue; \
+		echo "golangci-lint (GOOS=$$goos)"; \
+		GOOS="$$goos" "$$bin" run --timeout 10m --verbose || exit 1; \
+		echo "go fix -diff (GOOS=$$goos)"; \
+		diff="$$(GOOS="$$goos" go fix -diff ./...)"; \
+		if [ -n "$$diff" ]; then \
+			echo "Error: 'go fix ./...' (GOOS=$$goos) has pending changes, run 'GOOS=$$goos go fix ./...' until the diff is empty:"; \
+			echo "$$diff"; \
+			exit 1; \
+		fi; \
+	done
