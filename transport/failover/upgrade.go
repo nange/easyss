@@ -254,6 +254,10 @@ func (r *reducer) maybeLaunchProbe() {
 		s.retryProbePending = false
 		s.healProbePending = false
 		s.probeUrgentPending = false
+		if s.h3Seen {
+			// 已经宣告过 h3 后当前不可用（如 Alt-Svc 过期），不再保留启动首轮判定，避免永久阻塞 h2。
+			s.startupProbePending = false
+		}
 		r.resetProbeRetry()
 	}
 	urgent := s.probeUrgentPending

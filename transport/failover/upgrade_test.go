@@ -2756,16 +2756,50 @@ func TestOffPhasePendingH3FlagsDropWhenUnavailable(t *testing.T) {
 		defer h.tr.ctl.mu.Unlock()
 		require.False(t, h.tr.ctl.st.retryProbePending, "retry flag must be dropped while h3 is unavailable")
 	})
+
+	t.Run("startup and heal clear when Alt-Svc disappears", func(t *testing.T) {
+		h := newOffPhaseProbeHarness(t)
+		h.altSvc.Observe(altSvcResponse("clear"))
+		h.tr.ctl.updateState(func(s *state) {
+			s.startupProbePending = true
+			s.healProbePending = true
+			s.nextProbeAt = time.Now().Add(-time.Second)
+		})
+		var h2Calls, h3Calls atomic.Int32
+		h.tr.runner.probeFn = func(_ context.Context, tr transport.Transport) probeOutcome {
+			if tr == h.primary {
+				h2Calls.Add(1)
+				return outcomeOK(1<<20, 60*time.Millisecond)
+			}
+			h3Calls.Add(1)
+			return outcomeOK(2<<20, 60*time.Millisecond)
+		}
+		h.tr.ctl.upgradeTick(time.Now())
+		require.Eventually(t, func() bool {
+			h.tr.ctl.mu.Lock()
+			defer h.tr.ctl.mu.Unlock()
+			return !h.tr.ctl.st.probeInFlight && h2Calls.Load() == 1
+		}, 3*time.Second, 5*time.Millisecond, "h2 periodic probe did not run after startup pending was left behind")
+		require.Zero(t, h3Calls.Load())
+		h.tr.ctl.mu.Lock()
+		defer h.tr.ctl.mu.Unlock()
+		require.False(t, h.tr.ctl.st.startupProbePending, "startup flag must not block h2 after h3 was seen and became unavailable")
+		require.False(t, h.tr.ctl.st.healProbePending, "heal flag must not block h2 after h3 became unavailable")
+	})
 }
 
 func TestH2OnlySuccessResetsProbeBackoff(t *testing.T) {
 	h := newOffPhaseProbeHarness(t)
+	var seededBackoffUntil time.Time
 	h.tr.ctl.updateState(func(s *state) {
 		s.probeBackoff = config.H3UpgradeProbeInterval
 		s.probeRetryCount = config.H3UpgradeProbeRetryLimit
 		s.probeRetryQuality = true
+		seededBackoffUntil = time.Now().Add(-time.Second)
+		s.probeBackoffUntil = seededBackoffUntil
 		s.nextProbeAt = time.Now().Add(-time.Second)
 	})
+	require.False(t, seededBackoffUntil.IsZero(), "test must seed a non-zero backoff deadline")
 	var h2Calls, h3Calls atomic.Int32
 	h.tr.runner.probeFn = func(_ context.Context, tr transport.Transport) probeOutcome {
 		if tr == h.primary {
