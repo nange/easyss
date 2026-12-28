@@ -208,6 +208,7 @@ type state struct {
 	healProbePending        bool
 	probeRetryCount         int
 	probeRetryQuality       bool
+	h3RetryPending          bool
 	h3ProbeFailStreak       int
 	probeIdleSkips          uint64
 

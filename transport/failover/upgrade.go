@@ -280,9 +280,13 @@ func (r *reducer) maybeLaunchProbe() {
 	if gate.healForce {
 		s.healProbePending = false
 	}
+	retryH3 := s.h3RetryPending
 	mode := probeBoth
-	if phase == upgradeOff && !urgent && !gate.startupForce && !gate.retryForce && !gate.healForce && s.probeRetryCount == 0 {
+	if phase == upgradeOff && !urgent && !gate.startupForce && !gate.retryForce && !gate.healForce && !retryH3 {
 		mode = probeH2First
+	}
+	if retryH3 {
+		s.h3RetryPending = false
 	}
 	s.probeInFlight = true
 	s.probeRound++
@@ -455,6 +459,7 @@ func (r *reducer) h3BecameUnavailable(cause error) {
 	s.retryProbePending = false
 	s.healProbePending = false
 	s.probeUrgentPending = false
+	r.resetProbeRetry()
 	r.stat(statH3Unsupported)
 	r.warn("[TRANSPORT] h3 transport unavailable on this server, not retrying", "err", errString(cause))
 	r.cancelH3Recovery()
@@ -642,6 +647,7 @@ func (r *reducer) beginPathCleanup() {
 func (r *reducer) resetProbeRetry() {
 	r.s.probeRetryCount = 0
 	r.s.probeRetryQuality = false
+	r.s.h3RetryPending = false
 }
 
 // h3UpgradeQualityMiss 报告刚记录的成功配对探针是否仍不足以触发升级；H2 已劣化且
@@ -688,11 +694,13 @@ func (r *reducer) updateProbeRetry(now time.Time, offPhase, startup bool, h2, h3
 		return
 	}
 	if s.probeRetryCount >= config.H3UpgradeProbeRetryLimit {
+		s.h3RetryPending = false
 		s.nextProbeAt = now.Add(r.c.probeInterval)
 		return
 	}
 	backoff := min(config.H3UpgradeProbeRetryBase<<s.probeRetryCount, config.H3UpgradeProbeRetryMax)
 	s.probeRetryCount++
+	s.h3RetryPending = true
 	retryAt := now.Add(backoff)
 	if s.nextProbeAt.IsZero() || retryAt.Before(s.nextProbeAt) {
 		s.nextProbeAt = retryAt

@@ -2762,15 +2762,17 @@ func TestH2OnlySuccessResetsProbeBackoff(t *testing.T) {
 	h := newOffPhaseProbeHarness(t)
 	h.tr.ctl.updateState(func(s *state) {
 		s.probeBackoff = config.H3UpgradeProbeInterval
+		s.probeRetryCount = config.H3UpgradeProbeRetryLimit
 		s.probeRetryQuality = true
 		s.nextProbeAt = time.Now().Add(-time.Second)
 	})
-	var h2Calls atomic.Int32
+	var h2Calls, h3Calls atomic.Int32
 	h.tr.runner.probeFn = func(_ context.Context, tr transport.Transport) probeOutcome {
 		if tr == h.primary {
 			h2Calls.Add(1)
 			return outcomeOK(1<<20, 60*time.Millisecond)
 		}
+		h3Calls.Add(1)
 		return outcomeOK(2<<20, 60*time.Millisecond)
 	}
 	h.tr.ctl.upgradeTick(time.Now())
@@ -2779,9 +2781,42 @@ func TestH2OnlySuccessResetsProbeBackoff(t *testing.T) {
 		defer h.tr.ctl.mu.Unlock()
 		return !h.tr.ctl.st.probeInFlight && h2Calls.Load() == 1
 	}, 3*time.Second, 5*time.Millisecond, "h2-only probe did not finish")
+	require.Zero(t, h3Calls.Load(), "exhausted retry budget must not force an h3 probe")
 	h.tr.ctl.mu.Lock()
 	defer h.tr.ctl.mu.Unlock()
 	require.Zero(t, h.tr.ctl.st.probeBackoff, "successful h2-only probe must reset the rate-limit base")
 	require.True(t, h.tr.ctl.st.probeBackoffUntil.IsZero(), "successful h2-only probe must clear the backoff deadline")
 	require.False(t, h.tr.ctl.st.probeRetryQuality, "h2-only round must clear retained h3 retry state")
+	require.Zero(t, h.tr.ctl.st.probeRetryCount, "h2-only round must clear retained h3 retry count")
+}
+
+func TestH3RetryBudgetEndsInH2OnlyPeriodic(t *testing.T) {
+	h := newOffPhaseProbeHarness(t)
+	h.tr.ctl.updateState(func(s *state) {
+		s.probeRetryCount = config.H3UpgradeProbeRetryLimit
+		s.probeRetryQuality = true
+		s.h3RetryPending = true
+	})
+	h.injectProbe(time.Now(), outcomeOK(1<<20, 60*time.Millisecond), probeOutcome{status: probeInconclusive})
+	h.tr.ctl.mu.Lock()
+	pending := h.tr.ctl.st.h3RetryPending
+	h.tr.ctl.mu.Unlock()
+	require.False(t, pending, "exhausted retry budget must clear the paired-probe pending flag")
+
+	var h3Calls atomic.Int32
+	h.tr.runner.probeFn = func(_ context.Context, tr transport.Transport) probeOutcome {
+		if tr == h.primary {
+			return outcomeOK(1<<20, 60*time.Millisecond)
+		}
+		h3Calls.Add(1)
+		return outcomeOK(2<<20, 60*time.Millisecond)
+	}
+	h.tr.ctl.updateState(func(s *state) { s.nextProbeAt = time.Now().Add(-time.Second) })
+	h.tr.ctl.upgradeTick(time.Now())
+	require.Eventually(t, func() bool {
+		h.tr.ctl.mu.Lock()
+		defer h.tr.ctl.mu.Unlock()
+		return !h.tr.ctl.st.probeInFlight
+	}, 3*time.Second, 5*time.Millisecond, "h2-only probe after retry budget did not finish")
+	require.Zero(t, h3Calls.Load(), "retry budget exhaustion must return to h2-only periodic probing")
 }
