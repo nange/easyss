@@ -13,7 +13,7 @@ require (
 	github.com/coocood/freecache v1.2.8
 	github.com/gogpu/systray v0.4.3
 	github.com/libp2p/go-netroute v0.4.0
-	github.com/mholt/acmez/v3 v3.1.7
+	github.com/mholt/acmez/v3 v3.2.0
 	github.com/miekg/dns v1.1.74
 	github.com/oschwald/geoip2-golang v1.13.0
 	github.com/refraction-networking/utls v1.8.2
