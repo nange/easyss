@@ -43,12 +43,12 @@ type desktopState struct {
 // New 返回平台实现的系统代理状态。
 func New() *State {
 	state := &State{}
-	state.setDesktop = wsysproxy.Set
+	state.setDesktop = newDesktopSetter()
 	return state
 }
 
 // Enable 写入完整的桌面代理状态并发布 Linux 会话环境：HTTP/HTTPS 指向本地入口，
-// 暂时关闭 SOCKS/FTP/PAC/自动检测并只保留本机旁路。任一机制生效即返回 nil。
+// 关闭 SOCKS/PAC/自动检测并只保留本机旁路；Windows 同址单地址会让 FTP 也走代理。
 func (s *State) Enable(addr string) error {
 	s.desktopMu.Lock()
 	defer s.desktopMu.Unlock()
