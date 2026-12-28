@@ -43,7 +43,7 @@ type desktopState struct {
 // New 返回平台实现的系统代理状态。
 func New() *State {
 	state := &State{}
-	state.setDesktop = wsysproxy.Set
+	state.setDesktop = newDesktopSetter()
 	return state
 }
 
