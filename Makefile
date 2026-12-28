@@ -238,26 +238,28 @@ test-race-headless:
 
 lint:
 	go tool golangci-lint run --timeout 10m --verbose
-	@diff="$$(go fix -diff ./...)"; \
+	@diff="$$(go fix -diff ./...)" || exit 1; \
 	if [ -n "$$diff" ]; then \
 		echo "Error: 'go fix ./...' has pending changes, run 'go fix ./...' until the diff is empty:"; \
 		echo "$$diff"; \
 		exit 1; \
 	fi
 
-# 平台专属文件只在对应 GOOS 下加载。`go tool golangci-lint` 会按 GOOS 重新构建
-# 工具本身导致无法在宿主机执行，因此这里直接调用 `go tool -n` 返回的宿主机构建产物。
+# 平台专属文件只在对应 GOOS/GOARCH 下加载；`go tool golangci-lint` 会按目标平台重建
+# 工具本身导致无法在宿主机执行，因此这里用 `go tool -n` 返回的宿主机构建产物。
+# 目标对与 CI 测试矩阵一致：linux/amd64、windows/amd64、darwin/arm64。
 lint-cross:
 	@bin="$$(go tool -n golangci-lint)"; \
-	host="$$(go env GOHOSTOS)"; \
-	for goos in linux windows darwin; do \
-		[ "$$goos" = "$$host" ] && continue; \
-		echo "golangci-lint (GOOS=$$goos)"; \
-		GOOS="$$goos" "$$bin" run --timeout 10m --verbose || exit 1; \
-		echo "go fix -diff (GOOS=$$goos)"; \
-		diff="$$(GOOS="$$goos" go fix -diff ./...)"; \
+	host="$$(go env GOHOSTOS)/$$(go env GOHOSTARCH)"; \
+	for target in linux/amd64 windows/amd64 darwin/arm64; do \
+		[ "$$target" = "$$host" ] && continue; \
+		goos="$${target%/*}"; goarch="$${target#*/}"; \
+		echo "golangci-lint (GOOS=$$goos GOARCH=$$goarch)"; \
+		GOOS="$$goos" GOARCH="$$goarch" "$$bin" run --timeout 10m --verbose || exit 1; \
+		echo "go fix -diff (GOOS=$$goos GOARCH=$$goarch)"; \
+		diff="$$(GOOS="$$goos" GOARCH="$$goarch" go fix -diff ./...)" || exit 1; \
 		if [ -n "$$diff" ]; then \
-			echo "Error: 'go fix ./...' (GOOS=$$goos) has pending changes, run 'GOOS=$$goos go fix ./...' until the diff is empty:"; \
+			echo "Error: 'go fix ./...' (GOOS=$$goos GOARCH=$$goarch) has pending changes, run 'GOOS=$$goos GOARCH=$$goarch go fix ./...' until the diff is empty:"; \
 			echo "$$diff"; \
 			exit 1; \
 		fi; \
