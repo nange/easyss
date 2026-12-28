@@ -9,7 +9,7 @@ import (
 )
 
 // upgradePhase 是 auto 模式 h3 升级的相位：off 是默认的 h2 主路径；trial 用成对探针
-// 验证 h3；upgraded 是质量确认后保留 h3，由后台探针持续复核。
+// 验证 h3；upgraded 是质量确认后保留 h3，不再周期复核，仅由 h3 故障归因或不可用事件回退。
 type upgradePhase int32
 
 const (
@@ -249,6 +249,13 @@ func (r *reducer) maybeLaunchProbe() {
 	if r.env.advertisedH3 {
 		s.h3Seen = true
 	}
+	if s.upgrade == upgradeOff && !h3ProbeAllowedAt(s, r.c, r.env) {
+		// h3 不可用时不能在 off 态留下一次性待办：否则 h2 的常态测速也会被 h3Required 卡住。
+		s.retryProbePending = false
+		s.healProbePending = false
+		s.probeUrgentPending = false
+		r.resetProbeRetry()
+	}
 	urgent := s.probeUrgentPending
 	gate := probeLaunchGateOf(s, r.c, r.env, urgent)
 	if !gate.ready {
@@ -274,7 +281,7 @@ func (r *reducer) maybeLaunchProbe() {
 		s.healProbePending = false
 	}
 	mode := probeBoth
-	if phase == upgradeOff && !urgent && !gate.startupForce && !gate.retryForce && !gate.healForce {
+	if phase == upgradeOff && !urgent && !gate.startupForce && !gate.retryForce && !gate.healForce && s.probeRetryCount == 0 {
 		mode = probeH2First
 	}
 	s.probeInFlight = true
@@ -541,6 +548,8 @@ func (r *reducer) applyProbeRound(now time.Time, round uint64, h2, h3 probeOutco
 // applyH2OnlyProbeRound 记录只测了 h2 的轮次：h3 未探测，不能写 h3 质量、失败计数或路径结论。
 func (r *reducer) applyH2OnlyProbeRound(now time.Time, round uint64, h2 probeOutcome) {
 	s := r.s
+	// 只测了 h2 的轮次不能保留 h3 重试预算；否则后续机会型升级会被旧计数污染。
+	r.resetProbeRetry()
 	if h2.status == probeUnsupported {
 		s.probeUnsupportedUntil = now.Add(config.H3UpgradeProbeUnsupportedCooldown)
 		r.info("[TRANSPORT] probe endpoint unavailable, pausing h3 upgrade probes",
@@ -565,6 +574,8 @@ func (r *reducer) applyH2OnlyProbeRound(now time.Time, round uint64, h2 probeOut
 	switch h2.status {
 	case probeOK:
 		s.quality.h2.recordProbeSuccess(now, round, h2.rtt, h2.bps)
+		s.probeBackoff = 0
+		s.probeBackoffUntil = time.Time{}
 	case probeFailed:
 		s.quality.h2.recordProbeFailure(now, round)
 	default:

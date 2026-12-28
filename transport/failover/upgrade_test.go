@@ -2671,3 +2671,117 @@ func TestH2NeedsH3Boundary(t *testing.T) {
 	require.True(t, h2NeedsH3(outcomeFailed()), "failed h2 probe must trigger h3")
 	require.False(t, h2NeedsH3(probeOutcome{status: probeInconclusive}), "inconclusive h2 probe must not trigger h3")
 }
+
+func TestStartupH3RetryStillProbesH3WhenH2Healthy(t *testing.T) {
+	h := newUpgradeHarness(t)
+	h.advertise()
+	h.tr.ctl.updateState(func(s *state) { s.nextProbeAt = time.Now().Add(-time.Second) })
+	var h3Calls atomic.Int32
+	h.tr.runner.probeFn = func(_ context.Context, tr transport.Transport) probeOutcome {
+		if tr == h.primary {
+			return outcomeOK(1<<20, 60*time.Millisecond)
+		}
+		h3Calls.Add(1)
+		return probeOutcome{status: probeInconclusive}
+	}
+	waitDone := func(want int32) {
+		t.Helper()
+		require.Eventually(t, func() bool {
+			h.tr.ctl.mu.Lock()
+			defer h.tr.ctl.mu.Unlock()
+			return !h.tr.ctl.st.probeInFlight && h3Calls.Load() == want
+		}, 3*time.Second, 5*time.Millisecond, "h3 probe call %d did not finish", want)
+	}
+
+	h.tr.ctl.upgradeTick(time.Now())
+	waitDone(1)
+	h.tr.ctl.updateState(func(s *state) { s.nextProbeAt = time.Now().Add(-time.Second) })
+	h.tr.ctl.upgradeTick(time.Now())
+	waitDone(2)
+}
+
+func TestOffPhasePendingH3FlagsDropWhenUnavailable(t *testing.T) {
+	t.Run("h3 unsupported clears heal", func(t *testing.T) {
+		h := newOffPhaseProbeHarness(t)
+		h.tr.ctl.updateState(func(s *state) {
+			s.h3Unsupported = true
+			s.healProbePending = true
+			s.nextProbeAt = time.Now().Add(-time.Second)
+		})
+		var h2Calls, h3Calls atomic.Int32
+		h.tr.runner.probeFn = func(_ context.Context, tr transport.Transport) probeOutcome {
+			if tr == h.primary {
+				h2Calls.Add(1)
+				return outcomeOK(1<<20, 60*time.Millisecond)
+			}
+			h3Calls.Add(1)
+			return outcomeOK(2<<20, 60*time.Millisecond)
+		}
+		h.tr.ctl.upgradeTick(time.Now())
+		require.Eventually(t, func() bool {
+			h.tr.ctl.mu.Lock()
+			defer h.tr.ctl.mu.Unlock()
+			return !h.tr.ctl.st.probeInFlight && h2Calls.Load() == 1
+		}, 3*time.Second, 5*time.Millisecond, "h2 periodic probe did not run after h3 became unsupported")
+		require.Zero(t, h3Calls.Load())
+		h.tr.ctl.mu.Lock()
+		defer h.tr.ctl.mu.Unlock()
+		require.False(t, h.tr.ctl.st.healProbePending, "heal flag must be dropped while h3 is unavailable")
+	})
+
+	t.Run("retry clears when Alt-Svc disappears", func(t *testing.T) {
+		h := newOffPhaseProbeHarness(t)
+		h.altSvc.Observe(altSvcResponse("clear"))
+		h.tr.ctl.updateState(func(s *state) {
+			s.retryProbePending = true
+			s.nextProbeAt = time.Now().Add(-time.Second)
+		})
+		var h2Calls, h3Calls atomic.Int32
+		h.tr.runner.probeFn = func(_ context.Context, tr transport.Transport) probeOutcome {
+			if tr == h.primary {
+				h2Calls.Add(1)
+				return outcomeOK(1<<20, 60*time.Millisecond)
+			}
+			h3Calls.Add(1)
+			return outcomeOK(2<<20, 60*time.Millisecond)
+		}
+		h.tr.ctl.upgradeTick(time.Now())
+		require.Eventually(t, func() bool {
+			h.tr.ctl.mu.Lock()
+			defer h.tr.ctl.mu.Unlock()
+			return !h.tr.ctl.st.probeInFlight && h2Calls.Load() == 1
+		}, 3*time.Second, 5*time.Millisecond, "h2 periodic probe did not run after Alt-Svc disappeared")
+		require.Zero(t, h3Calls.Load())
+		h.tr.ctl.mu.Lock()
+		defer h.tr.ctl.mu.Unlock()
+		require.False(t, h.tr.ctl.st.retryProbePending, "retry flag must be dropped while h3 is unavailable")
+	})
+}
+
+func TestH2OnlySuccessResetsProbeBackoff(t *testing.T) {
+	h := newOffPhaseProbeHarness(t)
+	h.tr.ctl.updateState(func(s *state) {
+		s.probeBackoff = config.H3UpgradeProbeInterval
+		s.probeRetryQuality = true
+		s.nextProbeAt = time.Now().Add(-time.Second)
+	})
+	var h2Calls atomic.Int32
+	h.tr.runner.probeFn = func(_ context.Context, tr transport.Transport) probeOutcome {
+		if tr == h.primary {
+			h2Calls.Add(1)
+			return outcomeOK(1<<20, 60*time.Millisecond)
+		}
+		return outcomeOK(2<<20, 60*time.Millisecond)
+	}
+	h.tr.ctl.upgradeTick(time.Now())
+	require.Eventually(t, func() bool {
+		h.tr.ctl.mu.Lock()
+		defer h.tr.ctl.mu.Unlock()
+		return !h.tr.ctl.st.probeInFlight && h2Calls.Load() == 1
+	}, 3*time.Second, 5*time.Millisecond, "h2-only probe did not finish")
+	h.tr.ctl.mu.Lock()
+	defer h.tr.ctl.mu.Unlock()
+	require.Zero(t, h.tr.ctl.st.probeBackoff, "successful h2-only probe must reset the rate-limit base")
+	require.True(t, h.tr.ctl.st.probeBackoffUntil.IsZero(), "successful h2-only probe must clear the backoff deadline")
+	require.False(t, h.tr.ctl.st.probeRetryQuality, "h2-only round must clear retained h3 retry state")
+}
