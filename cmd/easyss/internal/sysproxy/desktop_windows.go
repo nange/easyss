@@ -62,6 +62,8 @@ func windowsNoProxy(entries []string) []string {
 	return normalized
 }
 
+// windowsSingleProxyServer 返回 WinINET 的单地址形式；该形式作用于 SOCKS 之外的
+// 协议，因此 FTP 也会走同一代理。这是 Windows 设置页能正确显示地址与端口的代价。
 func windowsSingleProxyServer(settings wsysproxy.Settings) string {
 	if settings.SOCKS == "" && settings.FTP == "" &&
 		settings.HTTP != "" && settings.HTTP == settings.HTTPS {

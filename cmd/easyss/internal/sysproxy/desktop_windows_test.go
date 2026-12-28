@@ -62,6 +62,18 @@ func TestWindowsDesktopClearsWithoutSingleAddress(t *testing.T) {
 	require.Empty(t, singleCalls, "single-address calls")
 }
 
+// WinINET 把无协议前缀的地址用于 SOCKS 之外的协议，因此 FTP 也会走同一代理；
+// 这里锁定该取舍，避免后续误以为 FTP 仍被关闭。
+func TestWindowsSingleProxyServerIntentionallyCoversFTP(t *testing.T) {
+	t.Parallel()
+
+	settings := wsysproxy.Settings{HTTP: "127.0.0.1:5080", HTTPS: "127.0.0.1:5080"}
+	require.Equal(t, "127.0.0.1:5080", windowsSingleProxyServer(settings))
+
+	settings.FTP = "ftp.example:2121"
+	require.Empty(t, windowsSingleProxyServer(settings))
+}
+
 func TestWindowsDesktopKeepsProtocolSplitWhenAddressesDiffer(t *testing.T) {
 	t.Parallel()
 
