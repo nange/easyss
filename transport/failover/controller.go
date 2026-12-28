@@ -54,19 +54,29 @@ type taskRunner interface {
 	IdleBlock() string
 }
 
+type probeMode uint8
+
+const (
+	probeBoth probeMode = iota
+	probeH2First
+)
+
 type probeTask struct {
 	id         uint64
 	round      uint64
 	urgent     bool
 	bypassIdle bool
+	mode       probeMode
+	h3Allowed  bool
 	launch     probeRoundLaunch
 }
 
 type probeResult struct {
-	h2, h3  probeOutcome
-	skipped bool // 探针期间不再空闲：整轮作废
-	aborted bool // 控制器关闭取消了整轮探测
-	h3Err   error
+	h2, h3    probeOutcome
+	h3Skipped bool // h2 探针未达到追加 h3 的条件，或 h3 当前不可用
+	skipped   bool // 探针期间不再空闲：整轮作废
+	aborted   bool // 控制器关闭取消了整轮探测
+	h3Err     error
 }
 
 type livenessKind uint8
@@ -175,8 +185,8 @@ type state struct {
 	cooldownUntil         time.Time
 	trial                 trialState
 	lastTrial             trialState
-	upgraded              upgradedState
 	quality               qualityTracker
+	h3Seen                bool
 	upgradeFailStreak     int
 	probeUnsupportedUntil time.Time
 	lastExitReason        string
@@ -198,6 +208,7 @@ type state struct {
 	healProbePending        bool
 	probeRetryCount         int
 	probeRetryQuality       bool
+	h3RetryPending          bool
 	h3ProbeFailStreak       int
 	probeIdleSkips          uint64
 

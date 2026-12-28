@@ -722,7 +722,11 @@ func (p *quicPool) dial(ctx context.Context, addr string, tlsCfg *tls.Config, qu
 			lastErr = err
 			continue
 		}
-		qt := &quic.Transport{Conn: pc}
+		// 每个 Transport 只承载这一条连接；Chrome 的 Initial 源 CID 为空，默认生成器会给 4 字节。
+		qt := &quic.Transport{
+			Conn:                  pc,
+			ConnectionIDGenerator: quic.ZeroLengthConnectionIDGenerator{},
+		}
 		conn, err := qt.Dial(ctx, ua, tlsCfg, quicCfg)
 		if err != nil {
 			_ = qt.Close()

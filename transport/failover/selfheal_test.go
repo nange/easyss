@@ -282,7 +282,7 @@ func TestBothProbeFailureRunsPathHealAndRevalidates(t *testing.T) {
 // 而不是反复验证旧网络上的同一条 QUIC 连接。
 func TestH3ProbeFailureRecyclesIdleConnection(t *testing.T) {
 	h := newUpgradeHarness(t)
-	h.startUpgraded(t, time.Now())
+	h.startRepairTrial(t, time.Now())
 	var calls atomic.Int32
 	h.tr.runner.probeFn = func(_ context.Context, tr transport.Transport) probeOutcome {
 		calls.Add(1)

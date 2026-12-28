@@ -331,8 +331,8 @@ func New(cfg *clientconfig.ClientConfig) (*Client, error) {
 // newTransport 按 transport.protocol 组装出站传输：
 //   - h2：只用 h2（与引入 h3 之前完全一致）
 //   - h3：只用 h3，失败不回落（实验性开关，便于验证与压测）
-//   - auto：h2 优先，h2 传输层失败时启用 h3 救援并在恢复后切回；按 /v3/probe 的路径质量
-//     在 h2 劣化或 h3 明确更优时试用并保留 h3
+//   - auto：h2 优先；启动时按 /v3/probe 做一次质量判定，升级到 h3 后不再周期复核；
+//     保持 h2 时只周期测 h2，h2 慢于 256KiB/s 或失败时才追加 h3 探测
 //
 // h3 池在 auto 的常规路径上是惰性创建的，不占 UDP socket。
 func (c *Client) newTransport(utlsCfg *utls.Config, probeToken string) (transport.Transport, error) {

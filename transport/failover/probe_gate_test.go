@@ -13,7 +13,12 @@ import (
 func TestProbeGateAndScheduleShareDeadline(t *testing.T) {
 	base := time.Now()
 	h := newUpgradeHarness(t)
-	h.startUpgraded(t, base)
+	h.prime(base)
+	h.advertise()
+	h.tr.ctl.updateState(func(s *state) {
+		s.h3Seen = true
+		s.startupProbePending = false
+	})
 	tr := h.tr
 	reset := func() {
 		tr.ctl.updateState(func(s *state) {
@@ -61,14 +66,14 @@ func TestProbeGateAndScheduleShareDeadline(t *testing.T) {
 	require.False(t, urgentGate.ready || !urgentGate.retryAt.Equal(base.Add(2*time.Minute)), "urgent gate = %+v, want retryAt at urgent backoff", urgentGate)
 	require.True(t, schedule.Equal(urgentGate.retryAt), "schedule while urgent pending = %v, want %v", schedule, urgentGate.retryAt)
 
-	// 冷却截止时间晚于内部排期时，两者都取冷却截止时间。
+	// h3 探针冷却不能拖住 h2 的常态探测；off 周期只看 h2 自己的排期与退避。
 	reset()
 	tr.ctl.updateState(func(s *state) {
 		s.nextProbeAt = base.Add(10 * time.Minute)
 		s.h3ProbeCooldownUntil = base.Add(40 * time.Minute)
 	})
 	periodicGate, _, schedule = check(base)
-	require.False(t, periodicGate.ready || !periodicGate.retryAt.Equal(base.Add(40*time.Minute)), "cooldown gate = %+v, want retryAt at cooldown deadline", periodicGate)
+	require.False(t, periodicGate.ready || !periodicGate.retryAt.Equal(base.Add(10*time.Minute)), "h2 periodic gate = %+v, want retryAt at h2 schedule", periodicGate)
 	require.True(t, schedule.Equal(periodicGate.retryAt), "cooldown schedule = %v, want gate retryAt %v", schedule, periodicGate.retryAt)
 
 	// healForce 由恢复事件立即发起，nextProbeAt 再远也不能拖住它；排期视图同样不能再报未来时间。

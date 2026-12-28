@@ -59,7 +59,7 @@ xattr -cr ./Easyss.app
 | `timeout` | 30 | 基础超时秒数，范围 15–60；各项空闲、拨号与 DNS 超时由它派生 |
 | `bind_all` | false | 监听所有本地接口；开启时请同时设置代理鉴权 |
 | `auth_username` / `auth_password` | 空 | 本地代理鉴权，需成对配置；只对非回环来源生效 |
-| `outbound_proto` | `auto` | `auto`（h2 优先，按路径质量试用和调整 h3，传输失败时用 h3 救援）、`h2`、`h3`（只用 QUIC，不回退）；`native` 等同 `auto`，`quic` 等同 `h3` |
+| `outbound_proto` | `auto` | `auto`（h2 优先；启动时做一次质量判定，之后仅在 h2 低于 256KiB/s 或传输失败时探测 h3）、`h2`、`h3`（只用 QUIC，不回退）；`native` 等同 `auto`，`quic` 等同 `h3` |
 | `h3_congestion` | `auto` | h3 拥塞控制，可选 `auto`、`bbr`、`brutal` |
 | `h3_max_tx_mbps` / `h3_max_rx_mbps` | 30 / 50 | 每条 h3 QUIC 连接的发送/接收目标（Mbps）；未设置或为 0 时取默认值，有效范围 1–10000 |
 | `log_level` | `info` | `debug`、`info`、`warn`、`error` |
@@ -142,7 +142,7 @@ xattr -cr ./Easyss.app
 
 **传输与 h3 设置：**
 
-- 客户端 `transport.protocol` 默认 `auto`（h2 优先，按路径质量试用和调整 h3，h2 传输层失败时用 h3 救援）；可选 `h2`，或 `h3`（只走 QUIC，失败不回退）。服务端 `transport.h3_enabled` 未配置时默认开启，显式 `false` 可关闭；请放行或映射 `server.port` 的 TCP 和 UDP。
+- 客户端 `transport.protocol` 默认 `auto`：h2 优先；进程启动后做一次 h2/h3 质量判定，升级到 h3 后不再做周期复核（仅 h3 不可用时探测回退）；判定保持 h2 时只周期测 h2，h2 低于 256KiB/s 或探针失败时才追加 h3 探测，h3 达到现有质量判据则进入试用并升级。可选 `h2`，或 `h3`（只走 QUIC，失败不回退）。服务端 `transport.h3_enabled` 未配置时默认开启，显式 `false` 可关闭；请放行或映射 `server.port` 的 TCP 和 UDP。
 - 服务端默认开启 h3 但初始化失败时只记录警告并降级为仅 TCP；显式设置为 `true` 时则会启动失败。
 - `transport.h3_congestion` 默认 `auto`，可选 `bbr`、`brutal`。`transport.h3_max_tx_mbps` / `transport.h3_max_rx_mbps` 是每条 QUIC 连接的发送/接收目标（客户端默认 30/50 Mbps，服务端默认 50/50 Mbps），不是总带宽上限。
 - h2 连接池/窗口、其他 h3 与 `shaper` 参数见 `./easyss -show-config-example`，默认值适用于绝大多数网络，按需调整即可。
