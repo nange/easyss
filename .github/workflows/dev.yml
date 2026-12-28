@@ -41,6 +41,29 @@ jobs:
       - name: Build (uncovered cross targets)
         run: make build-linux-arm64 build-darwin-amd64
 
+  # Windows/macOS 专属文件（//go:build windows / darwin）只在对应 GOOS 下参与分析。
+  # 统一在 Linux 上按 GOOS 交叉执行，避免在 Windows/macOS runner 上重复整套 lint。
+  lint-cross:
+    name: Lint-Cross
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: 'go.mod'
+          # 独立缓存 key：默认 key 会被其他 Linux 作业抢先写入，无法保存
+          # golangci-lint 工具与 windows/darwin 的构建产物。
+          cache-dependency-path: |
+            go.mod
+            go.sum
+            Makefile
+            .golangci.yml
+
+      - name: Lint (windows, darwin)
+        run: make lint-cross
+
   build-android-aar:
     name: Build-Android-AAR
     runs-on: ubuntu-latest
@@ -79,9 +102,6 @@ jobs:
         with:
           go-version-file: 'go.mod'
 
-      - name: golangci-lint
-        run: make lint
-
       - name: Test (race)
         run: make test-race
 
@@ -95,9 +115,6 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version-file: 'go.mod'
-
-      - name: golangci-lint
-        run: make lint
 
       - name: Test (race)
         run: make test-race

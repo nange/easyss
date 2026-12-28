@@ -44,7 +44,7 @@ WORKTREE_DIR := .agents/worktrees
 # 注意：本行只是 .PHONY 声明。不要把 `make .PHONY` 当作目标使用——那会把下面
 # 所有目标（format/lint/test/全部构建）当成前置目标跑一遍。CI 只调用明确的
 # build / verify / dist 目标。
-.PHONY: echo format lint test test-race test-headless test-race-headless test-race-lifecycle verify clean worktree-clean \
+.PHONY: echo format lint lint-cross test test-race test-headless test-race-headless test-race-lifecycle verify clean worktree-clean \
         easyss easyss-headless easyss-windows easyss-server easyss-server-windows \
         easyss-mac-app easyss-android-aar icons syso \
         build build-linux-amd64 build-linux-arm64 build-windows-amd64 build-windows-arm64 \
@@ -238,9 +238,37 @@ test-race-headless:
 
 lint:
 	go tool golangci-lint run --timeout 10m --verbose
-	@diff="$$(go fix -diff ./...)"; \
+	@diff="$$(go fix -diff ./...)"; status=$$?; \
 	if [ -n "$$diff" ]; then \
 		echo "Error: 'go fix ./...' has pending changes, run 'go fix ./...' until the diff is empty:"; \
 		echo "$$diff"; \
 		exit 1; \
+	fi; \
+	if [ $$status -ne 0 ]; then \
+		echo "Error: 'go fix -diff ./...' failed (exit $$status)"; \
+		exit $$status; \
 	fi
+
+# 平台专属文件只在对应 GOOS/GOARCH 下加载；`go tool golangci-lint` 会按目标平台重建
+# 工具本身导致无法在宿主机执行，因此这里用 `go tool -n` 返回的宿主机构建产物。
+# 目标对覆盖原有 lint 作业：linux/amd64、windows/amd64、darwin/arm64。
+lint-cross:
+	@bin="$$(go tool -n golangci-lint)"; \
+	host="$$(go env GOHOSTOS)/$$(go env GOHOSTARCH)"; \
+	for target in linux/amd64 windows/amd64 darwin/arm64; do \
+		[ "$$target" = "$$host" ] && continue; \
+		goos="$${target%/*}"; goarch="$${target#*/}"; \
+		echo "golangci-lint (GOOS=$$goos GOARCH=$$goarch)"; \
+		GOOS="$$goos" GOARCH="$$goarch" "$$bin" run --timeout 10m --verbose || exit 1; \
+		echo "go fix -diff (GOOS=$$goos GOARCH=$$goarch)"; \
+		diff="$$(GOOS="$$goos" GOARCH="$$goarch" go fix -diff ./...)"; status=$$?; \
+		if [ -n "$$diff" ]; then \
+			echo "Error: 'go fix ./...' (GOOS=$$goos GOARCH=$$goarch) has pending changes, run 'GOOS=$$goos GOARCH=$$goarch go fix ./...' until the diff is empty:"; \
+			echo "$$diff"; \
+			exit 1; \
+		fi; \
+		if [ $$status -ne 0 ]; then \
+			echo "Error: 'go fix -diff ./...' failed (GOOS=$$goos GOARCH=$$goarch, exit $$status)"; \
+			exit $$status; \
+		fi; \
+	done

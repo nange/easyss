@@ -102,6 +102,7 @@ go test -v ./...                        # 全部
 go test -v ./crypto/...                 # 单包
 go test -v ./server/ -run TestCertmagic # 单测试
 make lint                               # golangci-lint + go fix 检查
+make lint-cross                         # 非宿主 GOOS/GOARCH 的交叉 lint（覆盖 windows/darwin 专属文件）
 ```
 
 ## 构建标签
