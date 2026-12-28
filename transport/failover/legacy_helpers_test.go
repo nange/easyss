@@ -107,7 +107,7 @@ func (c *controller) injectProbeAt(at time.Time, h2, h3 probeOutcome, urgent boo
 	c.st.probeRound++
 	round := c.st.probeRound
 	r := &reducer{c: c, s: &c.st, env: en}
-	r.applyProbeRound(at, round, h2, h3, urgent, launch)
+	r.applyProbeRound(at, round, h2, h3, urgent, launch, false)
 	r.evaluatePhase()
 	c.pending = append(c.pending, r.effects...)
 	c.mu.Unlock()

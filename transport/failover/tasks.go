@@ -58,6 +58,27 @@ func (r *autoRunner) RunProbe(ctx context.Context, task probeTask) probeResult {
 		return gatedProbe(secondary)
 	}
 
+	if task.mode == probeH2First {
+		h2, ok := probeH2()
+		if closed() {
+			return probeResult{aborted: true}
+		}
+		if !ok {
+			return probeResult{skipped: true, h3Err: h3Err}
+		}
+		if !task.h3Allowed || !h2NeedsH3(h2) {
+			return probeResult{h2: h2, h3Skipped: true}
+		}
+		h3, ok := probeH3()
+		if closed() {
+			return probeResult{aborted: true}
+		}
+		if !ok {
+			return probeResult{skipped: true, h3Err: h3Err}
+		}
+		return probeResult{h2: h2, h3: h3, h3Err: h3Err}
+	}
+
 	var h2, h3 probeOutcome
 	var ok bool
 	if task.round%2 == 0 {
@@ -78,6 +99,12 @@ func (r *autoRunner) RunProbe(ctx context.Context, task probeTask) probeResult {
 		return probeResult{skipped: true, h3Err: h3Err}
 	}
 	return probeResult{h2: h2, h3: h3, h3Err: h3Err}
+}
+
+// h2NeedsH3 是 off 相位条件探测的追加条件：h2 探针失败，或 h2 goodput 低于 256KiB/s。
+// h3 当前不可用时调用方会把结果标成 h3Skipped，不能把未探测当成一次成功或失败样本。
+func h2NeedsH3(o probeOutcome) bool {
+	return o.status == probeFailed || (o.status == probeOK && o.bps < config.H3UpgradeH2SlowThreshold)
 }
 
 func (r *autoRunner) RunLiveness(ctx context.Context, task livenessTask) livenessResult {

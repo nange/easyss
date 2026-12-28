@@ -291,9 +291,9 @@ func (tr *trajectory) snapshot() (state, diag.H3State, *diag.H3UpgradeStats) {
 	return st, h3StateOf(&st, tr.ctl, now, true), upgradeStatsOf(&st, tr.ctl, en, now)
 }
 
-// 慢 h2、健康 h3 的完整策略轨迹：首轮探针进入修复型 trial，下一轮探针确认升级，
-// 升级后连续两轮复核判定 h2 恢复且 h3 不再明显更优时回退。
-func TestTrajectoryRepairTrialUpgradeThenReviewRevert(t *testing.T) {
+// 慢 h2、健康 h3 的完整策略轨迹：首轮探针进入修复型 trial，下一轮探针确认升级；
+// 升级后不再排期周期复核。
+func TestTrajectoryRepairTrialUpgradeThenNoPeriodicReview(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		tr := newTrajectory(t, func(c *controller) {
 			c.reviewInterval = 20 * time.Second
@@ -336,35 +336,22 @@ func TestTrajectoryRepairTrialUpgradeThenReviewRevert(t *testing.T) {
 		tr.finishProbe(call, slowH2, healthyH3)
 		st, h3State, up = tr.snapshot()
 		require.Equal(t, upgradeUpgraded, st.upgrade, "phase = %v, want upgraded", st.upgrade)
-		require.True(t, st.nextProbeAt.Equal(tr.start.Add(40*time.Second)), "review probe due = %v, want start+40s", st.nextProbeAt)
+		require.True(t, st.nextProbeAt.IsZero(), "upgraded must not schedule a periodic review probe")
 		require.Equal(t, diag.H3StateUpgraded, h3State)
 		require.Equal(t, "upgraded", up.Phase)
 		require.Equal(t, "repair", up.Reason)
 		require.Equal(t, routeSecondary, tr.ctl.Route().target)
 
-		// t0+40s 第一轮复核：h2 恢复到健康线但 h3 不再更优，累计一轮未达标。
-		healthyH2 := outcomeOK(1<<20, 60*time.Millisecond)
+		// 升级后即使 h2 恢复，也不再主动排期复核；新流继续走 h3。
 		tr.advance(20 * time.Second)
-		call = tr.expectProbe()
-		require.Equal(t, uint64(3), call.task.round)
-		require.False(t, call.task.bypassIdle, "periodic review probe is not forced")
-		tr.finishProbe(call, healthyH2, healthyH3)
-		st, _, _ = tr.snapshot()
-		require.Equal(t, upgradeUpgraded, st.upgrade, "one not-better review round must not revert")
-		require.Equal(t, 1, st.upgraded.notBetterStreak)
-		require.True(t, st.nextProbeAt.Equal(tr.start.Add(60*time.Second)))
-
-		// t0+60s 第二轮复核：连续两轮确认 h2 已恢复且 h3 不再明显更优，回退 h2。
+		tr.expectNoProbe()
 		tr.advance(20 * time.Second)
-		call = tr.expectProbe()
-		require.Equal(t, uint64(4), call.task.round)
-		tr.finishProbe(call, healthyH2, healthyH3)
+		tr.expectNoProbe()
 		st, h3State, up = tr.snapshot()
-		require.Equal(t, upgradeOff, st.upgrade, "phase = %v, want off after two review rounds", st.upgrade)
-		require.Equal(t, "h2 recovered and h3 is not clearly better", st.lastExitReason)
-		require.Equal(t, diag.H3StateStandby, h3State)
-		require.Equal(t, "off", up.Phase)
-		require.Equal(t, routePrimary, tr.ctl.Route().target, "reverted phase routes new streams to h2")
+		require.Equal(t, upgradeUpgraded, st.upgrade, "phase = %v, want upgraded", st.upgrade)
+		require.Equal(t, diag.H3StateUpgraded, h3State)
+		require.Equal(t, "upgraded", up.Phase)
+		require.Equal(t, routeSecondary, tr.ctl.Route().target, "upgraded phase keeps routing new streams to h3")
 		require.Equal(t, int32(1), tr.runner.maxActiveProbes.Load(), "at most one quality probe may be in flight")
 	})
 }

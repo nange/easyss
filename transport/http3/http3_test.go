@@ -169,3 +169,115 @@ func TestUnreachableServerFailsFast(t *testing.T) {
 		require.LessOrEqual(t, elapsed, config.HTTP3HandshakeTimeoutMax+3*time.Second, "failure took %v, want within the handshake timeout", elapsed)
 	}
 }
+
+// TestClientInitialUsesChromeConnectionIDs 从真实拨号路径抓取首个 QUIC Initial，避免只测
+// 配置常量却漏掉 Transport 构造处。Chrome 的 Initial 使用 8 字节 DCID、空 SCID。
+func TestClientInitialUsesChromeConnectionIDs(t *testing.T) {
+	cert := selfSignedCert(t)
+	serverConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	serverAddr := serverConn.LocalAddr().(*net.UDPAddr)
+	srv := &qhttp3.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != config.EndpointTCP {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			buf := make([]byte, 4)
+			if _, err := io.ReadFull(r.Body, buf); err != nil {
+				return
+			}
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("pong"))
+		}),
+		TLSConfig:  &tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: []string{"h3"}},
+		QUICConfig: &quic.Config{},
+	}
+	go func() { _ = srv.Serve(serverConn) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	// 透明 UDP 转发器：记录客户端发出的第一个数据报，再原样转发到测试服务端。
+	proxyClient, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	proxyServer, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = proxyClient.Close()
+		_ = proxyServer.Close()
+	})
+
+	firstInitial := make(chan []byte, 1)
+	go func() {
+		buf := make([]byte, 64<<10)
+		var clientAddr *net.UDPAddr
+		for {
+			n, addr, err := proxyClient.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			if clientAddr == nil {
+				clientAddr = addr
+				select {
+				case firstInitial <- append([]byte(nil), buf[:n]...):
+				default:
+				}
+				go func() {
+					reply := make([]byte, 64<<10)
+					for {
+						n, err := proxyServer.Read(reply)
+						if err != nil {
+							return
+						}
+						if _, err := proxyClient.WriteToUDP(reply[:n], clientAddr); err != nil {
+							return
+						}
+					}
+				}()
+			}
+			if _, err := proxyServer.WriteToUDP(buf[:n], serverAddr); err != nil {
+				return
+			}
+		}
+	}()
+
+	proxyPort := proxyClient.LocalAddr().(*net.UDPAddr).Port
+	tr, err := New(Config{
+		ServerURL: fmt.Sprintf("https://127.0.0.1:%d", proxyPort),
+		TLSConfig: &tls.Config{
+			InsecureSkipVerify: true, //nolint:gosec // 测试服务器自签证书
+			NextProtos:         []string{"h3"},
+		},
+		Timeouts: config.Timeouts{Base: 3 * time.Second},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = tr.Close() })
+
+	stream, err := tr.Open(context.Background(), transport.OpenRequest{
+		Endpoint:     config.EndpointTCP,
+		Salt:         "dGVzdHNhbHR0ZXN0c2FsdA",
+		HighPriority: true,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = stream.Close() })
+	_, err = stream.Write([]byte("ping"))
+	require.NoError(t, err, "write")
+	waitCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, stream.AwaitResponse(waitCtx), "await response")
+
+	var packet []byte
+	select {
+	case packet = <-firstInitial:
+	case <-waitCtx.Done():
+		require.FailNow(t, "timed out waiting for the client Initial")
+	}
+	require.GreaterOrEqual(t, len(packet), 7, "Initial packet too short")
+	require.Equal(t, byte(0x80), packet[0]&0x80, "first packet must be a QUIC long header")
+	require.Equal(t, byte(0), (packet[0]>>4)&0x3, "first packet must be an Initial")
+	dcidLen := int(packet[5])
+	require.Equal(t, 8, dcidLen, "Initial DCID length")
+	require.Less(t, 6+dcidLen, len(packet), "Initial packet missing SCID length")
+	scidLen := int(packet[6+dcidLen])
+	require.Zero(t, scidLen, "Initial SCID length must match Chrome's empty source connection ID")
+}

@@ -18,7 +18,7 @@ import (
 )
 
 // Config 组合 h2 与 h3 两条传输：h2 是默认路径，被判死时启用 h3 救援；
-// 同时按路径质量（h2 劣化或 h3 明确更优）试用 h3 并在确认后保留。
+// 启动时按路径质量判定一次，之后 h2 常态只测 h2，慢于阈值或失败时才追加 h3。
 type Config struct {
 	// Primary 是 h2 传输，始终存在。
 	Primary transport.Transport

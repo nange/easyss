@@ -102,8 +102,8 @@ const (
 	// client/config.normalizeHTTPPort 一处实现。
 	DefaultHTTPPortOffset = 1000
 
-	// DefaultProtocol 是客户端出站协议的默认值。auto 以 h2 为主，按路径质量试用并保留 h3，
-	// h2 不可用时用 h3 救援。可选值为 auto / h2 / h3。
+	// DefaultProtocol 是客户端出站协议的默认值。auto 以 h2 为主，启动时按路径质量判定一次；
+	// 之后仅 h2 慢于 256KiB/s 或失败时探测 h3，h2 不可用时用 h3 救援。可选值为 auto / h2 / h3。
 	DefaultProtocol = "auto"
 	// ProtocolAuto/ProtocolH2/ProtocolH3 是 config.Transport.Protocol 的全部合法取值。
 	ProtocolAuto             = "auto"
@@ -147,12 +147,13 @@ const (
 	// ProbeMaxBackoff 是"探测得不出结论"时的最大重试间隔（按连续次数翻倍退避）。
 	ProbeMaxBackoff = 10 * time.Minute
 
-	// 质量驱动的 h3 升级（auto 模式）：h2 默认，按路径质量在 h2 劣化或
-	// h3 明确更优时升级；吞吐/RTT 质量判据只信成对探针。启动首轮、trial 确认、冷却重试与故障恢复复核豁免
-	// 空闲门控；其余周期探针只在路径相对空闲时发起。真实流失败只触发及时探针，不直接改变相位。
+	// 质量驱动的 h3 升级（auto 模式）：启动时做一次成对判定；之后 off 常态只测 h2，
+	// h2 慢于 256KiB/s 或失败时追加 h3；upgraded 不再周期复核。吞吐/RTT 质量判据只信
+	// 成对探针。启动首轮、trial 确认、冷却重试与故障恢复复核豁免空闲门控；其余 h2 周期
+	// 探测只在路径相对空闲时发起。真实流失败只触发及时探针，不直接改变相位。
 	H3UpgradeCheckInterval          = HealthCheckInterval
-	H3UpgradeProbeInterval          = 30 * time.Minute // 常态发现节奏；首次出现 Alt-Svc 会立即触发一轮
-	H3UpgradeReviewInterval         = 2 * time.Hour    // upgraded 保持期的复核节奏
+	H3UpgradeProbeInterval          = 30 * time.Minute // off 相位 h2 常态测速节奏；首次出现 Alt-Svc 立即做一次成对判定
+	H3UpgradeReviewInterval         = 2 * time.Hour    // upgraded 期故障归因退避的基准，不再做周期复核
 	H3UpgradeTrialProbeInterval     = 15 * time.Second
 	H3UpgradeProbeMultiplier        = 4                                       // 质量测量统一用 4×128KB，降低首块占比
 	H3UpgradeProbeWarmupMultiplier  = 1                                       // 周期探针先以基础载荷预热建连，不计入结果
@@ -168,7 +169,6 @@ const (
 	H3UpgradeLatencyGoodputFactor   = 0.95
 	H3UpgradeRepairRTTFactor        = 2.0
 	H3UpgradeRepairRTTFloor         = 600 * time.Millisecond
-	H3UpgradeConfirmSamples         = 2 // upgraded 期连续两轮 h3 不再更优才回退
 	H3UpgradeRevertSamples          = 2 // trial 最多两轮未达标确认，任一轮达标立即升级
 	H3UpgradeTrialTimeout           = 2 * time.Minute
 	H3UpgradeCooldown               = 5 * time.Minute
@@ -177,10 +177,12 @@ const (
 	H3UpgradeCanaryDivisor          = 4
 	// 质量判定的空闲与绝对下限：h2/h3 活跃流、隧道上下行速度都在阈值内才发起常态探针
 	//（启动首轮、trial 确认、冷却重试与故障恢复复核除外）；目标路径 goodput 低于下限时不做质量驱动的切换，故障路径不受此限。
-	H3UpgradeIdleMaxStreams           = 64
-	H3UpgradeIdleMaxUploadBPS         = 64 << 10
-	H3UpgradeIdleMaxDownloadBPS       = 256 << 10
-	H3UpgradeMinGoodput               = 256 << 10
+	H3UpgradeIdleMaxStreams     = 64
+	H3UpgradeIdleMaxUploadBPS   = 64 << 10
+	H3UpgradeIdleMaxDownloadBPS = 256 << 10
+	H3UpgradeMinGoodput         = 256 << 10
+	// H3UpgradeH2SlowThreshold 是 auto 在 h2 模式下触发 h3 条件探测的 h2 goodput 下限。
+	H3UpgradeH2SlowThreshold          = 256 << 10
 	H3UpgradeProbeUnsupportedCooldown = 30 * time.Minute
 	// off 相位 h2 成功而 h3 探针无有效结果时的短退避重试；预算用尽后回常态探针间隔。
 	H3UpgradeProbeRetryBase  = 30 * time.Second

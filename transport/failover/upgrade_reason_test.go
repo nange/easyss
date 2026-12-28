@@ -329,9 +329,10 @@ func TestUpgradeStatsNextProbeAtHiddenWhileProbeInFlight(t *testing.T) {
 // 探针被门禁挡住时必须省略 next_probe_at，不能继续暴露内部节流时间。
 func TestUpgradeStatsNextProbeAtHiddenWhenProbeBlocked(t *testing.T) {
 	for _, tt := range []struct {
-		name        string
-		block       func(h *upgradeHarness, base time.Time)
-		wantBlocked string
+		name           string
+		block          func(h *upgradeHarness, base time.Time)
+		wantBlocked    string
+		wantH2Schedule bool
 	}{
 		{
 			name: "alt-svc cleared",
@@ -361,7 +362,8 @@ func TestUpgradeStatsNextProbeAtHiddenWhenProbeBlocked(t *testing.T) {
 			block: func(h *upgradeHarness, base time.Time) {
 				h.tr.ctl.markH3Unsupported(errors.New("h3 unsupported"))
 			},
-			wantBlocked: "h3 is unavailable",
+			wantBlocked:    "h3 is unavailable",
+			wantH2Schedule: true,
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -377,7 +379,11 @@ func TestUpgradeStatsNextProbeAtHiddenWhenProbeBlocked(t *testing.T) {
 			up := h.tr.Stats().H3Upgrade
 			require.NotNil(t, up, "upgrade stats missing")
 			require.Equal(t, tt.wantBlocked, up.BlockedReason, "blocked reason = %q, want %q", up.BlockedReason, tt.wantBlocked)
-			require.Nil(t, up.NextProbeAt, "next probe while blocked, want nil")
+			if tt.wantH2Schedule {
+				require.NotNil(t, up.NextProbeAt, "h2 periodic probe must remain scheduled when only h3 is unsupported")
+			} else {
+				require.Nil(t, up.NextProbeAt, "next probe while blocked, want nil")
+			}
 		})
 	}
 }
@@ -406,8 +412,8 @@ func TestUpgradeStatsNextProbeAtRequiresProbeConfig(t *testing.T) {
 	require.Nil(t, up.NextProbeAt, "next probe without probe config, want nil")
 }
 
-// 冷却门禁下对外时间取内部节流点与冷却截止时间的较晚者；冷却过期后不再计入。
-func TestUpgradeStatsNextProbeAtUsesProbeCooldownDeadline(t *testing.T) {
+// off 相位的对外时间取 h2 内部排期/退避与端点冷却的较晚者；h3 冷却不拖住 h2 探测。
+func TestUpgradeStatsNextProbeAtUsesOffPhaseDeadlines(t *testing.T) {
 	for _, tt := range []struct {
 		name     string
 		throttle time.Duration
@@ -434,13 +440,13 @@ func TestUpgradeStatsNextProbeAtUsesProbeCooldownDeadline(t *testing.T) {
 			},
 		},
 		{
-			name: "h3 rescue cooldown", throttle: 0, deadline: 2 * time.Minute, want: 2 * time.Minute,
+			name: "h3 rescue cooldown ignored", throttle: 0, deadline: 2 * time.Minute, want: 0,
 			set: func(tr *Transport, until time.Time) {
 				tr.ctl.updateState(func(s *state) { s.h3CooldownUntil = time.Unix(0, until.UnixNano()) })
 			},
 		},
 		{
-			name: "h3 probe cooldown", throttle: time.Minute, deadline: 5 * time.Minute, want: 5 * time.Minute,
+			name: "h3 probe cooldown ignored", throttle: time.Minute, deadline: 5 * time.Minute, want: time.Minute,
 			set: func(tr *Transport, until time.Time) {
 				tr.ctl.updateState(func(s *state) { s.h3ProbeCooldownUntil = time.Unix(0, until.UnixNano()) })
 			},
@@ -463,6 +469,10 @@ func TestUpgradeStatsNextProbeAtUsesProbeCooldownDeadline(t *testing.T) {
 			h := newUpgradeHarness(t)
 			h.prime(base)
 			h.advertise()
+			h.tr.ctl.updateState(func(s *state) {
+				s.startupProbePending = false
+				s.h3Seen = true
+			})
 			h.tr.ctl.mu.Lock()
 			h.tr.ctl.st.nextProbeAt = time.Time{}
 			if tt.throttle > 0 {
@@ -484,12 +494,13 @@ func TestUpgradeStatsNextProbeAtUsesProbeCooldownDeadline(t *testing.T) {
 	}
 }
 
-// trial/upgraded 的复核探针不依赖 Alt-Svc，宣告失效时 next_probe_at 仍应保留。
+// trial 的确认探针不依赖 Alt-Svc；upgraded 不再排期周期复核，next_probe_at 恒为空。
 func TestUpgradeStatsNextProbeAtStaysInUpgradePhasesWithoutAltSvc(t *testing.T) {
 	for _, tt := range []struct {
 		name      string
 		start     func(h *upgradeHarness, base time.Time) time.Time
 		wantPhase upgradePhase
+		wantNil   bool
 	}{
 		{
 			name:      "trial",
@@ -500,6 +511,7 @@ func TestUpgradeStatsNextProbeAtStaysInUpgradePhasesWithoutAltSvc(t *testing.T) 
 			name:      "upgraded",
 			start:     func(h *upgradeHarness, base time.Time) time.Time { return h.startUpgraded(t, base) },
 			wantPhase: upgradeUpgraded,
+			wantNil:   true,
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -507,7 +519,12 @@ func TestUpgradeStatsNextProbeAtStaysInUpgradePhasesWithoutAltSvc(t *testing.T) 
 			h := newUpgradeHarness(t)
 			tt.start(h, base)
 			before := h.tr.Stats().H3Upgrade
-			require.False(t, before == nil || before.NextProbeAt == nil, "next probe before Alt-Svc expiry = %+v, want scheduled time", before)
+			require.NotNil(t, before, "upgrade stats missing")
+			if tt.wantNil {
+				require.Nil(t, before.NextProbeAt, "upgraded must not schedule a periodic review")
+			} else {
+				require.NotNil(t, before.NextProbeAt, "trial next probe before Alt-Svc expiry = %+v, want scheduled time", before)
+			}
 			h.altSvc.mu.Lock()
 			h.altSvc.expires = base.Add(-time.Minute)
 			h.altSvc.mu.Unlock()
@@ -516,7 +533,13 @@ func TestUpgradeStatsNextProbeAtStaysInUpgradePhasesWithoutAltSvc(t *testing.T) 
 				phase := phaseOf(h.tr)
 				require.Equal(t, tt.wantPhase, phase, "phase = %v, want %v", phase, tt.wantPhase)
 			}
-			require.False(t, after == nil || after.NextProbeAt == nil || !after.NextProbeAt.Equal(*before.NextProbeAt), "next probe after Alt-Svc expiry = %+v, want %v", after, *before.NextProbeAt)
+			require.NotNil(t, after, "upgrade stats missing")
+			if tt.wantNil {
+				require.Nil(t, after.NextProbeAt, "upgraded must not schedule a periodic review after Alt-Svc expiry")
+			} else {
+				require.NotNil(t, after.NextProbeAt, "trial next probe after Alt-Svc expiry = %+v, want %v", after, *before.NextProbeAt)
+				require.True(t, after.NextProbeAt.Equal(*before.NextProbeAt), "trial next probe after Alt-Svc expiry = %v, want %v", after.NextProbeAt, *before.NextProbeAt)
+			}
 		})
 	}
 }
