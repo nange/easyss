@@ -253,6 +253,8 @@ type DecryptedReader struct {
 	reader   *RecordReader
 	frames   []protocol.Frame // 先前记录留下的残余帧
 	frameBuf []protocol.Frame // decodeFramesIntoBuf 的可复用后备数组
+
+	recordAuthenticated bool
 }
 
 func NewDecryptedReader(r io.Reader, aad []byte, encryptor Encryptor, counter *CounterNonce) *DecryptedReader {
@@ -267,6 +269,11 @@ func (dr *DecryptedReader) SetLeftoverFrames(frames []protocol.Frame) {
 	dr.frames = frames
 }
 
+// Authenticated 报告是否已成功解密过至少一条记录；帧解码失败不影响该结果。
+func (dr *DecryptedReader) Authenticated() bool {
+	return dr.recordAuthenticated
+}
+
 func (dr *DecryptedReader) ReadFrame() (protocol.Frame, error) {
 	if len(dr.frames) > 0 {
 		f := dr.frames[0]
@@ -278,6 +285,7 @@ func (dr *DecryptedReader) ReadFrame() (protocol.Frame, error) {
 	if err != nil {
 		return protocol.Frame{}, err
 	}
+	dr.recordAuthenticated = true
 
 	frames, err := decodeFramesIntoBuf(plaintext, dr.frameBuf[:0])
 	if err != nil {

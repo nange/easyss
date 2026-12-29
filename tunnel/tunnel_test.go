@@ -150,6 +150,7 @@ func TestPushFrameRejectsWrongProtocolFrame(t *testing.T) {
 
 	require.ErrorIs(t, client.PushFrame(protocol.NewFrameDATA([]byte("x"))), ErrInvalidFrame)
 	require.NoError(t, client.PushFrame(protocol.NewFrameDATAGRAM([]byte("x"))))
+	require.ErrorIs(t, client.PushData([]byte("x")), ErrInvalidFrame)
 }
 
 func TestReadFrameMarksAuthenticationBeforeFiltering(t *testing.T) {
@@ -171,6 +172,26 @@ func TestReadFrameMarksAuthenticationBeforeFiltering(t *testing.T) {
 	_, err = server.ReadFrame()
 	require.Error(t, err)
 	require.True(t, server.Authenticated(), "a decoded control record must count as authenticated")
+}
+
+func TestReadFrameMarksAuthenticationWhenFrameDecodeFails(t *testing.T) {
+	masterKey, err := crypto.DeriveMasterKey("tunnel-auth-frame-test")
+	require.NoError(t, err)
+	salt, err := crypto.GenerateSalt()
+	require.NoError(t, err)
+
+	var wire bytes.Buffer
+	writer, err := testStreamKeys(t, masterKey, salt).NewWriter(&wire, crypto.DirC2S, protocol.MethodAES256GCM)
+	require.NoError(t, err)
+	require.NoError(t, writer.WriteRecord([]byte{byte(protocol.FrameDATA), 0, 8, 1}))
+
+	server, err := NewServer(bytes.NewReader(wire.Bytes()), io.Discard, testStreamKeys(t, masterKey, salt), testTunnelConfig())
+	require.NoError(t, err)
+	defer func() { _ = server.CloseWriter() }()
+
+	_, err = server.ReadFrame()
+	require.Error(t, err)
+	require.True(t, server.Authenticated(), "a decrypted record must count as authenticated even if frame decoding fails")
 }
 
 func TestServerInstallsLeftoverFrames(t *testing.T) {

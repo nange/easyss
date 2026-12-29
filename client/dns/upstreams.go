@@ -108,6 +108,10 @@ func (u *Upstreams) Exchange(ctx context.Context, msg *dns.Msg) (*dns.Msg, error
 		log.Warn("[DNS] all builtin dns servers failed, fallback to system dns", "err", err)
 	} else {
 		log.Debug("[DNS] all builtin dns servers failed and no system dns is available", "err", err)
+		// 空兜底结果同样会被缓存；不立即作废会让一次失败的发现持续数分钟。
+		if u.cfg.Invalidate != nil {
+			u.cfg.Invalidate()
+		}
 		return nil, err
 	}
 	return trySystem(fallback)

@@ -52,7 +52,7 @@ type ProxyHandlerConfig struct {
 	// HandshakeTimeout 覆盖等待 bootstrap 记录的超时。0 表示沿用 Timeouts.Base，这是服务器
 	// 传入的值；测试可以缩小它而不影响派生的空闲超时。
 	HandshakeTimeout time.Duration
-	// Fallback 是服务非代理请求（伪装页面）的实例。nil 表示使用包级内置实例。
+	// Fallback 是服务非代理请求（伪装页面）的实例，必须由组合根显式提供；nil 会被构造器拒绝。
 	Fallback *Fallback
 	// PenaltyEligible 覆盖"该来源能否代表单个客户端"的判定；nil 用 defaultPenaltyEligible。
 	// 测试必须在 httptest 的回环来源上注入 true，否则覆盖不到惩罚路径。

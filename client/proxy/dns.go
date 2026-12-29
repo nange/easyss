@@ -175,7 +175,7 @@ func (d *dnsInterceptor) learnDNSAnswers(msg *dns.Msg, domain string, isDirect b
 // resolveDirectDNS 不经隧道解析 msg：优先用客户端请求的解析器，否则内置公共 DNS 加系统 DNS
 // 兜底。采用 reqServer 是不让发往内网解析器的查询被转投公共 DNS。
 func (d *dnsInterceptor) resolveDirectDNS(msg *dns.Msg, domain, reqServer string) (*dns.Msg, error) {
-	builtin := clientconfig.DirectDNSServers
+	builtin := d.filterDNSUpstreams(clientconfig.DirectDNSServers)
 	var system func() []string
 	var invalidate func()
 	trackHealth := true

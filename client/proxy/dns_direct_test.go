@@ -2,11 +2,14 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/miekg/dns"
+	clientconfig "github.com/nange/easyss/v3/client/config"
 	"github.com/nange/easyss/v3/client/router"
 	"github.com/stretchr/testify/require"
 )
@@ -109,4 +112,38 @@ func TestExchangeDirectDNSFromListSharesNoMsgAcrossUpstreams(t *testing.T) {
 			require.NoError(t, err, "exchangeDirectDNSFromList")
 		}
 	}
+}
+
+// 修改包级 DirectDNSServers，必须串行执行。
+func TestResolveDirectDNSFiltersIPv6BuiltinUpstreams(t *testing.T) {
+	old := clientconfig.DirectDNSServers
+	clientconfig.DirectDNSServers = []string{"127.0.0.1:53", "[::1]:53"}
+	t.Cleanup(func() { clientconfig.DirectDNSServers = old })
+
+	rt, err := router.New(router.Config{ProxyRule: router.ProxyRuleAuto, IPV6Rule: router.IPV6RuleDisable})
+	require.NoError(t, err, "router.New")
+
+	var (
+		mu     sync.Mutex
+		dialed []string
+	)
+	d := &dnsInterceptor{
+		router:      rt,
+		respTimeout: time.Second,
+		dial: func(_ context.Context, _, addr string) (net.Conn, error) {
+			mu.Lock()
+			dialed = append(dialed, addr)
+			mu.Unlock()
+			return nil, errors.New("dial stopped by test")
+		},
+	}
+	msg := new(dns.Msg)
+	msg.SetQuestion("example.com.", dns.TypeA)
+	_, err = d.resolveDirectDNS(msg, "example.com", "192.0.2.1:53")
+	require.Error(t, err, "all upstreams fail in this test")
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.ElementsMatch(t, []string{"192.0.2.1:53", "127.0.0.1:53"}, dialed,
+		"ipv6_rule=disable must filter IPv6 builtin upstreams")
 }

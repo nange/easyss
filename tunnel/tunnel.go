@@ -23,6 +23,8 @@ type Config struct {
 	Proto    protocol.Proto
 	Shaper   shaper.Config
 	Leftover []protocol.Frame
+	// BootstrapAuthenticated 表示服务端调用方已认证握手记录；客户端忽略该字段。
+	BootstrapAuthenticated bool
 }
 
 // Stream 是握手完成后的应用帧流：加密记录、整形和清理顺序由它独占。
@@ -72,7 +74,7 @@ func NewServer(reader io.Reader, writer io.Writer, keys *crypto.StreamKeys, cfg 
 	c2sReader.SetLeftoverFrames(append([]protocol.Frame(nil), cfg.Leftover...))
 
 	stream := &Stream{reader: c2sReader, writer: tx, proto: cfg.Proto}
-	if len(cfg.Leftover) > 0 {
+	if cfg.BootstrapAuthenticated || len(cfg.Leftover) > 0 {
 		stream.authenticated.Store(true)
 	}
 	return stream, nil
@@ -122,10 +124,12 @@ func validProto(proto protocol.Proto) bool {
 func (s *Stream) ReadFrame() (protocol.Frame, error) {
 	for {
 		frame, err := s.reader.ReadFrame()
+		if s.reader.Authenticated() {
+			s.authenticated.Store(true)
+		}
 		if err != nil {
 			return protocol.Frame{}, err
 		}
-		s.authenticated.Store(true)
 		switch frame.Type {
 		case protocol.FramePADDING, protocol.FrameCOVER:
 			continue
@@ -173,6 +177,9 @@ func (s *Stream) Authenticated() bool {
 }
 
 func (s *Stream) PushData(data []byte) error {
+	if err := s.validateFrame(protocol.Frame{Type: protocol.FrameDATA}); err != nil {
+		return err
+	}
 	return s.writer.PushData(data)
 }
 

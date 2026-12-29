@@ -239,10 +239,11 @@ func (h *ProxyHandler) serveSession(w http.ResponseWriter, r *http.Request, res 
 		s2cCfg.BatchWindowMS = udpBatchWindowMS
 	}
 	stream, err := tunnel.NewServer(r.Body, w, res.sk, tunnel.Config{
-		Method:   res.method,
-		Proto:    res.first.Handshake.Proto,
-		Shaper:   s2cCfg,
-		Leftover: res.first.Leftover,
+		Method:                 res.method,
+		Proto:                  res.first.Handshake.Proto,
+		Shaper:                 s2cCfg,
+		Leftover:               res.first.Leftover,
+		BootstrapAuthenticated: true,
 	})
 	if err != nil {
 		log.Error("[SERVER] create tunnel stream", "err", err)

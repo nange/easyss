@@ -33,7 +33,7 @@ var ErrServerRejectedHandshake = errors.New("handshake rejected by server")
 
 var errLocalConnClosed = errors.New("local connection closed")
 
-// 没有 Close：transport 由 client.Client 持有并拆除，单条流/交换的资源由各自所有者释放。
+// transport 由 client.Client 持有并拆除，单条流/交换的资源由各自所有者释放；Close 只摘除握手观察者。
 type StreamHandler struct {
 	streamIdleTimeout time.Duration
 	// drainIdle 限制一条流在即将被驱逐的 slot 上可保持空闲的时长，0 用默认值。

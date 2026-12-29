@@ -83,8 +83,9 @@ func (s *scriptedUDPStream) writtenBytes() []byte {
 
 // udpSessionCodec 用交换创建时的 salt 派生出同一套会话密钥，像服务端一样编解码记录。
 type udpSessionCodec struct {
-	sk     *crypto.StreamKeys
-	method protocol.Method
+	masterKey []byte
+	salt      []byte
+	method    protocol.Method
 }
 
 func newUDPSessionCodec(t *testing.T, masterKey []byte, saltB64 string) *udpSessionCodec {
@@ -92,9 +93,11 @@ func newUDPSessionCodec(t *testing.T, masterKey []byte, saltB64 string) *udpSess
 
 	salt, err := base64.RawURLEncoding.DecodeString(saltB64)
 	require.NoError(t, err, "decode salt %q", saltB64)
-	sk, err := crypto.NewStreamKeys(masterKey, salt, config.EndpointUDP)
-	require.NoError(t, err, "NewStreamKeys")
-	return &udpSessionCodec{sk: sk, method: protocol.MethodAES256GCM}
+	return &udpSessionCodec{masterKey: masterKey, salt: salt, method: protocol.MethodAES256GCM}
+}
+
+func (c *udpSessionCodec) newKeys() (*crypto.StreamKeys, error) {
+	return crypto.NewStreamKeys(c.masterKey, c.salt, config.EndpointUDP)
 }
 
 // parseWrittenDatagrams 解密目前已写出的记录并返回其中的 DATAGRAM 载荷，顺序与服务端一致：
@@ -104,8 +107,12 @@ func (c *udpSessionCodec) parseWrittenDatagrams(raw []byte) ([][]byte, error) {
 		return nil, nil
 	}
 
+	sk, err := c.newKeys()
+	if err != nil {
+		return nil, err
+	}
 	var datagrams [][]byte
-	first, err := c.sk.ReadFirstRecord(bytes.NewReader(raw))
+	first, err := sk.ReadFirstRecord(bytes.NewReader(raw))
 	if err != nil {
 		return nil, nil // 首条记录尚未写完
 	}
@@ -121,7 +128,7 @@ func (c *udpSessionCodec) parseWrittenDatagrams(raw []byte) ([][]byte, error) {
 		return datagrams, nil
 	}
 
-	rx, err := c.sk.NewReader(bytes.NewReader(raw[firstLen:]), crypto.DirC2S, c.method)
+	rx, err := sk.NewReader(bytes.NewReader(raw[firstLen:]), crypto.DirC2S, c.method)
 	if err != nil {
 		return datagrams, err
 	}
@@ -139,8 +146,10 @@ func (c *udpSessionCodec) parseWrittenDatagrams(raw []byte) ([][]byte, error) {
 func (c *udpSessionCodec) serverRecord(t *testing.T, payload []byte) []byte {
 	t.Helper()
 
+	sk, err := c.newKeys()
+	require.NoError(t, err, "NewStreamKeys")
 	var buf bytes.Buffer
-	w, err := c.sk.NewWriter(&buf, crypto.DirS2C, c.method)
+	w, err := sk.NewWriter(&buf, crypto.DirS2C, c.method)
 	require.NoError(t, err, "NewWriter(s2c)")
 	{
 		err := w.WriteRecord(protocol.EncodeFrames([]protocol.Frame{protocol.NewFrameDATAGRAM(payload)}))
