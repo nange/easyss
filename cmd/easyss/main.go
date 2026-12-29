@@ -177,6 +177,7 @@ func main() {
 		"ipv6_rule", cfg.Routing.IPV6Rule,
 		"timeout", cfg.Timeout,
 		"conn_lifetime", cfg.ConnLifetimeDuration(),
+		"conn_lifetime_h3", cfg.HTTP3ConnLifetimeDuration(),
 		"direct_file", cfg.Routing.DirectFile,
 		"proxy_file", cfg.Routing.ProxyFile,
 	)

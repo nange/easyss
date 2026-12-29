@@ -26,8 +26,8 @@ func IdleConnTimeout(base time.Duration) time.Duration {
 	return 6 * base
 }
 
-// 连接被轮换前的最大存活时长（12 倍 base）。到期后槽位停收新流而进行中的流不被打断，
-// 因此不必严格大于 StreamIdleTimeout。
+// h2 连接被轮换前的最大存活时长（12 倍 base）。到期后槽位停收新流而进行中的流不被打断，
+// 因此不必严格大于 StreamIdleTimeout；h3 见 HTTP3ConnLifetime。
 func ConnLifetime(base time.Duration) time.Duration {
 	return 12 * base
 }
@@ -58,7 +58,7 @@ type Timeouts struct {
 	UDPIdle      time.Duration // UDP 会话空闲（2 倍 base）
 	DNSResp      time.Duration // DNS 响应读取空闲（base/3，不限制）
 	IdleConn     time.Duration // net/http 空闲连接（6 倍 base）
-	ConnLifetime time.Duration // 传输层连接轮换前的最大存活时长（12 倍 base）
+	ConnLifetime time.Duration // h2 传输层连接轮换前的最大存活时长（12 倍 base）；h3 为 HTTP3ConnLifetime（2 倍）
 }
 
 func NewTimeouts(base time.Duration) Timeouts {

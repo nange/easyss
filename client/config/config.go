@@ -173,10 +173,15 @@ func (c *ClientConfig) TimeoutDuration() time.Duration {
 	return config.TimeoutDuration(c.Timeout)
 }
 
-// ConnLifetimeDuration 是连接轮换前的最大存活时长，由基础超时派生（12 倍，默认 360s）。
+// ConnLifetimeDuration 是 h2 连接轮换前的最大存活时长，由基础超时派生（12 倍，默认 360s）。
 // 刻意不可配置：单一旋钮 timeout 同时缩放空闲、拨号与轮换节奏。
 func (c *ClientConfig) ConnLifetimeDuration() time.Duration {
 	return config.ConnLifetime(c.TimeoutDuration())
+}
+
+// HTTP3ConnLifetimeDuration 是 h3 连接轮换前的最大存活时长，在 h2 寿命上按 HTTP3ConnLifetimeFactor 放宽。
+func (c *ClientConfig) HTTP3ConnLifetimeDuration() time.Duration {
+	return config.HTTP3ConnLifetimeFactor * c.ConnLifetimeDuration()
 }
 
 // TunMTU 返回归一化后的 TUN MTU，它是设备真实 MTU 与 tun2socks netstack MTU 的共同来源。
