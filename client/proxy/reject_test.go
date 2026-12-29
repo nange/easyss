@@ -41,9 +41,9 @@ func TestClassifyHandshakeReject(t *testing.T) {
 			ok:   true,
 		},
 		{
-			name: "endpoint mismatch",
+			name: "404 is ambiguous",
 			err:  &transport.HandshakeRejectedError{StatusCode: http.StatusNotFound},
-			want: RejectEndpointMismatch,
+			want: RejectNotFound,
 			ok:   true,
 		},
 		{
@@ -92,6 +92,14 @@ func TestClassifyHandshakeReject(t *testing.T) {
 			require.False(t, ok != tt.ok || got != tt.want, "classifyHandshakeReject(%v) = (%q, %v), want (%q, %v)", tt.err, got, ok, tt.want, tt.ok)
 		})
 	}
+}
+
+func TestNotFoundHintDoesNotClaimPasswordMatched(t *testing.T) {
+	hint := RejectNotFound.logHint()
+	require.Contains(t, hint, "404")
+	require.Contains(t, hint, "password")
+	require.Contains(t, hint, "version")
+	require.NotContains(t, hint, "password matched", "404 cannot prove the password is correct")
 }
 
 // 全局 logger 是进程级状态，本用例不能并行。

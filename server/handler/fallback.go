@@ -540,8 +540,8 @@ func writeRawFallback(w http.ResponseWriter, content []byte) {
 	w.Write(content) //nolint:errcheck
 }
 
-// 自动生成模式按 Caddy file_server 的顺序处理：资源存在性先于方法检查，页面按普通文件
-// 对待，非根路径的尾斜杠是 404。未知路径不因 Accept 不同而改变状态。
+// 自动生成模式按 Caddy clean-URL 站点（try_files {path} {path}.html）的模型处理：
+// 资源存在性先于方法检查，非根路径尾斜杠与未知路径都是 404，不因 Accept 改变状态。
 func (fb *Fallback) serveAuto(w http.ResponseWriter, r *http.Request, path string) {
 	if !fb.hasGeneratedResource(path) {
 		serveReject(w, http.StatusNotFound)

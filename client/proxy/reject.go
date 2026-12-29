@@ -11,17 +11,16 @@ import (
 )
 
 // HandshakeRejectKind 是客户端能从失败形状里区分出来的握手拒绝原因。服务端对未认证
-// 请求只回伪装页或限流响应（响应必须不可区分，否则口令正确性可被探测），因此"口令
-// 不匹配"只能由客户端推断。
+// 请求只回普通站点响应（伪装页或空 404）或限流响应，因此"口令不匹配"只能由客户端推断。
 type HandshakeRejectKind string
 
 const (
-	// RejectNotTunnel：服务端返回的是网页/非加密载荷。最常见的原因是客户端 password
-	// 与服务端不一致，其次是 host/port 指到了别的站点。
+	// RejectNotTunnel：服务端返回 200 网页/非加密载荷。可能是 host/port 指到了别的站点，
+	// 也可能是旧版服务端用网页回退口令错误。
 	RejectNotTunnel HandshakeRejectKind = "not_tunnel"
-	// RejectEndpointMismatch：服务端解密成功后仍不认识该端点（404）。对方是 Easyss 时
-	// 说明口令是对的、版本/端点不一致；否则就是地址指错了站点。
-	RejectEndpointMismatch HandshakeRejectKind = "endpoint_mismatch"
+	// RejectNotFound：服务端返回 404。未认证回落和已认证端点不匹配都会产生这个状态，
+	// 客户端无法据此判断口令是否正确。
+	RejectNotFound HandshakeRejectKind = "not_found"
 	// RejectMethodNotAllowed：解密成功但服务端不允许该加密方法（405）。
 	RejectMethodNotAllowed HandshakeRejectKind = "method_not_allowed"
 	// RejectRateLimited：握手被限流（429），反复用错口令也可能触发服务端惩罚。
@@ -39,9 +38,9 @@ const (
 func (k HandshakeRejectKind) logHint() string {
 	switch k {
 	case RejectNotTunnel:
-		return "server returned a web page instead of a tunnel stream; check that the client password matches the server, and that the address points at an Easyss server"
-	case RejectEndpointMismatch:
-		return "server does not serve this endpoint; if it is Easyss the password matched but versions/endpoints differ, otherwise the address points at another site"
+		return "server returned a web page instead of a tunnel stream; the address may point at another site, or an older server may use a page for a wrong password; check the address and password"
+	case RejectNotFound:
+		return "server returned 404; this may be a wrong password, an endpoint/version mismatch, or a non-Easyss site; check password, address and version together"
 	case RejectMethodNotAllowed:
 		return "server rejected the cipher method; check server allowed_methods against the client method"
 	case RejectRateLimited:
@@ -82,7 +81,7 @@ func classifyHandshakeReject(err error) (HandshakeRejectKind, bool) {
 	case http.StatusBadRequest:
 		return RejectBadRequest, true
 	case http.StatusNotFound:
-		return RejectEndpointMismatch, true
+		return RejectNotFound, true
 	case http.StatusMethodNotAllowed:
 		return RejectMethodNotAllowed, true
 	case http.StatusRequestTimeout:

@@ -130,6 +130,17 @@ func TestProbeDegradedClassifiesPayload(t *testing.T) {
 		require.Equal(t, degradedProbeUnsupported, result.verdict)
 	})
 
+	t.Run("missing endpoint", func(t *testing.T) {
+		t.Parallel()
+		tr := degradedProbeTransport()
+		gen := &degradedResponseGeneration{resp: &http.Response{
+			StatusCode: http.StatusNotFound,
+			Body:       io.NopCloser(bytes.NewReader(nil)),
+		}}
+		result := tr.probeDegraded(context.Background(), degradedProbeLease(gen))
+		require.Equal(t, degradedProbeUnsupported, result.verdict)
+	})
+
 	t.Run("short partial timeout is slow", func(t *testing.T) {
 		t.Parallel()
 		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)

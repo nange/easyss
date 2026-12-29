@@ -31,7 +31,7 @@
 ## 服务端、端点与回落
 
 - 业务端点是 `POST /v3/tcp`、`/v3/udp`、`/v3/icmp`，要求 HTTP/2 及以上（拒绝 HTTP/1.1）；`GET/POST /v3/probe` 需要能力令牌，成功返回 `application/octet-stream`，供路径质量探测。其余请求由 fallback 作为普通静态站/反代响应，允许 HTTP/1.1。HTTP 服务端在 TCP 与 H3 入口统一发送 `Server: Caddy`；H1、H2、H3 的请求头大小配置均为 Caddy 默认的 16KiB，Go 对 H1/H2 附加的协议余量保持不变。
-- fallback 对同一路径的未认证失败必须共用同一响应，不能按失败原因泄露可区分状态；只有已证明持有主密钥的拒绝，或普通静态站也会给出的状态，才可使用真实错误码。服务端自己生成的默认错误响应遵循 Caddy：只有状态码和空正文，静态文件的方法限制另带 `Allow`。自动生成页面按 Caddy `file_server` 的文件模型处理：资源存在性先于方法检查，已知资源只接受 GET/HEAD，非根尾斜杠与未知路径都返回 404；文件头、条件请求、Range、multipart 和 416 由 Go 的 `http.ServeContent` 产生，ETag 使用 Caddy 的 base36 时间戳与长度格式。客户端用非 200 或非 `application/octet-stream` 判定 `/v3/probe` 不存在；`/v3/probe` 的载荷尺寸由服务端决定，客户端按媒体类型而非固定长度识别。
+- fallback 对同一路径的未认证失败必须共用同一响应，不能按失败原因泄露可区分状态；只有已证明持有主密钥的拒绝，或普通静态站也会给出的状态，才可使用真实错误码。握手 404 同时可能来自未认证回落与已认证端点不匹配，客户端不得据此断言口令正确。服务端自己生成的默认错误响应遵循 Caddy：只有状态码和空正文，静态文件的方法限制另带 `Allow`。自动生成页面按 Caddy clean-URL 站点（`try_files {path} {path}.html`）模型处理：资源存在性先于方法检查，已知资源只接受 GET/HEAD，非根尾斜杠与未知路径返回 404；普通文件直出的 Linux 308 / Windows 400 不属于该模型。文件头、条件请求、Range、multipart 和 416 由 Go 的 `http.ServeContent` 产生，ETag 使用 Caddy 的 base36 时间戳与长度格式。客户端把探针端点的 404/405 判为探针不可用，429 单独归为限流；200 响应只有 `application/octet-stream` 才是有效载荷，其余非 200 不据此判定端点不存在。`/v3/probe` 的载荷尺寸由服务端决定，客户端按媒体类型而非固定长度识别。
 - 服务端在握手阶段解析并校验目标地址，成功时后续只拨已校验的 IP；解析失败时由拨号层重新解析并再次校验。两条路径都拒绝私网、环回和保留地址，避免 DNS rebinding；`next_proxy` 把域名交给上游解析是已接受的例外。
 
 ## DNS 与规则

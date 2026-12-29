@@ -11,7 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// 本文件的基准是 Caddy v2.11.9 的默认 file_server 与 Go 1.27.5 的 http.ServeContent。
+// 本文件的基准是 Caddy v2.11.9 的 clean-URL try_files 站点与 Go 1.27.5 的 http.ServeContent。
 func TestServeFallback_CaddyPaths(t *testing.T) {
 	fb := withDeployment(t, seedOf(820), "")
 

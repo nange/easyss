@@ -14,7 +14,7 @@ import (
 func TestFriendlyHandshakeRejectCoversKinds(t *testing.T) {
 	kinds := []proxy.HandshakeRejectKind{
 		proxy.RejectNotTunnel,
-		proxy.RejectEndpointMismatch,
+		proxy.RejectNotFound,
 		proxy.RejectMethodNotAllowed,
 		proxy.RejectRateLimited,
 		proxy.RejectTimeout,
@@ -36,4 +36,9 @@ func TestFriendlyHandshakeRejectCoversKinds(t *testing.T) {
 	require.Contains(t, fallback, "口令", "fallback message = %q, want it to point at the password", fallback)
 	_, ok := seen[fallback]
 	require.False(t, ok, "an unknown kind must not reuse a known kind's message")
+
+	notFound := friendlyHandshakeReject(proxy.RejectNotFound)
+	require.Contains(t, notFound, "404", "404 message = %q, want the observed status", notFound)
+	require.Contains(t, notFound, "口令", "404 message = %q, want the password as a possible cause", notFound)
+	require.Contains(t, notFound, "版本", "404 message = %q, want the version as a possible cause", notFound)
 }
