@@ -692,6 +692,28 @@ func TestOpen_SuccessFirstTry(t *testing.T) {
 	defer bs.Stream.Close() //nolint:errcheck
 }
 
+// TestOpen_BootstrapWriteTimeout 验证满载导致首记录写被流额度堵住时会在写超时内返回：
+// http3.RoundTrip 在读取请求体前停在 OpenStreamSync，调用方会卡在 io.Pipe 写，等不到
+// AwaitResponse 的 4s+2s 窗口。超时只关本流，不能把仍健康的连接代误退役。
+func TestOpen_BootstrapWriteTimeout(t *testing.T) {
+	unblock := make(chan struct{})
+	defer close(unblock)
+	att := &mockAttempt{
+		writeHook: func() { <-unblock },
+	}
+	o := newTestOpener(&mockTransport{attempts: []transport.Attempt{att}})
+	o.writeTimeout = 25 * time.Millisecond
+
+	started := time.Now()
+	_, err := o.Open(context.Background(), testTCPRequest("example.com:443"))
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Less(t, time.Since(started), time.Second, "bootstrap write must be bounded by writeTimeout")
+	assert.Zero(t, att.abortTotal(), "a blocked write must not retire a healthy generation")
+	assert.Zero(t, att.markedCount(), "a timed-out bootstrap must not be marked sent")
+	_, _, _, closes := att.counters()
+	assert.GreaterOrEqual(t, closes, 1, "the blocked stream must be closed")
+}
+
 func TestOpen_RetryOnErrClosedPipe(t *testing.T) {
 	tr := &mockTransport{
 		attempts: []transport.Attempt{

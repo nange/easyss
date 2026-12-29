@@ -1,6 +1,7 @@
 package http3
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -10,6 +11,7 @@ import (
 	"crypto/x509/pkix"
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 	"net"
 	"net/http"
@@ -118,8 +120,9 @@ func TestOpenAndRoundTrip(t *testing.T) {
 // 常量值挡不住"改了常量但适配器忘了接线"。
 func TestClientQUICConfigWiresReceiveWindowCeilings(t *testing.T) {
 	f := &factory{
-		cfg:      Config{ServerURL: "https://127.0.0.1:443", TLSConfig: &tls.Config{InsecureSkipVerify: true}},
-		timeouts: config.NewTimeouts(5 * time.Second),
+		cfg:        Config{ServerURL: "https://127.0.0.1:443", TLSConfig: &tls.Config{InsecureSkipVerify: true}},
+		timeouts:   config.NewTimeouts(5 * time.Second),
+		randReader: rand.Reader,
 	}
 	pool := f.NewPool()
 	{
@@ -130,6 +133,73 @@ func TestClientQUICConfigWiresReceiveWindowCeilings(t *testing.T) {
 		got := pool.tr.QUICConfig.MaxConnectionReceiveWindow
 		assert.EqualValues(t, config.HTTP3ClientMaxConnRecvWindow, got, "MaxConnectionReceiveWindow = %d, want %d", got, config.HTTP3ClientMaxConnRecvWindow)
 	}
+}
+
+// TestClientChromeHTTP3Settings 钉住 Chrome 159 的 HTTP/3 SETTINGS：datagrams 在
+// http3.Transport 与 quic.Config 两处同时打开，QPACK 两项与 GREASE 一起随连接宣告。
+func TestClientChromeHTTP3Settings(t *testing.T) {
+	t.Parallel()
+
+	f := &factory{
+		cfg:        Config{ServerURL: "https://127.0.0.1:443", TLSConfig: &tls.Config{InsecureSkipVerify: true}},
+		timeouts:   config.NewTimeouts(5 * time.Second),
+		randReader: rand.Reader,
+	}
+	greaseID, greaseValue := assertChromeHTTP3Settings(t, f.NewPool())
+	assert.LessOrEqual(t, greaseID, uint64(0x1f)*math.MaxUint32+0x21, "GREASE setting id %#x outside a uint32 draw", greaseID)
+	assert.LessOrEqual(t, greaseValue, uint64(math.MaxUint32), "GREASE setting value %#x outside a uint32 draw", greaseValue)
+}
+
+// TestClientChromeHTTP3SettingsPerPool 钉住每个 pool 独立抽取 GREASE 且不共享 map：
+// 固定随机源让两次 NewPool 的 GREASE 与值都可预期。
+func TestClientChromeHTTP3SettingsPerPool(t *testing.T) {
+	t.Parallel()
+
+	f := &factory{
+		cfg:      Config{ServerURL: "https://127.0.0.1:443", TLSConfig: &tls.Config{InsecureSkipVerify: true}},
+		timeouts: config.NewTimeouts(5 * time.Second),
+		randReader: bytes.NewReader([]byte{
+			0x01, 0x02, 0x03, 0x04, 0x0a, 0x0b, 0x0c, 0x0d,
+			0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+		}),
+	}
+
+	firstID, firstValue := assertChromeHTTP3Settings(t, f.NewPool())
+	secondID, secondValue := assertChromeHTTP3Settings(t, f.NewPool())
+
+	assert.Equal(t, uint64(0x1f3e5d9d), firstID, "first pool GREASE setting id")
+	assert.Equal(t, uint64(0x0a0b0c0d), firstValue, "first pool GREASE setting value")
+	assert.Equal(t, uint64(0x21324355d), secondID, "second pool GREASE setting id")
+	assert.Equal(t, uint64(0x55667788), secondValue, "second pool GREASE setting value")
+	assert.NotEqual(t, firstID, secondID, "each pool must draw its own GREASE setting id")
+}
+
+// assertChromeHTTP3Settings 断言一个 pool 的 datagrams 双开关与 SETTINGS 组成，
+// 返回其中唯一的 GREASE 设置。
+func assertChromeHTTP3Settings(t *testing.T, pool *quicPool) (greaseID, greaseValue uint64) {
+	t.Helper()
+	require.NotNil(t, pool.tr)
+	require.NotNil(t, pool.tr.QUICConfig)
+	assert.True(t, pool.tr.EnableDatagrams, "http3.Transport.EnableDatagrams")
+	assert.True(t, pool.tr.QUICConfig.EnableDatagrams, "quic.Config.EnableDatagrams")
+	assert.True(t, pool.tr.QUICConfig.ChromeParrot, "ChromeParrot must stay enabled")
+	assert.Equal(t, config.HTTP2ClientMaxResponseHeaderBytes, pool.tr.MaxResponseHeaderBytes, "MaxResponseHeaderBytes")
+
+	settings := pool.tr.AdditionalSettings
+	require.Len(t, settings, 3, "want two QPACK settings and one GREASE setting")
+	assert.Equal(t, uint64(65536), settings[0x1], "SETTINGS_QPACK_MAX_TABLE_CAPACITY")
+	assert.Equal(t, uint64(100), settings[0x7], "SETTINGS_QPACK_BLOCKED_STREAMS")
+	for id, value := range settings {
+		if id == 0x1 || id == 0x7 {
+			continue
+		}
+		require.Zero(t, greaseID, "unexpected extra setting %#x", id)
+		greaseID, greaseValue = id, value
+	}
+	require.NotZero(t, greaseID, "missing GREASE setting")
+	assert.GreaterOrEqual(t, greaseID, uint64(0x21), "GREASE setting id %#x below reserved range", greaseID)
+	assert.Equal(t, uint64(0), (greaseID-0x21)%0x1f, "GREASE setting id %#x is not 0x1f*N+0x21", greaseID)
+	return greaseID, greaseValue
 }
 
 // TestUnreachableServerFailsFast 固定"UDP 不通时能在握手超时内失败"：auto 的救援判定
