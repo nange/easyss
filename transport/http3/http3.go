@@ -2,7 +2,9 @@ package http3
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -68,7 +70,7 @@ func New(cfg Config) (transport.Transport, error) {
 	}
 	log.Info("[TRANSPORT] h3 congestion control", "mode", cc.Mode(), "max_tx_mbps", config.BPSToMbps(cc.EffectiveMaxTxBPS()), "max_rx_mbps", config.BPSToMbps(cc.MaxRxBPS()))
 
-	f := &factory{cfg: cfg, timeouts: timeouts, cc: cc}
+	f := &factory{cfg: cfg, timeouts: timeouts, cc: cc, randReader: rand.Reader}
 	// h3 的字节预算固定取 config.HTTP3ConnMaxBytes，不读 Config.ConnMaxBytes。
 	return genpool.NewH3(genpool.Config{
 		Pool: genpool.PoolConfig{
@@ -84,9 +86,40 @@ func New(cfg Config) (transport.Transport, error) {
 }
 
 type factory struct {
-	cfg      Config
-	timeouts config.Timeouts
-	cc       *congestion.Factory
+	cfg        Config
+	timeouts   config.Timeouts
+	cc         *congestion.Factory
+	randReader io.Reader
+}
+
+const (
+	settingQPACKMaxTableCapacity = 0x1
+	settingQPACKBlockedStreams   = 0x7
+
+	// Chrome 159 的 QPACK 取值。quic-go 的 QPACK 解码器只有静态表，宣告动态表容量只是对齐
+	// 指纹，依赖对端不引用动态表条目（easyss 服务端同为 quic-go，不会使用动态表）。
+	chromeQPACKMaxTableCapacity = 65536
+	chromeQPACKBlockedStreams   = 100
+
+	// Chrome 的 GREASE 设置 ID 形如 0x1f*N+0x21；quiche 用两个独立 uint32 随机数分别当 N 和值。
+	greaseSettingIDMultiplier = 0x1f
+	greaseSettingIDOffset     = 0x21
+)
+
+// newAdditionalSettings 为一条物理连接生成 Chrome 风格的 HTTP/3 SETTINGS 附加值：
+// QPACK 两项加一个 GREASE；每次调用都新建 map 并重新抽取，pool 之间不共享。
+func newAdditionalSettings(random io.Reader) map[uint64]uint64 {
+	var raw [8]byte
+	if _, err := io.ReadFull(random, raw[:]); err != nil {
+		// 随机源失败不能退化成固定指纹；生产用的 crypto/rand.Reader 失败时同样会崩溃。
+		panic("http3: crypto/rand unavailable: " + err.Error())
+	}
+	greaseID := greaseSettingIDMultiplier*uint64(binary.BigEndian.Uint32(raw[:4])) + greaseSettingIDOffset
+	return map[uint64]uint64{
+		settingQPACKMaxTableCapacity: chromeQPACKMaxTableCapacity,
+		settingQPACKBlockedStreams:   chromeQPACKBlockedStreams,
+		greaseID:                     uint64(binary.BigEndian.Uint32(raw[4:])),
+	}
 }
 
 func (f *factory) NewPool() *quicPool {
@@ -102,7 +135,11 @@ func (f *factory) NewPool() *quicPool {
 			MaxConnectionReceiveWindow: config.HTTP3ClientMaxConnRecvWindow,
 			KeepAlivePeriod:            config.HTTP3KeepAlivePeriod,
 			HandshakeIdleTimeout:       handshakeTimeout(f.timeouts.Dial),
+			// http3.Transport.init 在 ChromeParrot 于 quic 层强制开启前检查这里的值。
+			EnableDatagrams: true,
 		},
+		EnableDatagrams:        true,
+		AdditionalSettings:     newAdditionalSettings(f.randReader),
 		MaxResponseHeaderBytes: config.HTTP2ClientMaxResponseHeaderBytes,
 		Dial: func(ctx context.Context, addr string, tlsCfg *tls.Config, quicCfg *quic.Config) (*quic.Conn, error) {
 			return p.dial(ctx, addr, tlsCfg, quicCfg)

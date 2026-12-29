@@ -60,15 +60,17 @@ const (
 
 	// HTTP3 相关取值。客户端接收窗口的初始值、流数与空闲/包长由 ChromeParrot 固定（见
 	// transport/http3），这里只保留 parrot 不覆盖的项与服务端自己的上限。
-	// HTTP3ServerMaxConcurrentStreams 是服务端 max_incoming_streams：一条 QUIC 连接能承载的
-	// 代理流数。512 是"每流摊到的连接窗口"与"两个槽位合计容量"的折中——默认连接窗口上限
-	// 15MB 时每流约 30KB 在途，再翻倍到 1024 会压到 15KB 以内。
-	HTTP3ServerMaxConcurrentStreams = 512
-	HTTP3ServerMaxIdleTimeout       = 60 * time.Second // 客户端 15s 心跳的两倍余量
+	// 服务端 QUIC 传输参数对齐 Caddy（quic-go 默认）：初始接收窗口 512KiB/768KiB、入站双向与
+	// 单向流各 100、空闲超时 30s。值随握手暴露；本仓 quic-go 的零值默认是另一组（2MB/3MB），
+	// 必须显式传入。
+	HTTP3ServerInitialStreamRecvWindow = 512 << 10
+	HTTP3ServerInitialConnRecvWindow   = 768 << 10
+	HTTP3ServerMaxConcurrentStreams    = 100
+	HTTP3ServerMaxIncomingUniStreams   = 100
+	HTTP3ServerMaxIdleTimeout          = 30 * time.Second
 	// 服务端连接级接收窗口上限，只影响**上传**方向；下载方向由客户端的同一组上限决定（见下）。
-	// 默认 15MB 在高 BDP 链路上偏小；初始额度刻意留在库默认：初始值是"应用还没消费时对端
-	// 可以占住的缓冲"，抬它只会放大未认证连接的滞留面，流量收益由自动调窗负责。服务端单流
-	// 接收上限仍是库默认 6MB，本次刻意不动：上行不是带宽主方向。
+	// 15MB 的库默认上限在高 BDP 链路上偏小，自动调窗上限抬到 32MB；服务端单流接收上限仍是
+	// 库默认 6MB（上行不是带宽主方向）。
 	HTTP3ServerMaxConnRecvWindow = 32 << 20
 	// HTTP3ClientMaxStreamRecvWindow/HTTP3ClientMaxConnRecvWindow 是客户端 h3 接收窗口的自动调窗
 	// 上限，也是服务端下行的在途额度：ChromeParrot 只钉初始值 6MB/15MB，上限留默认时单流实测
@@ -83,8 +85,9 @@ const (
 	// 摊到同一字节预算上的代价比 h2 的单槽位高得多。
 	HTTP3ConnMaxBytes = 768 << 20
 	// HTTP3PerConnStreamBaseline 是 h3 单连接的在飞流基准：到它才为容量拨第二条连接。
-	// 取服务端上限的 1/4：第二条连接是为了早一步拿到第二个拥塞窗口，不必等容量打满。
-	HTTP3PerConnStreamBaseline = HTTP3ServerMaxConcurrentStreams / 4
+	// 服务端单连接上限 100；取 64 留 36 条余量，低于 64 的中小并发复用单连接，避免稍高
+	// 并发就提前建立第二条连接；两代连接的并发上限不变。纯客户端调度参数，不上握手线。
+	HTTP3PerConnStreamBaseline = 64
 	HTTP3RescueTimeout         = 6 * time.Second // auto 救援时等待首个响应头的上限
 
 	// auto 救援失败的负反馈：连续失败达到阈值后暂停 h3，避免 h2 判死期间每个请求都白付
@@ -207,6 +210,11 @@ const (
 	// （net/http 由 MaxHeaderBytes 派生）：取 nginx 默认 large_client_header_buffers 4 8k 的合计
 	// 32KB；握手只需 22B 的 x-es，浏览器常规请求头 < 8KB。
 	ServerMaxHeaderBytes = 32 << 10
+
+	// HTTP3ServerMaxHeaderBytes 只用于 http3.Server.MaxHeaderBytes（即 HTTP/3 的
+	// SETTINGS_MAX_FIELD_SECTION_SIZE）。对齐 Caddy 默认 16KiB，不能与 H1/H2 的
+	// 32KiB 共用：两个上限分别出现在各自的 SETTINGS 里，是独立的指纹。
+	HTTP3ServerMaxHeaderBytes = 16 << 10
 
 	// HTTP2ServerMaxConcurrentStreams 不开放配置：它是 SETTINGS 里可被动的指纹，而客户端用
 	// 该值判断连接是否已满，调小会让客户端在池内再拨一条连接，破坏"一个槽位一条连接"。

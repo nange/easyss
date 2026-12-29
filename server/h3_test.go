@@ -108,6 +108,25 @@ func TestProbeEndpointServedOverH3(t *testing.T) {
 	require.Len(t, body, config.ProbePayloadSize)
 }
 
+// TestH3ServerConfigUsesCaddyDefaults 守住 initH3 真的把对齐 Caddy 的 QUIC/HTTP3 参数接到库上：
+// 只改配置常量而漏接字段时，线上的传输参数与 SETTINGS 仍是库默认，配置测试看不出来。
+func TestH3ServerConfigUsesCaddyDefaults(t *testing.T) {
+	srv, _ := startH3TestServer(t)
+	srv.mu.Lock()
+	h3srv := srv.http3Server
+	srv.mu.Unlock()
+	require.NotNil(t, h3srv)
+	require.Equal(t, 16<<10, h3srv.MaxHeaderBytes)
+	require.NotNil(t, h3srv.QUICConfig)
+	quicCfg := h3srv.QUICConfig
+	require.Equal(t, 30*time.Second, quicCfg.MaxIdleTimeout)
+	require.EqualValues(t, 512<<10, quicCfg.InitialStreamReceiveWindow)
+	require.EqualValues(t, 768<<10, quicCfg.InitialConnectionReceiveWindow)
+	require.EqualValues(t, 32<<20, quicCfg.MaxConnectionReceiveWindow)
+	require.EqualValues(t, 100, quicCfg.MaxIncomingStreams)
+	require.EqualValues(t, 100, quicCfg.MaxIncomingUniStreams)
+}
+
 // startH3TestServer 起一个 h3 与 TCP 共端口的 Server。Start 阻塞在 ServeTLS，因此放后台
 // 运行；h3Conn 由 Start 在锁下发布，看到它非空才说明 UDP 已经绑定。
 func startH3TestServer(t *testing.T) (*Server, int) {

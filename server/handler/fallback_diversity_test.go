@@ -342,7 +342,7 @@ func TestServeFallback_ContentHeaders(t *testing.T) {
 	}
 	{
 		got := rec.Header().Get("Server")
-		assert.Equal(t, "nginx", got, "Server = %q, want nginx", got)
+		assert.Equal(t, "Caddy", got, "Server = %q, want Caddy", got)
 	}
 	{
 		_, err := http.ParseTime(rec.Header().Get("Last-Modified"))
@@ -624,6 +624,10 @@ func TestServeFallback_ETagShape(t *testing.T) {
 		got := notModified.Header().Get("Last-Modified")
 		assert.Equal(t, first.Header().Get("Last-Modified"), got, "304 Last-Modified = %q, want %q", got, first.Header().Get("Last-Modified"))
 	}
+	{
+		got := notModified.Header().Get("Server")
+		assert.Equal(t, "Caddy", got, "304 Server = %q, want Caddy", got)
+	}
 }
 
 // 声明了 Accept-Ranges: bytes 就必须真的实现 Range：对 10 字节区间回整份 200 是最容易
@@ -662,6 +666,10 @@ func TestServeFallback_Range(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			rec := doFallback(fb, "/about", map[string]string{"Range": tt.spec}, http.MethodGet)
 			require.Equal(t, tt.wantStatus, rec.Code, "status = %d, want %d", rec.Code, tt.wantStatus)
+			{
+				got := rec.Header().Get("Server")
+				assert.Equal(t, "Caddy", got, "Server = %q, want Caddy", got)
+			}
 			if tt.wantLen >= 0 {
 				assert.Len(t, rec.Body.Bytes(), tt.wantLen, "body = %d bytes, want %d", rec.Body.Len(), tt.wantLen)
 			}
@@ -679,16 +687,21 @@ func TestServeFallback_Range(t *testing.T) {
 		})
 	}
 
-	// 416 与 nginx 默认错误页同形：空 body、缺 Server/Content-Type 本身就是可观测特征。
+	// 416 走默认错误页：空 body、缺 Server/Content-Type 本身就是可观测特征。
 	out := doFallback(fb, "/about", map[string]string{"Range": fmt.Sprintf("bytes=%d-", size)}, http.MethodGet)
-	assert.Contains(t, out.Body.String(), "416 Requested Range Not Satisfiable", "416 body = %q, want the nginx error page", out.Body.String())
+	assert.Contains(t, out.Body.String(), "416 Requested Range Not Satisfiable", "416 body = %q, want the Caddy error page", out.Body.String())
 	{
 		got := out.Header().Get("Server")
-		assert.Equal(t, "nginx", got, "416 Server = %q, want nginx", got)
+		assert.Equal(t, "Caddy", got, "416 Server = %q, want Caddy", got)
 	}
 	{
 		got := out.Header().Get("Content-Type")
 		assert.Equal(t, "text/html", got, "416 Content-Type = %q, want text/html", got)
+	}
+	{
+		body := out.Body.String()
+		assert.Contains(t, body, "<center>Caddy</center>", "416 error page must identify as Caddy, body = %q", body)
+		assert.NotContains(t, body, "nginx", "416 error page must not carry the nginx brand, body = %q", body)
 	}
 
 	// 前缀区间逐字节核对，避免上面只比较长度。
@@ -733,6 +746,10 @@ func TestServeFallback_MultiRange(t *testing.T) {
 
 	rec := doFallback(fb, "/about", map[string]string{"Range": "bytes=0-1, 3-4"}, http.MethodGet)
 	require.Equal(t, http.StatusPartialContent, rec.Code, "status = %d, want 206", rec.Code)
+	{
+		got := rec.Header().Get("Server")
+		assert.Equal(t, "Caddy", got, "multipart Server = %q, want Caddy", got)
+	}
 	const boundaryPrefix = "multipart/byteranges; boundary="
 	ct := rec.Header().Get("Content-Type")
 	require.True(t, strings.HasPrefix(ct, boundaryPrefix), "Content-Type = %q, want %q...", ct, boundaryPrefix)
@@ -831,9 +848,11 @@ func TestServeFallback_OtherMethods405(t *testing.T) {
 			require.Equal(t, http.StatusMethodNotAllowed, rec.Code, "status = %d, want 405", rec.Code)
 			{
 				got := rec.Header().Get("Server")
-				assert.Equal(t, "nginx", got, "Server = %q, want nginx", got)
+				assert.Equal(t, "Caddy", got, "Server = %q, want Caddy", got)
 			}
-			assert.Contains(t, rec.Body.String(), "405 Not Allowed", "body = %q, want the nginx error page", rec.Body.String())
+			assert.Contains(t, rec.Body.String(), "405 Not Allowed", "body = %q, want the Caddy error page", rec.Body.String())
+			assert.Contains(t, rec.Body.String(), "<center>Caddy</center>", "405 error page must identify as Caddy, body = %q", rec.Body.String())
+			assert.NotContains(t, rec.Body.String(), "nginx", "405 error page must not carry the nginx brand, body = %q", rec.Body.String())
 		})
 	}
 

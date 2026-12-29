@@ -42,7 +42,7 @@ func serveFallbackResource(w http.ResponseWriter, r *http.Request, res fallbackR
 
 	if getOrHead && res.status == http.StatusOK && isNotModified(r, etag, lastModified) {
 		// 304 不得携带消息体；nginx 对静态文件的 304 同样带 Last-Modified，与 ETag 同源才自洽。
-		w.Header().Set("Server", "nginx")
+		w.Header().Set("Server", "Caddy")
 		w.Header().Set("ETag", etag)
 		w.Header().Set("Last-Modified", lastModified.Format(http.TimeFormat))
 		w.WriteHeader(http.StatusNotModified)
@@ -69,7 +69,7 @@ func serveFallbackResource(w http.ResponseWriter, r *http.Request, res fallbackR
 	}
 
 	w.Header().Set("Content-Type", res.contentType)
-	w.Header().Set("Server", "nginx")
+	w.Header().Set("Server", "Caddy")
 	// Accept-Ranges 只出现在 200 上（没有 Range 或 Range 被忽略）：206 走区间过滤器提前返回，不带这个头。
 	if res.status == http.StatusOK && status == http.StatusOK {
 		w.Header().Set("Accept-Ranges", "bytes")
@@ -100,7 +100,7 @@ func serveMultipartRanges(w http.ResponseWriter, res fallbackResource, lastModif
 	}
 	fmt.Fprintf(&buf, "\r\n--%s--\r\n", boundary)
 
-	w.Header().Set("Server", "nginx")
+	w.Header().Set("Server", "Caddy")
 	w.Header().Set("Content-Type", "multipart/byteranges; boundary="+boundary)
 	w.Header().Set("Last-Modified", lastModified.Format(http.TimeFormat))
 	w.Header().Set("ETag", etag)

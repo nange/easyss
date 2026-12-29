@@ -87,6 +87,7 @@ func TestServeFallback_CustomHTML(t *testing.T) {
 	fb.Serve(rec, req)
 
 	assert.Equal(t, string(custom), rec.Body.String(), "expected custom HTML, got %q", rec.Body.String())
+	assert.Equal(t, "Caddy", rec.Header().Get("Server"), "Server = %q, want Caddy", rec.Header().Get("Server"))
 }
 
 func TestResolveTitle(t *testing.T) {

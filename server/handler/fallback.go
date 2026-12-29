@@ -553,7 +553,7 @@ func (fb *Fallback) Serve(w http.ResponseWriter, r *http.Request) {
 // 固定 200 与 Content-Type，不注入任何部署级元信息。
 func writeRawFallback(w http.ResponseWriter, content []byte) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Server", "nginx")
+	w.Header().Set("Server", "Caddy")
 	w.WriteHeader(http.StatusOK)
 	w.Write(content) //nolint:errcheck
 }

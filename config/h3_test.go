@@ -11,19 +11,27 @@ import (
 // h3 的流预算决定单连接能装多少代理会话，客户端 crowd 阈值决定第二条连接何时拨：两者
 // 一起钉住，避免只改一个就让"第二条连接永不出现"或"单连接过早打满"。
 func TestH3StreamBudget(t *testing.T) {
-	require.Equal(t, 512, HTTP3ServerMaxConcurrentStreams, "max_incoming_streams = %d, want 512: 1024 会把每流的连接窗口额度压到 15KB 以内", HTTP3ServerMaxConcurrentStreams)
-	{
-		want := HTTP3ServerMaxConcurrentStreams / 4
-		assert.Equal(t, want, HTTP3PerConnStreamBaseline, "crowd threshold = %d, want a quarter of the stream budget (%d)", HTTP3PerConnStreamBaseline, want)
-	}
+	require.Equal(t, 100, HTTP3ServerMaxConcurrentStreams, "max_incoming_streams = %d, want 100 (Caddy/quic-go default)", HTTP3ServerMaxConcurrentStreams)
+	require.Equal(t, 100, HTTP3ServerMaxIncomingUniStreams, "max_incoming_uni_streams = %d, want 100 (Caddy/quic-go default)", HTTP3ServerMaxIncomingUniStreams)
+	require.Equal(t, 30*time.Second, HTTP3ServerMaxIdleTimeout, "idle timeout = %v, want 30s (Caddy/quic-go default)", HTTP3ServerMaxIdleTimeout)
+	require.Equal(t, 64, HTTP3PerConnStreamBaseline, "crowd threshold = %d, want 64: leave 36 streams of headroom under the 100-stream server limit and defer the second h3 connection until medium concurrency", HTTP3PerConnStreamBaseline)
 	assert.Equal(t, 768<<20, HTTP3ConnMaxBytes, "byte rotation budget = %d, want 768 MiB: h3 rotates fewer connections than h2 per byte", HTTP3ConnMaxBytes)
 	assert.Greater(t, HTTP3ConnMaxBytes, DefaultConnMaxBytes, "h3 byte budget %d must exceed the h2 default %d", HTTP3ConnMaxBytes, DefaultConnMaxBytes)
 	// 库的自动调窗只增长到上限；上限留在默认 15MB 时，高 BDP 链路会被这个上限卡住。
-	assert.Greater(t, HTTP3ServerMaxConnRecvWindow, 15<<20, "max connection window %d must exceed the library default (15MB)", HTTP3ServerMaxConnRecvWindow)
+	assert.Equal(t, 32<<20, HTTP3ServerMaxConnRecvWindow, "max connection window = %d, want 32MiB auto-tuning cap", HTTP3ServerMaxConnRecvWindow)
 	// 客户端的下载窗口同理：ChromeParrot 只钉初始值（6MB/15MB），自动调窗的上限才是单流
 	// 吞吐天花板，落在默认值上就等于没有任何调窗余量。
 	assert.Greater(t, HTTP3ClientMaxStreamRecvWindow, 6<<20, "client max stream window %d must exceed the ChromeParrot initial value (6MB)", HTTP3ClientMaxStreamRecvWindow)
 	assert.Greater(t, HTTP3ClientMaxConnRecvWindow, 15<<20, "client max connection window %d must exceed the ChromeParrot initial value (15MB)", HTTP3ClientMaxConnRecvWindow)
+}
+
+// 服务端 QUIC 初始窗口与 HTTP/3 字段上限对齐 Caddy：本仓 quic-go 的零值默认更大，
+// 漏传不会报错，只会让握手里的传输参数和 SETTINGS 与 Caddy 不一致。
+func TestH3ServerCaddyDefaults(t *testing.T) {
+	require.Equal(t, 512<<10, HTTP3ServerInitialStreamRecvWindow, "initial stream receive window = %d, want 512KiB (Caddy/quic-go default)", HTTP3ServerInitialStreamRecvWindow)
+	require.Equal(t, 768<<10, HTTP3ServerInitialConnRecvWindow, "initial connection receive window = %d, want 768KiB (Caddy/quic-go default)", HTTP3ServerInitialConnRecvWindow)
+	require.Equal(t, 16<<10, HTTP3ServerMaxHeaderBytes, "HTTP/3 max field section size = %d, want 16KiB (Caddy default)", HTTP3ServerMaxHeaderBytes)
+	require.Equal(t, 32<<10, ServerMaxHeaderBytes, "H1/H2 max header bytes = %d, want 32KiB and independent of HTTP/3", ServerMaxHeaderBytes)
 }
 
 // upgraded 复核间隔与修复型 RTT 下限是流量与升级倾向的取舍旋钮，显式钉住避免误改。

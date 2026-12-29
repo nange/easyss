@@ -597,9 +597,10 @@ func (s *Server) initH3(tlsConfig *tls.Config, timeout time.Duration) (*h3Runtim
 	monitor := h3congestion.NewMonitor()
 	// TLSConfig 原样交给 http3.Server：它自行克隆并把 ALPN 换成 h3，TCP 侧的 ALPN 不受影响。
 	h3srv := &http3.Server{
-		Handler:        s.mux,
-		TLSConfig:      tlsConfig,
-		MaxHeaderBytes: config.ServerMaxHeaderBytes,
+		Handler:   s.mux,
+		TLSConfig: tlsConfig,
+		// HTTP/3 的 SETTINGS_MAX_FIELD_SECTION_SIZE 用独立上限，对齐 Caddy 的 16KiB。
+		MaxHeaderBytes: config.HTTP3ServerMaxHeaderBytes,
 		IdleTimeout:    8 * timeout,
 		ConnContext: func(ctx context.Context, conn *quic.Conn) context.Context {
 			c := cc.NewConn()
@@ -615,10 +616,14 @@ func (s *Server) initH3(tlsConfig *tls.Config, timeout time.Duration) (*h3Runtim
 			return h3congestion.WithNegotiator(ctx, c)
 		},
 		QUICConfig: &quic.Config{
-			MaxIdleTimeout:     config.HTTP3ServerMaxIdleTimeout,
-			MaxIncomingStreams: config.HTTP3ServerMaxConcurrentStreams,
-			// 只抬高连接窗口上限：初始额度留在库默认，自动调窗按消费速度向上增长。
-			MaxConnectionReceiveWindow: config.HTTP3ServerMaxConnRecvWindow,
+			// QUIC 传输参数对齐 Caddy：初始接收窗口、入站流数与空闲超时都显式传入，自动调窗
+			// 上限抬到 32MB。
+			MaxIdleTimeout:                 config.HTTP3ServerMaxIdleTimeout,
+			InitialStreamReceiveWindow:     config.HTTP3ServerInitialStreamRecvWindow,
+			InitialConnectionReceiveWindow: config.HTTP3ServerInitialConnRecvWindow,
+			MaxConnectionReceiveWindow:     config.HTTP3ServerMaxConnRecvWindow,
+			MaxIncomingStreams:             config.HTTP3ServerMaxConcurrentStreams,
+			MaxIncomingUniStreams:          config.HTTP3ServerMaxIncomingUniStreams,
 		},
 	}
 	return &h3Runtime{server: h3srv, conn: conn, cc: cc, monitor: monitor}, nil
