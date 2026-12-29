@@ -71,18 +71,23 @@ func New(cfg Config) (transport.Transport, error) {
 	log.Info("[TRANSPORT] h3 congestion control", "mode", cc.Mode(), "max_tx_mbps", config.BPSToMbps(cc.EffectiveMaxTxBPS()), "max_rx_mbps", config.BPSToMbps(cc.MaxRxBPS()))
 
 	f := &factory{cfg: cfg, timeouts: timeouts, cc: cc, randReader: rand.Reader}
-	// h3 的字节预算固定取 config.HTTP3ConnMaxBytes，不读 Config.ConnMaxBytes。
+	// h3 的字节预算固定取 config.HTTP3ConnMaxBytes，不读 Config.ConnMaxBytes；
+	// 空闲回收与 h2 一致，寿命按 HTTP3ConnLifetimeFactor 放宽以减少重握手和重新爬坡。
 	return genpool.NewH3(genpool.Config{
-		Pool: genpool.PoolConfig{
-			NewGeneration:  func() genpool.Generation { return f.NewPool() },
-			MaxGenerations: config.HTTP3MaxGenerations,
-			GrowAt:         config.HTTP3PerConnStreamBaseline,
-			IdleTimeout:    timeouts.IdleConn,
-			MaxLifetime:    timeouts.ConnLifetime,
-			MaxBytes:       config.HTTP3ConnMaxBytes,
-		},
+		Pool:      poolConfig(timeouts, func() genpool.Generation { return f.NewPool() }),
 		ServerURL: cfg.ServerURL, UserAgent: browser.ChromeUserAgent(), ProbeToken: cfg.ProbeToken, OnResponse: cfg.OnResponse,
 	})
+}
+
+func poolConfig(timeouts config.Timeouts, newGeneration func() genpool.Generation) genpool.PoolConfig {
+	return genpool.PoolConfig{
+		NewGeneration:  newGeneration,
+		MaxGenerations: config.HTTP3MaxGenerations,
+		GrowAt:         config.HTTP3PerConnStreamBaseline,
+		IdleTimeout:    timeouts.IdleConn,
+		MaxLifetime:    timeouts.HTTP3ConnLifetime(),
+		MaxBytes:       config.HTTP3ConnMaxBytes,
+	}
 }
 
 type factory struct {

@@ -272,6 +272,130 @@ func TestByteBudgetRetiresAfterLeaseRelease(t *testing.T) {
 	next.Release()
 }
 
+func TestLifetimeRotationKeepsLastActiveGenerationAtLiveLimit(t *testing.T) {
+	t.Parallel()
+	clock := newFakeClock()
+	f := &fakeFactory{}
+	p := newPool(PoolConfig{
+		NewGeneration: f.New, MaxGenerations: 2, MaxLiveGenerations: 4,
+		MaxLifetime: 10 * time.Second, Clock: clock,
+	})
+	t.Cleanup(func() { _ = p.Close(context.Background()) })
+
+	leases := make([]*Lease, 0, 4)
+	for i := range 4 {
+		lease, created, err := p.Acquire(context.Background(), false)
+		require.NoError(t, err)
+		require.True(t, created, "generation %d must be created", i)
+		leases = append(leases, lease)
+		clock.Advance(10 * time.Second)
+		if i < 3 {
+			require.True(t, lease.Draining(), "generation %d must seal once its lifetime expires", i)
+		} else {
+			require.False(t, lease.Draining(), "the last active generation must be kept when the live limit blocks a successor")
+		}
+	}
+	require.Len(t, f.snapshot(), 4)
+
+	extra, created, err := p.Acquire(context.Background(), false)
+	require.NoError(t, err)
+	require.False(t, created, "new streams must reuse the kept active generation")
+	require.Same(t, leases[3].gen, extra.gen)
+	require.Len(t, f.snapshot(), 4, "deferred rotation must not add a generation")
+
+	leases[0].Release()
+	waitDone(t, leases[0].gen)
+	require.Len(t, p.Snapshot().Generations, 3, "the drained generation must leave the live set")
+
+	successor, created, err := p.Acquire(context.Background(), false)
+	require.NoError(t, err)
+	require.True(t, created, "a freed live slot must let the kept generation rotate")
+	require.NotSame(t, leases[3].gen, successor.gen)
+	require.True(t, leases[3].Draining())
+
+	for _, lease := range leases[1:] {
+		lease.Release()
+	}
+	extra.Release()
+	waitDone(t, leases[3].gen)
+	successor.Release()
+}
+
+func TestByteRotationKeepsLastActiveGenerationAtLiveLimit(t *testing.T) {
+	t.Parallel()
+	f := &fakeFactory{}
+	p := newPool(PoolConfig{NewGeneration: f.New, MaxGenerations: 1, MaxLiveGenerations: 2, MaxBytes: 100})
+	t.Cleanup(func() { _ = p.Close(context.Background()) })
+
+	pinned, _, err := p.Acquire(context.Background(), false)
+	require.NoError(t, err)
+	pinned2, created, err := p.Acquire(context.Background(), false)
+	require.NoError(t, err)
+	require.False(t, created)
+	require.Same(t, pinned.gen, pinned2.gen)
+
+	pinned.AddBytes(101)
+	pinned.Release()
+	require.True(t, pinned2.Draining(), "byte budget seals the generation while another lease keeps it draining")
+
+	active, created, err := p.Acquire(context.Background(), false)
+	require.NoError(t, err)
+	require.True(t, created)
+	active2, created, err := p.Acquire(context.Background(), false)
+	require.NoError(t, err)
+	require.False(t, created)
+	require.Same(t, active.gen, active2.gen)
+
+	active.AddBytes(101)
+	active.Release()
+	require.False(t, active2.Draining(), "byte rotation must wait when the live limit blocks a successor")
+	require.Len(t, f.snapshot(), 2)
+
+	extra, created, err := p.Acquire(context.Background(), false)
+	require.NoError(t, err)
+	require.False(t, created, "new streams must reuse the kept active generation")
+	require.Same(t, active2.gen, extra.gen)
+
+	active2.Release()
+	extra.Release()
+	waitDone(t, active.gen)
+
+	pinned2.Release()
+	waitDone(t, pinned.gen)
+}
+
+func TestUnavailableLastActiveGenerationStillSealsAtLiveLimit(t *testing.T) {
+	t.Parallel()
+	f := &fakeFactory{}
+	p := newPool(PoolConfig{NewGeneration: f.New, MaxGenerations: 1, MaxLiveGenerations: 2})
+	t.Cleanup(func() { _ = p.Close(context.Background()) })
+
+	pinned, _, err := p.Acquire(context.Background(), false)
+	require.NoError(t, err)
+	require.True(t, pinned.Retire(false))
+	active, created, err := p.Acquire(context.Background(), false)
+	require.NoError(t, err)
+	require.True(t, created)
+	require.Len(t, f.snapshot(), 2)
+
+	active.gen.rt.(*fakeGeneration).available = func() bool { return false }
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	_, _, err = p.Acquire(ctx, false)
+	require.ErrorIs(t, err, context.DeadlineExceeded, "an unavailable last active generation must seal instead of being kept")
+	require.True(t, active.Draining())
+	require.Len(t, f.snapshot(), 2)
+
+	pinned.Release()
+	waitDone(t, pinned.gen)
+	next, created, err := p.Acquire(context.Background(), false)
+	require.NoError(t, err)
+	require.True(t, created)
+	require.NotSame(t, active.gen, next.gen)
+	active.Release()
+	next.Release()
+}
+
 func TestProbeDoesNotGrowOrConsumeByteBudget(t *testing.T) {
 	t.Parallel()
 	f := &fakeFactory{}

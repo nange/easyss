@@ -47,6 +47,16 @@ func selfSignedCert(t *testing.T) tls.Certificate {
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
 }
 
+func TestPoolConfigKeepsIdleTimeoutAndDoublesLifetime(t *testing.T) {
+	timeouts := (config.Timeouts{Base: 30 * time.Second}).Normalize()
+	got := poolConfig(timeouts, nil)
+	require.Equal(t, timeouts.IdleConn, got.IdleTimeout, "h3 idle timeout must match h2")
+	require.Equal(t, 2*timeouts.ConnLifetime, got.MaxLifetime, "h3 lifetime must be twice h2")
+	require.Equal(t, config.HTTP3MaxGenerations, got.MaxGenerations)
+	require.Equal(t, config.HTTP3PerConnStreamBaseline, got.GrowAt)
+	require.Equal(t, int64(config.HTTP3ConnMaxBytes), got.MaxBytes)
+}
+
 // TestOpenAndRoundTrip 跑通整条 h3 链路：QUIC 握手、请求头、双向流、响应体。
 func TestOpenAndRoundTrip(t *testing.T) {
 	cert := selfSignedCert(t)

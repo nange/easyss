@@ -340,6 +340,12 @@ func TestConnLifetimeDuration(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("h3 寿命为 h2 的 2 倍", func(t *testing.T) {
+		cfg := &ClientConfig{Timeout: 30}
+		assert.Equal(t, 12*time.Minute, cfg.HTTP3ConnLifetimeDuration(), "HTTP3ConnLifetimeDuration = %v, want 12m", cfg.HTTP3ConnLifetimeDuration())
+		assert.Equal(t, 2*cfg.ConnLifetimeDuration(), cfg.HTTP3ConnLifetimeDuration(), "h3 lifetime must be twice h2")
+	})
 }
 
 func TestSetDefaultServerIndex(t *testing.T) {
