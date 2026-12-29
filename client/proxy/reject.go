@@ -144,6 +144,15 @@ func (r *handshakeRejector) classify(target, server string, err error) error {
 	return err
 }
 
+// classifyFirstRead 对已认证记录后的失败跳过配置类拒绝报告，但仍清除已有的握手告警。
+func (r *handshakeRejector) classifyFirstRead(target, server string, err error, authenticated bool) error {
+	if err != nil && authenticated {
+		r.recovered()
+		return err
+	}
+	return r.classify(target, server, err)
+}
+
 // report 记录一次引导/首读失败。只有配置类失败才会产生日志与观察者回调。
 func (r *handshakeRejector) report(target, server string, err error) {
 	if r == nil {

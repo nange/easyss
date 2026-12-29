@@ -243,21 +243,6 @@ func (d *dnsInterceptor) filterDNSUpstreams(servers []string) []string {
 	return candidates
 }
 
-// exchangeDirectDNSFromList 用给定服务器并发交换 msg，取首个成功结果；内置优先的回退由调用方
-// 施加。
-func (d *dnsInterceptor) exchangeDirectDNSFromList(msg *dns.Msg, servers []string) (*dns.Msg, error) {
-	upstreams := easydns.NewUpstreams(easydns.UpstreamsConfig{
-		Builtin:     d.filterDNSUpstreams(servers),
-		Timeout:     d.respTimeout,
-		Policy:      easydns.AcceptAnyReply,
-		TrackHealth: false,
-		Exchange: func(ctx context.Context, server string, query *dns.Msg) (*dns.Msg, error) {
-			return d.exchangeDirectDNS(ctx, query, server)
-		},
-	})
-	return upstreams.Exchange(context.Background(), msg)
-}
-
 func (d *dnsInterceptor) exchangeDirectDNS(ctx context.Context, msg *dns.Msg, addr string) (*dns.Msg, error) {
 	conn, err := d.dial(ctx, "udp", addr)
 	if err != nil {

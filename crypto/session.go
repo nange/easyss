@@ -111,24 +111,32 @@ func (sk *StreamKeys) BootstrapWriter(w io.Writer) (*RecordWriter, error) {
 	if err := sk.consume(bootstrapPhase, DirC2S, false); err != nil {
 		return nil, err
 	}
-	return sk.newRecordWriter(w, bootstrapPhase, DirC2S, protocol.MethodAES256GCM)
+	enc, counter, err := sk.newEncryptor(bootstrapPhase, DirC2S, protocol.MethodAES256GCM)
+	if err != nil {
+		return nil, err
+	}
+	return NewRecordWriter(w, enc, counter, sk.aad(DirC2S, bootstrapPhase, protocol.MethodAES256GCM)), nil
 }
 
 // NewWriter 返回给定方向的会话阶段记录写入器。
 func (sk *StreamKeys) NewWriter(w io.Writer, dir Direction, method protocol.Method) (*RecordWriter, error) {
+	enc, counter, err := sk.newEncryptor(sessionPhase, dir, method)
+	if err != nil {
+		return nil, err
+	}
 	if err := sk.consume(sessionPhase, dir, false); err != nil {
 		return nil, err
 	}
-	return sk.newRecordWriter(w, sessionPhase, dir, method)
+	return NewRecordWriter(w, enc, counter, sk.aad(dir, sessionPhase, method)), nil
 }
 
 // NewReader 返回给定方向的会话阶段记录读取器。
 func (sk *StreamKeys) NewReader(r io.Reader, dir Direction, method protocol.Method) (*DecryptedReader, error) {
-	if err := sk.consume(sessionPhase, dir, true); err != nil {
-		return nil, err
-	}
 	enc, counter, err := sk.newEncryptor(sessionPhase, dir, method)
 	if err != nil {
+		return nil, err
+	}
+	if err := sk.consume(sessionPhase, dir, true); err != nil {
 		return nil, err
 	}
 	return NewDecryptedReader(r, sk.aad(dir, sessionPhase, method), enc, counter), nil
@@ -136,22 +144,14 @@ func (sk *StreamKeys) NewReader(r io.Reader, dir Direction, method protocol.Meth
 
 // NewRecordReader 是不带帧层的 NewReader，供自行解码记录的调用方使用。
 func (sk *StreamKeys) NewRecordReader(r io.Reader, dir Direction, method protocol.Method) (*RecordReader, error) {
-	if err := sk.consume(sessionPhase, dir, true); err != nil {
-		return nil, err
-	}
 	enc, counter, err := sk.newEncryptor(sessionPhase, dir, method)
 	if err != nil {
 		return nil, err
 	}
-	return NewRecordReader(r, enc, counter, sk.aad(dir, sessionPhase, method)), nil
-}
-
-func (sk *StreamKeys) newRecordWriter(w io.Writer, phase string, dir Direction, method protocol.Method) (*RecordWriter, error) {
-	enc, counter, err := sk.newEncryptor(phase, dir, method)
-	if err != nil {
+	if err := sk.consume(sessionPhase, dir, true); err != nil {
 		return nil, err
 	}
-	return NewRecordWriter(w, enc, counter, sk.aad(dir, phase, method)), nil
+	return NewRecordReader(r, enc, counter, sk.aad(dir, sessionPhase, method)), nil
 }
 
 func (sk *StreamKeys) consume(phase string, dir Direction, reading bool) error {

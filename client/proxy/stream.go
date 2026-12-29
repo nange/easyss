@@ -50,7 +50,10 @@ type StreamHandlerConfig struct {
 	Observer RejectObserver
 }
 
-func NewStreamHandler(cfg StreamHandlerConfig) *StreamHandler {
+func NewStreamHandler(cfg StreamHandlerConfig) (*StreamHandler, error) {
+	if cfg.Opener == nil {
+		return nil, errors.New("proxy: nil session opener")
+	}
 	h := &StreamHandler{
 		streamIdleTimeout: cfg.Timeouts.Normalize().StreamIdle,
 		opener:            cfg.Opener,
@@ -58,7 +61,7 @@ func NewStreamHandler(cfg StreamHandlerConfig) *StreamHandler {
 	if cfg.Observer != nil {
 		h.rejector.setObserver(cfg.Observer.Rejected, cfg.Observer.Recovered)
 	}
-	return h
+	return h, nil
 }
 
 func (h *StreamHandler) TransportStats() transport.TransportStats {
@@ -109,9 +112,7 @@ func (h *StreamHandler) icmpStream(ctx context.Context, req session.Request) ([]
 	defer s.Stream.CloseWriter() //nolint:errcheck
 
 	frame, err := s.Stream.ReadFrame()
-	if err == nil || !s.Stream.Authenticated() {
-		err = h.rejector.classify(req.Target, h.serverAddr(), err)
-	}
+	err = h.rejector.classifyFirstRead(req.Target, h.serverAddr(), err, s.Stream.Authenticated())
 	if err != nil {
 		return nil, fmt.Errorf("read first reply frame: %w", err)
 	}
@@ -282,9 +283,9 @@ func (h *StreamHandler) copyRemoteToLocal(target string, stream *tunnel.ClientSt
 			}
 
 			frame, err := stream.ReadFrame()
-			if first && (err == nil || !stream.Authenticated()) {
+			if first {
 				first = false
-				err = h.rejector.classify(target, h.serverAddr(), err)
+				err = h.rejector.classifyFirstRead(target, h.serverAddr(), err, stream.Authenticated())
 			}
 			if err != nil {
 				if !errors.Is(err, io.EOF) {
@@ -478,9 +479,7 @@ func (ue *UDPExchange) Receive() ([]byte, error) {
 	for {
 		frame, err := ue.sess.Stream.ReadFrame()
 		if ue.firstRead.CompareAndSwap(false, true) {
-			if err == nil || !ue.sess.Stream.Authenticated() {
-				err = ue.rejector.classify(ue.target, ue.server, err)
-			}
+			err = ue.rejector.classifyFirstRead(ue.target, ue.server, err, ue.sess.Stream.Authenticated())
 		}
 		if err != nil {
 			return nil, err

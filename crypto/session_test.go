@@ -94,3 +94,37 @@ func TestStreamKeysRejectReuse(t *testing.T) {
 		require.ErrorIs(t, err, ErrKeysConsumed)
 	})
 }
+
+func TestStreamKeysInvalidMethodDoesNotConsumeRole(t *testing.T) {
+	masterKey, err := DeriveMasterKey("test-password")
+	require.NoError(t, err)
+	salt, err := GenerateSalt()
+	require.NoError(t, err)
+
+	t.Run("writer", func(t *testing.T) {
+		sk, err := NewStreamKeys(masterKey, salt, "/v3/tcp")
+		require.NoError(t, err)
+		_, err = sk.NewWriter(io.Discard, DirC2S, protocol.Method(0))
+		require.Error(t, err)
+		_, err = sk.NewWriter(io.Discard, DirC2S, protocol.MethodAES256GCM)
+		require.NoError(t, err)
+	})
+
+	t.Run("reader", func(t *testing.T) {
+		sk, err := NewStreamKeys(masterKey, salt, "/v3/tcp")
+		require.NoError(t, err)
+		_, err = sk.NewReader(&eofReader{}, DirC2S, protocol.Method(0))
+		require.Error(t, err)
+		_, err = sk.NewReader(&eofReader{}, DirC2S, protocol.MethodAES256GCM)
+		require.NoError(t, err)
+	})
+
+	t.Run("record reader", func(t *testing.T) {
+		sk, err := NewStreamKeys(masterKey, salt, "/v3/tcp")
+		require.NoError(t, err)
+		_, err = sk.NewRecordReader(&eofReader{}, DirS2C, protocol.Method(0))
+		require.Error(t, err)
+		_, err = sk.NewRecordReader(&eofReader{}, DirS2C, protocol.MethodAES256GCM)
+		require.NoError(t, err)
+	})
+}

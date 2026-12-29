@@ -147,18 +147,24 @@ func runWithOptions(cfg *clientconfig.ClientConfig, opts options) (*Core, error)
 
 	timeouts := config.NewTimeouts(cfg.TimeoutDuration())
 
+	streamHandler, err := proxy.NewStreamHandler(proxy.StreamHandlerConfig{
+		Opener:   cli.NewSessionOpener(cfg.Shaper),
+		Timeouts: timeouts,
+		Observer: opts.rejectObserver,
+	})
+	if err != nil {
+		_ = cli.Close()
+		return nil, fmt.Errorf("stream handler: %w", err)
+	}
+
 	c := &Core{
-		cfg:    cfg,
-		Client: cli,
-		StreamHandler: proxy.NewStreamHandler(proxy.StreamHandlerConfig{
-			Opener:   cli.NewSessionOpener(cfg.Shaper),
-			Timeouts: timeouts,
-			Observer: opts.rejectObserver,
-		}),
-		StartupWarn: cli.StartupWarning(),
-		done:        make(chan struct{}),
-		domainReady: make(chan struct{}),
-		opts:        opts,
+		cfg:           cfg,
+		Client:        cli,
+		StreamHandler: streamHandler,
+		StartupWarn:   cli.StartupWarning(),
+		done:          make(chan struct{}),
+		domainReady:   make(chan struct{}),
+		opts:          opts,
 	}
 
 	// 清理只有一条路径：错误返回时先关闭尚未移交的监听器，再交给 c.cleanup。

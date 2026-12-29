@@ -23,7 +23,7 @@ type Config struct {
 	Proto    protocol.Proto
 	Shaper   shaper.Config
 	Leftover []protocol.Frame
-	// BootstrapAuthenticated 表示服务端调用方已认证握手记录；客户端忽略该字段。
+	// BootstrapAuthenticated 表示调用方已认证握手记录；Leftover 非空时同样视为已认证。
 	BootstrapAuthenticated bool
 }
 
@@ -105,10 +105,11 @@ func NewClient(stream io.ReadWriteCloser, keys *crypto.StreamKeys, cfg Config) (
 	}
 	s2cReader.SetLeftoverFrames(append([]protocol.Frame(nil), cfg.Leftover...))
 
-	return &ClientStream{
-		Stream: &Stream{reader: s2cReader, writer: tx, proto: cfg.Proto},
-		closer: stream,
-	}, nil
+	app := &Stream{reader: s2cReader, writer: tx, proto: cfg.Proto}
+	if cfg.BootstrapAuthenticated || len(cfg.Leftover) > 0 {
+		app.authenticated.Store(true)
+	}
+	return &ClientStream{Stream: app, closer: stream}, nil
 }
 
 func validProto(proto protocol.Proto) bool {

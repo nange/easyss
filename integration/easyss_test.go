@@ -545,10 +545,11 @@ func newTestHarnessWith(t *testing.T, opts harnessOptions) *testHarness {
 	method := protocol.MethodFromString("aes-256-gcm")
 
 	timeouts := config.NewTimeouts(clientCfg.TimeoutDuration())
-	handler := proxy.NewStreamHandler(proxy.StreamHandlerConfig{
+	handler, err := proxy.NewStreamHandler(proxy.StreamHandlerConfig{
 		Opener:   cli.NewSessionOpener(clientCfg.Shaper),
 		Timeouts: timeouts,
 	})
+	require.NoError(t, err)
 
 	socksServer, err := proxy.NewSocks5Server(proxy.Socks5Options{
 		ListenAddr:        h.socksAddr,

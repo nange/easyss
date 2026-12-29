@@ -116,8 +116,12 @@ func testStreamMasterKey() []byte {
 }
 
 func newTestStreamHandler(tr transport.Transport) *StreamHandler {
-	return NewStreamHandler(StreamHandlerConfig{
+	h, err := NewStreamHandler(StreamHandlerConfig{
 		Opener:   session.NewOpener(tr, testStreamMasterKey(), shaper.Config{}),
 		Timeouts: config.Timeouts{},
 	})
+	if err != nil {
+		panic(err)
+	}
+	return h
 }

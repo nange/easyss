@@ -232,6 +232,23 @@ func TestServerInstallsLeftoverFrames(t *testing.T) {
 	require.Equal(t, "first", string(frame.Payload))
 }
 
+func TestNewClientMarksLeftoverAsAuthenticated(t *testing.T) {
+	masterKey, err := crypto.DeriveMasterKey("tunnel-client-leftover-test")
+	require.NoError(t, err)
+	salt, err := crypto.GenerateSalt()
+	require.NoError(t, err)
+
+	cfg := testTunnelConfig()
+	cfg.Leftover = []protocol.Frame{protocol.NewFrameDATA([]byte("first"))}
+	client, err := NewClient(&nopReadWriteCloser{Writer: io.Discard}, testStreamKeys(t, masterKey, salt), cfg)
+	require.NoError(t, err)
+	defer func() {
+		_ = client.CloseWriter()
+		_ = client.CloseTransport()
+	}()
+	require.True(t, client.Authenticated(), "leftover frames come from an authenticated bootstrap record")
+}
+
 func TestCloseWriterIsIdempotent(t *testing.T) {
 	masterKey, err := crypto.DeriveMasterKey("tunnel-close-test")
 	require.NoError(t, err)
