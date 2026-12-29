@@ -19,7 +19,7 @@ func TestH3StreamBudget(t *testing.T) {
 	require.Equal(t, HTTP3ServerMaxConcurrentStreams*HTTP3MaxGenerations, HTTP3TotalConcurrentStreams, "total h3 capacity must equal per-connection limit x generations")
 	require.Equal(t, 100, HTTP3ServerMaxIncomingUniStreams, "max_incoming_uni_streams = %d, want 100 (Caddy/quic-go default)", HTTP3ServerMaxIncomingUniStreams)
 	require.Equal(t, 30*time.Second, HTTP3ServerMaxIdleTimeout, "idle timeout = %v, want 30s (Caddy/quic-go default)", HTTP3ServerMaxIdleTimeout)
-	require.Equal(t, 64, HTTP3PerConnStreamBaseline, "crowd threshold = %d, want 64: leave 448 streams of headroom under the 512-stream server limit and defer the second h3 connection until medium concurrency", HTTP3PerConnStreamBaseline)
+	require.Equal(t, 128, HTTP3PerConnStreamBaseline, "crowd threshold = %d, want 128: leave 384 streams of headroom under the 512-stream server limit and keep most workloads on a single h3 connection", HTTP3PerConnStreamBaseline)
 	assert.Equal(t, 768<<20, HTTP3ConnMaxBytes, "byte rotation budget = %d, want 768 MiB: h3 rotates fewer connections than h2 per byte", HTTP3ConnMaxBytes)
 	assert.Greater(t, HTTP3ConnMaxBytes, DefaultConnMaxBytes, "h3 byte budget %d must exceed the h2 default %d", HTTP3ConnMaxBytes, DefaultConnMaxBytes)
 	// 库的自动调窗只增长到上限；上限留在默认 15MB 时，高 BDP 链路会被这个上限卡住。

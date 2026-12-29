@@ -171,6 +171,15 @@ func TestConnLifetime(t *testing.T) {
 	}
 }
 
+func TestHTTP3ConnLifetime(t *testing.T) {
+	timeouts := NewTimeouts(30 * time.Second)
+	require.Equal(t, 2*timeouts.ConnLifetime, timeouts.HTTP3ConnLifetime(), "h3 lifetime must be twice the h2 lifetime")
+	require.Equal(t, 12*time.Minute, timeouts.HTTP3ConnLifetime(), "default h3 lifetime = %v, want 12m", timeouts.HTTP3ConnLifetime())
+
+	explicit := (Timeouts{ConnLifetime: 6 * time.Second}).Normalize()
+	require.Equal(t, 12*time.Second, explicit.HTTP3ConnLifetime(), "explicit ConnLifetime must be doubled for h3 as well")
+}
+
 // TestConnLifetimeExceedsStreamIdle 守护两条公式的次序关系：轮换生命周期（12 倍）
 // 必须长于流空闲（8 倍），使一条流不会因为所在连接被安排轮换而提前结束。
 func TestConnLifetimeExceedsStreamIdle(t *testing.T) {

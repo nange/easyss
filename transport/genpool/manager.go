@@ -543,11 +543,11 @@ func (p *pool) expireLocked(now time.Time) {
 		}
 		idle := p.cfg.IdleTimeout > 0 && g.leases == 0 && !g.idleAt.IsZero() &&
 			!now.Before(g.idleAt.Add(p.cfg.IdleTimeout))
-		if rotated || idle {
+		if rotated && !p.deferPlannedSealLocked(g) {
 			p.sealLocked(g)
-			if rotated {
-				stats.RecordConnRotated()
-			}
+			stats.RecordConnRotated()
+		} else if !rotated && idle {
+			p.sealLocked(g)
 		}
 		if g.state == genDraining && g.leases == 0 {
 			p.launchCloseLocked(g)
@@ -561,6 +561,26 @@ func generationAvailable(g *generation) bool {
 	}
 	if a, ok := g.rt.(interface{ Available() bool }); ok {
 		return a.Available()
+	}
+	return true
+}
+
+// deferPlannedSealLocked 报告计划轮换是否必须暂缓：封存这个唯一活跃代会留下零个可接新流的代，
+// 而存活代已达上限、没有名额创建后继。保留它继续接流，等旧代排空腾出名额后再轮换。
+func (p *pool) deferPlannedSealLocked(g *generation) bool {
+	if g == nil || g.state != genActive || g.probeOnly || g.leases == 0 || !generationAvailable(g) {
+		return false
+	}
+	if len(p.gens) < p.cfg.MaxLiveGenerations {
+		return false
+	}
+	for _, other := range p.gens {
+		if other == g || other.state != genActive || other.probeOnly {
+			continue
+		}
+		if generationAvailable(other) {
+			return false
+		}
 	}
 	return true
 }
@@ -627,7 +647,7 @@ func (p *pool) release(l *Lease) {
 		g.business--
 	}
 	if g.state == genActive {
-		if p.cfg.MaxBytes > 0 && g.bytes.Load() >= p.cfg.MaxBytes {
+		if p.cfg.MaxBytes > 0 && g.bytes.Load() >= p.cfg.MaxBytes && !p.deferPlannedSealLocked(g) {
 			p.sealLocked(g)
 			stats.RecordConnRotated()
 		}
@@ -752,8 +772,10 @@ func (p *pool) rescheduleLocked() {
 		if g.state != genActive {
 			continue
 		}
-		if !g.expiresAt.IsZero() && (next.IsZero() || g.expiresAt.Before(next)) {
-			next = g.expiresAt
+		if !g.expiresAt.IsZero() && (g.expiresAt.After(now) || !p.deferPlannedSealLocked(g)) {
+			if next.IsZero() || g.expiresAt.Before(next) {
+				next = g.expiresAt
+			}
 		}
 		if p.cfg.IdleTimeout > 0 && g.leases == 0 && !g.idleAt.IsZero() {
 			due := g.idleAt.Add(p.cfg.IdleTimeout)

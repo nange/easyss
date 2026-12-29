@@ -32,6 +32,12 @@ func ConnLifetime(base time.Duration) time.Duration {
 	return 12 * base
 }
 
+// HTTP3ConnLifetime 是 h3 连接轮换前的最大存活时长：在已归一化的 ConnLifetime 上按 h3 倍数放宽，
+// 显式注入的寿命同样生效。
+func (t Timeouts) HTTP3ConnLifetime() time.Duration {
+	return HTTP3ConnLifetimeFactor * t.ConnLifetime
+}
+
 // UDP 会话的空闲/读取超时（2 倍 base）。
 func UDPIdleTimeout(base time.Duration) time.Duration {
 	return 2 * base

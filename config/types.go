@@ -87,10 +87,14 @@ const (
 	// DefaultConnMaxBytes：h3 常态只有一条连接，每次轮换都要重握手并让新连接重新爬坡，
 	// 摊到同一字节预算上的代价比 h2 的单槽位高得多。
 	HTTP3ConnMaxBytes = 768 << 20
+	// HTTP3ConnLifetimeFactor 是 h3 连接轮换寿命相对 h2 的倍数：空闲回收仍与 h2 一致，
+	// 只放宽寿命以减少重握手和重新爬坡。
+	HTTP3ConnLifetimeFactor = 2
 	// HTTP3PerConnStreamBaseline 是 h3 单连接的在飞流基准：到它才为容量拨第二条连接。
-	// 服务端单连接上限 512；取 64 留 448 条余量，低于 64 的中小并发复用单连接。纯客户端
-	// 调度参数，不上握手线；两代连接的总容量由 HTTP3TotalConcurrentStreams 单独钉住。
-	HTTP3PerConnStreamBaseline = 64
+	// 服务端单连接上限 512；取 128 留 384 条余量，绝大多数并发由单连接承载，避免多条连接
+	// 各自按完整目标带宽运行拥塞控制而叠加。纯客户端调度参数，不上握手线；两代连接的总容量
+	// 由 HTTP3TotalConcurrentStreams 单独钉住。
+	HTTP3PerConnStreamBaseline = 128
 	HTTP3RescueTimeout         = 6 * time.Second // auto 救援时等待首个响应头的上限
 
 	// auto 救援失败的负反馈：连续失败达到阈值后暂停 h3，避免 h2 判死期间每个请求都白付
