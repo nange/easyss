@@ -8,7 +8,7 @@ godebug multipathtcp=0
 
 require (
 	github.com/Masterminds/semver/v3 v3.5.0
-	github.com/apernet/quic-go v0.65.1-0.20261109005002-2895f039137a
+	github.com/apernet/quic-go v0.67.1-0.20261229013026-da3c4c8ccae4
 	github.com/caddyserver/certmagic v0.25.6
 	github.com/coocood/freecache v1.2.8
 	github.com/gogpu/systray v0.4.3
