@@ -13,24 +13,34 @@ import (
 	"time"
 
 	"github.com/nange/easyss/v3/config"
-	"github.com/nange/easyss/v3/crypto"
 	"github.com/nange/easyss/v3/log"
 	"github.com/nange/easyss/v3/protocol"
 	"github.com/nange/easyss/v3/server/nextproxy"
-	"github.com/nange/easyss/v3/shaper"
 	"github.com/nange/easyss/v3/util"
 )
 
+type frameWriter interface {
+	PushFrame(protocol.Frame) error
+	Flush() error
+	CloseWriter() error
+}
+
+type frameStream interface {
+	frameWriter
+	ReadFrame() (protocol.Frame, error)
+	PushData([]byte) error
+}
+
 // 刻意吞掉写入错误：RST 只是发给一条可能已经死掉的流的最佳努力通知，失败无可补救。
-func sendRST(s2c shaper.Shaper) {
-	_ = s2c.PushFrame(protocol.NewFrameRST())
-	_ = s2c.Flush()
+func sendRST(stream frameWriter) {
+	_ = stream.PushFrame(protocol.NewFrameRST())
+	_ = stream.Flush()
 }
 
 // done 表示流已结束（FIN 或 RST），此时返回的帧就是终止帧。
-func nextClientFrame(dr *crypto.DecryptedReader) (frame protocol.Frame, done bool, err error) {
+func nextClientFrame(stream frameStream) (frame protocol.Frame, done bool, err error) {
 	for {
-		f, err := dr.ReadFrame()
+		f, err := stream.ReadFrame()
 		if err != nil {
 			return protocol.Frame{}, false, err
 		}

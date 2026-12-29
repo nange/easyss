@@ -2,9 +2,7 @@ package proxy
 
 import (
 	"context"
-	"errors"
 	"net"
-	"slices"
 	"strings"
 	"time"
 
@@ -177,20 +175,30 @@ func (d *dnsInterceptor) learnDNSAnswers(msg *dns.Msg, domain string, isDirect b
 // resolveDirectDNS 不经隧道解析 msg：优先用客户端请求的解析器，否则内置公共 DNS 加系统 DNS
 // 兜底。采用 reqServer 是不让发往内网解析器的查询被转投公共 DNS。
 func (d *dnsInterceptor) resolveDirectDNS(msg *dns.Msg, domain, reqServer string) (*dns.Msg, error) {
-	try := func(servers []string) (*dns.Msg, error) {
-		return d.exchangeDirectDNSFromList(msg, servers)
-	}
-
-	var resp *dns.Msg
-	var err error
+	builtin := d.filterDNSUpstreams(clientconfig.DirectDNSServers)
+	var system func() []string
+	var invalidate func()
+	trackHealth := true
 	if d.usableDirectDNSServer(reqServer) {
-		resp, err = d.exchangeDirectDNSFromList(msg, append([]string{reqServer}, clientconfig.DirectDNSServers...))
+		builtin = append([]string{reqServer}, builtin...)
+		trackHealth = false
 	} else {
-		// 兜底列表必须是过滤后的可用上游：QueryWithBuiltinFirst 依据它是否为空决定要不要
-		// 熔断内置服务器。
-		fallback := func() []string { return d.filterDNSUpstreams(easydns.SystemDNSServers()) }
-		resp, err = easydns.QueryWithBuiltinFirst(clientconfig.DirectDNSServers, fallback, easydns.InvalidateSystemDNS, try)
+		// 兜底列表必须是过滤后的可用上游：Upstreams 依据它是否为空决定要不要熔断内置服务器。
+		system = func() []string { return d.filterDNSUpstreams(easydns.SystemDNSServers()) }
+		invalidate = easydns.InvalidateSystemDNS
 	}
+	upstreams := easydns.NewUpstreams(easydns.UpstreamsConfig{
+		Builtin:     builtin,
+		System:      system,
+		Invalidate:  invalidate,
+		Timeout:     d.respTimeout,
+		Policy:      easydns.AcceptAnyReply,
+		TrackHealth: trackHealth,
+		Exchange: func(ctx context.Context, server string, query *dns.Msg) (*dns.Msg, error) {
+			return d.exchangeDirectDNS(ctx, query, server)
+		},
+	})
+	resp, err := upstreams.Exchange(context.Background(), msg)
 	if err != nil {
 		return nil, err
 	}
@@ -233,63 +241,6 @@ func (d *dnsInterceptor) filterDNSUpstreams(servers []string) []string {
 		candidates = append(candidates, addr)
 	}
 	return candidates
-}
-
-// exchangeDirectDNSFromList 用给定服务器并发交换 msg，取首个成功结果；内置优先的回退由调用方
-// 施加。
-func (d *dnsInterceptor) exchangeDirectDNSFromList(msg *dns.Msg, servers []string) (*dns.Msg, error) {
-	candidates := d.filterDNSUpstreams(servers)
-	if len(candidates) == 0 {
-		return nil, errors.New("no dns server available")
-	}
-
-	// 去重：TUN 的系统 DNS 取自内置池，直连分支又把它前置到同一个池上。
-	candidates = dedupeDNSUpstreams(candidates)
-
-	// 并发查询每个上游：串行时一个卡住的上游会把每个数据报的处理 goroutine 阻塞到超时。
-	ctx, cancel := context.WithTimeout(context.Background(), d.respTimeout)
-	defer cancel()
-
-	type result struct {
-		resp *dns.Msg
-		err  error
-	}
-	ch := make(chan result, len(candidates))
-	for _, addr := range candidates {
-		go func(addr string) {
-			// Pack 会写 OPT 的 TTL（扩展 RCODE），共享 msg 会让并发分支竞争同一字段。
-			resp, err := d.exchangeDirectDNS(ctx, msg.Copy(), addr)
-			ch <- result{resp: resp, err: err}
-		}(addr)
-	}
-
-	var lastErr error
-	for range candidates {
-		select {
-		case r := <-ch:
-			if r.err == nil {
-				return r.resp, nil
-			}
-			lastErr = r.err
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
-	if lastErr == nil {
-		lastErr = errors.New("no dns server available")
-	}
-	return nil, lastErr
-}
-
-func dedupeDNSUpstreams(servers []string) []string {
-	deduped := servers[:0]
-	for _, addr := range servers {
-		if slices.Contains(deduped, addr) {
-			continue
-		}
-		deduped = append(deduped, addr)
-	}
-	return deduped
 }
 
 func (d *dnsInterceptor) exchangeDirectDNS(ctx context.Context, msg *dns.Msg, addr string) (*dns.Msg, error) {

@@ -13,13 +13,13 @@ import (
 
 	"github.com/nange/easyss/v3/client/session"
 	"github.com/nange/easyss/v3/config"
-	"github.com/nange/easyss/v3/crypto"
 	"github.com/nange/easyss/v3/log"
 	"github.com/nange/easyss/v3/protocol"
 	"github.com/nange/easyss/v3/relay"
 	"github.com/nange/easyss/v3/shaper"
 	"github.com/nange/easyss/v3/stats"
 	"github.com/nange/easyss/v3/transport"
+	"github.com/nange/easyss/v3/tunnel"
 	"github.com/nange/easyss/v3/util/bytespool"
 	"github.com/nange/easyss/v3/util/netbuf"
 )
@@ -33,10 +33,8 @@ var ErrServerRejectedHandshake = errors.New("handshake rejected by server")
 
 var errLocalConnClosed = errors.New("local connection closed")
 
-// 没有 Close：transport 由 client.Client 持有并拆除，单条流/交换的资源由各自所有者释放。
+// transport 由 client.Client 持有并拆除，单条流/交换的资源由各自所有者释放；Close 只摘除握手观察者。
 type StreamHandler struct {
-	transport         transport.Transport
-	shaperCfg         shaper.Config
 	streamIdleTimeout time.Duration
 	// drainIdle 限制一条流在即将被驱逐的 slot 上可保持空闲的时长，0 用默认值。
 	drainIdle time.Duration
@@ -46,17 +44,31 @@ type StreamHandler struct {
 	opener *session.Opener
 }
 
-func NewStreamHandler(tr transport.Transport, masterKey []byte, shaperCfg shaper.Config, timeouts config.Timeouts) *StreamHandler {
-	return &StreamHandler{
-		transport:         tr,
-		shaperCfg:         shaperCfg,
-		streamIdleTimeout: timeouts.Normalize().StreamIdle,
-		opener:            session.NewOpener(tr, masterKey),
-	}
+type StreamHandlerConfig struct {
+	Opener   *session.Opener
+	Timeouts config.Timeouts
+	Observer RejectObserver
 }
 
-func (h *StreamHandler) Transport() transport.Transport {
-	return h.transport
+func NewStreamHandler(cfg StreamHandlerConfig) (*StreamHandler, error) {
+	if cfg.Opener == nil {
+		return nil, errors.New("proxy: nil session opener")
+	}
+	h := &StreamHandler{
+		streamIdleTimeout: cfg.Timeouts.Normalize().StreamIdle,
+		opener:            cfg.Opener,
+	}
+	if cfg.Observer != nil {
+		h.rejector.setObserver(cfg.Observer.Rejected, cfg.Observer.Recovered)
+	}
+	return h, nil
+}
+
+func (h *StreamHandler) TransportStats() transport.TransportStats {
+	if h == nil || h.opener == nil {
+		return transport.TransportStats{}
+	}
+	return h.opener.TransportStats()
 }
 
 func (h *StreamHandler) OpenTCPStream(ctx context.Context, target string, method protocol.Method, localConn net.Conn) error {
@@ -94,13 +106,13 @@ func (h *StreamHandler) icmpStream(ctx context.Context, req session.Request) ([]
 		return nil, fmt.Errorf("icmp bootstrap: %w", err)
 	}
 	log.Debug("[STREAM] merged ICMP echo payload into bootstrap record", "bytes", req.FirstPayloadBytes())
-	defer s.stream.Close() //nolint:errcheck
-	// 此路径只接收，但 tx 仍持有池化的记录缓冲区与 cover 注入器，必须关闭。声明在 stream 的
-	// defer 之后，因此先执行（LIFO），避免向已关闭的流做冲刷。
-	defer s.tx.Close() //nolint:errcheck
+	defer s.Stream.CloseTransport() //nolint:errcheck
+	// 此路径只接收，但写入侧仍持有池化记录缓冲区与 cover 注入器，必须关闭。LIFO 保证先关
+	// 写入侧，再关底层流。
+	defer s.Stream.CloseWriter() //nolint:errcheck
 
-	frame, err := s.rx.ReadFrame()
-	err = h.rejector.classify(req.Target, h.serverAddr(), err)
+	frame, err := s.Stream.ReadFrame()
+	err = h.rejector.classifyFirstRead(req.Target, h.serverAddr(), err, s.Stream.Authenticated())
 	if err != nil {
 		return nil, fmt.Errorf("read first reply frame: %w", err)
 	}
@@ -116,45 +128,15 @@ func (h *StreamHandler) icmpStream(ctx context.Context, req session.Request) ([]
 	return frame.Payload, nil
 }
 
-// streamSession 是代理侧的一次逻辑会话：数据面流、本会话的整形器/解密器，以及交给中继
-// 的排空信号。连接身份只留在 session 层。
-type streamSession struct {
-	stream   transport.Stream
-	tx       shaper.Shaper
-	rx       *crypto.DecryptedReader
-	draining func() bool
-}
-
-func (h *StreamHandler) newSession(ctx context.Context, req session.Request) (*streamSession, error) {
-	bs, err := h.opener.Open(ctx, req)
+func (h *StreamHandler) newSession(ctx context.Context, req session.Request) (*session.Session, error) {
+	s, err := h.opener.Open(ctx, req)
 	if err != nil {
 		// 引导阶段就能确定的配置类拒绝（200 返回网页）在这里留痕；非 200 拒绝在
 		// 首读分类时上报。网络错误不会被归类，也就不会误报。
 		h.rejector.report(req.Target, h.serverAddr(), err)
 		return nil, err
 	}
-	stream := bs.Stream
-
-	txWriter, err := bs.Keys.NewWriter(stream, crypto.DirC2S, req.Method)
-	if err != nil {
-		stream.Close() //nolint:errcheck
-		return nil, fmt.Errorf("c2s session writer: %w", err)
-	}
-
-	shaperCfg := h.shaperCfg
-	if req.BatchWindowMS > 0 {
-		shaperCfg.BatchWindowMS = req.BatchWindowMS
-	}
-	tx := shaper.New(txWriter, shaperCfg)
-
-	rx, err := bs.Keys.NewReader(stream, crypto.DirS2C, req.Method)
-	if err != nil {
-		_ = tx.Close()
-		stream.Close() //nolint:errcheck
-		return nil, fmt.Errorf("s2c session reader: %w", err)
-	}
-
-	return &streamSession{stream: stream, tx: tx, rx: rx, draining: bs.Draining}, nil
+	return s, nil
 }
 
 func (h *StreamHandler) openStream(ctx context.Context, req session.Request, localConn net.Conn) error {
@@ -178,19 +160,27 @@ func (h *StreamHandler) openStream(ctx context.Context, req session.Request, loc
 	if err != nil {
 		return fmt.Errorf("tcp bootstrap: %w", err)
 	}
-	defer s.tx.Close() //nolint:errcheck
+	defer s.Stream.CloseWriter() //nolint:errcheck
 	log.Debug("[STREAM] handshake sent", "target", req.Target)
 
-	err = h.relay(req.Target, localConn, s.tx, s.rx, s.stream, s.draining)
+	err = h.relay(req.Target, localConn, s.Stream, s.Draining)
 	log.Debug("[STREAM] relay finished", "endpoint", req.Endpoint(), "target", req.Target, "err", err)
 	return err
 }
 
-func (h *StreamHandler) relay(target string, localConn net.Conn, tx shaper.Shaper, rx *crypto.DecryptedReader, stream transport.Stream, drainWhen func() bool) error {
+type clientStreamCloser struct {
+	stream *tunnel.ClientStream
+}
+
+func (c clientStreamCloser) Close() error {
+	return c.stream.CloseTransport()
+}
+
+func (h *StreamHandler) relay(target string, localConn net.Conn, stream *tunnel.ClientStream, drainWhen func() bool) error {
 	m := stats.NewStreamMeter("client", target)
 	defer m.Close()
 
-	closeAll := relay.CloseBoth(stream, localConn)
+	closeAll := relay.CloseBoth(clientStreamCloser{stream: stream}, localConn)
 
 	// 提前关闭即将被驱逐的 slot 上的空闲流：它们就是残留的 keep-alive 或半关闭连接，关掉能
 	// 让 slot 的轮换不必等完整的空闲超时。
@@ -200,8 +190,8 @@ func (h *StreamHandler) relay(target string, localConn net.Conn, tx shaper.Shape
 	}
 
 	result := relay.BidirectionalWithDrain(h.streamIdleTimeout, drainWhen, drainIdle, closeAll,
-		func(signal func()) error { return h.copyLocalToRemote(localConn, tx, signal) },
-		func(signal func()) error { return h.copyRemoteToLocal(target, rx, localConn, signal, m) },
+		func(signal func()) error { return h.copyLocalToRemote(localConn, stream, signal) },
+		func(signal func()) error { return h.copyRemoteToLocal(target, stream, localConn, signal, m) },
 	)
 
 	if result.Drained {
@@ -223,7 +213,7 @@ func (h *StreamHandler) relay(target string, localConn net.Conn, tx shaper.Shape
 }
 
 // 读缓冲按需增长；TCP 上缩短缓冲只会多几次 Read，不会丢数据。
-func (h *StreamHandler) copyLocalToRemote(src net.Conn, tx shaper.Shaper, signalActivity func()) error {
+func (h *StreamHandler) copyLocalToRemote(src net.Conn, stream *tunnel.ClientStream, signalActivity func()) error {
 	r := netbuf.NewReader(protocol.MinRecordBufferSize, config.TCPStreamBufferSize)
 	defer r.Release()
 	for {
@@ -232,8 +222,8 @@ func (h *StreamHandler) copyLocalToRemote(src net.Conn, tx shaper.Shaper, signal
 		if n > 0 {
 			signalActivity()
 			stats.RecordRawBytesSent(n)
-			if pErr := tx.PushData(buf[:n]); pErr != nil {
-				_ = tx.Flush()
+			if pErr := stream.PushData(buf[:n]); pErr != nil {
+				_ = stream.Flush()
 				// 整形器已进入关闭流程时 Push 返回 ErrClosed，与写端关闭一样属于收尾常态。
 				if errors.Is(pErr, io.ErrClosedPipe) || errors.Is(pErr, shaper.ErrClosed) {
 					return nil
@@ -247,8 +237,8 @@ func (h *StreamHandler) copyLocalToRemote(src net.Conn, tx shaper.Shaper, signal
 		}
 		if err != nil {
 			finFrame := protocol.NewFrameFIN()
-			_ = tx.PushFrame(finFrame)
-			_ = tx.Flush()
+			_ = stream.PushFrame(finFrame)
+			_ = stream.Flush()
 			signalActivity()
 			if errors.Is(err, io.EOF) {
 				return nil
@@ -268,7 +258,7 @@ func (h *StreamHandler) copyLocalToRemote(src net.Conn, tx shaper.Shaper, signal
 // （约 1–2MB 明文）。
 const remotePrefetchFrames = 64
 
-func (h *StreamHandler) copyRemoteToLocal(target string, rx *crypto.DecryptedReader, dst net.Conn, signalActivity func(), m *stats.StreamMeter) error {
+func (h *StreamHandler) copyRemoteToLocal(target string, stream *tunnel.ClientStream, dst net.Conn, signalActivity func(), m *stats.StreamMeter) error {
 	// err 非空表示读端已终止；终态与数据走同一条队列，不再需要第二组完成信号。
 	type prefetchedFrame struct {
 		data []byte
@@ -292,10 +282,10 @@ func (h *StreamHandler) copyRemoteToLocal(target string, rx *crypto.DecryptedRea
 			default:
 			}
 
-			frame, err := rx.ReadFrame()
+			frame, err := stream.ReadFrame()
 			if first {
 				first = false
-				err = h.rejector.classify(target, h.serverAddr(), err)
+				err = h.rejector.classifyFirstRead(target, h.serverAddr(), err, stream.Authenticated())
 			}
 			if err != nil {
 				if !errors.Is(err, io.EOF) {
@@ -332,7 +322,6 @@ func (h *StreamHandler) copyRemoteToLocal(target string, rx *crypto.DecryptedRea
 				case <-done:
 				}
 				return
-			case protocol.FramePADDING, protocol.FrameCOVER:
 			}
 		}
 	}()
@@ -405,9 +394,7 @@ func isLocalConnClosedError(err error) bool {
 }
 
 type UDPExchange struct {
-	stream transport.Stream
-	tx     shaper.Shaper
-	reader *crypto.DecryptedReader
+	sess   *session.Session
 	target string
 	// rejector 与 StreamHandler 共用同一个实例：UDP 首读失败也必须走同一套限频告警。
 	// nil（测试直接构造交换）时跳过报告。
@@ -455,9 +442,7 @@ func (h *StreamHandler) OpenUDPExchange(ctx context.Context, target string, meth
 
 	log.Debug("[UDP_EXCHANGE] opened", "target", target)
 	ue := &UDPExchange{
-		stream:   s.stream,
-		tx:       s.tx,
-		reader:   s.rx,
+		sess:     s,
 		target:   target,
 		rejector: &h.rejector,
 		server:   h.serverAddr(),
@@ -487,14 +472,14 @@ func (ue *UDPExchange) Send(data []byte) error {
 	// 内就会拷贝。载荷所有权不变（putPayload 为 false）。
 	frame := protocol.NewFrameWithPayload(protocol.FrameDATAGRAM, data)
 	stats.RecordRawBytesSent(len(data))
-	return ue.tx.PushFrame(frame)
+	return ue.sess.Stream.PushFrame(frame)
 }
 
 func (ue *UDPExchange) Receive() ([]byte, error) {
 	for {
-		frame, err := ue.reader.ReadFrame()
+		frame, err := ue.sess.Stream.ReadFrame()
 		if ue.firstRead.CompareAndSwap(false, true) {
-			err = ue.rejector.classify(ue.target, ue.server, err)
+			err = ue.rejector.classifyFirstRead(ue.target, ue.server, err, ue.sess.Stream.Authenticated())
 		}
 		if err != nil {
 			return nil, err
@@ -509,8 +494,6 @@ func (ue *UDPExchange) Receive() ([]byte, error) {
 			return nil, io.EOF
 		case protocol.FrameRST:
 			return nil, fmt.Errorf("udp stream reset")
-		case protocol.FramePADDING, protocol.FrameCOVER:
-			continue
 		default:
 			return nil, fmt.Errorf("unexpected frame type: %d", frame.Type)
 		}
@@ -527,13 +510,15 @@ func (ue *UDPExchange) Close() error {
 		go func() {
 			defer close(done)
 			ue.mu.Lock()
-			if ue.tx != nil {
-				_ = ue.tx.PushFrame(protocol.NewFrameFIN())
-				_ = ue.tx.Flush()
-				_ = ue.tx.Close()
+			if ue.sess != nil {
+				_ = ue.sess.Stream.PushFrame(protocol.NewFrameFIN())
+				_ = ue.sess.Stream.Flush()
+				_ = ue.sess.Stream.CloseWriter()
 			}
 			ue.mu.Unlock()
-			_ = ue.stream.Close()
+			if ue.sess != nil {
+				_ = ue.sess.Stream.CloseTransport()
+			}
 		}()
 
 		timer := time.NewTimer(udpCloseGrace)
@@ -544,7 +529,9 @@ func (ue *UDPExchange) Close() error {
 			// 关闭带未读响应体的 HTTP/2 流要拿连接写锁（标准库自己也标注这里可能
 			// 无限等待），不能让它把 Close 拖出预算；连接级停写由 WriteByteTimeout
 			// 兜底，这里只发起关闭。
-			go func() { _ = ue.stream.Close() }()
+			if ue.sess != nil {
+				go func() { _ = ue.sess.Stream.CloseTransport() }()
+			}
 		}
 	})
 	return nil

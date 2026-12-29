@@ -104,7 +104,7 @@ func newStubbedDeps() *outboundDeps {
 }
 
 func newRejectHandlerWith(deps *outboundDeps, handshakeTimeout time.Duration) http.Handler {
-	return newProxyHandlerWithDeps(ProxyHandlerConfig{
+	return newProxyHandlerForTest(ProxyHandlerConfig{
 		MasterKey:        bytes.Repeat([]byte{0x42}, 32),
 		AllowedMethods:   []string{protocol.MethodAES256GCM.String()},
 		Timeouts:         config.NewTimeouts(5 * time.Second),

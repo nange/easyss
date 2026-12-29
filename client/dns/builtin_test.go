@@ -53,6 +53,20 @@ func fixedSystem(servers []string) func() []string {
 	return func() []string { return servers }
 }
 
+func queryWithBuiltinFirstForTest(builtin []string, system func() []string, invalidate func(), try func(servers []string) (*dns.Msg, error)) (*dns.Msg, error) {
+	upstreams := NewUpstreams(UpstreamsConfig{
+		Builtin:     builtin,
+		System:      system,
+		Invalidate:  invalidate,
+		Policy:      AcceptAnyReply,
+		TrackHealth: true,
+		Exchange: func(_ context.Context, server string, _ *dns.Msg) (*dns.Msg, error) {
+			return try([]string{server})
+		},
+	})
+	return upstreams.Exchange(context.Background(), new(dns.Msg))
+}
+
 func TestQueryWithBuiltinFirst(t *testing.T) {
 	resetBuiltinDNSCircuit()
 	reply := new(dns.Msg)
@@ -67,12 +81,12 @@ func TestQueryWithBuiltinFirst(t *testing.T) {
 	}
 
 	// 内置服务器查询失败，回退到系统 DNS 并标记熔断器
-	got, err := QueryWithBuiltinFirst([]string{"builtin"}, fixedSystem([]string{"system"}), nil, try)
+	got, err := queryWithBuiltinFirstForTest([]string{"builtin"}, fixedSystem([]string{"system"}), nil, try)
 	require.False(t, err != nil || got != reply, "expected system reply, got %v, %v", got, err)
 	require.False(t, builtinCalls != 1 || systemCalls != 1, "unexpected call counts: builtin=%d system=%d", builtinCalls, systemCalls)
 
 	// 冷却期内完全跳过内置服务器
-	got, err = QueryWithBuiltinFirst([]string{"builtin"}, fixedSystem([]string{"system"}), nil, try)
+	got, err = queryWithBuiltinFirstForTest([]string{"builtin"}, fixedSystem([]string{"system"}), nil, try)
 	require.False(t, err != nil || got != reply, "expected system reply, got %v, %v", got, err)
 	require.False(t, builtinCalls != 1 || systemCalls != 2, "builtin should be skipped during cool-down: builtin=%d system=%d", builtinCalls, systemCalls)
 }
@@ -95,12 +109,12 @@ func TestQueryWithBuiltinFirstInvalidatesOnlyWhenSystemFails(t *testing.T) {
 		return nil, failure
 	}
 
-	got, err := QueryWithBuiltinFirst([]string{"builtin"}, fixedSystem([]string{"system"}), invalidate, systemAnswers)
+	got, err := queryWithBuiltinFirstForTest([]string{"builtin"}, fixedSystem([]string{"system"}), invalidate, systemAnswers)
 	require.False(t, err != nil || got != reply, "expected the system reply, got %v, %v", got, err)
 	require.Equal(t, 0, invalidated, "a successful fallback must not invalidate, got %d", invalidated)
 
 	resetBuiltinDNSCircuit()
-	_, err = QueryWithBuiltinFirst([]string{"builtin"}, fixedSystem([]string{"system"}), invalidate,
+	_, err = queryWithBuiltinFirstForTest([]string{"builtin"}, fixedSystem([]string{"system"}), invalidate,
 		func([]string) (*dns.Msg, error) { return nil, failure })
 	require.Error(t, err, "expected an error when both lists fail")
 	require.Equal(t, 1, invalidated, "a fully failed fallback must invalidate exactly once, got %d", invalidated)
@@ -117,7 +131,7 @@ func TestQueryWithBuiltinFirstRecoversAfterCoolDown(t *testing.T) {
 	try := func(servers []string) (*dns.Msg, error) {
 		return reply, nil
 	}
-	got, err := QueryWithBuiltinFirst([]string{"builtin"}, fixedSystem([]string{"system"}), nil, try)
+	got, err := queryWithBuiltinFirstForTest([]string{"builtin"}, fixedSystem([]string{"system"}), nil, try)
 	require.False(t, err != nil || got != reply, "expected reply, got %v, %v", got, err)
 	require.True(t, BuiltinDNSAvailable(), "a successful builtin query should recover the breaker")
 }
@@ -130,7 +144,7 @@ func TestQueryWithBuiltinFirstEmptyBuiltin(t *testing.T) {
 		systemCalls++
 		return reply, nil
 	}
-	got, err := QueryWithBuiltinFirst(nil, fixedSystem([]string{"system"}), nil, try)
+	got, err := queryWithBuiltinFirstForTest(nil, fixedSystem([]string{"system"}), nil, try)
 	require.False(t, err != nil || got != reply, "expected system reply, got %v, %v", got, err)
 	require.Equal(t, 1, systemCalls, "expected 1 system call, got %d", systemCalls)
 }
@@ -149,14 +163,14 @@ func TestQueryWithBuiltinFirstNoSystemFallback(t *testing.T) {
 	}
 
 	{
-		_, err := QueryWithBuiltinFirst([]string{"builtin"}, fixedSystem(nil), nil, try)
+		_, err := queryWithBuiltinFirstForTest([]string{"builtin"}, fixedSystem(nil), nil, try)
 		require.Error(t, err, "expected error when every upstream fails")
 	}
 	require.True(t, BuiltinDNSAvailable(), "builtin dns must not be tripped when there is no fallback")
 
 	// 内置服务器必须继续被尝试，而不是在冷却期内被跳过
 	{
-		_, err := QueryWithBuiltinFirst([]string{"builtin"}, fixedSystem(nil), nil, try)
+		_, err := queryWithBuiltinFirstForTest([]string{"builtin"}, fixedSystem(nil), nil, try)
 		require.Error(t, err, "expected error when every upstream fails")
 	}
 	require.Equal(t, 2, builtinCalls, "builtin should be retried without a fallback: builtin=%d", builtinCalls)
@@ -180,7 +194,7 @@ func TestQueryWithBuiltinFirstArmedBreakerWithoutFallback(t *testing.T) {
 		return nil, errors.New("system dns must not be consulted without a fallback")
 	}
 
-	got, err := QueryWithBuiltinFirst([]string{"builtin"}, fixedSystem(nil), nil, try)
+	got, err := queryWithBuiltinFirstForTest([]string{"builtin"}, fixedSystem(nil), nil, try)
 	require.False(t, err != nil || got != reply, "expected the builtin reply, got %v, %v", got, err)
 	require.Equal(t, 1, builtinCalls, "builtin calls = %d, want 1 (an armed breaker must be ignored without a fallback)", builtinCalls)
 	require.True(t, BuiltinDNSAvailable(), "a successful builtin query must clear the breaker")
@@ -256,7 +270,7 @@ func TestQueryWithBuiltinFirstRetryDoesNotWarn(t *testing.T) {
 
 	failure := errors.New("builtin unreachable")
 	for range 3 {
-		_, err := QueryWithBuiltinFirst(
+		_, err := queryWithBuiltinFirstForTest(
 			[]string{"192.0.2.1:53"},
 			fixedSystem(nil), // 没有系统兜底 → BuiltinRouteRetry
 			nil,
@@ -289,7 +303,7 @@ func TestQueryWithBuiltinFirstLazySystem(t *testing.T) {
 		return []string{"system"}
 	}
 
-	got, err := QueryWithBuiltinFirst([]string{"builtin"}, system, nil, func(servers []string) (*dns.Msg, error) {
+	got, err := queryWithBuiltinFirstForTest([]string{"builtin"}, system, nil, func(servers []string) (*dns.Msg, error) {
 		require.False(t, len(servers) != 1 || servers[0] != "builtin", "unexpected upstream list %v", servers)
 		return reply, nil
 	})
@@ -298,7 +312,7 @@ func TestQueryWithBuiltinFirstLazySystem(t *testing.T) {
 
 	// 内置失败后只求值一次，判定有兜底与真正回退复用同一份列表。
 	systemCalls = 0
-	got, err = QueryWithBuiltinFirst([]string{"builtin"}, system, nil, func(servers []string) (*dns.Msg, error) {
+	got, err = queryWithBuiltinFirstForTest([]string{"builtin"}, system, nil, func(servers []string) (*dns.Msg, error) {
 		if len(servers) == 1 && servers[0] == "builtin" {
 			return nil, errors.New("builtin down")
 		}

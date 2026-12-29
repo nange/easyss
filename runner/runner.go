@@ -19,7 +19,6 @@ import (
 	"github.com/nange/easyss/v3/log"
 	"github.com/nange/easyss/v3/protocol"
 	"github.com/nange/easyss/v3/stats"
-	"github.com/nange/easyss/v3/transport"
 	"github.com/nange/easyss/v3/util"
 )
 
@@ -71,6 +70,7 @@ type options struct {
 	// forwardDNSListenAddr 刻意监听所有网卡的 53 端口：该功能只服务"把 easyss 部署在
 	// 路由器上、LAN 设备的 DNS 指向它"的场景，只监听回环时 LAN 设备够不到。
 	forwardDNSListenAddr string
+	rejectObserver       proxy.RejectObserver
 }
 
 func defaultOptions() options {
@@ -97,9 +97,7 @@ type Core struct {
 	dnsServer     *dns.ForwardServer
 
 	// 与代理服务器共享，DNS pinning 直接作用于它；socks_port = 0 时为 nil。
-	dnsCache  *dns.Cache
-	transport transport.Transport
-
+	dnsCache    *dns.Cache
 	StartupWarn error
 
 	// 既是"核心已停止"信号也是后台域名重试的停止信号。
@@ -122,8 +120,18 @@ type Core struct {
 	opts options
 }
 
-func Run(cfg *clientconfig.ClientConfig) (*Core, error) {
-	return runWithOptions(cfg, defaultOptions())
+type RunOption func(*options)
+
+func WithRejectObserver(observer proxy.RejectObserver) RunOption {
+	return func(o *options) { o.rejectObserver = observer }
+}
+
+func Run(cfg *clientconfig.ClientConfig, runOpts ...RunOption) (*Core, error) {
+	opts := defaultOptions()
+	for _, opt := range runOpts {
+		opt(&opts)
+	}
+	return runWithOptions(cfg, opts)
 }
 
 func runWithOptions(cfg *clientconfig.ClientConfig, opts options) (*Core, error) {
@@ -135,18 +143,24 @@ func runWithOptions(cfg *clientconfig.ClientConfig, opts options) (*Core, error)
 	}
 	log.Info("[EASYSS] client core ready", "elapsed_ms", time.Since(start).Milliseconds())
 
-	method := protocol.MethodFromString(cfg.DefaultServer().Method)
-	if method == 0 {
-		method = protocol.MethodAES256GCM
-	}
+	method := cli.Method()
 
 	timeouts := config.NewTimeouts(cfg.TimeoutDuration())
+
+	streamHandler, err := proxy.NewStreamHandler(proxy.StreamHandlerConfig{
+		Opener:   cli.NewSessionOpener(cfg.Shaper),
+		Timeouts: timeouts,
+		Observer: opts.rejectObserver,
+	})
+	if err != nil {
+		_ = cli.Close()
+		return nil, fmt.Errorf("stream handler: %w", err)
+	}
 
 	c := &Core{
 		cfg:           cfg,
 		Client:        cli,
-		StreamHandler: proxy.NewStreamHandler(cli.Transport(), cli.MasterKey(), cfg.Shaper, timeouts),
-		transport:     cli.Transport(),
+		StreamHandler: streamHandler,
 		StartupWarn:   cli.StartupWarning(),
 		done:          make(chan struct{}),
 		domainReady:   make(chan struct{}),
@@ -512,6 +526,9 @@ func forwardDNSListenError(addr string, err error) error {
 func (c *Core) cleanup() {
 	c.cancelRetry()
 	c.closeDone()
+	if c.StreamHandler != nil {
+		c.StreamHandler.Close()
+	}
 
 	if c.dnsServer != nil {
 		_ = c.dnsServer.Shutdown()

@@ -47,9 +47,9 @@ func TestUDPPoolRemoveRelayOnlyDropsItsEntries(t *testing.T) {
 	r1Proxy := r1.proxyKey(src.String(), "198.51.100.1:443")
 	r1DNS := dnsExchangeKey(r1.id, src, "8.8.8.8:53")
 	r2Proxy := r2.proxyKey(src.String(), "198.51.100.1:443")
-	p.exchanges[r1Proxy] = &UDPExchange{stream: newBlockingStream()}
-	p.exchanges[r1DNS] = &UDPExchange{stream: newBlockingStream()}
-	p.exchanges[r2Proxy] = &UDPExchange{stream: newBlockingStream()}
+	p.exchanges[r1Proxy] = newUDPExchangeForTest(newBlockingStream())
+	p.exchanges[r1DNS] = newUDPExchangeForTest(newBlockingStream())
+	p.exchanges[r2Proxy] = newUDPExchangeForTest(newBlockingStream())
 
 	r1Direct := r1.directKey(src.String(), "198.51.100.2:443")
 	r2Direct := r2.directKey(src.String(), "198.51.100.2:443")

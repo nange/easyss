@@ -2,11 +2,15 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/miekg/dns"
+	clientconfig "github.com/nange/easyss/v3/client/config"
+	easydns "github.com/nange/easyss/v3/client/dns"
 	"github.com/nange/easyss/v3/client/router"
 	"github.com/stretchr/testify/require"
 )
@@ -81,10 +85,10 @@ func TestExchangeDirectDNSNormalizesEDNS0Answer(t *testing.T) {
 	require.Empty(t, resp.Extra, "additional section = %v, want empty", resp.Extra)
 }
 
-// TestExchangeDirectDNSFromListSharesNoMsgAcrossUpstreams 固定直连分支的并发上游
+// TestDirectDNSUpstreamsShareNoMsgAcrossUpstreams 固定直连分支的并发上游
 // 各自拿到独立的 *dns.Msg：Pack 会写 OPT 的 TTL（SetExtendedRcode），共享同一个
 // msg 时任一 EDNS0 查询都会在上游数 >= 2 时触发数据竞争（-race 必红）。
-func TestExchangeDirectDNSFromListSharesNoMsgAcrossUpstreams(t *testing.T) {
+func TestDirectDNSUpstreamsShareNoMsgAcrossUpstreams(t *testing.T) {
 	rt, err := router.New(router.Config{ProxyRule: router.ProxyRuleAuto, IPV6Rule: router.IPV6RuleDisable})
 	require.NoError(t, err, "router.New")
 	d := &dnsInterceptor{
@@ -105,8 +109,55 @@ func TestExchangeDirectDNSFromListSharesNoMsgAcrossUpstreams(t *testing.T) {
 		msg.SetQuestion("example.com.", dns.TypeA)
 		msg.SetEdns0(1232, false)
 		{
-			_, err := d.exchangeDirectDNSFromList(msg, servers)
-			require.NoError(t, err, "exchangeDirectDNSFromList")
+			_, err := exchangeDirectDNSFromListForTest(d, msg, servers)
+			require.NoError(t, err, "exchangeDirectDNSFromListForTest")
 		}
 	}
+}
+
+func exchangeDirectDNSFromListForTest(d *dnsInterceptor, msg *dns.Msg, servers []string) (*dns.Msg, error) {
+	upstreams := easydns.NewUpstreams(easydns.UpstreamsConfig{
+		Builtin:     d.filterDNSUpstreams(servers),
+		Timeout:     d.respTimeout,
+		Policy:      easydns.AcceptAnyReply,
+		TrackHealth: false,
+		Exchange: func(ctx context.Context, server string, query *dns.Msg) (*dns.Msg, error) {
+			return d.exchangeDirectDNS(ctx, query, server)
+		},
+	})
+	return upstreams.Exchange(context.Background(), msg)
+}
+
+// 修改包级 DirectDNSServers，必须串行执行。
+func TestResolveDirectDNSFiltersIPv6BuiltinUpstreams(t *testing.T) {
+	old := clientconfig.DirectDNSServers
+	clientconfig.DirectDNSServers = []string{"127.0.0.1:53", "[::1]:53"}
+	t.Cleanup(func() { clientconfig.DirectDNSServers = old })
+
+	rt, err := router.New(router.Config{ProxyRule: router.ProxyRuleAuto, IPV6Rule: router.IPV6RuleDisable})
+	require.NoError(t, err, "router.New")
+
+	var (
+		mu     sync.Mutex
+		dialed []string
+	)
+	d := &dnsInterceptor{
+		router:      rt,
+		respTimeout: time.Second,
+		dial: func(_ context.Context, _, addr string) (net.Conn, error) {
+			mu.Lock()
+			dialed = append(dialed, addr)
+			mu.Unlock()
+			return nil, errors.New("dial stopped by test")
+		},
+	}
+	msg := new(dns.Msg)
+	msg.SetQuestion("example.com.", dns.TypeA)
+	_, err = d.resolveDirectDNS(msg, "example.com", "192.0.2.1:53")
+	require.Error(t, err, "all upstreams fail in this test")
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.ElementsMatch(t, []string{"192.0.2.1:53", "127.0.0.1:53"}, dialed,
+		"ipv6_rule=disable must filter IPv6 builtin upstreams")
 }

@@ -31,7 +31,7 @@ client/assets/                      嵌入的 GeoIP 数据库、直连/屏蔽列
 client/config/                      客户端配置（JSON 解析、简化模式/旧版配置转换）
 client/router/                      GeoIP + 域名列表路由引擎
 client/dns/                         DNS 转发服务器（仅路由器透明代理 + TUN）+ freecache 双缓存（DNS 契约见 docs/architecture.md）
-client/proxy/                       SOCKS5/HTTP 代理服务器 + StreamHandler（加密读写/整形/中继）
+client/proxy/                       SOCKS5/HTTP 代理服务器 + StreamHandler（接入/本地协议/中继）
 client/session/                     客户端会话层：salt/密钥、bootstrap 建立、送达分类重试与连接治理
 client/tun/                         TUN2socks 虚拟网卡 + ICMP 代理（teardown/脚本约束见 docs/platform.md）
 client/tun/scripts/                 TUN 创建/关闭脚本（//go:embed，按 GOOS 自动选择）
@@ -49,6 +49,7 @@ transport/failover/                 出站协议选择与 auto 单循环控制�
 protocol/                           应用帧协议：HANDSHAKE/DATA/DATAGRAM/FIN/RST/PADDING/COVER 编解码
 crypto/                             加密层：PBKDF2 KDF + HKDF key 派生 + 计数器 nonce AEAD（两阶段）
 shaper/                             流量整形：分桶 padding + cover traffic 注入 + 批处理
+tunnel/                             应用帧隧道：组合握手后的加密记录、整形、控制帧过滤与关闭边界
 relay/                              双向中继：Bidirectional(idleTimeout, src→dst, dst→src)
 stats/                              全局原子计数器 + 快照（streams/bytes/RTT/DNS hits 等）
 config/                             共享常量（默认端口、端点路径、buffer 大小等）

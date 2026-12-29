@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 	"time"
 
 	"github.com/nange/easyss/v3/protocol"
@@ -38,10 +39,24 @@ func (d Direction) String() string {
 // 此时服务端返回 408 而不是 fallback 页面，延迟到达的合法客户端才会收到干净的拒绝。
 var ErrHandshakeTimeout = errors.New("crypto: bootstrap handshake timeout")
 
+// ErrKeysConsumed 表示同一 phase/direction/读写角色的 nonce 计数器已被占用；再次构造会复用密钥流。
+var ErrKeysConsumed = errors.New("crypto: stream keys already consumed")
+
 type FirstRecord struct {
 	Handshake protocol.Handshake
 	Leftover  []protocol.Frame
 }
+
+type keyUse uint8
+
+const (
+	keyUseBootstrapC2SWrite keyUse = 1 << iota
+	keyUseBootstrapC2SRead
+	keyUseSessionC2SWrite
+	keyUseSessionC2SRead
+	keyUseSessionS2CWrite
+	keyUseSessionS2CRead
+)
 
 type StreamKeys struct {
 	masterKey []byte
@@ -52,6 +67,9 @@ type StreamKeys struct {
 	bootstrapNoncePrefix [4]byte
 
 	sessionKeys SessionKeys
+
+	useMu sync.Mutex
+	used  keyUse
 }
 
 func NewStreamKeys(masterKey, salt []byte, endpoint string) (*StreamKeys, error) {
@@ -90,19 +108,35 @@ func NewStreamKeys(masterKey, salt []byte, endpoint string) (*StreamKeys, error)
 // BootstrapWriter 返回流的首条记录（携带握手的 bootstrap 记录）的写入器。
 // bootstrap 阶段始终在 c2s 密钥上用 AES-256-GCM，调用方无法选择不匹配的方法。
 func (sk *StreamKeys) BootstrapWriter(w io.Writer) (*RecordWriter, error) {
-	return sk.newRecordWriter(w, bootstrapPhase, DirC2S, protocol.MethodAES256GCM)
+	if err := sk.consume(bootstrapPhase, DirC2S, false); err != nil {
+		return nil, err
+	}
+	enc, counter, err := sk.newEncryptor(bootstrapPhase, DirC2S, protocol.MethodAES256GCM)
+	if err != nil {
+		return nil, err
+	}
+	return NewRecordWriter(w, enc, counter, sk.aad(DirC2S, bootstrapPhase, protocol.MethodAES256GCM)), nil
 }
 
 // NewWriter 返回给定方向的会话阶段记录写入器。
 func (sk *StreamKeys) NewWriter(w io.Writer, dir Direction, method protocol.Method) (*RecordWriter, error) {
-	return sk.newRecordWriter(w, sessionPhase, dir, method)
+	enc, counter, err := sk.newEncryptor(sessionPhase, dir, method)
+	if err != nil {
+		return nil, err
+	}
+	if err := sk.consume(sessionPhase, dir, false); err != nil {
+		return nil, err
+	}
+	return NewRecordWriter(w, enc, counter, sk.aad(dir, sessionPhase, method)), nil
 }
 
-// NewReader 返回给定方向的会话阶段记录读取器。一个方向的 nonce 计数器只能实例化一次：
-// 对同一方向调用两次 newEncryptor 会重启计数器并复用密钥流。
+// NewReader 返回给定方向的会话阶段记录读取器。
 func (sk *StreamKeys) NewReader(r io.Reader, dir Direction, method protocol.Method) (*DecryptedReader, error) {
 	enc, counter, err := sk.newEncryptor(sessionPhase, dir, method)
 	if err != nil {
+		return nil, err
+	}
+	if err := sk.consume(sessionPhase, dir, true); err != nil {
 		return nil, err
 	}
 	return NewDecryptedReader(r, sk.aad(dir, sessionPhase, method), enc, counter), nil
@@ -114,15 +148,47 @@ func (sk *StreamKeys) NewRecordReader(r io.Reader, dir Direction, method protoco
 	if err != nil {
 		return nil, err
 	}
+	if err := sk.consume(sessionPhase, dir, true); err != nil {
+		return nil, err
+	}
 	return NewRecordReader(r, enc, counter, sk.aad(dir, sessionPhase, method)), nil
 }
 
-func (sk *StreamKeys) newRecordWriter(w io.Writer, phase string, dir Direction, method protocol.Method) (*RecordWriter, error) {
-	enc, counter, err := sk.newEncryptor(phase, dir, method)
-	if err != nil {
-		return nil, err
+func (sk *StreamKeys) consume(phase string, dir Direction, reading bool) error {
+	var use keyUse
+	if phase == bootstrapPhase && dir == DirC2S {
+		if reading {
+			use = keyUseBootstrapC2SRead
+		} else {
+			use = keyUseBootstrapC2SWrite
+		}
+	} else if phase == sessionPhase {
+		switch {
+		case dir == DirC2S && reading:
+			use = keyUseSessionC2SRead
+		case dir == DirC2S:
+			use = keyUseSessionC2SWrite
+		case dir == DirS2C && reading:
+			use = keyUseSessionS2CRead
+		case dir == DirS2C:
+			use = keyUseSessionS2CWrite
+		}
 	}
-	return NewRecordWriter(w, enc, counter, sk.aad(dir, phase, method)), nil
+	if use == 0 {
+		return fmt.Errorf("crypto: invalid phase/direction %s/%s", phase, dir)
+	}
+
+	sk.useMu.Lock()
+	defer sk.useMu.Unlock()
+	if sk.used&use != 0 {
+		role := "writer"
+		if reading {
+			role = "reader"
+		}
+		return fmt.Errorf("%w: %s/%s/%s", ErrKeysConsumed, phase, dir, role)
+	}
+	sk.used |= use
+	return nil
 }
 
 // aad 构建附加认证数据，把记录绑定到本流的端点、salt、方向、阶段与方法。
@@ -187,6 +253,8 @@ type DecryptedReader struct {
 	reader   *RecordReader
 	frames   []protocol.Frame // 先前记录留下的残余帧
 	frameBuf []protocol.Frame // decodeFramesIntoBuf 的可复用后备数组
+
+	recordAuthenticated bool
 }
 
 func NewDecryptedReader(r io.Reader, aad []byte, encryptor Encryptor, counter *CounterNonce) *DecryptedReader {
@@ -201,6 +269,11 @@ func (dr *DecryptedReader) SetLeftoverFrames(frames []protocol.Frame) {
 	dr.frames = frames
 }
 
+// Authenticated 报告是否已成功解密过至少一条记录；帧解码失败不影响该结果。
+func (dr *DecryptedReader) Authenticated() bool {
+	return dr.recordAuthenticated
+}
+
 func (dr *DecryptedReader) ReadFrame() (protocol.Frame, error) {
 	if len(dr.frames) > 0 {
 		f := dr.frames[0]
@@ -212,6 +285,7 @@ func (dr *DecryptedReader) ReadFrame() (protocol.Frame, error) {
 	if err != nil {
 		return protocol.Frame{}, err
 	}
+	dr.recordAuthenticated = true
 
 	frames, err := decodeFramesIntoBuf(plaintext, dr.frameBuf[:0])
 	if err != nil {
@@ -244,6 +318,9 @@ func decodeFramesIntoBuf(plaintext []byte, buf []protocol.Frame) ([]protocol.Fra
 }
 
 func (sk *StreamKeys) ReadFirstRecord(src io.Reader) (FirstRecord, error) {
+	if err := sk.consume(bootstrapPhase, DirC2S, true); err != nil {
+		return FirstRecord{}, fmt.Errorf("crypto: read first record: %w", err)
+	}
 	bootstrapEnc, bootstrapCounter, err := sk.newEncryptor(bootstrapPhase, DirC2S, protocol.MethodAES256GCM)
 	if err != nil {
 		return FirstRecord{}, fmt.Errorf("crypto: read first record: %w", err)

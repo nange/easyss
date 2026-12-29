@@ -14,7 +14,6 @@ import (
 	"github.com/nange/easyss/v3/cmd/easyss/internal/sysproxy"
 	"github.com/nange/easyss/v3/cmd/easyss/internal/tunhelper"
 	"github.com/nange/easyss/v3/log"
-	"github.com/nange/easyss/v3/protocol"
 	"github.com/nange/easyss/v3/runner"
 )
 
@@ -100,7 +99,7 @@ var (
 
 // appDeps 是可注入的进程级依赖：核心启动器、系统代理开关、日志查看器与提权能力。
 type appDeps struct {
-	runCore        func(*clientconfig.ClientConfig) (*runner.Core, error)
+	runCore        func(*clientconfig.ClientConfig, ...runner.RunOption) (*runner.Core, error)
 	sysProxyApply  func(string) error
 	sysProxyRevert func() error
 	log            logview.Opener
@@ -372,14 +371,6 @@ func (a *App) setSysProxyOff() error {
 		a.sysProxyApplied.Store(false)
 	}
 	return err
-}
-
-func (a *App) methodFromServer() protocol.Method {
-	method := protocol.MethodFromString(a.currentConfig().DefaultServer().Method)
-	if method == 0 {
-		method = protocol.MethodAES256GCM
-	}
-	return method
 }
 
 // tunDNS 是 TUN 模式下写入系统的解析器。与 enable_forward_dns 无关：转发服务器监听

@@ -64,6 +64,20 @@ type HandshakeReject struct {
 	Err    error
 }
 
+// RejectObserver 接收配置类握手失败状态的首败与恢复通知；回调在流 goroutine 上执行。
+type RejectObserver interface {
+	Rejected(HandshakeReject)
+	Recovered()
+}
+
+// Close 停止接收握手状态通知；已经在执行的观察者回调不会被打断。
+func (h *StreamHandler) Close() {
+	if h == nil {
+		return
+	}
+	h.rejector.setObserver(nil, nil)
+}
+
 // classifyHandshakeReject 只把"配置或地址错了"的失败归类为拒绝；网络错误、超时
 // （context deadline）与流级错误必须原样放行，否则会把抖动当成配置问题。
 func classifyHandshakeReject(err error) (HandshakeRejectKind, bool) {
@@ -113,13 +127,6 @@ type handshakeRejector struct {
 	now func() time.Time
 }
 
-// SetRejectObserver 注册配置类握手失败的观察者。onReject 只在失败状态从"无"变为
-// "有"时调用一次；onRecovered 在任意一条流成功解密首帧后调用一次。两者都在流的
-// goroutine 上执行，必须快速返回。
-func (h *StreamHandler) SetRejectObserver(onReject func(HandshakeReject), onRecovered func()) {
-	h.rejector.setObserver(onReject, onRecovered)
-}
-
 func (r *handshakeRejector) setObserver(onReject func(HandshakeReject), onRecovered func()) {
 	r.mu.Lock()
 	r.onReject, r.onRecover = onReject, onRecovered
@@ -135,6 +142,15 @@ func (r *handshakeRejector) classify(target, server string, err error) error {
 	}
 	r.report(target, server, err)
 	return err
+}
+
+// classifyFirstRead 对已认证记录后的失败跳过配置类拒绝报告，但仍清除已有的握手告警。
+func (r *handshakeRejector) classifyFirstRead(target, server string, err error, authenticated bool) error {
+	if err != nil && authenticated {
+		r.recovered()
+		return err
+	}
+	return r.classify(target, server, err)
 }
 
 // report 记录一次引导/首读失败。只有配置类失败才会产生日志与观察者回调。
@@ -206,8 +222,8 @@ func (r *handshakeRejector) recovered() {
 
 // serverAddr 为日志归因取所配置的服务端地址；传输层不提供时报空。
 func (h *StreamHandler) serverAddr() string {
-	if d, ok := h.transport.(transport.ServerAddrDescriber); ok {
-		return d.ServerAddr()
+	if h == nil || h.opener == nil {
+		return ""
 	}
-	return ""
+	return h.opener.ServerAddr()
 }

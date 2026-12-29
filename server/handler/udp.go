@@ -10,11 +10,9 @@ import (
 	"time"
 
 	"github.com/nange/easyss/v3/config"
-	"github.com/nange/easyss/v3/crypto"
 	"github.com/nange/easyss/v3/log"
 	"github.com/nange/easyss/v3/protocol"
 	"github.com/nange/easyss/v3/server/nextproxy"
-	"github.com/nange/easyss/v3/shaper"
 	"github.com/nange/easyss/v3/util/bytespool"
 )
 
@@ -46,7 +44,7 @@ func newUDPHandler(timeouts config.Timeouts, np *nextproxy.NextProxy, deps *outb
 	return h
 }
 
-func (h *udpHandler) Handle(ctx context.Context, dr *crypto.DecryptedReader, s2c shaper.Shaper, target string, cancelRead func()) streamResult {
+func (h *udpHandler) Handle(ctx context.Context, stream frameStream, target string, cancelRead func()) streamResult {
 	log.Debug("[UDP] handler starting", "target", target)
 
 	// 目标是 53 端口时，直连还是走下一级代理只有 QNAME 说了算，因此推迟拨号。
@@ -68,8 +66,7 @@ func (h *udpHandler) Handle(ctx context.Context, dr *crypto.DecryptedReader, s2c
 		remote:      remote,
 		target:      target,
 		dnsSession:  dnsSession,
-		dr:          dr,
-		s2c:         s2c,
+		stream:      stream,
 		cancelRead:  cancelRead,
 		ctx:         ctx,
 		idleTimeout: h.idleTimeout,
@@ -88,8 +85,7 @@ type udpSession struct {
 	connRoute *dnsRoute
 	target    string
 
-	dr         *crypto.DecryptedReader
-	s2c        shaper.Shaper
+	stream     frameStream
 	cancelRead func()
 	// ctx 让"客户端已断开"能中止进行中的拨号，而不是白等到拨号超时。
 	ctx         context.Context
@@ -119,8 +115,7 @@ type udpSessionConfig struct {
 	remote      string
 	target      string
 	dnsSession  bool
-	dr          *crypto.DecryptedReader
-	s2c         shaper.Shaper
+	stream      frameStream
 	cancelRead  func()
 	ctx         context.Context
 	idleTimeout time.Duration
@@ -134,8 +129,7 @@ func newUDPSession(cfg udpSessionConfig) *udpSession {
 		conn:        cfg.conn,
 		remote:      cfg.remote,
 		target:      cfg.target,
-		dr:          cfg.dr,
-		s2c:         cfg.s2c,
+		stream:      cfg.stream,
 		cancelRead:  cfg.cancelRead,
 		ctx:         cfg.ctx,
 		idleTimeout: cfg.idleTimeout,
@@ -248,7 +242,7 @@ func (s *udpSession) run() (out streamResult) {
 			}
 			// 这里不复制的前提是 shaper 对 DATAGRAM 恒不归还载荷（putPayload 仅对
 			// FrameCOVER 为真），改成"归还任何池化载荷"会立即变成跨流数据污染。
-			if err := s.s2c.PushFrame(protocol.NewFrameWithPayload(protocol.FrameDATAGRAM, res.payload)); err != nil {
+			if err := s.stream.PushFrame(protocol.NewFrameWithPayload(protocol.FrameDATAGRAM, res.payload)); err != nil {
 				return streamResult{Err: err}
 			}
 			refreshIdle()
@@ -394,7 +388,7 @@ type udpFrameResult struct {
 
 func (s *udpSession) readClientFrames(frameCh chan<- udpFrameResult) {
 	for {
-		frame, err := s.dr.ReadFrame()
+		frame, err := s.stream.ReadFrame()
 		select {
 		case frameCh <- udpFrameResult{frame: frame, err: err}:
 		case <-s.done:

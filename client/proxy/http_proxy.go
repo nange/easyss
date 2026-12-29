@@ -239,7 +239,7 @@ func (s *HTTPProxyServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (s *HTTPProxyServer) serveStats(w http.ResponseWriter, r *http.Request) {
 	snap := stats.Collect()
-	snap.TransportStats = s.handler.Transport().Stats()
+	snap.TransportStats = s.handler.TransportStats()
 	detail, _ := strconv.ParseBool(r.URL.Query().Get(statsDetailQueryParam))
 	if !detail {
 		snap.GrowEvents = nil

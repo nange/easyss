@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nange/easyss/v3/protocol"
 	"github.com/stretchr/testify/require"
 )
 
@@ -50,3 +51,80 @@ func TestReadFirstRecordWithTimeout_ReturnsReaderError(t *testing.T) {
 type eofReader struct{}
 
 func (eofReader) Read([]byte) (int, error) { return 0, io.EOF }
+
+func TestStreamKeysRejectReuse(t *testing.T) {
+	masterKey, err := DeriveMasterKey("test-password")
+	require.NoError(t, err)
+	salt, err := GenerateSalt()
+	require.NoError(t, err)
+
+	t.Run("bootstrap writer", func(t *testing.T) {
+		sk, err := NewStreamKeys(masterKey, salt, "/v3/tcp")
+		require.NoError(t, err)
+		_, err = sk.BootstrapWriter(io.Discard)
+		require.NoError(t, err)
+		_, err = sk.BootstrapWriter(io.Discard)
+		require.ErrorIs(t, err, ErrKeysConsumed)
+	})
+
+	t.Run("bootstrap reader", func(t *testing.T) {
+		sk, err := NewStreamKeys(masterKey, salt, "/v3/tcp")
+		require.NoError(t, err)
+		_, err = sk.ReadFirstRecord(&eofReader{})
+		require.Error(t, err)
+		_, err = sk.ReadFirstRecord(&eofReader{})
+		require.ErrorIs(t, err, ErrKeysConsumed)
+	})
+
+	t.Run("session direction", func(t *testing.T) {
+		sk, err := NewStreamKeys(masterKey, salt, "/v3/tcp")
+		require.NoError(t, err)
+		_, err = sk.NewWriter(io.Discard, DirC2S, protocol.MethodAES256GCM)
+		require.NoError(t, err)
+		_, err = sk.NewWriter(io.Discard, DirC2S, protocol.MethodAES256GCM)
+		require.ErrorIs(t, err, ErrKeysConsumed)
+		_, err = sk.NewReader(&eofReader{}, DirC2S, protocol.MethodAES256GCM)
+		require.NoError(t, err, "a reader and writer on the same direction do not share an encryption counter")
+		_, err = sk.NewReader(&eofReader{}, DirC2S, protocol.MethodAES256GCM)
+		require.ErrorIs(t, err, ErrKeysConsumed)
+
+		_, err = sk.NewReader(&eofReader{}, DirS2C, protocol.MethodAES256GCM)
+		require.NoError(t, err)
+		_, err = sk.NewRecordReader(&eofReader{}, DirS2C, protocol.MethodAES256GCM)
+		require.ErrorIs(t, err, ErrKeysConsumed)
+	})
+}
+
+func TestStreamKeysInvalidMethodDoesNotConsumeRole(t *testing.T) {
+	masterKey, err := DeriveMasterKey("test-password")
+	require.NoError(t, err)
+	salt, err := GenerateSalt()
+	require.NoError(t, err)
+
+	t.Run("writer", func(t *testing.T) {
+		sk, err := NewStreamKeys(masterKey, salt, "/v3/tcp")
+		require.NoError(t, err)
+		_, err = sk.NewWriter(io.Discard, DirC2S, protocol.Method(0))
+		require.Error(t, err)
+		_, err = sk.NewWriter(io.Discard, DirC2S, protocol.MethodAES256GCM)
+		require.NoError(t, err)
+	})
+
+	t.Run("reader", func(t *testing.T) {
+		sk, err := NewStreamKeys(masterKey, salt, "/v3/tcp")
+		require.NoError(t, err)
+		_, err = sk.NewReader(&eofReader{}, DirC2S, protocol.Method(0))
+		require.Error(t, err)
+		_, err = sk.NewReader(&eofReader{}, DirC2S, protocol.MethodAES256GCM)
+		require.NoError(t, err)
+	})
+
+	t.Run("record reader", func(t *testing.T) {
+		sk, err := NewStreamKeys(masterKey, salt, "/v3/tcp")
+		require.NoError(t, err)
+		_, err = sk.NewRecordReader(&eofReader{}, DirS2C, protocol.Method(0))
+		require.Error(t, err)
+		_, err = sk.NewRecordReader(&eofReader{}, DirS2C, protocol.MethodAES256GCM)
+		require.NoError(t, err)
+	})
+}

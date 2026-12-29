@@ -9,11 +9,9 @@ import (
 	"time"
 
 	"github.com/nange/easyss/v3/config"
-	"github.com/nange/easyss/v3/crypto"
 	"github.com/nange/easyss/v3/protocol"
 	"github.com/nange/easyss/v3/relay"
 	"github.com/nange/easyss/v3/server/nextproxy"
-	"github.com/nange/easyss/v3/shaper"
 	"github.com/nange/easyss/v3/stats"
 	"github.com/nange/easyss/v3/util/netbuf"
 )
@@ -42,7 +40,7 @@ func newTCPHandler(timeouts config.Timeouts, np *nextproxy.NextProxy, deps *outb
 
 // 返回前必须经 cancelRead 解除阻塞在客户端读上的拷贝 goroutine，否则会残留。
 // 内部不打印拨号/失败日志，失败阶段由 streamResult 的 err 携带。
-func (h *tcpHandler) Handle(ctx context.Context, dr *crypto.DecryptedReader, s2c shaper.Shaper, target string, cancelRead func()) (out streamResult) {
+func (h *tcpHandler) Handle(ctx context.Context, stream frameStream, target string, cancelRead func()) (out streamResult) {
 	targetConn, remote, err := h.dial.dialTarget(ctx, "tcp", target)
 	if err != nil {
 		return streamResult{Err: err, DialFailed: true}
@@ -61,8 +59,8 @@ func (h *tcpHandler) Handle(ctx context.Context, dr *crypto.DecryptedReader, s2c
 		}
 		_ = targetConn.Close()
 	},
-		func(signal func()) error { return h.copyFromClient(dr, targetConn, signal) },
-		func(signal func()) error { return h.copyFromTarget(targetConn, s2c, signal, m) },
+		func(signal func()) error { return h.copyFromClient(stream, targetConn, signal) },
+		func(signal func()) error { return h.copyFromTarget(targetConn, stream, signal, m) },
 	)
 	out.Remote = remote
 	out.TimedOut = result.TimedOut
@@ -74,9 +72,9 @@ func (h *tcpHandler) Handle(ctx context.Context, dr *crypto.DecryptedReader, s2c
 	return out
 }
 
-func (h *tcpHandler) copyFromClient(dr *crypto.DecryptedReader, dst net.Conn, signalActivity func()) error {
+func (h *tcpHandler) copyFromClient(stream frameStream, dst net.Conn, signalActivity func()) error {
 	for {
-		frame, done, err := nextClientFrame(dr)
+		frame, done, err := nextClientFrame(stream)
 		if err != nil {
 			return err
 		}
@@ -101,7 +99,7 @@ func (h *tcpHandler) copyFromClient(dr *crypto.DecryptedReader, dst net.Conn, si
 	}
 }
 
-func (h *tcpHandler) copyFromTarget(src net.Conn, s2c shaper.Shaper, signalActivity func(), m *stats.StreamMeter) error {
+func (h *tcpHandler) copyFromTarget(src net.Conn, stream frameStream, signalActivity func(), m *stats.StreamMeter) error {
 	// 读缓冲按需增长，起点只占 4KB：无条件借满会让空闲流与心跳流各自白占 31KB。只按"这次
 	// 读满了"升档对 TCP 无损（短了只多几次 Read），UDP 不能这样——超长数据报会被静默截断。
 	r := netbuf.NewReader(protocol.MinRecordBufferSize, config.ServerTCPStreamBufferSize)
@@ -114,7 +112,7 @@ func (h *tcpHandler) copyFromTarget(src net.Conn, s2c shaper.Shaper, signalActiv
 		if n > 0 {
 			signalActivity()
 			m.SetState("write_http2")
-			if wErr := s2c.PushData(buf[:n]); wErr != nil {
+			if wErr := stream.PushData(buf[:n]); wErr != nil {
 				return wErr
 			}
 			// 必须在 PushData 之后：Grow 会把这块缓冲还池，而 buf[:n] 正指向它；先交给整形器
@@ -127,8 +125,8 @@ func (h *tcpHandler) copyFromTarget(src net.Conn, s2c shaper.Shaper, signalActiv
 		if err != nil {
 			if errors.Is(err, io.EOF) {
 				finFrame := protocol.NewFrameFIN()
-				_ = s2c.PushFrame(finFrame)
-				_ = s2c.Flush()
+				_ = stream.PushFrame(finFrame)
+				_ = stream.Flush()
 				signalActivity()
 				return nil
 			}

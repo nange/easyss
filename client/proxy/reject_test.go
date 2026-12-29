@@ -217,3 +217,25 @@ func TestHandshakeRejectorClassifyRecoversOnSuccess(t *testing.T) {
 	}
 	require.Equal(t, 1, recovered, "a successful first read must clear the alert, recovered = %d", recovered)
 }
+
+// 全局 logger 是进程级状态，本用例不能并行。
+func TestHandshakeRejectorClassifyFirstReadRecoversOnAuthenticatedError(t *testing.T) {
+	captureLogs(t)
+
+	var (
+		r         handshakeRejector
+		rejected  int
+		recovered int
+	)
+	r.setObserver(func(HandshakeReject) { rejected++ }, func() { recovered++ })
+
+	r.report("example.com:443", "https://1.2.3.4:443",
+		&transport.HandshakeRejectedError{StatusCode: http.StatusNotFound})
+	require.Equal(t, 1, rejected, "precondition: one reject notification")
+
+	err := r.classifyFirstRead("example.com:443", "https://1.2.3.4:443",
+		errors.New("protocol: unexpected EOF"), true)
+	require.Error(t, err, "the read error must be returned unchanged")
+	require.Equal(t, 1, rejected, "an authenticated error must not be reported as a handshake reject")
+	require.Equal(t, 1, recovered, "an authenticated error must still clear the alert")
+}

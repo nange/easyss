@@ -25,6 +25,46 @@ func newTestFallback(t *testing.T) *Fallback {
 	return fb
 }
 
+func mustTestFallback() *Fallback {
+	fb, err := NewFallback(FallbackConfig{},
+		WithSeed([]byte("handler-test-seed")), WithTheme(""))
+	if err != nil {
+		panic(err)
+	}
+	return fb
+}
+
+func newProxyHandlerForTest(cfg ProxyHandlerConfig, deps *outboundDeps) *ProxyHandler {
+	if cfg.Fallback == nil {
+		cfg.Fallback = mustTestFallback()
+	}
+	h, err := newProxyHandlerWithDeps(cfg, deps)
+	if err != nil {
+		panic(err)
+	}
+	return h
+}
+
+func mustNewProxyHandler(t *testing.T, cfg ProxyHandlerConfig) *ProxyHandler {
+	t.Helper()
+	if cfg.Fallback == nil {
+		cfg.Fallback = newTestFallback(t)
+	}
+	h, err := NewProxyHandler(cfg)
+	require.NoError(t, err, "NewProxyHandler")
+	return h
+}
+
+func mustNewProxyHandlerWithDeps(t *testing.T, cfg ProxyHandlerConfig, deps *outboundDeps) *ProxyHandler {
+	t.Helper()
+	if cfg.Fallback == nil {
+		cfg.Fallback = newTestFallback(t)
+	}
+	h, err := newProxyHandlerWithDeps(cfg, deps)
+	require.NoError(t, err, "newProxyHandlerWithDeps")
+	return h
+}
+
 func TestIsIPv6Target(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -123,7 +163,7 @@ func TestNewProxyHandler(t *testing.T) {
 			AllowedMethods: nil,
 			Timeouts:       config.NewTimeouts(5 * time.Second),
 		}
-		h := NewProxyHandler(cfg)
+		h := mustNewProxyHandler(t, cfg)
 		require.NotNil(t, h, "NewProxyHandler returned nil")
 		assert.Len(t, h.allowedMethods, 2, "expected 2 default methods, got %d", len(h.allowedMethods))
 		assert.True(t, h.allowedMethods[protocol.MethodAES256GCM], "AES256GCM should be allowed by default")
@@ -136,7 +176,7 @@ func TestNewProxyHandler(t *testing.T) {
 			AllowedMethods: []string{"aes-256-gcm"},
 			Timeouts:       config.NewTimeouts(5 * time.Second),
 		}
-		h := NewProxyHandler(cfg)
+		h := mustNewProxyHandler(t, cfg)
 		assert.Len(t, h.allowedMethods, 1, "expected 1 method, got %d", len(h.allowedMethods))
 		assert.True(t, h.allowedMethods[protocol.MethodAES256GCM], "AES256GCM should be allowed")
 		assert.False(t, h.allowedMethods[protocol.MethodChaCha20Poly1305], "ChaCha20Poly1305 should not be allowed")
@@ -148,13 +188,13 @@ func TestNewProxyHandler(t *testing.T) {
 			AllowedMethods: []string{"invalid-method", "aes-256-gcm"},
 			Timeouts:       config.NewTimeouts(5 * time.Second),
 		}
-		h := NewProxyHandler(cfg)
+		h := mustNewProxyHandler(t, cfg)
 		assert.Len(t, h.allowedMethods, 1, "expected 1 valid method, got %d", len(h.allowedMethods))
 
 		// 全部非法时不能回落到"两种都允许"：那正是配置层要拒绝的 fail-open。
 		// handler 自己保持 fail-closed（空集合），配置校验（FileConfig.Validate）
 		// 则会在启动期直接报错。
-		allInvalid := NewProxyHandler(ProxyHandlerConfig{
+		allInvalid := mustNewProxyHandler(t, ProxyHandlerConfig{
 			MasterKey:      []byte("test-key-32-bytes-long!!!!!!!"),
 			AllowedMethods: []string{"invalid-method", "also-invalid"},
 			Timeouts:       config.NewTimeouts(5 * time.Second),
@@ -167,7 +207,7 @@ func TestNewProxyHandler(t *testing.T) {
 			MasterKey: []byte("test-key-32-bytes-long!!!!!!!"),
 			Timeouts:  config.NewTimeouts(5 * time.Second),
 		}
-		h := NewProxyHandler(cfg)
+		h := mustNewProxyHandler(t, cfg)
 		assert.Equal(t, config.DefaultServerBatchWindowMS, h.shaperCfg.BatchWindowMS, "BatchWindowMS = %d, want %d (server default)", h.shaperCfg.BatchWindowMS, config.DefaultServerBatchWindowMS)
 		assert.InDelta(t, config.DefaultCoverBudgetRatio, h.shaperCfg.BudgetRatio, 0, "CoverBudgetRatio = %v, want %v", h.shaperCfg.BudgetRatio, config.DefaultCoverBudgetRatio)
 		assert.Equal(t, config.DefaultCoverBudgetCap, h.shaperCfg.BudgetCap, "CoverBudgetCap = %d, want %d", h.shaperCfg.BudgetCap, config.DefaultCoverBudgetCap)
@@ -179,7 +219,7 @@ func TestNewProxyHandler(t *testing.T) {
 			Shaper:    shaper.Config{BatchWindowMS: 100},
 			Timeouts:  config.NewTimeouts(5 * time.Second),
 		}
-		h := NewProxyHandler(cfg)
+		h := mustNewProxyHandler(t, cfg)
 		assert.Equal(t, 10, h.shaperCfg.BatchWindowMS, "BatchWindowMS = %d, want 10 (capped)", h.shaperCfg.BatchWindowMS)
 	})
 
@@ -188,7 +228,7 @@ func TestNewProxyHandler(t *testing.T) {
 			MasterKey: []byte("test-key-32-bytes-long!!!!!!!"),
 			Timeouts:  config.NewTimeouts(5 * time.Second),
 		}
-		h := NewProxyHandler(cfg)
+		h := mustNewProxyHandler(t, cfg)
 		assert.NotNil(t, h.tcp, "tcp handler should not be nil")
 		assert.NotNil(t, h.udp, "udp handler should not be nil")
 		assert.NotNil(t, h.icmp, "icmp handler should not be nil")

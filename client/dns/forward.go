@@ -2,8 +2,6 @@ package dns
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"net"
 	"strings"
 	"sync"
@@ -156,77 +154,18 @@ func (s *ForwardServer) handleDNS(w dns.ResponseWriter, r *dns.Msg) {
 }
 
 func (s *ForwardServer) forwardQuery(msg *dns.Msg) (*dns.Msg, error) {
-	try := func(servers []string) (*dns.Msg, error) {
-		return s.exchangeWithServers(servers, msg)
-	}
-	return QueryWithBuiltinFirst(s.dnsServers, s.systemDNSServers, s.system.Invalidate, try)
-}
-
-func (s *ForwardServer) exchangeWithServers(servers []string, msg *dns.Msg) (*dns.Msg, error) {
-	if len(servers) == 0 {
-		return nil, errors.New("no dns server available")
-	}
-
-	// 并发查询全部上游并取第一个权威应答，整个查询共享一个超时预算：串行扫描会让一个
-	// 挂起的上游吃掉客户端整个读超时。只有没有任何上游给出权威应答（NOERROR/NXDOMAIN）
-	// 时才返回 error——它同时是"整份列表不可达、缓存可能属于上一个网络"的判据。
-	ctx, cancel := context.WithTimeout(context.Background(), s.client.Timeout)
-	defer cancel()
-
-	type result struct {
-		reply *dns.Msg
-		err   error
-	}
-	ch := make(chan result, len(servers))
-	for _, server := range servers {
-		go func(server string) {
-			// Pack 会写 OPT 的 TTL（扩展 RCODE），共享 msg 会让并发分支竞争同一字段。
-			reply, err := s.exchangeOne(ctx, msg.Copy(), server)
-			ch <- result{reply: reply, err: err}
-		}(server)
-	}
-
-	var (
-		lastErr error
-		// NXDOMAIN 要等正应答：并行竞速下先到的否定应答会把另一台解析器的正确结果挤掉。
-		negative *dns.Msg
-	)
-	for range servers {
-		select {
-		case r := <-ch:
-			switch {
-			case r.err != nil:
-				lastErr = r.err
-			case r.reply == nil:
-				lastErr = errors.New("dns: empty reply")
-			case r.reply.Rcode == dns.RcodeSuccess:
-				// 上游可能返回"OPT 在 ANSWER 段"的畸形 EDNS0 应答：不规范化则严格解析器判畸形、
-				// 宽松解析器拿不到地址。
-				NormalizeEDNS0Answer(r.reply)
-				return r.reply, nil
-			case r.reply.Rcode == dns.RcodeNameError:
-				if negative == nil {
-					NormalizeEDNS0Answer(r.reply)
-					negative = r.reply
-				}
-			default:
-				lastErr = fmt.Errorf("dns: server returned %s", dns.RcodeToString[r.reply.Rcode])
-			}
-		case <-ctx.Done():
-			if negative != nil {
-				return negative, nil
-			}
-			return nil, ctx.Err()
-		}
-	}
-
-	if negative != nil {
-		return negative, nil
-	}
-	if lastErr == nil {
-		lastErr = errors.New("no dns server available")
-	}
-	return nil, lastErr
+	upstreams := NewUpstreams(UpstreamsConfig{
+		Builtin:     s.dnsServers,
+		System:      s.systemDNSServers,
+		Invalidate:  s.system.Invalidate,
+		Timeout:     s.client.Timeout,
+		Policy:      AcceptAuthoritativeReply,
+		TrackHealth: true,
+		Exchange: func(ctx context.Context, server string, query *dns.Msg) (*dns.Msg, error) {
+			return s.exchangeOne(ctx, query, server)
+		},
+	})
+	return upstreams.Exchange(context.Background(), msg)
 }
 
 // exchangeOne 用 ctx 可取消的连接完成一次查询：首个上游成功后 cancel 其余分支时必须

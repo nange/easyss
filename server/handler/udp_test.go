@@ -318,8 +318,7 @@ func newUDPSessionFixtureWithWriter(t *testing.T, targetConn net.Conn, target st
 		remote:      target,
 		target:      target,
 		dnsSession:  dnsSession,
-		dr:          dr,
-		s2c:         shaper.New(s2cWriter, shaper.Config{BatchWindowMS: 1}),
+		stream:      &testFrameStream{reader: dr, writer: shaper.New(s2cWriter, shaper.Config{BatchWindowMS: 1})},
 		idleTimeout: idleTimeout,
 		ctx:         context.Background(),
 		nextProxy:   np,
@@ -1114,7 +1113,7 @@ func (u *testSocks5UDPUpstream) handle(conn net.Conn, relay *net.UDPConn) {
 	_, _ = io.Copy(io.Discard, conn)
 }
 
-func newClientStream(t *testing.T, body io.Reader, sink io.Writer) (*crypto.DecryptedReader, shaper.Shaper) {
+func newClientStream(t *testing.T, body io.Reader, sink io.Writer) *testFrameStream {
 	t.Helper()
 	sk, err := crypto.NewStreamKeys(
 		[]byte("0123456789abcdef0123456789abcdef"),
@@ -1122,11 +1121,7 @@ func newClientStream(t *testing.T, body io.Reader, sink io.Writer) (*crypto.Decr
 		config.EndpointUDP,
 	)
 	require.NoError(t, err)
-	dr, err := sk.NewReader(body, crypto.DirC2S, protocol.MethodAES256GCM)
-	require.NoError(t, err)
-	w, err := sk.NewWriter(sink, crypto.DirS2C, protocol.MethodAES256GCM)
-	require.NoError(t, err)
-	return dr, shaper.New(w, shaper.Config{BatchWindowMS: 1})
+	return newTestFrameStream(t, sk, body, sink)
 }
 
 // newStreamingFrameReader 的帧按需到达，测试可以先跑会话到某一步再发下一帧。
@@ -1351,7 +1346,7 @@ func TestUDPHandlerRoutesDNSQueryThroughNextProxy(t *testing.T) {
 
 	pushed := newSyncBuffer()
 	defer pushed.Close() //nolint:errcheck
-	dr, s2c := newClientStream(t, newFrameReader(t, []protocol.Frame{
+	stream := newClientStream(t, newFrameReader(t, []protocol.Frame{
 		protocol.NewFrameDATAGRAM(packDNSQuery(t, "mtalk.google.com")),
 		protocol.NewFrameFIN(),
 	}), pushed)
@@ -1363,7 +1358,7 @@ func TestUDPHandlerRoutesDNSQueryThroughNextProxy(t *testing.T) {
 		_, _ = readFramesUntil(pushed, 1, 2*time.Second)
 	}()
 
-	result := h.Handle(context.Background(), dr, s2c, "8.8.8.8:53", func() {})
+	result := h.Handle(context.Background(), stream, "8.8.8.8:53", func() {})
 	require.NoError(t, result.Err, "Handle")
 	<-drained
 

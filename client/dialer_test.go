@@ -74,8 +74,7 @@ func TestRefreshDirectDialer(t *testing.T) {
 	})
 }
 
-// newTestClient 构建一个最小化的 Client，带 router，并通过 tunEnabled 切换 TUN 模式。
-// TUN 状态由 SetTunMode 显式设置：它不再来自配置快照（见 Client.tunMode）。
+// newTestClient 构建一个最小化的 Client，带 router，并通过 tunEnabled 设置初始 TUN 状态。
 func newTestClient(t *testing.T, tunEnabled bool) *Client {
 	t.Helper()
 
@@ -83,7 +82,9 @@ func newTestClient(t *testing.T, tunEnabled bool) *Client {
 	require.NoError(t, err, "router.New")
 
 	c := &Client{cfg: &clientconfig.ClientConfig{}, router: rt}
-	c.SetTunMode(tunEnabled)
+	if tunEnabled {
+		c.tunState.Store(uint32(TunArmed))
+	}
 	c.bound.Store(boundIface{name: "en0", index: 4})
 	c.dialer.Store(dialer.New())
 	return c
@@ -139,10 +140,9 @@ func TestDialWithConfigNoRetryOnNonStaleError(t *testing.T) {
 	require.Equal(t, "en0", got.name, "bound = %+v, want previous en0 kept", got)
 }
 
-// TestSetTunModeControlsTheBoundDialPath 固定"运行期 TUN 状态来自 SetTunMode、
-// 不来自配置快照"：TUN 关闭时直连拨号不得走绑定接口的拨号器，SetTunMode(true)
-// 之后才走。
-func TestSetTunModeControlsTheBoundDialPath(t *testing.T) {
+// TestTunArmedControlsTheBoundDialPath 固定"运行期 TUN 状态来自状态机、
+// 不来自配置快照"：TUN 关闭时直连拨号不得走绑定接口的拨号器，Armed 之后才走。
+func TestTunArmedControlsTheBoundDialPath(t *testing.T) {
 	t.Parallel()
 
 	c := newTestClient(t, false)
@@ -162,26 +162,36 @@ func TestSetTunModeControlsTheBoundDialPath(t *testing.T) {
 	require.Equal(t, 0, boundCalls, "bound dial calls = %d, want 0 while TUN is off", boundCalls)
 
 	// TUN 打开：同一个客户端现在必须走绑定接口的拨号器。
-	c.SetTunMode(true)
+	require.NoError(t, c.SetTunState(TunArmed))
 	conn, err := c.dialWithConfig(context.Background(), "tcp", "127.0.0.1:1")
-	require.NoError(t, err, "dialWithConfig after SetTunMode(true)")
+	require.NoError(t, err, "dialWithConfig after SetTunState(TunArmed)")
 	require.False(t, conn == nil || boundCalls != 1, "bound dial calls = %d (conn=%v), want 1 after TUN is on", boundCalls, conn)
 }
 
-// TestTunModeAndTunForwardingAreIndependent 固定两个状态不能互相代偿：拨号器的绑定与 forward DNS
-// 的放行各有各的边，合并会把其中一方推向不安全的一侧。
-func TestTunModeAndTunForwardingAreIndependent(t *testing.T) {
+// TestTunStateTransitions 固定单一状态机的不变量：forwarding 不能脱离 Armed，拆除必须先回到 Armed。
+func TestTunStateTransitions(t *testing.T) {
 	t.Parallel()
 
 	c := newTestClient(t, false)
 
-	c.SetTunForwarding(true)
-	require.False(t, c.TunModeEnabled(), "publishing the forwarding state must not bind the direct dialer")
-	require.True(t, c.TunForwardingEnabled(), "SetTunForwarding(true) was not published")
+	require.Error(t, c.SetTunState(TunForwarding), "Off must not jump directly to Forwarding")
+	require.Equal(t, TunOff, c.TunState())
 
-	c.SetTunForwarding(false)
-	c.SetTunMode(true)
-	require.False(t, c.TunForwardingEnabled(), "binding the direct dialer must not open the forward DNS gate")
+	require.NoError(t, c.SetTunState(TunArmed))
+	require.True(t, c.TunModeEnabled())
+	require.False(t, c.TunForwardingEnabled())
+
+	require.NoError(t, c.SetTunState(TunForwarding))
+	require.True(t, c.TunModeEnabled())
+	require.True(t, c.TunForwardingEnabled())
+
+	require.Error(t, c.SetTunState(TunOff), "Forwarding must stop at Armed before Off")
+	require.NoError(t, c.SetTunState(TunArmed))
+	require.NoError(t, c.SetTunState(TunOff))
+	require.False(t, c.TunModeEnabled())
+	require.False(t, c.TunForwardingEnabled())
+
+	require.NoError(t, c.SetTunState(TunOff), "same-state transition must be idempotent")
 }
 
 func TestDialWithConfigNoRefreshWhenBindingUnchanged(t *testing.T) {

@@ -228,7 +228,7 @@ func alwaysEligible(string) bool { return true }
 // newPenaltyTestHandler 用注入的来源判定覆盖惩罚路径：httptest 的请求来自回环，
 // 默认判定（defaultPenaltyEligible）会把它当作共享源地址排除掉。
 func newPenaltyTestHandler(penaltyEligible func(string) bool, disableFailurePenalty bool) *ProxyHandler {
-	return newProxyHandlerWithDeps(ProxyHandlerConfig{
+	return newProxyHandlerForTest(ProxyHandlerConfig{
 		MasterKey:             bytes.Repeat([]byte{0x42}, 32),
 		AllowedMethods:        []string{protocol.MethodAES256GCM.String()},
 		Timeouts:              config.NewTimeouts(5 * time.Second),

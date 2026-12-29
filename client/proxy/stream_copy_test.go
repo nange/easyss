@@ -14,7 +14,9 @@ import (
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/crypto"
 	"github.com/nange/easyss/v3/protocol"
+	"github.com/nange/easyss/v3/shaper"
 	"github.com/nange/easyss/v3/stats"
+	"github.com/nange/easyss/v3/tunnel"
 )
 
 // 预读 goroutine 只负责把读与写解耦，记录顺序、FIN/RST 与读错误仍必须按原语义到达本地连接。
@@ -55,16 +57,14 @@ func TestCopyRemoteToLocal(t *testing.T) {
 	// 预读的全部意义：本地写阻塞时仍继续读 body、归还 h2 连接级窗口。同步实现会停在这条写里，
 	// 计数不再增长，本用例因此会失败。
 	t.Run("keeps reading while the local write is blocked", func(t *testing.T) {
-		sk := s2cKeys(t)
-		wire := s2cWire(t, sk, [][]protocol.Frame{
+		wire := s2cWire(t, s2cKeys(t), [][]protocol.Frame{
 			{protocol.NewFrameDATA([]byte("first"))},
 			{protocol.NewFrameDATA([]byte("second"))},
 			{protocol.NewFrameFIN()},
 		}, nil)
 
 		counter := &countingReader{r: bytes.NewReader(wire)}
-		rx, err := sk.NewReader(counter, crypto.DirS2C, protocol.MethodAES256GCM)
-		require.NoError(t, err)
+		rx := newTestClientStream(t, counter, s2cKeys(t))
 
 		conn := newBlockingWriteConn()
 		defer conn.unblock()
@@ -104,8 +104,7 @@ func s2cKeys(t *testing.T) *crypto.StreamKeys {
 
 	masterKey, err := crypto.DeriveMasterKey("copy-remote-to-local")
 	require.NoError(t, err)
-	salt, err := crypto.GenerateSalt()
-	require.NoError(t, err)
+	salt := []byte("1234567890123456")
 	sk, err := crypto.NewStreamKeys(masterKey, salt, config.EndpointTCP)
 	require.NoError(t, err)
 	return sk
@@ -126,17 +125,15 @@ func s2cWire(t *testing.T, sk *crypto.StreamKeys, records [][]protocol.Frame, ta
 	return wire.Bytes()
 }
 
-func s2cReader(t *testing.T, records [][]protocol.Frame, tail []byte) *crypto.DecryptedReader {
+func s2cReader(t *testing.T, records [][]protocol.Frame, tail []byte) *tunnel.ClientStream {
 	t.Helper()
 
-	sk := s2cKeys(t)
-	rx, err := sk.NewReader(bytes.NewReader(s2cWire(t, sk, records, tail)), crypto.DirS2C, protocol.MethodAES256GCM)
-	require.NoError(t, err)
-	return rx
+	wire := s2cWire(t, s2cKeys(t), records, tail)
+	return newTestClientStream(t, bytes.NewReader(wire), s2cKeys(t))
 }
 
 // runRemoteCopy 用 net.Pipe 充当本地连接，返回实际写入的字节与拷贝结果。
-func runRemoteCopy(t *testing.T, rx *crypto.DecryptedReader) (string, error) {
+func runRemoteCopy(t *testing.T, rx *tunnel.ClientStream) (string, error) {
 	t.Helper()
 
 	local, peer := net.Pipe()
@@ -158,6 +155,28 @@ func runRemoteCopy(t *testing.T, rx *crypto.DecryptedReader) (string, error) {
 	<-drained
 
 	return written.String(), err
+}
+
+type testReadWriteCloser struct {
+	io.Reader
+	io.Writer
+}
+
+func (testReadWriteCloser) Close() error { return nil }
+
+func newTestClientStream(t *testing.T, reader io.Reader, keys *crypto.StreamKeys) *tunnel.ClientStream {
+	t.Helper()
+	stream, err := tunnel.NewClient(testReadWriteCloser{Reader: reader, Writer: io.Discard}, keys, tunnel.Config{
+		Method: protocol.MethodAES256GCM,
+		Proto:  protocol.ProtoTCP,
+		Shaper: shaper.Config{BatchWindowMS: 1},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = stream.CloseWriter()
+		_ = stream.CloseTransport()
+	})
+	return stream
 }
 
 type countingReader struct {

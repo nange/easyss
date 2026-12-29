@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	clientcore "github.com/nange/easyss/v3/client"
 	clientconfig "github.com/nange/easyss/v3/client/config"
 	"github.com/nange/easyss/v3/client/proxy"
 	"github.com/nange/easyss/v3/client/router"
@@ -61,6 +62,36 @@ type session struct {
 
 	// 系统改动归谁回收（见 tun.Owner），必须在建立会话时写入。
 	tunOwner tun.Owner
+
+	rejectObserver *sessionRejectObserver
+}
+
+type sessionRejectObserver struct {
+	ui     appUI
+	mu     sync.RWMutex
+	active bool
+}
+
+func (o *sessionRejectObserver) Rejected(r proxy.HandshakeReject) {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	if o.active {
+		o.ui.handshakeRejected(string(r.Kind))
+	}
+}
+
+func (o *sessionRejectObserver) Recovered() {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	if o.active {
+		o.ui.handshakeRecovered()
+	}
+}
+
+func (o *sessionRejectObserver) close() {
+	o.mu.Lock()
+	o.active = false
+	o.mu.Unlock()
 }
 
 func newSession(app *App) *session {
@@ -106,19 +137,24 @@ func (s *session) start() error {
 	// 配置快照一经发布即不可变，可以安全地交给核心长期持有。
 	sessionCfg := s.app.currentConfig()
 
-	core, err := s.app.deps.runCore(sessionCfg)
+	var (
+		rejectObserver *sessionRejectObserver
+		runOpts        []runner.RunOption
+	)
+	if ui := s.app.ui; ui != nil {
+		rejectObserver = &sessionRejectObserver{ui: ui}
+		rejectObserver.active = true
+		runOpts = append(runOpts, runner.WithRejectObserver(rejectObserver))
+	}
+	core, err := s.app.deps.runCore(sessionCfg, runOpts...)
 	if err != nil {
+		if rejectObserver != nil {
+			rejectObserver.close()
+		}
 		return err
 	}
+	s.rejectObserver = rejectObserver
 	s.installCore(core)
-	// 口令/地址配错时每条流都会失败，默认只有 Debug 日志；首次失败通知托盘一次，
-	// 任意流成功解密后由代理层清除。回调跑在流的 goroutine 上，只做通知与 tooltip。
-	if ui := s.app.ui; ui != nil && core.StreamHandler != nil {
-		core.StreamHandler.SetRejectObserver(
-			func(r proxy.HandshakeReject) { ui.handshakeRejected(string(r.Kind)) },
-			ui.handshakeRecovered,
-		)
-	}
 	if core.StartupWarn != nil {
 		s.startupWarn = core.StartupWarn
 		log.Warn("[EASYSS-V3] startup warning", "err", core.StartupWarn)
@@ -188,9 +224,10 @@ func (s *session) stop() {
 	s.tunMu.Unlock()
 
 	if core != nil {
-		// 先摘掉观察者再停核心：拆流产生的迟到失败不得弹在下一轮会话的界面上。
-		if core.StreamHandler != nil {
-			core.StreamHandler.SetRejectObserver(nil, nil)
+		// 先停掉观察者再停核心：拆流产生的迟到失败不得弹在下一轮会话的界面上。
+		if s.rejectObserver != nil {
+			s.rejectObserver.close()
+			s.rejectObserver = nil
 		}
 		core.Stop()
 	}
@@ -291,16 +328,39 @@ func (s *session) onTunEngineFailure(mgr *tun.Manager, err error) {
 	})
 }
 
-// syncTunStateLocked 把两个 TUN 运行期状态发布给 client，必须在 tunMu 内调用。两者安全方向
-// 相反：拨号器在路由删完前必须保持绑定，forward DNS 在引擎开始转发前必须保持拒答。
+// syncTunStateLocked 把 TUN 运行期状态发布给 client，必须在 tunMu 内调用。状态机只允许
+// 相邻转换，因此从 Forwarding 到 Off 会先经过 Armed，保证路由删完前拨号器仍绑定物理接口。
 func (s *session) syncTunStateLocked() {
 	core := s.currentCore()
 	if core == nil || core.Client == nil {
 		return
 	}
 	wasForwarding := core.Client.TunForwardingEnabled()
-	core.Client.SetTunMode(s.tunMgr != nil)
-	core.Client.SetTunForwarding(s.tunActive)
+	desired := clientcore.TunOff
+	if s.tunMgr != nil {
+		desired = clientcore.TunArmed
+		if s.tunActive {
+			desired = clientcore.TunForwarding
+		}
+	}
+	for core.Client.TunState() != desired {
+		current := core.Client.TunState()
+		var next clientcore.TunState
+		switch {
+		case current == clientcore.TunForwarding:
+			next = clientcore.TunArmed
+		case current == clientcore.TunOff:
+			next = clientcore.TunArmed
+		case desired == clientcore.TunForwarding:
+			next = clientcore.TunForwarding
+		default:
+			next = clientcore.TunOff
+		}
+		if err := core.Client.SetTunState(next); err != nil {
+			log.Warn("[EASYSS-V3] publish TUN state failed", "err", err)
+			return
+		}
+	}
 
 	// 拒答本身每查询只记 Debug（默认 info 级看不见），启停时补一行：路由器上 LAN DNS
 	// 静默失效，运维只需看这一条就能对上时间。
@@ -315,7 +375,7 @@ func (s *session) syncTunStateLocked() {
 
 func (s *session) buildICMPHandler(core *runner.Core) {
 	icmpHandler := tun.NewICMPHandler(core.Client.Router())
-	icmpHandler.SetProxy(core.StreamHandler, s.app.methodFromServer())
+	icmpHandler.SetProxy(core.StreamHandler, core.Client.Method())
 	s.tunMgr.SetICMPHandler(icmpHandler)
 }
 
@@ -484,7 +544,7 @@ func (s *session) logStatsOnce() {
 		return
 	}
 	snap := stats.Collect()
-	snap.TransportStats = core.Client.Transport().Stats()
+	snap.TransportStats = core.Client.TransportStats()
 	attrs := []any{
 		"uptime", snap.Uptime().Round(time.Second),
 		"conns", snap.Conns,

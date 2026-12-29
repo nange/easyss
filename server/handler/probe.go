@@ -3,6 +3,7 @@ package handler
 import (
 	"crypto/subtle"
 	"encoding/base64"
+	"errors"
 	"net/http"
 	"strconv"
 
@@ -25,8 +26,11 @@ type ProbeHandler struct {
 	fallback *Fallback
 }
 
-// 载荷在服务器启动时生成后复用；fallback 为 nil 时回落到包级内置回退实例。
+// 载荷在服务器启动时生成后复用；fallback 由组合根显式提供。
 func NewProbeHandler(masterKey, payload []byte, fallback *Fallback) (*ProbeHandler, error) {
+	if fallback == nil {
+		return nil, errors.New("handler: fallback is required")
+	}
 	tokenB64, err := crypto.ProbeToken(masterKey)
 	if err != nil {
 		return nil, err
@@ -43,17 +47,9 @@ func NewProbeHandler(masterKey, payload []byte, fallback *Fallback) (*ProbeHandl
 	}, nil
 }
 
-// fallbackFor 返回本 handler 使用的回退实例，未注入时回落到包级内置实例。
-func (h *ProbeHandler) fallbackFor() *Fallback {
-	if h.fallback != nil {
-		return h.fallback
-	}
-	return builtinFallback()
-}
-
 // serveFallback 向响应写出一张伪装回退页面。
 func (h *ProbeHandler) serveFallback(w http.ResponseWriter, r *http.Request) {
-	h.fallbackFor().Serve(w, r)
+	h.fallback.Serve(w, r)
 }
 
 func (h *ProbeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {

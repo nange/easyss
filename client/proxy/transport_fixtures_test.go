@@ -5,6 +5,7 @@ import (
 	"io"
 	"sync"
 
+	"github.com/nange/easyss/v3/client/session"
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/shaper"
 	"github.com/nange/easyss/v3/transport"
@@ -115,5 +116,12 @@ func testStreamMasterKey() []byte {
 }
 
 func newTestStreamHandler(tr transport.Transport) *StreamHandler {
-	return NewStreamHandler(tr, testStreamMasterKey(), shaper.Config{}, config.Timeouts{})
+	h, err := NewStreamHandler(StreamHandlerConfig{
+		Opener:   session.NewOpener(tr, testStreamMasterKey(), shaper.Config{}),
+		Timeouts: config.Timeouts{},
+	})
+	if err != nil {
+		panic(err)
+	}
+	return h
 }

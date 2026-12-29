@@ -12,6 +12,7 @@ import (
 	"github.com/nange/easyss/v3/protocol"
 	"github.com/nange/easyss/v3/shaper"
 	"github.com/nange/easyss/v3/stats"
+	"github.com/nange/easyss/v3/tunnel"
 	"github.com/stretchr/testify/require"
 )
 
@@ -52,8 +53,8 @@ func (s *drainMockStream) closed() bool {
 }
 
 // newDrainHandler 构建一个使用较短 drain 空闲时间（让测试跑得快）的 StreamHandler，
-// 以及中继在 stream 上所需的加密管线。
-func newDrainHandler(stream *drainMockStream, drainIdle time.Duration) (*StreamHandler, shaper.Shaper, *crypto.DecryptedReader, net.Conn, net.Conn) {
+// 以及中继在 stream 上所需的隧道流。
+func newDrainHandler(stream *drainMockStream, drainIdle time.Duration) (*StreamHandler, *tunnel.ClientStream, net.Conn, net.Conn) {
 	key := make([]byte, 32)
 	for i := range key {
 		key[i] = byte(i + 1)
@@ -70,25 +71,21 @@ func newDrainHandler(stream *drainMockStream, drainIdle time.Duration) (*StreamH
 		panic(err)
 	}
 
-	c2sWriter, err := sk.NewWriter(stream, crypto.DirC2S, method)
-	if err != nil {
-		panic(err)
-	}
-	tx := shaper.New(c2sWriter, shaper.Config{})
-
-	rx, err := sk.NewReader(stream, crypto.DirS2C, method)
+	tunnelStream, err := tunnel.NewClient(stream, sk, tunnel.Config{
+		Method: method,
+		Proto:  protocol.ProtoTCP,
+		Shaper: shaper.Config{},
+	})
 	if err != nil {
 		panic(err)
 	}
 
 	lc, lcPeer := net.Pipe()
 	h := &StreamHandler{
-		transport:         &mockTransport{},
-		shaperCfg:         shaper.Config{},
 		streamIdleTimeout: time.Minute, // 结束中继的必须是 drain，而不是空闲超时
 		drainIdle:         drainIdle,
 	}
-	return h, tx, rx, lc, lcPeer
+	return h, tunnelStream, lc, lcPeer
 }
 
 // TestStreamRelayDrainsIdleStreamOnDrainingSlot 验证端到端的 drain 接线：位于即将被
@@ -97,11 +94,11 @@ func newDrainHandler(stream *drainMockStream, drainIdle time.Duration) (*StreamH
 func TestStreamRelayDrainsIdleStreamOnDrainingSlot(t *testing.T) {
 	stats.ResetCounters()
 	stream := newDrainMockStream(true)
-	h, tx, rx, lc, lcPeer := newDrainHandler(stream, 100*time.Millisecond)
+	h, tunnelStream, lc, lcPeer := newDrainHandler(stream, 100*time.Millisecond)
 	defer lcPeer.Close() //nolint:errcheck
 
 	done := make(chan error, 1)
-	go func() { done <- h.relay("example.com:443", lc, tx, rx, stream, stream.Draining) }()
+	go func() { done <- h.relay("example.com:443", lc, tunnelStream, stream.Draining) }()
 
 	select {
 	case err := <-done:
@@ -120,11 +117,11 @@ func TestStreamRelayDrainsIdleStreamOnDrainingSlot(t *testing.T) {
 // 中继远超 drain 宽限期仍然存活，只有流被外部关闭时才会结束。
 func TestStreamRelayKeepsIdleStreamOnHealthySlot(t *testing.T) {
 	stream := newDrainMockStream(false)
-	h, tx, rx, lc, lcPeer := newDrainHandler(stream, 100*time.Millisecond)
+	h, tunnelStream, lc, lcPeer := newDrainHandler(stream, 100*time.Millisecond)
 	defer lcPeer.Close() //nolint:errcheck
 
 	done := make(chan error, 1)
-	go func() { done <- h.relay("example.com:443", lc, tx, rx, stream, stream.Draining) }()
+	go func() { done <- h.relay("example.com:443", lc, tunnelStream, stream.Draining) }()
 
 	select {
 	case err := <-done:

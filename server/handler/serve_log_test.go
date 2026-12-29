@@ -15,7 +15,7 @@ func TestSessionLogAttrsIncludesNextProxy(t *testing.T) {
 	np, err := nextproxy.New("socks5://127.0.0.1:1080", false, true)
 	require.NoError(t, err, "create next proxy")
 
-	h := NewProxyHandler(ProxyHandlerConfig{NextProxy: np})
+	h := mustNewProxyHandler(t, ProxyHandlerConfig{NextProxy: np})
 	attrs := h.sessionLogAttrs(handshakeResult{
 		endpoint: config.EndpointTCP,
 		target:   "example.com:443",
@@ -37,7 +37,7 @@ func TestSessionLogAttrsIncludesNextProxy(t *testing.T) {
 func TestSessionLogAttrsOmitsRouteForDirectAndUDP(t *testing.T) {
 	np, err := nextproxy.New("socks5://127.0.0.1:1080", false, true)
 	require.NoError(t, err, "create next proxy")
-	h := NewProxyHandler(ProxyHandlerConfig{NextProxy: np})
+	h := mustNewProxyHandler(t, ProxyHandlerConfig{NextProxy: np})
 
 	udpAttrs := h.sessionLogAttrs(handshakeResult{
 		endpoint: config.EndpointUDP,
@@ -50,7 +50,7 @@ func TestSessionLogAttrsOmitsRouteForDirectAndUDP(t *testing.T) {
 
 	direct, err := nextproxy.New("socks5://127.0.0.1:1080", false, false)
 	require.NoError(t, err, "create next proxy")
-	directHandler := NewProxyHandler(ProxyHandlerConfig{NextProxy: direct})
+	directHandler := mustNewProxyHandler(t, ProxyHandlerConfig{NextProxy: direct})
 	directAttrs := directHandler.sessionLogAttrs(handshakeResult{
 		endpoint: config.EndpointTCP,
 		target:   "example.com:443",

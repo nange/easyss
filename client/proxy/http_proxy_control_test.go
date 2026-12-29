@@ -5,8 +5,6 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/nange/easyss/v3/config"
-	"github.com/nange/easyss/v3/shaper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -31,7 +29,7 @@ func TestStatsEndpointServedWithoutAuthFromLoopback(t *testing.T) {
 		listenAddr: "[::]:4321",
 		username:   "u",
 		password:   "p",
-		handler:    NewStreamHandler(&mockTransport{}, nil, shaper.Config{}, config.Timeouts{}),
+		handler:    newTestStreamHandler(&mockTransport{}),
 	}
 	r := httptest.NewRequest(http.MethodGet, "/stats", nil)
 	r.RemoteAddr = "[::1]:4321"
@@ -46,7 +44,7 @@ func TestStatsEndpointServedWithoutAuthFromLoopback(t *testing.T) {
 func TestStatsEndpointServesLoopback(t *testing.T) {
 	s := &HTTPProxyServer{
 		listenAddr: "127.0.0.1:4321",
-		handler:    NewStreamHandler(&mockTransport{}, nil, shaper.Config{}, config.Timeouts{}),
+		handler:    newTestStreamHandler(&mockTransport{}),
 	}
 	r := httptest.NewRequest(http.MethodGet, "/stats", nil)
 	r.RemoteAddr = "127.0.0.1:4321"
@@ -98,7 +96,7 @@ func TestControlEndpointsAcceptLoopbackHost(t *testing.T) {
 
 	s := &HTTPProxyServer{
 		listenAddr: "[::]:5080",
-		handler:    NewStreamHandler(&mockTransport{}, nil, shaper.Config{}, config.Timeouts{}),
+		handler:    newTestStreamHandler(&mockTransport{}),
 	}
 	for _, tc := range []struct {
 		path, host string
@@ -134,7 +132,7 @@ func TestControlEndpointsFailClosedWithoutListenAddr(t *testing.T) {
 
 			s := &HTTPProxyServer{
 				listenAddr: listenAddr,
-				handler:    NewStreamHandler(&mockTransport{}, nil, shaper.Config{}, config.Timeouts{}),
+				handler:    newTestStreamHandler(&mockTransport{}),
 			}
 			r := httptest.NewRequest(http.MethodGet, "/stats", nil)
 			r.RemoteAddr = "127.0.0.1:4321"

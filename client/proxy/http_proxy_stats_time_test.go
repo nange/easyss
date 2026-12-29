@@ -8,8 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nange/easyss/v3/config"
-	"github.com/nange/easyss/v3/shaper"
 	"github.com/nange/easyss/v3/stats"
 	"github.com/stretchr/testify/require"
 )
@@ -22,7 +20,7 @@ func TestStatsEndpointReturnsChinaStandardTime(t *testing.T) {
 
 	s := &HTTPProxyServer{
 		listenAddr: "127.0.0.1:4321",
-		handler:    NewStreamHandler(&mockTransport{}, nil, shaper.Config{}, config.Timeouts{}),
+		handler:    newTestStreamHandler(&mockTransport{}),
 	}
 	r := httptest.NewRequest(http.MethodGet, "/stats", nil)
 	r.RemoteAddr = "127.0.0.1:4321"

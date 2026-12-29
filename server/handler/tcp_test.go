@@ -13,8 +13,6 @@ import (
 
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/crypto"
-	"github.com/nange/easyss/v3/protocol"
-	"github.com/nange/easyss/v3/shaper"
 	"github.com/stretchr/testify/require"
 )
 
@@ -276,15 +274,11 @@ func TestTCPHandler_CancelReadOnIdleTimeout(t *testing.T) {
 	)
 	require.NoError(t, err)
 	pr, pw := io.Pipe()
-	dr, err := sk.NewReader(pr, crypto.DirS2C, protocol.MethodAES256GCM)
-	require.NoError(t, err)
-	s2cWriter, err := sk.NewWriter(io.Discard, crypto.DirS2C, protocol.MethodAES256GCM)
-	require.NoError(t, err)
-	s2c := shaper.New(s2cWriter, shaper.Config{})
+	stream := newTestFrameStream(t, sk, pr, io.Discard)
 
 	var cancelled atomic.Bool
 	start := time.Now()
-	res := h.Handle(context.Background(), dr, s2c, "8.8.8.8:53", func() { cancelled.Store(true) })
+	res := h.Handle(context.Background(), stream, "8.8.8.8:53", func() { cancelled.Store(true) })
 	require.Error(t, res.Err, "Handle should return an error on idle timeout")
 	require.True(t, res.TimedOut, "Handle should flag the idle-timeout result")
 	require.True(t, cancelled.Load(), "cancelRead should be invoked when the relay terminates")

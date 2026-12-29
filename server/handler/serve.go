@@ -13,9 +13,9 @@ import (
 	"github.com/nange/easyss/v3/crypto"
 	"github.com/nange/easyss/v3/log"
 	"github.com/nange/easyss/v3/protocol"
-	"github.com/nange/easyss/v3/shaper"
 	"github.com/nange/easyss/v3/stats"
 	h3congestion "github.com/nange/easyss/v3/transport/http3/congestion"
+	"github.com/nange/easyss/v3/tunnel"
 	"github.com/nange/easyss/v3/util"
 )
 
@@ -232,16 +232,21 @@ func (h *ProxyHandler) serveSession(w http.ResponseWriter, r *http.Request, res 
 	log.Info("[SERVER] proxy", h.sessionLogAttrs(res, r.RemoteAddr)...)
 
 	// 必须在 WriteHeader + Flush 之前创建并校验 reader/writer，之后响应就无法再变成回退
-	// HTML 页面。
-	s2cWriter, err := res.sk.NewWriter(w, crypto.DirS2C, res.method)
-	if err != nil {
-		log.Error("[SERVER] s2c writer", "err", err)
-		serveReject(w, http.StatusInternalServerError)
-		return
+	// HTML 页面。tunnel 同时装入 leftover，避免首次读之前漏设。
+	s2cCfg := h.shaperCfg
+	if res.endpoint == config.EndpointUDP {
+		// 短窗口让数据报突发合并进单个加密记录，而不是每个数据报一个记录并强制 flush 一次。
+		s2cCfg.BatchWindowMS = udpBatchWindowMS
 	}
-	c2sReader, err := res.sk.NewReader(r.Body, crypto.DirC2S, res.method)
+	stream, err := tunnel.NewServer(r.Body, w, res.sk, tunnel.Config{
+		Method:                 res.method,
+		Proto:                  res.first.Handshake.Proto,
+		Shaper:                 s2cCfg,
+		Leftover:               res.first.Leftover,
+		BootstrapAuthenticated: true,
+	})
 	if err != nil {
-		log.Error("[SERVER] c2s reader", "err", err)
+		log.Error("[SERVER] create tunnel stream", "err", err)
 		serveReject(w, http.StatusInternalServerError)
 		return
 	}
@@ -256,20 +261,11 @@ func (h *ProxyHandler) serveSession(w http.ResponseWriter, r *http.Request, res 
 
 	_ = rc.Flush()
 
-	c2sReader.SetLeftoverFrames(res.first.Leftover)
-
-	s2cCfg := h.shaperCfg
-	if res.endpoint == config.EndpointUDP {
-		// 短窗口让数据报突发合并进单个加密记录，而不是每个数据报一个记录并强制 flush 一次。
-		s2cCfg.BatchWindowMS = udpBatchWindowMS
-	}
-	s2cShaper := shaper.New(s2cWriter, s2cCfg)
-
 	// 包成一次函数调用，这个 defer 才能既保证结果日志是该流的最后一个动作，又在 handler
 	// panic 时（外层 recover 之前）照常收尾。
 	func() {
 		var handleResult streamResult
-		defer func() { h.teardownSession(rc, s2cShaper, handleResult) }()
+		defer func() { h.teardownSession(rc, stream, handleResult) }()
 
 		// 出站优先用客户端接入所用的地址族，不依赖操作系统的双栈排序；客户端连接的族是这里
 		// 唯一能观测到的信号。
@@ -278,15 +274,15 @@ func (h *ProxyHandler) serveSession(w http.ResponseWriter, r *http.Request, res 
 		case config.EndpointTCP:
 			stats.RecordServerTCPStream()
 			// cancelRead 立即解除阻塞在请求体上的读取 goroutine，而不是等 net/http 关闭。
-			handleResult = h.tcp.Handle(reqCtx, c2sReader, s2cShaper, res.target, func() { _ = r.Body.Close() })
+			handleResult = h.tcp.Handle(reqCtx, stream, res.target, func() { _ = r.Body.Close() })
 		case config.EndpointUDP:
 			stats.RecordServerUDPStream()
 			// 与 TCP 路径一致：否则帧读取器会停在请求体上，直到 ServeHTTP 返回后 net/http 关闭。
-			handleResult = h.udp.Handle(reqCtx, c2sReader, s2cShaper, res.target, func() { _ = r.Body.Close() })
+			handleResult = h.udp.Handle(reqCtx, stream, res.target, func() { _ = r.Body.Close() })
 		case config.EndpointICMP:
 			stats.RecordServerICMPStream()
 			// ICMP 是一次性回显交换，没有 context 也没有 cancelRead，签名不对称是刻意的。
-			handleResult = h.icmp.Handle(c2sReader, s2cShaper, res.target)
+			handleResult = h.icmp.Handle(stream, res.target)
 		}
 		logHandlerResult(handleResult, res.target, res.endpoint, r.RemoteAddr)
 	}()
@@ -300,7 +296,7 @@ const responseTeardownGrace = time.Second
 // teardownSession 收尾一条流。预算内完成不设 deadline；超预算立即复位流，因此超预算时
 // 仍在慢速推进的尾部同样会被截断。正常完成路径的数据已由处理循环冲刷，收尾通常只剩不足
 // 一条记录的残余，拦住无限滞留优先。
-func (h *ProxyHandler) teardownSession(rc *http.ResponseController, s2c shaper.Shaper, result streamResult) {
+func (h *ProxyHandler) teardownSession(rc *http.ResponseController, stream frameWriter, result streamResult) {
 	// 收尾结束前必须等这个回调退出：它会在 handler 返回后触碰已经失效的 responseWriter。
 	fired := make(chan struct{})
 	timer := time.AfterFunc(h.teardownGrace, func() {
@@ -310,9 +306,9 @@ func (h *ProxyHandler) teardownSession(rc *http.ResponseController, s2c shaper.S
 	})
 
 	if result.needsRST() {
-		sendRST(s2c)
+		sendRST(stream)
 	}
-	_ = s2c.Close()
+	_ = stream.CloseWriter()
 	if !timer.Stop() {
 		<-fired
 	}
