@@ -21,7 +21,7 @@ require (
 	github.com/stretchr/testify v1.12.1
 	github.com/things-go/go-socks5 v0.1.4
 	github.com/wzshiming/sysproxy v0.3.0
-	github.com/xjasonlyu/tun2socks/v2 v2.7.1-0.20261011195222-b986c2434d62
+	github.com/xjasonlyu/tun2socks/v2 v2.7.1-0.20261229044622-5aff1694bebc
 	golang.org/x/crypto v0.62.0
 	golang.org/x/net v0.65.0
 	golang.org/x/sync v0.25.0
@@ -270,5 +270,3 @@ tool (
 	golang.org/x/mobile/cmd/gobind
 	golang.org/x/mobile/cmd/gomobile
 )
-
-replace github.com/xjasonlyu/tun2socks/v2 => github.com/nange/tun2socks/v2 v2.0.0-20261216012249-4a3f9830c4c0
