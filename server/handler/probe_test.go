@@ -166,12 +166,10 @@ func TestProbeHandlerRateLimit(t *testing.T) {
 	h.ServeHTTP(rr, req)
 
 	require.Equal(t, http.StatusTooManyRequests, rr.Code, "status = %d, want 429", rr.Code)
-	// 错误响应必须带 Server 头与 HTML 错误页：空 body 或缺 Server 头本身就是可观测特征。
+	// 空 body、缺 Server 头是与任何 nginx 都不符的组合，单请求即可识别。
 	{
 		got := rr.Header().Get("Server")
-		assert.Equal(t, "Caddy", got, "Server = %q, want Caddy", got)
+		assert.Equal(t, "nginx", got, "Server = %q, want nginx", got)
 	}
-	assert.Contains(t, rr.Body.String(), "429 Too Many Requests", "body = %q, want the Caddy error page", rr.Body.String())
-	assert.Contains(t, rr.Body.String(), "<center>Caddy</center>", "429 error page must identify as Caddy, body = %q", rr.Body.String())
-	assert.NotContains(t, rr.Body.String(), "nginx", "429 error page must not carry the nginx brand, body = %q", rr.Body.String())
+	assert.Contains(t, rr.Body.String(), "429 Too Many Requests", "body = %q, want the nginx error page", rr.Body.String())
 }

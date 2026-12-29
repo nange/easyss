@@ -75,7 +75,7 @@ func New(cfg Config) (transport.Transport, error) {
 	return genpool.NewH3(genpool.Config{
 		Pool: genpool.PoolConfig{
 			NewGeneration:  func() genpool.Generation { return f.NewPool() },
-			MaxGenerations: 2,
+			MaxGenerations: config.HTTP3MaxGenerations,
 			GrowAt:         config.HTTP3PerConnStreamBaseline,
 			IdleTimeout:    timeouts.IdleConn,
 			MaxLifetime:    timeouts.ConnLifetime,

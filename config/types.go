@@ -60,14 +60,17 @@ const (
 
 	// HTTP3 相关取值。客户端接收窗口的初始值、流数与空闲/包长由 ChromeParrot 固定（见
 	// transport/http3），这里只保留 parrot 不覆盖的项与服务端自己的上限。
-	// 服务端 QUIC 传输参数对齐 Caddy（quic-go 默认）：初始接收窗口 512KiB/768KiB、入站双向与
-	// 单向流各 100、空闲超时 30s。值随握手暴露；本仓 quic-go 的零值默认是另一组（2MB/3MB），
-	// 必须显式传入。
+	// 服务端 QUIC/HTTP3 参数对齐 Caddy（quic-go 默认）：初始接收窗口 512KiB/768KiB、单向流 100、
+	// 空闲超时 30s、初始包长 1200。本仓 quic-go 零值默认不同（2MB/3MB、1280），必须显式传入。
+	// initial_max_streams_bidi 例外保留 512：Caddy 默认 100 会把两代 H3 总并发从 1024 压到 200。
 	HTTP3ServerInitialStreamRecvWindow = 512 << 10
 	HTTP3ServerInitialConnRecvWindow   = 768 << 10
-	HTTP3ServerMaxConcurrentStreams    = 100
+	HTTP3ServerMaxConcurrentStreams    = 512
+	HTTP3MaxGenerations                = 2
+	HTTP3TotalConcurrentStreams        = HTTP3ServerMaxConcurrentStreams * HTTP3MaxGenerations
 	HTTP3ServerMaxIncomingUniStreams   = 100
 	HTTP3ServerMaxIdleTimeout          = 30 * time.Second
+	HTTP3ServerInitialPacketSize       = 1200
 	// 服务端连接级接收窗口上限，只影响**上传**方向；下载方向由客户端的同一组上限决定（见下）。
 	// 15MB 的库默认上限在高 BDP 链路上偏小，自动调窗上限抬到 32MB；服务端单流接收上限仍是
 	// 库默认 6MB（上行不是带宽主方向）。
@@ -85,8 +88,8 @@ const (
 	// 摊到同一字节预算上的代价比 h2 的单槽位高得多。
 	HTTP3ConnMaxBytes = 768 << 20
 	// HTTP3PerConnStreamBaseline 是 h3 单连接的在飞流基准：到它才为容量拨第二条连接。
-	// 服务端单连接上限 100；取 64 留 36 条余量，低于 64 的中小并发复用单连接，避免稍高
-	// 并发就提前建立第二条连接；两代连接的并发上限不变。纯客户端调度参数，不上握手线。
+	// 服务端单连接上限 512；取 64 留 448 条余量，低于 64 的中小并发复用单连接。纯客户端
+	// 调度参数，不上握手线；两代连接的总容量由 HTTP3TotalConcurrentStreams 单独钉住。
 	HTTP3PerConnStreamBaseline = 64
 	HTTP3RescueTimeout         = 6 * time.Second // auto 救援时等待首个响应头的上限
 

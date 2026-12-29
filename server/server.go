@@ -624,6 +624,7 @@ func (s *Server) initH3(tlsConfig *tls.Config, timeout time.Duration) (*h3Runtim
 			MaxConnectionReceiveWindow:     config.HTTP3ServerMaxConnRecvWindow,
 			MaxIncomingStreams:             config.HTTP3ServerMaxConcurrentStreams,
 			MaxIncomingUniStreams:          config.HTTP3ServerMaxIncomingUniStreams,
+			InitialPacketSize:              config.HTTP3ServerInitialPacketSize,
 		},
 	}
 	return &h3Runtime{server: h3srv, conn: conn, cc: cc, monitor: monitor}, nil

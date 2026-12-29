@@ -123,8 +123,9 @@ func TestH3ServerConfigUsesCaddyDefaults(t *testing.T) {
 	require.EqualValues(t, 512<<10, quicCfg.InitialStreamReceiveWindow)
 	require.EqualValues(t, 768<<10, quicCfg.InitialConnectionReceiveWindow)
 	require.EqualValues(t, 32<<20, quicCfg.MaxConnectionReceiveWindow)
-	require.EqualValues(t, 100, quicCfg.MaxIncomingStreams)
+	require.EqualValues(t, 512, quicCfg.MaxIncomingStreams)
 	require.EqualValues(t, 100, quicCfg.MaxIncomingUniStreams)
+	require.EqualValues(t, 1200, quicCfg.InitialPacketSize)
 }
 
 // startH3TestServer 起一个 h3 与 TCP 共端口的 Server。Start 阻塞在 ServeTLS，因此放后台

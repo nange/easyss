@@ -22,6 +22,7 @@ const (
 	bootstrapMaxAttempts     = 3
 	bootstrapResponseTimeout = 4 * time.Second
 	bootstrapLivenessTimeout = 2 * time.Second
+	bootstrapWriteTimeout    = 16 * time.Second // 覆盖 15s 最大拨号超时，避免把慢建连误判为满载
 	bootstrapSettleTimeout   = 100 * time.Millisecond
 )
 
@@ -48,6 +49,7 @@ type Opener struct {
 
 	maxAttempts     int
 	faultRetries    int
+	writeTimeout    time.Duration
 	responseTimeout time.Duration
 	livenessTimeout time.Duration
 	settleTimeout   time.Duration
@@ -60,6 +62,7 @@ func NewOpener(tr transport.Transport, masterKey []byte) *Opener {
 		sendFault:       newSendFaultBreaker(),
 		maxAttempts:     bootstrapMaxAttempts,
 		faultRetries:    sendFaultRetries,
+		writeTimeout:    bootstrapWriteTimeout,
 		responseTimeout: bootstrapResponseTimeout,
 		livenessTimeout: bootstrapLivenessTimeout,
 		settleTimeout:   bootstrapSettleTimeout,
@@ -163,7 +166,7 @@ func (o *Opener) Open(ctx context.Context, req Request) (*Session, error) {
 			return nil, fmt.Errorf("bootstrap writer: %w", err)
 		}
 
-		if err := bootstrapWriter.WriteRecord(plaintext); err != nil {
+		if err := o.writeBootstrap(ctx, bootstrapWriter, plaintext, att); err != nil {
 			_ = att.Close()
 			lastErr = fmt.Errorf("write handshake: %w", err)
 			// 调用方已结束：任意阶段的取消/超时都只关闭本流，不治理连接，也不换 attempt 重试。
@@ -299,6 +302,37 @@ func (o *Opener) Open(ctx context.Context, req Request) (*Session, error) {
 	}
 
 	return nil, lastErr
+}
+
+// writeBootstrap 限住首记录的同步写入：H3 建流额度耗尽时 http3.RoundTrip 会先卡在
+// OpenStreamSync、尚未读取请求体，调用方会停在 io.Pipe 写而不是进入 AwaitResponse 超时。
+// 超时只关闭本流，不治理连接，避免把满载但健康的连接代误退役。
+func (o *Opener) writeBootstrap(ctx context.Context, w *crypto.RecordWriter, plaintext []byte, att transport.Attempt) error {
+	timeout := o.writeTimeout
+	if timeout <= 0 {
+		timeout = bootstrapWriteTimeout
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	done := make(chan error, 1)
+	go func() { done <- w.WriteRecord(plaintext) }()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		// 已经返回的写错误优先于取消，保留上层对本地发送失败/管道关闭的分类；
+		// 写仍阻塞时才关闭流解阻，短暂等待后返回取消。
+		select {
+		case err := <-done:
+			return err
+		case <-time.After(100 * time.Millisecond):
+			_ = att.Close()
+			return ctx.Err()
+		}
+	case <-timer.C:
+		_ = att.Close()
+		return fmt.Errorf("bootstrap write timeout after %v: %w", timeout, context.DeadlineExceeded)
+	}
 }
 
 // 窗口到点时用一次同连接探测区分"连接已死"与"服务端还没答复"。confirmedDead 只有在
