@@ -251,7 +251,7 @@ func TestServeHTTP_DecryptFailuresPenalizeIP(t *testing.T) {
 		require.NoError(t, err)
 		resp, _ := postBootstrap(t, tr, srv.URL+config.EndpointTCP, saltToB64(salt),
 			bytes.NewReader(badCipherRecord(64)))
-		require.Equal(t, http.StatusOK, resp.StatusCode,
+		require.Equal(t, http.StatusNotFound, resp.StatusCode,
 			"a decrypt failure must stay indistinguishable from a normal site")
 	}
 

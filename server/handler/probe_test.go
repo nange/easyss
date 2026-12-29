@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
-	"strings"
 	"testing"
 
 	"github.com/nange/easyss/v3/config"
@@ -17,7 +16,7 @@ import (
 )
 
 // h2Request 构建一个 HTTP/2 请求；httptest.NewRequest 默认生成 HTTP/1.1 请求，
-// probe handler（与 proxy handler 一样）会以 fallback 页面拒绝它。
+// probe handler（与 proxy handler 一样）会以静态回落拒绝它。
 func h2Request(method, target string) *http.Request {
 	req := httptest.NewRequest(method, target, nil)
 	req.Proto = "HTTP/2.0"
@@ -125,12 +124,9 @@ func TestProbeHandlerRejectsInvalidToken(t *testing.T) {
 			}
 			rr := httptest.NewRecorder()
 			h.ServeHTTP(rr, req)
-			require.Equal(t, http.StatusOK, rr.Code, "status = %d, want 200 fallback", rr.Code)
-			{
-				ct := rr.Header().Get("Content-Type")
-				require.True(t, strings.HasPrefix(ct, "text/html"), "Content-Type = %q, want fallback HTML", ct)
-			}
-			require.NotEqual(t, 4096, rr.Body.Len(), "fallback response must not contain the probe payload")
+			require.Equal(t, http.StatusNotFound, rr.Code, "status = %d, want empty fallback 404", rr.Code)
+			require.Empty(t, rr.Header().Get("Content-Type"), "404 must not carry an error-page Content-Type")
+			require.Empty(t, rr.Body.String(), "404 must not contain the probe payload")
 		})
 	}
 }
@@ -144,10 +140,8 @@ func TestProbeHandlerRejectsHTTP1(t *testing.T) {
 
 	h.ServeHTTP(rr, req)
 
-	{
-		ct := rr.Header().Get("Content-Type")
-		require.True(t, strings.HasPrefix(ct, "text/html"), "Content-Type = %q, want fallback HTML for HTTP/1.1", ct)
-	}
+	require.Equal(t, http.StatusNotFound, rr.Code, "status = %d, want empty fallback 404", rr.Code)
+	require.Empty(t, rr.Body.String(), "HTTP/1.1 fallback must have an empty body")
 }
 
 func TestProbeHandlerRateLimit(t *testing.T) {
@@ -166,10 +160,6 @@ func TestProbeHandlerRateLimit(t *testing.T) {
 	h.ServeHTTP(rr, req)
 
 	require.Equal(t, http.StatusTooManyRequests, rr.Code, "status = %d, want 429", rr.Code)
-	// 空 body、缺 Server 头是与任何 nginx 都不符的组合，单请求即可识别。
-	{
-		got := rr.Header().Get("Server")
-		assert.Equal(t, "nginx", got, "Server = %q, want nginx", got)
-	}
-	assert.Contains(t, rr.Body.String(), "429 Too Many Requests", "body = %q, want the nginx error page", rr.Body.String())
+	assert.Empty(t, rr.Header().Get("Server"), "handler must not set the server-level Server header")
+	assert.Empty(t, rr.Body.String(), "429 body = %q, want empty", rr.Body.String())
 }

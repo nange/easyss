@@ -5,6 +5,9 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"io"
+	"mime"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -333,31 +336,29 @@ func TestServeFallback_ContentHeaders(t *testing.T) {
 
 	rec := doFallback(fb, "/", nil, http.MethodGet)
 	require.Equal(t, http.StatusOK, rec.Code, "status = %d, want 200", rec.Code)
-	for _, header := range []string{"ETag", "Last-Modified", "Content-Length", "Accept-Ranges", "Server"} {
+	for _, header := range []string{"ETag", "Last-Modified", "Content-Length", "Accept-Ranges", "Vary"} {
 		assert.NotEmpty(t, rec.Header().Get(header), "missing %s header", header)
 	}
 	{
 		got := rec.Header().Get("Content-Length")
 		assert.Equal(t, fmt.Sprint(rec.Body.Len()), got, "Content-Length = %s, body length = %d", got, rec.Body.Len())
 	}
-	{
-		got := rec.Header().Get("Server")
-		assert.Equal(t, "nginx", got, "Server = %q, want nginx", got)
-	}
+	assert.Empty(t, rec.Header().Get("Server"), "fallback handler must not set the server-level Server header")
 	{
 		_, err := http.ParseTime(rec.Header().Get("Last-Modified"))
 		require.NoError(t, err, "Last-Modified not parseable")
 	}
 }
 
-// 浏览器式请求（Accept 含 text/html）对未知路径返回 404，客户端探测仍保持 200。
+// 静态文件不存在时，Accept 不改变状态；404 沿用 Caddy 默认的空正文。
 func TestServeFallback_UnknownPathStatus(t *testing.T) {
 	fb := withDeployment(t, seedOf(801), "")
 
 	browser := map[string]string{"Accept": "text/html,application/xhtml+xml;q=0.9"}
-	{
-		rec := doFallback(fb, "/x9f2ab", browser, http.MethodGet)
-		assert.Equal(t, http.StatusNotFound, rec.Code, "unknown path with Accept: text/html: status = %d, want 404", rec.Code)
+	for _, headers := range []map[string]string{browser, nil} {
+		rec := doFallback(fb, "/x9f2ab", headers, http.MethodGet)
+		assert.Equal(t, http.StatusNotFound, rec.Code, "unknown path: status = %d, want 404", rec.Code)
+		assert.Zero(t, rec.Body.Len(), "404 body = %q, want empty", rec.Body.String())
 	}
 	for _, path := range []string{"/", "/about", "/services", "/blog", "/contact"} {
 		{
@@ -365,21 +366,20 @@ func TestServeFallback_UnknownPathStatus(t *testing.T) {
 			assert.Equal(t, http.StatusOK, rec.Code, "known path %q: status = %d, want 200", path, rec.Code)
 		}
 	}
-	// 客户端探测不带 text/html，保持 200 以维持既有响应形状。
-	{
-		rec := doFallback(fb, "/x9f2ab", nil, http.MethodGet)
-		assert.Equal(t, http.StatusOK, rec.Code, "unknown path without Accept: status = %d, want 200", rec.Code)
-	}
 	// 超长路径按普通未知路径处理：长度上限不得引入可探测的状态码差异。
 	long := "/" + strings.Repeat("a", 4096)
 	{
 		rec := doFallback(fb, long, browser, http.MethodGet)
 		assert.Equal(t, http.StatusNotFound, rec.Code, "over-long path with Accept: text/html: status = %d, want 404", rec.Code)
 	}
+	// 资源存在性先于方法检查：不存在的 POST 仍是 404，不会变成 405。
+	{
+		rec := doFallback(fb, "/x9f2ab", nil, http.MethodPost)
+		assert.Equal(t, http.StatusNotFound, rec.Code, "unknown POST: status = %d, want 404", rec.Code)
+	}
 }
 
-// 客户端打开的流不带 Accept 头，服务端的 404 判定只看 Accept 是否含 text/html，
-// 因此客户端的请求永远不会拿到 404。
+// 客户端打开的流不带 Accept 头；未知端点现在与浏览器一样得到 Caddy 的空 404。
 func clientStreamHeaders(salt string) map[string]string {
 	h := map[string]string{
 		"User-Agent":    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
@@ -416,10 +416,8 @@ func serveProbe(t *testing.T, seed []byte, headers map[string]string) *httptest.
 	return rec
 }
 
-// 客户端会遇到的每个 fallback 触发点都必须保持 200 + 页面正文：
-// 非 200 会让会话读取报 HandshakeRejectedError、让探测判成 probeInconclusive
-// （对不提供 /v3/probe 的老服务端的降级判定永远无法完成）。
-func TestClientRequestShapes_Always200(t *testing.T) {
+// 客户端请求不存在的端点时得到与浏览器相同的空 404；探针据非 200 判定端点不存在。
+func TestClientRequestShapes_UnknownEndpoints404(t *testing.T) {
 	for _, tt := range []struct {
 		name    string
 		headers map[string]string
@@ -430,16 +428,13 @@ func TestClientRequestShapes_Always200(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			rec := serveProbe(t, seedOf(810), tt.headers)
-			assert.Equal(t, http.StatusOK, rec.Code, "status = %d, want 200 (client contract)", rec.Code)
-			{
-				ct := rec.Header().Get("Content-Type")
-				assert.True(t, strings.HasPrefix(ct, "text/html"), "Content-Type = %q, want text/html", ct)
-			}
-			assert.Positive(t, rec.Body.Len(), "empty fallback body")
+			assert.Equal(t, http.StatusNotFound, rec.Code, "status = %d, want 404", rec.Code)
+			assert.Empty(t, rec.Header().Get("Content-Type"), "404 Content-Type = %q, want none", rec.Header().Get("Content-Type"))
+			assert.Zero(t, rec.Body.Len(), "404 body = %q, want empty", rec.Body.String())
 		})
 	}
 
-	// 带有效 x-es 的解密失败路径由 reject_test.go 覆盖（同样断言 200）。
+	// 带有效 x-es 的解密失败路径由 reject_test.go 覆盖（同样断言空 404）。
 	h := NewProxyHandler(ProxyHandlerConfig{
 		MasterKey: masterKeyForTest(),
 		Timeouts:  config.NewTimeouts(time.Second),
@@ -462,8 +457,8 @@ func TestClientRequestShapes_Always200(t *testing.T) {
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, req)
 
-			assert.Equal(t, http.StatusOK, rec.Code, "status = %d, want 200 (client contract)", rec.Code)
-			assert.Positive(t, rec.Body.Len(), "empty fallback body")
+			assert.Equal(t, http.StatusNotFound, rec.Code, "status = %d, want 404", rec.Code)
+			assert.Zero(t, rec.Body.Len(), "404 body = %q, want empty", rec.Body.String())
 		})
 	}
 }
@@ -493,16 +488,16 @@ func TestEndpointRoutingContract(t *testing.T) {
 
 	for _, endpoint := range []string{"/v3/tcp", "/v3/udp", "/v3/icmp", probeStub} {
 		req := httptest.NewRequest(http.MethodPost, endpoint, nil)
-		rec := httptest.NewRecorder()
-		mux.ServeHTTP(rec, req)
-		assert.NotEmpty(t, rec.Header().Get("Content-Type"), "%s: no handler matched", endpoint)
+		_, pattern := mux.Handler(req)
+		assert.Equal(t, endpoint, pattern, "%s: routed to %q, want the endpoint handler", endpoint, pattern)
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/x9f2ab", nil)
 	req.Header.Set("User-Agent", clientStreamHeaders("")["User-Agent"])
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, req)
-	assert.Equal(t, http.StatusOK, rec.Code, "client-shaped unknown path: status = %d, want 200", rec.Code)
+	assert.Equal(t, http.StatusNotFound, rec.Code, "client-shaped unknown path: status = %d, want 404", rec.Code)
+	assert.Zero(t, rec.Body.Len(), "client-shaped unknown path body = %q, want empty", rec.Body.String())
 
 	req = httptest.NewRequest(http.MethodGet, "/x9f2ab", nil)
 	req.Header.Set("Accept", "text/html,application/xhtml+xml")
@@ -597,13 +592,13 @@ func TestServeFallback_Head(t *testing.T) {
 	assert.NotEmpty(t, head.Header().Get("Content-Length"), "HEAD response lacks Content-Length")
 }
 
-// ETag 必须是 nginx 对静态文件的 "<十六进制 mtime>-<十六进制长度>" 形态且稳定可复现：
-// 十六进制内容摘要的形态是构建工具/框架的特征，与静态站身份不符。
+// Caddy 用 "<纳秒时间戳 base36>-<长度 base36>" 的强验证器。
 func TestServeFallback_ETagShape(t *testing.T) {
 	fb := withDeployment(t, seedOf(804), "")
 
 	first := doFallback(fb, "/about", nil, http.MethodGet)
-	want := fmt.Sprintf(`"%x-%x"`, fb.dep.lastModified.Unix(), first.Body.Len())
+	want := `"` + strconv.FormatInt(fb.dep.lastModified.UnixNano(), 36) + "-" +
+		strconv.FormatInt(int64(first.Body.Len()), 36) + `"`
 	{
 		got := first.Header().Get("ETag")
 		assert.Equal(t, want, got, "ETag = %q, want %q", got, want)
@@ -616,14 +611,15 @@ func TestServeFallback_ETagShape(t *testing.T) {
 	second := doFallback(fb, "/about", nil, http.MethodGet).Header().Get("ETag")
 	assert.Equal(t, first.Header().Get("ETag"), second, "ETag changed within a deployment: %q -> %q", first.Header().Get("ETag"), second)
 
-	// 304 必须同时回 ETag 与 Last-Modified：nginx 的静态 304 两者都带，单独回 ETag 与 mtime 不同源。
+	// ServeContent 在 304 带 ETag 时省略 Last-Modified，但 ETag 保持不变。
 	notModified := doFallback(fb, "/about",
 		map[string]string{"If-None-Match": first.Header().Get("ETag")}, http.MethodGet)
 	require.Equal(t, http.StatusNotModified, notModified.Code, "status = %d, want 304", notModified.Code)
 	{
 		got := notModified.Header().Get("Last-Modified")
-		assert.Equal(t, first.Header().Get("Last-Modified"), got, "304 Last-Modified = %q, want %q", got, first.Header().Get("Last-Modified"))
+		assert.Empty(t, got, "304 Last-Modified = %q, want none when ETag is present", got)
 	}
+	assert.Equal(t, first.Header().Get("ETag"), notModified.Header().Get("ETag"), "304 ETag changed")
 }
 
 // 声明了 Accept-Ranges: bytes 就必须真的实现 Range：对 10 字节区间回整份 200 是最容易
@@ -647,15 +643,12 @@ func TestServeFallback_Range(t *testing.T) {
 			fmt.Sprintf("bytes %d-%d/%d", size-3, size-1, size)},
 		{"完全越界", fmt.Sprintf("bytes=%d-", size), http.StatusRequestedRangeNotSatisfiable, -1,
 			fmt.Sprintf("bytes */%d", size)},
-		{"非 bytes 单位忽略", "items=0-1", http.StatusOK, size, ""},
-		// nginx 的解析器对单位大小写不敏感，start > end 与语法错误都回 416 而不是忽略。
-		{"大写单位", "BYTES=0-9", http.StatusPartialContent, 10, fmt.Sprintf("bytes 0-9/%d", size)},
-		{"start 大于 end", "bytes=9-3", http.StatusRequestedRangeNotSatisfiable, -1,
-			fmt.Sprintf("bytes */%d", size)},
-		{"缺少短横线", "bytes=0", http.StatusRequestedRangeNotSatisfiable, -1,
-			fmt.Sprintf("bytes */%d", size)},
-		{"非数字语法错误", "bytes=abc-1", http.StatusRequestedRangeNotSatisfiable, -1,
-			fmt.Sprintf("bytes */%d", size)},
+		{"非 bytes 单位", "items=0-1", http.StatusRequestedRangeNotSatisfiable, -1, ""},
+		// 标准库只接受小写 bytes=；start > end 与语法错误都回 416。
+		{"大写单位", "BYTES=0-9", http.StatusRequestedRangeNotSatisfiable, -1, ""},
+		{"start 大于 end", "bytes=9-3", http.StatusRequestedRangeNotSatisfiable, -1, ""},
+		{"缺少短横线", "bytes=0", http.StatusRequestedRangeNotSatisfiable, -1, ""},
+		{"非数字语法错误", "bytes=abc-1", http.StatusRequestedRangeNotSatisfiable, -1, ""},
 	}
 
 	for _, tt := range tests {
@@ -669,9 +662,8 @@ func TestServeFallback_Range(t *testing.T) {
 				got := rec.Header().Get("Content-Range")
 				assert.Equal(t, tt.wantRange, got, "Content-Range = %q, want %q", got, tt.wantRange)
 			}
-			// nginx 的 206 走区间过滤器提前返回，不带 Accept-Ranges（它只出现在忽略 Range 的 200 上）。
 			if rec.Code == http.StatusPartialContent {
-				assert.Empty(t, rec.Header().Get("Accept-Ranges"), "206 must not carry Accept-Ranges, nginx does not send it")
+				assert.Equal(t, "bytes", rec.Header().Get("Accept-Ranges"), "206 Accept-Ranges")
 			}
 			if tt.wantStatus == http.StatusPartialContent {
 				assert.Contains(t, full.Body.String(), rec.Body.String(), "partial body is not a slice of the full page")
@@ -679,17 +671,16 @@ func TestServeFallback_Range(t *testing.T) {
 		})
 	}
 
-	// 416 与 nginx 默认错误页同形：空 body、缺 Server/Content-Type 本身就是可观测特征。
+	// 416 由 ServeContent 直接写出，保留标准库的文本错误，而不是 Caddy 默认空错误页。
 	out := doFallback(fb, "/about", map[string]string{"Range": fmt.Sprintf("bytes=%d-", size)}, http.MethodGet)
-	assert.Contains(t, out.Body.String(), "416 Requested Range Not Satisfiable", "416 body = %q, want the nginx error page", out.Body.String())
-	{
-		got := out.Header().Get("Server")
-		assert.Equal(t, "nginx", got, "416 Server = %q, want nginx", got)
-	}
+	assert.Equal(t, "invalid range: failed to overlap\n", out.Body.String(), "416 body")
 	{
 		got := out.Header().Get("Content-Type")
-		assert.Equal(t, "text/html", got, "416 Content-Type = %q, want text/html", got)
+		assert.Equal(t, "text/plain; charset=utf-8", got, "416 Content-Type = %q, want text/plain", got)
 	}
+	assert.Equal(t, "nosniff", out.Header().Get("X-Content-Type-Options"), "416 X-Content-Type-Options")
+	assert.Equal(t, fmt.Sprintf("bytes */%d", size), out.Header().Get("Content-Range"), "416 Content-Range")
+	assert.Empty(t, out.Header().Get("ETag"), "ServeContent strips ETag from its 416 error")
 
 	// 前缀区间逐字节核对，避免上面只比较长度。
 	prefix := doFallback(fb, "/about", map[string]string{"Range": "bytes=0-9"}, http.MethodGet)
@@ -710,8 +701,7 @@ func TestServeFallback_Range(t *testing.T) {
 	}, http.MethodGet)
 	assert.Equal(t, http.StatusPartialContent, fresh.Code, "matching If-Range: status = %d, want 206", fresh.Code)
 
-	// 日期验证器必须与 Last-Modified 精确相等：nginx 直接比较 if_range_time != last_modified_time，
-	// 比 RFC 允许的"晚于即视为未修改"更严格。
+	// Go 的 ServeContent 要求日期验证器与 Last-Modified 精确相等，晚于当前值仍不匹配。
 	later := doFallback(fb, "/about", map[string]string{
 		"Range":    "bytes=0-9",
 		"If-Range": time.Now().Add(24 * time.Hour).UTC().Format(http.TimeFormat),
@@ -724,8 +714,7 @@ func TestServeFallback_Range(t *testing.T) {
 	assert.Equal(t, http.StatusPartialContent, exact.Code, "exact If-Range date: status = %d, want 206", exact.Code)
 }
 
-// 多区间必须回 nginx 的 multipart/byteranges：默认配置下 nginx 收集全部区间后走 multipart 头，
-// 回 200 整页是单请求即可区分的偏差。分隔串复刻 nginx 的递增临时编号。
+// 多区间由标准库写 multipart/byteranges；boundary 每次随机生成，内容按段解析。
 func TestServeFallback_MultiRange(t *testing.T) {
 	fb := withDeployment(t, seedOf(813), "")
 	full := doFallback(fb, "/about", nil, http.MethodGet)
@@ -733,52 +722,64 @@ func TestServeFallback_MultiRange(t *testing.T) {
 
 	rec := doFallback(fb, "/about", map[string]string{"Range": "bytes=0-1, 3-4"}, http.MethodGet)
 	require.Equal(t, http.StatusPartialContent, rec.Code, "status = %d, want 206", rec.Code)
-	const boundaryPrefix = "multipart/byteranges; boundary="
-	ct := rec.Header().Get("Content-Type")
-	require.True(t, strings.HasPrefix(ct, boundaryPrefix), "Content-Type = %q, want %q...", ct, boundaryPrefix)
-	boundary := strings.TrimPrefix(ct, boundaryPrefix)
-	assert.GreaterOrEqual(t, len(boundary), 11, "boundary = %q, want at least 11 digits", boundary)
-	for _, c := range boundary {
-		if !assert.True(t, c >= '0' && c <= '9', "boundary = %q, want digits only", boundary) {
-			break
-		}
-	}
-	assert.Empty(t, rec.Header().Get("Accept-Ranges"), "multipart 206 must not carry Accept-Ranges")
+	ct, params, err := mime.ParseMediaType(rec.Header().Get("Content-Type"))
+	require.NoError(t, err, "parse multipart Content-Type")
+	assert.Equal(t, "multipart/byteranges", ct, "Content-Type media type")
+	boundary := params["boundary"]
+	require.NotEmpty(t, boundary, "multipart boundary is missing")
+	assert.Equal(t, "bytes", rec.Header().Get("Accept-Ranges"), "multipart 206 Accept-Ranges")
 	{
 		got := rec.Header().Get("Content-Length")
 		assert.Equal(t, strconv.Itoa(rec.Body.Len()), got, "Content-Length = %s, want %d", got, rec.Body.Len())
 	}
 
-	want := new(bytes.Buffer)
+	mr := multipart.NewReader(bytes.NewReader(rec.Body.Bytes()), boundary)
 	for _, rg := range []struct{ start, end int }{{0, 1}, {3, 4}} {
-		fmt.Fprintf(want, "\r\n--%s\r\nContent-Type: text/html; charset=utf-8\r\nContent-Range: bytes %d-%d/%d\r\n\r\n",
-			boundary, rg.start, rg.end, len(page))
-		want.Write(page[rg.start : rg.end+1])
+		part, err := mr.NextPart()
+		require.NoError(t, err, "next multipart part")
+		assert.Equal(t, "text/html; charset=utf-8", part.Header.Get("Content-Type"), "part Content-Type")
+		assert.Equal(t, fmt.Sprintf("bytes %d-%d/%d", rg.start, rg.end, len(page)), part.Header.Get("Content-Range"), "part Content-Range")
+		got, err := io.ReadAll(part)
+		require.NoError(t, err, "read multipart part")
+		assert.Equal(t, page[rg.start:rg.end+1], got, "part body")
 	}
-	fmt.Fprintf(want, "\r\n--%s--\r\n", boundary)
-	assert.Equal(t, want.Bytes(), rec.Body.Bytes(), "multipart body = %q, want %q", rec.Body.String(), want.String())
+	_, err = mr.NextPart()
+	require.ErrorIs(t, err, io.EOF, "multipart reader should be exhausted")
 
-	// 分隔串每次响应递增，与 nginx 的临时编号一致：相同请求不能复用同一个分隔串。
-	again := doFallback(fb, "/about", map[string]string{"Range": "bytes=0-1,3-4"}, http.MethodGet)
-	assert.NotEqual(t, ct, again.Header().Get("Content-Type"), "boundary must change between responses, as nginx's temp number does")
-
-	// 区间总量超过整份内容 + 4KB 时 nginx 退回整份内容而不是拼 multipart。
+	// 重叠区间总量不超过整份内容时，标准库仍生成 multipart。
 	many := make([]string, 0, 64)
 	for range 64 {
 		many = append(many, "0-1")
 	}
 	{
 		got := doFallback(fb, "/about", map[string]string{"Range": "bytes=" + strings.Join(many, ",")}, http.MethodGet)
-		assert.Equal(t, http.StatusOK, got.Code, "oversized multi-range status = %d, want 200 (nginx declines)", got.Code)
+		assert.Equal(t, http.StatusPartialContent, got.Code, "overlapping multi-range status = %d, want 206", got.Code)
+	}
+
+	// 区间总量超过整份内容时忽略 Range，回完整 200。
+	{
+		got := doFallback(fb, "/about", map[string]string{"Range": "bytes=0-,0-"}, http.MethodGet)
+		assert.Equal(t, http.StatusOK, got.Code, "overlapping full ranges status = %d, want 200", got.Code)
+		assert.Equal(t, page, got.Body.Bytes(), "ignored Range must return the full page")
+	}
+
+	// 超过标准库默认 200 个区间时整体忽略 Range。
+	tooMany := make([]string, 0, 201)
+	for range 201 {
+		tooMany = append(tooMany, "0-0")
+	}
+	{
+		got := doFallback(fb, "/about", map[string]string{"Range": "bytes=" + strings.Join(tooMany, ",")}, http.MethodGet)
+		assert.Equal(t, http.StatusOK, got.Code, "too many ranges status = %d, want 200", got.Code)
+		assert.Equal(t, page, got.Body.Bytes(), "too many ranges must return the full page")
 	}
 }
 
-// 条件请求与 Range 只对 GET/HEAD 且会得到 200 的请求生效：对 POST 回 304/206 既违反 RFC 9110
-// §15.4.5，也是真实静态站不会给出的应答，属于"两个请求即可识别"的同类特征。
+// 文件存在时先过方法检查：POST 不进入条件请求与 Range，而是 Caddy 的空 405。
 func TestServeFallback_ConditionalAndRangeScope(t *testing.T) {
 	fb := withDeployment(t, seedOf(811), "")
 	page := doFallback(fb, "/about", nil, http.MethodGet)
-	etag, size := page.Header().Get("ETag"), page.Body.Len()
+	etag := page.Header().Get("ETag")
 
 	tests := []struct {
 		name    string
@@ -788,15 +789,17 @@ func TestServeFallback_ConditionalAndRangeScope(t *testing.T) {
 	}{
 		{"GET 条件请求命中", http.MethodGet, map[string]string{"If-None-Match": etag}, http.StatusNotModified},
 		{"HEAD 条件请求命中", http.MethodHead, map[string]string{"If-None-Match": etag}, http.StatusNotModified},
-		{"POST 不得回 304", http.MethodPost, map[string]string{"If-None-Match": etag}, http.StatusOK},
-		{"POST 不得回 206", http.MethodPost, map[string]string{"Range": "bytes=0-9"}, http.StatusOK},
+		{"POST 不得回 304", http.MethodPost, map[string]string{"If-None-Match": etag}, http.StatusMethodNotAllowed},
+		{"POST 不得回 206", http.MethodPost, map[string]string{"Range": "bytes=0-9"}, http.StatusMethodNotAllowed},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			rec := doFallback(fb, "/about", tt.headers, tt.method)
 			require.Equal(t, tt.want, rec.Code, "status = %d, want %d", rec.Code, tt.want)
 			if tt.method == http.MethodPost {
-				assert.Len(t, rec.Body.Bytes(), size, "body = %d bytes, want the full %d", rec.Body.Len(), size)
+				assert.Zero(t, rec.Body.Len(), "405 body = %q, want empty", rec.Body.String())
+				assert.Equal(t, "GET, HEAD", rec.Header().Get("Allow"), "405 Allow")
+				assert.Equal(t, "Accept-Encoding", rec.Header().Get("Vary"), "405 Vary")
 			}
 		})
 	}
@@ -804,7 +807,7 @@ func TestServeFallback_ConditionalAndRangeScope(t *testing.T) {
 	// 304 只在请求会得到 200 时才有意义：未知路径的 404 不能因为条件请求变成 304。
 	miss := doFallback(fb, "/missing-page", map[string]string{"Accept": "text/html"}, http.MethodGet)
 	require.Equal(t, http.StatusNotFound, miss.Code, "unknown path status = %d, want 404", miss.Code)
-	// nginx 的 range/条件过滤器对非 200 直接返回：404 没有实体头，只带错误页自己的头。
+	// 404 在文件头与 Range 处理之前返回，没有实体头。
 	for _, header := range []string{"ETag", "Last-Modified", "Accept-Ranges"} {
 		{
 			got := miss.Header().Get(header)
@@ -818,27 +821,24 @@ func TestServeFallback_ConditionalAndRangeScope(t *testing.T) {
 	assert.Equal(t, http.StatusNotFound, again.Code, "conditional 404 status = %d, want 404", again.Code)
 }
 
-// GET/HEAD/POST 之外的方法对静态站一律 405：所有方法都回整页是最短的单请求特征之一，
-// 统一处理不会让任何端点显得特殊。
+// Caddy file_server 只接受 GET/HEAD；其余方法对已存在资源返回空 405 与 Allow。
 func TestServeFallback_OtherMethods405(t *testing.T) {
 	fb := withDeployment(t, seedOf(812), "")
 
 	for _, method := range []string{
-		http.MethodPut, http.MethodDelete, http.MethodOptions, http.MethodPatch, http.MethodTrace,
+		http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodOptions, http.MethodPatch, http.MethodTrace,
 	} {
 		t.Run(method, func(t *testing.T) {
 			rec := doFallback(fb, "/", nil, method)
 			require.Equal(t, http.StatusMethodNotAllowed, rec.Code, "status = %d, want 405", rec.Code)
-			{
-				got := rec.Header().Get("Server")
-				assert.Equal(t, "nginx", got, "Server = %q, want nginx", got)
-			}
-			assert.Contains(t, rec.Body.String(), "405 Not Allowed", "body = %q, want the nginx error page", rec.Body.String())
+			assert.Empty(t, rec.Header().Get("Server"), "fallback handler must not set Server")
+			assert.Equal(t, "GET, HEAD", rec.Header().Get("Allow"), "405 Allow")
+			assert.Equal(t, "Accept-Encoding", rec.Header().Get("Vary"), "405 Vary")
+			assert.Zero(t, rec.Body.Len(), "405 body = %q, want empty", rec.Body.String())
 		})
 	}
 
-	// 协议只用 POST，GET/HEAD 是静态站的基本方法，三者必须继续返回页面。
-	for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodPost} {
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
 		{
 			rec := doFallback(fb, "/", nil, method)
 			assert.Equal(t, http.StatusOK, rec.Code, "%s /: status = %d, want 200", method, rec.Code)
@@ -858,9 +858,9 @@ func TestServeFallback_Favicon(t *testing.T) {
 	require.Equal(t, http.StatusOK, icon.Code, "favicon status = %d, want 200", icon.Code)
 	{
 		got := icon.Header().Get("Content-Type")
-		assert.Equal(t, "image/x-icon", got, "Content-Type = %q, want image/x-icon", got)
+		assert.Equal(t, mime.TypeByExtension(".ico"), got, "Content-Type = %q, want the MIME table's .ico type", got)
 	}
-	for _, header := range []string{"ETag", "Last-Modified", "Content-Length"} {
+	for _, header := range []string{"ETag", "Last-Modified", "Content-Length", "Vary"} {
 		assert.NotEmpty(t, icon.Header().Get(header), "missing %s header", header)
 	}
 

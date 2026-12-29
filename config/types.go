@@ -210,13 +210,12 @@ const (
 	HTTP2ServerReceiveBufferPerStream     = 4<<20 - 1 // 4MiB-1，流级上行窗口
 
 	// ServerMaxHeaderBytes 同时是 HTTP/1 头缓冲上限与 HTTP/2 的 SETTINGS_MAX_HEADER_LIST_SIZE
-	// （net/http 由 MaxHeaderBytes 派生）：取 nginx 默认 large_client_header_buffers 4 8k 的合计
-	// 32KB；握手只需 22B 的 x-es，浏览器常规请求头 < 8KB。
-	ServerMaxHeaderBytes = 32 << 10
+	// （net/http 由 MaxHeaderBytes 派生）：对齐 Caddy 默认的 16KiB。
+	ServerMaxHeaderBytes = 16 << 10
 
 	// HTTP3ServerMaxHeaderBytes 只用于 http3.Server.MaxHeaderBytes（即 HTTP/3 的
-	// SETTINGS_MAX_FIELD_SECTION_SIZE）。对齐 Caddy 默认 16KiB，不能与 H1/H2 的
-	// 32KiB 共用：两个上限分别出现在各自的 SETTINGS 里，是独立的指纹。
+	// SETTINGS_MAX_FIELD_SECTION_SIZE）。与 H1/H2 独立配置：两个上限分别出现在各自的
+	// SETTINGS 里，是独立的指纹。
 	HTTP3ServerMaxHeaderBytes = 16 << 10
 
 	// HTTP2ServerMaxConcurrentStreams 不开放配置：它是 SETTINGS 里可被动的指纹，而客户端用

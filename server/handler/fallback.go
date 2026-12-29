@@ -14,7 +14,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/stats"
@@ -295,8 +294,8 @@ const (
 	ctxOrigAcceptEncoding
 )
 
-// 模式配置与部署级身份在构造完成后只读，可以并发服务请求；运行期可变状态是有界的生成页
-// 缓存（cacheMu 保护）与多区间响应的分隔串编号。
+// 模式配置与部署级身份在构造完成后只读，可以并发服务请求；运行期可变状态只有有界的
+// 生成页缓存（cacheMu 保护）。
 type Fallback struct {
 	dep *deployment
 
@@ -310,9 +309,6 @@ type Fallback struct {
 	cacheMu    sync.Mutex
 	cache      map[string][]byte
 	cacheCount int
-
-	// boundary 是多区间响应的分隔串编号：nginx 的临时编号只在 multipart 应答里递增。
-	boundary atomic.Uint64
 }
 
 // PreserveHost 与 CDNDomains 只在反向代理模式下生效。
@@ -534,68 +530,72 @@ func (fb *Fallback) Serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 自动生成模式只像一台静态站：GET/HEAD/POST 之外统一 405，与路径无关，任何端点都不会显得特殊。
-	if m := r.Method; m != http.MethodGet && m != http.MethodHead && m != http.MethodPost {
-		serveReject(w, http.StatusMethodNotAllowed)
-		return
-	}
-
-	// 页面头部声明过的图标必须真的存在，否则引用本身就是"本站没有静态资源"的证据。
-	if path == fb.dep.faviconPath || path == "/favicon.ico" {
-		fb.serveFavicon(w, r)
-		return
-	}
-
-	// 自动生成页走完整的 HTTP 真实性层：未知路径返回 404，并补齐 ETag/Last-Modified/条件请求。
-	fb.serveGeneratedPage(w, r, path)
+	fb.serveAuto(w, r, path)
 }
 
 // 固定 200 与 Content-Type，不注入任何部署级元信息。
 func writeRawFallback(w http.ResponseWriter, content []byte) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Server", "nginx")
 	w.WriteHeader(http.StatusOK)
 	w.Write(content) //nolint:errcheck
 }
 
-// 补齐真实静态站点会有的响应头与条件请求语义。
+// 自动生成模式按 Caddy file_server 的顺序处理：资源存在性先于方法检查，页面按普通文件
+// 对待，非根路径的尾斜杠是 404。未知路径不因 Accept 不同而改变状态。
+func (fb *Fallback) serveAuto(w http.ResponseWriter, r *http.Request, path string) {
+	if !fb.hasGeneratedResource(path) {
+		serveReject(w, http.StatusNotFound)
+		return
+	}
+
+	if raw := r.URL.Path; raw != "/" && strings.HasSuffix(raw, "/") {
+		serveReject(w, http.StatusNotFound)
+		return
+	}
+
+	if path == fb.dep.faviconPath || path == "/favicon.ico" {
+		fb.serveFavicon(w, r, path)
+		return
+	}
+	fb.serveGeneratedPage(w, r, path)
+}
+
+func (fb *Fallback) hasGeneratedResource(path string) bool {
+	return path == fb.dep.faviconPath || path == "/favicon.ico" || detectPageType(path) != "generic"
+}
+
+// 内部文件名只供 MIME 判定，公开路径仍由请求 URL 决定。
+func generatedFileName(path string) string {
+	if path == "/" {
+		return "index.html"
+	}
+	return baseName(path) + ".html"
+}
+
+func baseName(path string) string {
+	if _, name, ok := strings.CutLast(path, "/"); ok {
+		return name
+	}
+	return path
+}
+
+// 页面与图标共用标准库的静态文件语义，只有内容与 MIME 名称不同。
 func (fb *Fallback) serveGeneratedPage(w http.ResponseWriter, r *http.Request, path string) {
-	res := fallbackResource{
-		body:         fb.getOrRenderHTML(path),
-		contentType:  "text/html; charset=utf-8",
-		lastModified: fb.dep.lastModified,
-		status:       generatedStatus(r, path),
-		boundary:     &fb.boundary,
+	res := caddyStaticResource{
+		name:    generatedFileName(path),
+		body:    fb.getOrRenderHTML(path),
+		modTime: fb.dep.lastModified,
 	}
-	if body := serveFallbackResource(w, r, res); body != nil {
-		w.Write(body) //nolint:errcheck
-	}
+	serveCaddyStatic(w, r, res)
 }
 
-// 图标与页面共用同一层 HTTP 语义，只有内容类型不同。
-func (fb *Fallback) serveFavicon(w http.ResponseWriter, r *http.Request) {
-	res := fallbackResource{
-		body:         fb.dep.favicon,
-		contentType:  "image/x-icon",
-		lastModified: fb.dep.lastModified,
-		status:       http.StatusOK,
-		boundary:     &fb.boundary,
+func (fb *Fallback) serveFavicon(w http.ResponseWriter, r *http.Request, path string) {
+	res := caddyStaticResource{
+		name:    baseName(path),
+		body:    fb.dep.favicon,
+		modTime: fb.dep.lastModified,
 	}
-	if body := serveFallbackResource(w, r, res); body != nil {
-		w.Write(body) //nolint:errcheck
-	}
-}
-
-// 浏览器式的内容请求（Accept 含 text/html）命中未知路径时返回 404：对随机 URL 一律回 200
-// 首页本身就是可观测的伪装特征。非内容请求保持 200，改变响应形状会影响客户端探测降级。
-func generatedStatus(r *http.Request, path string) int {
-	if detectPageType(path) != "generic" {
-		return http.StatusOK
-	}
-	if strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/html") {
-		return http.StatusNotFound
-	}
-	return http.StatusOK
+	serveCaddyStatic(w, r, res)
 }
 
 func (fb *Fallback) getOrRenderHTML(path string) []byte {
