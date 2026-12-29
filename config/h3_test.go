@@ -37,7 +37,7 @@ func TestH3ServerCaddyDefaults(t *testing.T) {
 	require.Equal(t, 768<<10, HTTP3ServerInitialConnRecvWindow, "initial connection receive window = %d, want 768KiB (Caddy/quic-go default)", HTTP3ServerInitialConnRecvWindow)
 	require.Equal(t, 1200, HTTP3ServerInitialPacketSize, "initial packet size = %d, want 1200 (Caddy/quic-go initial size)", HTTP3ServerInitialPacketSize)
 	require.Equal(t, 16<<10, HTTP3ServerMaxHeaderBytes, "HTTP/3 max field section size = %d, want 16KiB (Caddy default)", HTTP3ServerMaxHeaderBytes)
-	require.Equal(t, 32<<10, ServerMaxHeaderBytes, "H1/H2 max header bytes = %d, want 32KiB and independent of HTTP/3", ServerMaxHeaderBytes)
+	require.Equal(t, 16<<10, ServerMaxHeaderBytes, "H1/H2 max header bytes = %d, want 16KiB (Caddy default)", ServerMaxHeaderBytes)
 }
 
 // upgraded 复核间隔与修复型 RTT 下限是流量与升级倾向的取舍旋钮，显式钉住避免误改。

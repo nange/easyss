@@ -49,13 +49,13 @@ func TestServeFallback_SamePathSameContent(t *testing.T) {
 	assert.Equal(t, rec1.Body.String(), rec2.Body.String(), "same path returned different content")
 }
 
-// 未认证客户端可以用任意唯一路径填充生成页缓存：路径不设上限时，320 条请求行上限（32KB）
-// 量级的 key 仍能让进程常驻约 10MB。
+// 未认证客户端可以用任意唯一路径填充生成页缓存：路径不设上限时，320 条请求行上限
+// 量级的 key 仍能让进程常驻约 10MB。路径落在已存在的页面族下，仍会进入渲染与缓存。
 func TestServeFallback_LongPathDoesNotAmplifyCache(t *testing.T) {
 	fb := newTestFallback(t)
 	filler := strings.Repeat("z", 8192)
 	for i := range maxCachedFallbackPages {
-		path := "/" + strconv.Itoa(i) + filler
+		path := "/about/" + strconv.Itoa(i) + filler
 		fb.Serve(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, path, nil))
 	}
 

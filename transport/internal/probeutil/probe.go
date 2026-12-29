@@ -80,9 +80,13 @@ func ClassifyError(err error) Outcome {
 	case errors.Is(err, context.Canceled):
 		return OutcomeInconclusive
 	case transport.IsHandshakeRejected(err):
-		var rejected *transport.HandshakeRejectedError
-		if errors.As(err, &rejected) && rejected.StatusCode == http.StatusTooManyRequests {
-			return OutcomeRateLimited
+		if rejected, ok := errors.AsType[*transport.HandshakeRejectedError](err); ok {
+			switch rejected.StatusCode {
+			case http.StatusNotFound, http.StatusMethodNotAllowed:
+				return OutcomeUnsupported
+			case http.StatusTooManyRequests:
+				return OutcomeRateLimited
+			}
 		}
 		return OutcomeFailed
 	default:
@@ -99,10 +103,17 @@ const (
 	ResponseInconclusive
 )
 
-// ClassifyResponse 校验状态码、载荷类型与 Content-Length 护栏。长度不可知或越界只说明这次
-// 拿不到可测载荷，不足以断定端点不存在（unsupported 是永久结论）。
+// ClassifyResponse 校验状态码、载荷类型与 Content-Length 护栏。404/405 说明探针端点不可用；
+// 其他非 200、长度不可知或越界只说明这次拿不到可测载荷，不足以断定端点不存在。
 func ClassifyResponse(resp *http.Response) ResponseClass {
-	if resp == nil || resp.StatusCode != http.StatusOK {
+	if resp == nil {
+		return ResponseInconclusive
+	}
+	switch resp.StatusCode {
+	case http.StatusNotFound, http.StatusMethodNotAllowed:
+		return ResponseUnsupported
+	case http.StatusOK:
+	default:
 		return ResponseInconclusive
 	}
 	if !IsPayloadContentType(resp.Header.Get("Content-Type")) {

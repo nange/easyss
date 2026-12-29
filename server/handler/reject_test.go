@@ -114,7 +114,7 @@ func newRejectHandlerWith(deps *outboundDeps, handshakeTimeout time.Duration) ht
 }
 
 // TestServeHTTP_HandshakeTimeout408 验证从未完整到达的 bootstrap 记录会得到
-// 408 Request Timeout（nginx 风格），而不是会污染合法客户端记录流的伪装 200 页面。
+// Caddy 默认的空 408，而不是会污染合法客户端记录流的伪装 200 页面。
 func TestServeHTTP_HandshakeTimeout408(t *testing.T) {
 	srv := newRejectTestServer(t, newRejectHandler(150*time.Millisecond))
 	tr := newRejectTestClient(t)
@@ -129,14 +129,13 @@ func TestServeHTTP_HandshakeTimeout408(t *testing.T) {
 
 	require.Equal(t, http.StatusRequestTimeout, resp.StatusCode,
 		"timed-out handshake should be answered with 408, body: %s", body)
-	require.Equal(t, "nginx", resp.Header.Get("Server"), "reject responses must carry the nginx Server header")
-	require.Equal(t, "text/html", resp.Header.Get("Content-Type"))
-	require.Contains(t, string(body), "408 Request Time-out", "expected the nginx error page, got: %s", body)
+	require.Empty(t, resp.Header.Get("Content-Type"), "408 must not carry an error-page Content-Type")
+	require.Empty(t, body, "408 must have an empty body")
 }
 
-// TestServeHTTP_DecryptFailureKeepsFallback 验证无密钥请求（bootstrap 解密失败）
-// 仍会得到伪装成普通站点的 200 首页，使探测服务器与浏览普通网站无法区分。
-func TestServeHTTP_DecryptFailureKeepsFallback(t *testing.T) {
+// TestServeHTTP_DecryptFailureFallsBack 验证无密钥请求（bootstrap 解密失败）得到普通
+// 静态站面对未知路径时的空 404，不泄露解密失败这一原因。
+func TestServeHTTP_DecryptFailureFallsBack(t *testing.T) {
 	srv := newRejectTestServer(t, newRejectHandler(time.Second))
 	tr := newRejectTestClient(t)
 
@@ -145,15 +144,14 @@ func TestServeHTTP_DecryptFailureKeepsFallback(t *testing.T) {
 	resp, body := postBootstrap(t, tr, srv.URL+config.EndpointTCP,
 		saltToB64(salt), bytes.NewReader(bytes.Repeat([]byte{0xAB}, 128)))
 
-	require.Equal(t, http.StatusOK, resp.StatusCode,
-		"decrypt failure should keep the 200 fallback page")
-	require.True(t, bytes.Contains(body, []byte("<!DOCTYPE html>")),
-		"expected fallback HTML body, got: %s", body)
+	require.Equal(t, http.StatusNotFound, resp.StatusCode,
+		"decrypt failure should look like a missing static path")
+	require.Empty(t, body, "404 must have an empty body")
 }
 
 // TestServeHTTP_ReplaySaltIsRejected 验证重放的 salt 不会被接受，但响应降级成与"没有密钥"
-// 相同的回退页：可区分的状态码（第二次 400）本身就是两个请求就能完成的探测特征。这里用真实
-// 握手区分两条分支：第一次 octet-stream，第二次 HTML。
+// 相同的未知路径 404：可区分的状态码（第二次 400）本身就是两个请求就能完成的探测特征。
+// 这里用真实握手区分两条分支：第一次 octet-stream，第二次空 404。
 func TestServeHTTP_ReplaySaltIsRejected(t *testing.T) {
 	srv := newRejectTestServer(t, newRejectHandlerWith(newStubbedDeps(), time.Second))
 	tr := newRejectTestClient(t)
@@ -167,10 +165,9 @@ func TestServeHTTP_ReplaySaltIsRejected(t *testing.T) {
 	require.Equal(t, "application/octet-stream", resp1.Header.Get("Content-Type"))
 
 	resp2, body2 := postBootstrap(t, tr, srv.URL+config.EndpointTCP, saltB64, bytes.NewReader(body))
-	require.Equal(t, http.StatusOK, resp2.StatusCode,
+	require.Equal(t, http.StatusNotFound, resp2.StatusCode,
 		"a replayed salt must not answer differently from a request without the key")
-	require.True(t, bytes.Contains(body2, []byte("<!DOCTYPE html>")),
-		"expected the fallback page, got: %s", body2)
+	require.Empty(t, body2, "404 must have an empty body")
 }
 
 // TestServeHTTP_StalledBodyThenReplayIsIndistinguishable 固定 salt 记录的写入时机：只等到 408 的
@@ -237,9 +234,8 @@ func TestServeHTTP_ReplaySaltNonCanonicalRejected(t *testing.T) {
 
 	resp2, body2 := postBootstrap(t, tr, srv.URL+config.EndpointTCP,
 		nonCanonicalSalt(t, saltB64), bytes.NewReader(body))
-	require.Equal(t, http.StatusOK, resp2.StatusCode)
-	require.True(t, bytes.Contains(body2, []byte("<!DOCTYPE html>")),
-		"the same salt in another encoding must be rejected as a replay, got: %s", body2)
+	require.Equal(t, http.StatusNotFound, resp2.StatusCode)
+	require.Empty(t, body2, "the same salt in another encoding must be rejected as a replay")
 }
 
 // TestServeHTTP_RepeatedNoKeyRequestIsIndistinguishable 固定 M-4 的核心结论：同一请求连发两次
@@ -256,12 +252,13 @@ func TestServeHTTP_RepeatedNoKeyRequestIsIndistinguishable(t *testing.T) {
 	resp1, body1 := postBootstrap(t, tr, srv.URL+config.EndpointTCP, saltB64, bytes.NewReader(payload))
 	resp2, body2 := postBootstrap(t, tr, srv.URL+config.EndpointTCP, saltB64, bytes.NewReader(payload))
 
-	require.Equal(t, http.StatusOK, resp1.StatusCode)
+	require.Equal(t, http.StatusNotFound, resp1.StatusCode)
 	require.Equal(t, resp1.StatusCode, resp2.StatusCode)
 	require.Equal(t, resp1.Header.Get("Content-Type"), resp2.Header.Get("Content-Type"))
 	require.Equal(t, resp1.Header.Get("ETag"), resp2.Header.Get("ETag"))
 	require.Equal(t, resp1.Header.Get("Content-Length"), resp2.Header.Get("Content-Length"))
 	require.Equal(t, body1, body2)
+	require.Empty(t, body1, "unknown-path fallback must have an empty body")
 }
 
 // TestServeHTTP_EndpointMismatch404 验证 proto 与请求的端点路径不匹配的合法握手会被 404 拒绝。

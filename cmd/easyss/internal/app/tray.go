@@ -225,11 +225,11 @@ func (a *trayApp) handshakeRecovered() {
 func friendlyHandshakeReject(kind proxy.HandshakeRejectKind) string {
 	switch kind {
 	case proxy.RejectNotTunnel:
-		return "服务端拒绝握手：返回的是网页而不是隧道，多因客户端 password 与服务端不一致，" +
-			"或服务器地址/端口不对。详见日志。"
-	case proxy.RejectEndpointMismatch:
-		return "服务端拒绝握手：端点不匹配，可能是客户端与服务端版本不一致，" +
-			"或该地址不是 Easyss 服务端。详见日志。"
+		return "服务端拒绝握手：返回的是网页而不是隧道，可能地址/端口指向了其他站点，" +
+			"或旧版服务端用网页回退口令错误。请检查地址与口令，详见日志。"
+	case proxy.RejectNotFound:
+		return "服务端返回 404：无法确定是口令不匹配、端点/版本不一致，还是地址不是 Easyss " +
+			"服务端；请同时检查 password、地址与版本。详见日志。"
 	case proxy.RejectMethodNotAllowed:
 		return "服务端拒绝握手：服务端不允许客户端使用的加密方法，" +
 			"请检查 server.allowed_methods 与客户端 method。详见日志。"

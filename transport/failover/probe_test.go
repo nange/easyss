@@ -120,8 +120,18 @@ func TestProbeTransportClassifiesFailures(t *testing.T) {
 			want:   probeRateLimited,
 		},
 		{
-			name:   "rejected",
+			name:   "missing endpoint",
 			stream: &probeTestStream{awaitErr: &transport.HandshakeRejectedError{StatusCode: 404, Status: "404"}},
+			want:   probeUnsupported,
+		},
+		{
+			name:   "method unsupported",
+			stream: &probeTestStream{awaitErr: &transport.HandshakeRejectedError{StatusCode: http.StatusMethodNotAllowed, Status: "405"}},
+			want:   probeUnsupported,
+		},
+		{
+			name:   "rejected",
+			stream: &probeTestStream{awaitErr: &transport.HandshakeRejectedError{StatusCode: http.StatusBadRequest, Status: "400"}},
 			want:   probeFailed,
 		},
 		{

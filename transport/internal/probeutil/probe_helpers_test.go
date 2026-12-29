@@ -60,6 +60,8 @@ func TestClassifyError(t *testing.T) {
 		{"ok", nil, OutcomeOK},
 		{"fallback page", &transport.ServerAnsweredWithPageError{ContentType: "text/html"}, OutcomeUnsupported},
 		{"wrong probe content type", &transport.ProbeContentTypeError{ContentType: "application/json"}, OutcomeUnsupported},
+		{"probe endpoint missing", &transport.HandshakeRejectedError{StatusCode: http.StatusNotFound}, OutcomeUnsupported},
+		{"probe method unsupported", &transport.HandshakeRejectedError{StatusCode: http.StatusMethodNotAllowed}, OutcomeUnsupported},
 		{"rate limited", &transport.HandshakeRejectedError{StatusCode: http.StatusTooManyRequests}, OutcomeRateLimited},
 		{"handshake rejected", &transport.HandshakeRejectedError{StatusCode: http.StatusBadRequest}, OutcomeFailed},
 		{"caller canceled", context.Canceled, OutcomeInconclusive},
@@ -92,6 +94,13 @@ func TestClassifyResponse(t *testing.T) {
 	{
 		got := ClassifyResponse(unsupported)
 		require.Equal(t, ResponseUnsupported, got, "ClassifyResponse(html) = %v, want Unsupported", got)
+	}
+	for _, resp := range []*http.Response{
+		{StatusCode: http.StatusNotFound, Header: ok.Header, ContentLength: MinBodySize},
+		{StatusCode: http.StatusMethodNotAllowed, Header: ok.Header, ContentLength: MinBodySize},
+	} {
+		got := ClassifyResponse(resp)
+		require.Equal(t, ResponseUnsupported, got, "ClassifyResponse(%+v) = %v, want Unsupported", resp, got)
 	}
 	for _, resp := range []*http.Response{
 		nil,

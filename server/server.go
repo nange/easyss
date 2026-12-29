@@ -432,11 +432,12 @@ func (s *Server) Start() error {
 	s.mux.Handle(config.EndpointICMP, proxyHandler)
 	s.mux.Handle(config.EndpointProbe, probeHandler)
 
-	srv := buildHTTPServer(cfg, tlsConfig, s.mux, timeout)
+	baseHandler := caddyServerHeaderHandler{next: s.mux}
+	srv := buildHTTPServer(cfg, tlsConfig, baseHandler, timeout)
 
 	var h3 *h3Runtime
 	if cfg.Transport.H3EnabledOrDefault() {
-		h3, err = s.initH3(tlsConfig, timeout)
+		h3, err = s.initH3(tlsConfig, timeout, baseHandler)
 		if err != nil {
 			if cfg.Transport.H3ExplicitlyEnabled() {
 				return err
@@ -449,7 +450,7 @@ func (s *Server) Start() error {
 			if altPort == 0 {
 				altPort = config.DefaultServerPort
 			}
-			srv.Handler = altSvcHandler{next: s.mux, port: altPort}
+			srv.Handler = altSvcHandler{next: baseHandler, port: altPort}
 		}
 	}
 
@@ -518,7 +519,7 @@ func listenTCP(addr string) (net.Listener, error) {
 
 // buildHTTPServer 的 HTTP/2 参数按上传吞吐量定尺寸：流级接收窗口决定单条上传流的在途数据量
 // （吞吐 ≈ 窗口/RTT），连接级窗口是每连接上界。这里只保留 0 值兜底。
-func buildHTTPServer(cfg *serverconfig.FileConfig, tlsConfig *tls.Config, mux *http.ServeMux, timeout time.Duration) *http.Server {
+func buildHTTPServer(cfg *serverconfig.FileConfig, tlsConfig *tls.Config, handler http.Handler, timeout time.Duration) *http.Server {
 	http2Cfg := &http.HTTP2Config{
 		MaxReadFrameSize:              effectiveH2(cfg.Transport.H2MaxFrameSize, config.HTTP2ServerMaxReadFrameSize),
 		MaxReceiveBufferPerConnection: effectiveH2(cfg.Transport.H2RecvBufConn, config.HTTP2ServerReceiveBufferPerConnection),
@@ -540,7 +541,7 @@ func buildHTTPServer(cfg *serverconfig.FileConfig, tlsConfig *tls.Config, mux *h
 	srv := &http.Server{
 		Addr:              cfg.Server.ListenAddr(),
 		TLSConfig:         tlsConfig,
-		Handler:           mux,
+		Handler:           handler,
 		ErrorLog:          stdErrorLog(),
 		Protocols:         &http.Protocols{},
 		HTTP2:             http2Cfg,
@@ -569,7 +570,7 @@ type h3Runtime struct {
 }
 
 // initH3 绑定 UDP 并构造与 TCP 共端口的 h3 server；失败时不发布任何字段。
-func (s *Server) initH3(tlsConfig *tls.Config, timeout time.Duration) (*h3Runtime, error) {
+func (s *Server) initH3(tlsConfig *tls.Config, timeout time.Duration, handler http.Handler) (*h3Runtime, error) {
 	cfg := s.cfg
 	srvCfg := cfg.Server
 	udpAddr, err := net.ResolveUDPAddr("udp", srvCfg.ListenAddr())
@@ -597,7 +598,7 @@ func (s *Server) initH3(tlsConfig *tls.Config, timeout time.Duration) (*h3Runtim
 	monitor := h3congestion.NewMonitor()
 	// TLSConfig 原样交给 http3.Server：它自行克隆并把 ALPN 换成 h3，TCP 侧的 ALPN 不受影响。
 	h3srv := &http3.Server{
-		Handler:   s.mux,
+		Handler:   handler,
 		TLSConfig: tlsConfig,
 		// HTTP/3 的 SETTINGS_MAX_FIELD_SECTION_SIZE 用独立上限，对齐 Caddy 的 16KiB。
 		MaxHeaderBytes: config.HTTP3ServerMaxHeaderBytes,
@@ -630,7 +631,18 @@ func (s *Server) initH3(tlsConfig *tls.Config, timeout time.Duration) (*h3Runtim
 	return &h3Runtime{server: h3srv, conn: conn, cc: cc, monitor: monitor}, nil
 }
 
-// altSvcHandler 把 TCP 响应指到同端口的 h3；h3 侧直接用裸 mux，避免 h3 响应自己声明自己。
+// caddyServerHeaderHandler 对应 Caddy HTTP server 在进入路由前设置 Server 头的位置。
+// 放在 TCP 与 H3 共用的入口，后续处理程序仍可按各自语义覆盖它。
+type caddyServerHeaderHandler struct {
+	next http.Handler
+}
+
+func (h caddyServerHeaderHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Server", "Caddy")
+	h.next.ServeHTTP(w, r)
+}
+
+// altSvcHandler 把 TCP 响应指到同端口的 h3；h3 侧直接使用入口 handler，避免 h3 响应自己声明自己。
 type altSvcHandler struct {
 	next http.Handler
 	port int

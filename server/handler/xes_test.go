@@ -48,7 +48,7 @@ func TestDecodeXESRejectsBeforeDecoding(t *testing.T) {
 	}
 }
 
-// 上限（MaxHeaderBytes）量级的 x-es 在握手与探测路径上都只算畸形头：得到伪装首页，而不是
+// 上限（MaxHeaderBytes）量级的 x-es 在握手与探测路径上都只算畸形头：得到空 404，而不是
 // 进入握手等待（408）或限流（429）。
 func TestOversizedXESHeaderFallsBack(t *testing.T) {
 	huge := strings.Repeat("A", config.ServerMaxHeaderBytes)
@@ -61,14 +61,14 @@ func TestOversizedXESHeaderFallsBack(t *testing.T) {
 	req.Header.Set("x-es", huge)
 	rec := httptest.NewRecorder()
 	proxy.ServeHTTP(rec, req)
-	requireFallbackHTML(t, rec)
+	requireFallback404(t, rec)
 
 	probe, _, _ := newTestProbeHandler(t)
 	probeReq := h2Request(http.MethodGet, "/v3/probe")
 	probeReq.Header.Set("x-es", huge)
 	probeRec := httptest.NewRecorder()
 	probe.ServeHTTP(probeRec, probeReq)
-	requireFallbackHTML(t, probeRec)
+	requireFallback404(t, probeRec)
 }
 
 // 22 与 crypto 层的 salt / 能力令牌编码长度同源：那边一改，长度预检查会把所有合法握手
@@ -85,11 +85,9 @@ func TestXESLengthMatchesCryptoSalt(t *testing.T) {
 	require.Len(t, token, xesSaltB64Len, "probe token is %d chars, x-es precheck expects %d", len(token), xesSaltB64Len)
 }
 
-func requireFallbackHTML(t *testing.T, rec *httptest.ResponseRecorder) {
+func requireFallback404(t *testing.T, rec *httptest.ResponseRecorder) {
 	t.Helper()
-	require.Equal(t, http.StatusOK, rec.Code, "status = %d, want 200 fallback", rec.Code)
-	{
-		ct := rec.Header().Get("Content-Type")
-		require.True(t, strings.HasPrefix(ct, "text/html"), "Content-Type = %q, want text/html fallback", ct)
-	}
+	require.Equal(t, http.StatusNotFound, rec.Code, "status = %d, want 404 fallback", rec.Code)
+	require.Empty(t, rec.Header().Get("Content-Type"), "404 Content-Type")
+	require.Empty(t, rec.Body.String(), "404 body")
 }

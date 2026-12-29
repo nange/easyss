@@ -490,7 +490,7 @@ func pickBuildTag(seed [32]byte) string {
 func newLastModified(seed [32]byte) time.Time {
 	r := gen(seed, "lastmod")
 	offset := time.Duration(r.IntN(90*24*3600)) * time.Second
-	return time.Now().Add(-offset).Truncate(time.Second)
+	return time.Now().Add(-offset)
 }
 
 // 完全是注释形式，不发起任何外部请求，只让页面带有真实站点常见的统计/构建痕迹。

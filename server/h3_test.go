@@ -31,12 +31,12 @@ func TestH3ServesFallbackPage(t *testing.T) {
 	t.Cleanup(func() { _ = tr.Close() })
 	client := &http.Client{Transport: tr, Timeout: 10 * time.Second}
 
-	resp := getWithRetry(t, client, fmt.Sprintf("https://127.0.0.1:%d/some-unknown-path", port))
+	resp := getWithRetry(t, client, fmt.Sprintf("https://127.0.0.1:%d/about", port))
 	defer resp.Body.Close() //nolint:errcheck
 
-	// 不带 Accept: text/html 的请求走"随机 URL 回首页"路径，正是伪装页想对外表现的样子。
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	require.Contains(t, resp.Header.Get("Content-Type"), "text/html")
+	require.Equal(t, "Caddy", resp.Header.Get("Server"))
 }
 
 // TestAltSvcAdvertisedOverTCP 守住 Alt-Svc 里的端口与真实监听端口一致：写错端口时
@@ -48,10 +48,11 @@ func TestAltSvcAdvertisedOverTCP(t *testing.T) {
 	t.Cleanup(tr.CloseIdleConnections)
 	client := &http.Client{Transport: tr, Timeout: 10 * time.Second}
 
-	resp := getWithRetry(t, client, fmt.Sprintf("https://127.0.0.1:%d/any-path", port))
+	resp := getWithRetry(t, client, fmt.Sprintf("https://127.0.0.1:%d/", port))
 	defer resp.Body.Close() //nolint:errcheck
 
 	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Equal(t, "Caddy", resp.Header.Get("Server"))
 	require.Contains(t, resp.Header.Get("Alt-Svc"), fmt.Sprintf(`h3=":%d"`, port))
 }
 
@@ -200,9 +201,10 @@ func TestH3ExplicitlyDisabled(t *testing.T) {
 
 	tr := &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}} //nolint:gosec // 测试专用的自签名证书
 	t.Cleanup(tr.CloseIdleConnections)
-	resp := getWithRetry(t, &http.Client{Transport: tr, Timeout: 10 * time.Second}, fmt.Sprintf("https://127.0.0.1:%d/any-path", port))
+	resp := getWithRetry(t, &http.Client{Transport: tr, Timeout: 10 * time.Second}, fmt.Sprintf("https://127.0.0.1:%d/", port))
 	defer resp.Body.Close() //nolint:errcheck
 	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Equal(t, "Caddy", resp.Header.Get("Server"))
 	require.Empty(t, resp.Header.Get("Alt-Svc"))
 
 	srv.mu.Lock()
@@ -241,9 +243,10 @@ func TestH3BindFailureDegradesByDefault(t *testing.T) {
 
 	tr := &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}} //nolint:gosec // 测试专用的自签名证书
 	t.Cleanup(tr.CloseIdleConnections)
-	resp := getWithRetry(t, &http.Client{Transport: tr, Timeout: 10 * time.Second}, fmt.Sprintf("https://127.0.0.1:%d/any-path", port))
+	resp := getWithRetry(t, &http.Client{Transport: tr, Timeout: 10 * time.Second}, fmt.Sprintf("https://127.0.0.1:%d/", port))
 	defer resp.Body.Close() //nolint:errcheck
 	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Equal(t, "Caddy", resp.Header.Get("Server"))
 	require.Empty(t, resp.Header.Get("Alt-Svc"))
 
 	srv.mu.Lock()
