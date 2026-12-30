@@ -73,6 +73,43 @@ func TestUpgradeAwaitConnectionFailureRequestsUrgentProbe(t *testing.T) {
 	require.NoError(t, stream.Close())
 }
 
+func TestUpgradeBootstrapWriteConnectionFailureRequestsUrgentProbe(t *testing.T) {
+	tests := []struct {
+		name   string
+		stream *fakeStream
+	}{
+		{
+			name: "connection failure",
+			stream: &fakeStream{
+				writeErr:    confirmedConnectionFailure(errors.New("connection lost")),
+				rawWriteErr: true,
+			},
+		},
+		{
+			name:   "path unavailable",
+			stream: &fakeStream{writeErr: errors.New("path unavailable")},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newUpgradeHarness(t)
+			h.startUpgraded(t, time.Now())
+			h.secondary.stream = tt.stream
+
+			stream, err := h.tr.Open(context.Background(), transport.OpenRequest{})
+			require.NoError(t, err)
+			_, err = stream.Write([]byte("bootstrap"))
+			require.Error(t, err)
+
+			h.tr.ctl.mu.Lock()
+			pending := h.tr.ctl.st.probeUrgentPending
+			h.tr.ctl.mu.Unlock()
+			require.True(t, pending, "a bootstrap write connection failure must request an attribution probe")
+			require.NoError(t, stream.Close())
+		})
+	}
+}
+
 func TestUpgradeConfigRejectionDoesNotRequestUrgentProbe(t *testing.T) {
 	h := newUpgradeHarness(t)
 	h.startUpgraded(t, time.Now())

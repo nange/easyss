@@ -454,7 +454,13 @@ func (s *watchAttempt) Write(p []byte) (int, error) {
 		if s.onWriteError != nil {
 			s.onWriteError(err)
 		}
-		s.reportRescue(false)
+		if s.onH3Failure != nil &&
+			(transport.IsConnectionFailure(err) || errors.Is(err, transport.ErrPathUnavailable) ||
+				errors.Is(err, transport.ErrInternalDialTimeout)) {
+			s.reportHardFailure(err)
+		} else {
+			s.reportRescue(false)
+		}
 		// 首记录都写不出去，说明这一代连接建不起来。报成 io.ErrClosedPipe 让会话层换一条流
 		// 重试；是否切到 h3 由传输层路径探针与 failover 决定。错误原文保留在包装里。
 		return n, fmt.Errorf("%w: %w", io.ErrClosedPipe, err)
