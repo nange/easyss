@@ -965,3 +965,109 @@ func TestRetiredSentinelTakesPrecedenceOverConnectionFailureWrapper(t *testing.T
 	require.Equal(t, pathHealthy, state, "pool retirement is not connection-level evidence")
 	lease.Release()
 }
+
+func TestHandshakeTimeoutRetiresGenerationAndReturnsError(t *testing.T) {
+	t.Parallel()
+	f := &scriptedFactory{newFn: func(i int) *scriptedGeneration {
+		return newScriptedGeneration(func(*http.Request) (*http.Response, error) {
+			if i == 0 {
+				return &http.Response{
+					StatusCode: http.StatusRequestTimeout,
+					Status:     "408 Request Timeout",
+					Body:       io.NopCloser(strings.NewReader("")),
+				}, nil
+			}
+			return okResponse(io.NopCloser(strings.NewReader("ok"))), nil
+		})
+	}}
+	trAny, err := NewH2(H2Config{
+		Priority:  PoolConfig{NewGeneration: f.New, MaxGenerations: 1},
+		ServerURL: "https://example.test",
+	})
+	require.NoError(t, err)
+	tr := trAny.(*Transport)
+	t.Cleanup(func() { _ = tr.Close() })
+
+	first, err := tr.Open(context.Background(), transport.OpenRequest{Endpoint: config.EndpointTCP})
+	require.NoError(t, err)
+	err = first.AwaitResponse(context.Background())
+	var rejected *transport.HandshakeRejectedError
+	require.ErrorAs(t, err, &rejected)
+	require.Equal(t, http.StatusRequestTimeout, rejected.StatusCode)
+	require.NoError(t, first.Close())
+	require.Eventually(t, func() bool { return f.gen(0).closes.Load() == 1 }, time.Second, time.Millisecond,
+		"a 408 must retire the generation after its lease is released")
+
+	second, err := tr.Open(context.Background(), transport.OpenRequest{Endpoint: config.EndpointTCP})
+	require.NoError(t, err)
+	require.NoError(t, second.AwaitResponse(context.Background()))
+	require.Len(t, f.snapshot(), 2, "the next request must open a fresh generation")
+	require.NoError(t, second.Close())
+}
+
+func TestNonTimeoutHandshakeRejectionKeepsGeneration(t *testing.T) {
+	t.Parallel()
+	f := &scriptedFactory{newFn: func(int) *scriptedGeneration {
+		return newScriptedGeneration(func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusNotFound,
+				Status:     "404 Not Found",
+				Body:       io.NopCloser(strings.NewReader("")),
+			}, nil
+		})
+	}}
+	trAny, err := NewH2(H2Config{
+		Priority:  PoolConfig{NewGeneration: f.New, MaxGenerations: 1},
+		ServerURL: "https://example.test",
+	})
+	require.NoError(t, err)
+	tr := trAny.(*Transport)
+	t.Cleanup(func() { _ = tr.Close() })
+
+	first, err := tr.Open(context.Background(), transport.OpenRequest{Endpoint: config.EndpointTCP})
+	require.NoError(t, err)
+	require.NoError(t, first.AwaitResponse(context.Background()), "non-timeout handshake rejections stay deferred to first read")
+	_, err = first.Read(make([]byte, 1))
+	var rejected *transport.HandshakeRejectedError
+	require.ErrorAs(t, err, &rejected)
+	require.Equal(t, http.StatusNotFound, rejected.StatusCode)
+	require.NoError(t, first.Close())
+
+	second, err := tr.Open(context.Background(), transport.OpenRequest{Endpoint: config.EndpointTCP})
+	require.NoError(t, err)
+	require.NoError(t, second.AwaitResponse(context.Background()))
+	require.Len(t, f.snapshot(), 1, "a configuration rejection must not retire the generation")
+	require.NoError(t, second.Close())
+}
+
+func TestReadConnectionFailurePreservesMarkerAndRetiresGeneration(t *testing.T) {
+	t.Parallel()
+	cause := errors.New("connection lost")
+	f := &scriptedFactory{newFn: func(int) *scriptedGeneration {
+		return newScriptedGeneration(func(*http.Request) (*http.Response, error) {
+			return okResponse(io.NopCloser(failureReader{err: &transport.ConnectionFailureError{Cause: cause}})), nil
+		})
+	}}
+	trAny, err := NewH2(H2Config{
+		Priority:  PoolConfig{NewGeneration: f.New, MaxGenerations: 1},
+		ServerURL: "https://example.test",
+	})
+	require.NoError(t, err)
+	tr := trAny.(*Transport)
+	t.Cleanup(func() { _ = tr.Close() })
+
+	attempt, err := tr.Open(context.Background(), transport.OpenRequest{Endpoint: config.EndpointTCP})
+	require.NoError(t, err)
+	require.NoError(t, attempt.AwaitResponse(context.Background()))
+	_, err = attempt.Read(make([]byte, 1))
+	require.Error(t, err)
+	require.True(t, transport.IsConnectionFailure(err), "read error must keep its connection-failure marker")
+	require.ErrorIs(t, err, cause)
+	require.True(t, tr.pools[0].pool.Snapshot().Generations[0].Sealed,
+		"a confirmed connection failure must seal the generation")
+	require.NoError(t, attempt.Close())
+}
+
+type failureReader struct{ err error }
+
+func (r failureReader) Read([]byte) (int, error) { return 0, r.err }

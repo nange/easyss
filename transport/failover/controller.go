@@ -280,6 +280,7 @@ type attemptOutcome struct {
 	kind  outcomeKind
 	stamp routeStamp
 	ok    bool
+	hard  bool
 	cause error
 }
 type outcomeKind uint8
@@ -805,6 +806,10 @@ func (c *controller) reportRescue(stamp routeStamp, ok bool) {
 
 func (c *controller) reportUpgradeResult(stamp routeStamp, ok bool) {
 	c.sendWithEnv(attemptOutcome{kind: outcomeUpgrade, stamp: stamp, ok: ok}, c.observe(c.clock.Now()))
+}
+
+func (c *controller) reportUpgradeHardFailure(stamp routeStamp) {
+	c.sendWithEnv(attemptOutcome{kind: outcomeUpgrade, stamp: stamp, hard: true}, c.observe(c.clock.Now()))
 }
 
 func (c *controller) reportH3Unavailable(cause error) {

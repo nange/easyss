@@ -409,6 +409,11 @@ func (t *Transport) runRoundTrip(req *http.Request, lease *Lease, probe bool) (*
 	if resp.StatusCode != http.StatusOK {
 		rejectErr := &transport.HandshakeRejectedError{StatusCode: resp.StatusCode, Status: resp.Status}
 		_ = resp.Body.Close()
+		if transport.IsHandshakeTimeout(rejectErr) {
+			// 服务端已收到请求头却等不到首记录，说明这条连接的首记录发送路径已经失效；
+			// 只结束当前流会让后续新流继续落回同一代，必须封存本代。
+			lease.Retire(false)
+		}
 		return nil, rejectErr
 	}
 	if isWebPageResponse(resp.Header.Get("Content-Type")) {
@@ -424,8 +429,9 @@ func (t *Transport) runRoundTrip(req *http.Request, lease *Lease, probe bool) (*
 	return resp, nil
 }
 
-// observeStreamError 把适配器确认的连接级错误留在传输层：封存这一代、触发路径探针，
-// 但对上层只暴露原始错误或探针确认后的 ErrPathUnavailable，避免 failover 凭单流错误切路径。
+// observeStreamError 把适配器确认的连接级错误留在传输层：封存这一代、触发路径探针；
+// 上层保留 ConnectionFailureError 标记，只有路径探针确认不可用时才追加 ErrPathUnavailable，
+// 避免 failover 凭单流错误直接切路径。
 func (t *Transport) observeStreamError(lease *Lease, err error) error {
 	if err == nil {
 		return nil
@@ -437,10 +443,6 @@ func (t *Transport) observeStreamError(lease *Lease, err error) error {
 	if transport.IsConnectionFailure(err) || errors.Is(err, transport.ErrInternalDialTimeout) {
 		t.path.noteFailure()
 		lease.Retire(false)
-		var cf *transport.ConnectionFailureError
-		if errors.As(err, &cf) && cf.Cause != nil {
-			err = cf.Cause
-		}
 		if t.path.isDown() {
 			return fmt.Errorf("%w: %w", transport.ErrPathUnavailable, err)
 		}

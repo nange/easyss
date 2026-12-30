@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -13,6 +14,16 @@ import (
 func TestDeliveryOutcomeZeroValueIsSentUnknown(t *testing.T) {
 	var zero DeliveryOutcome
 	require.Equal(t, DeliverySentUnknown, zero, "zero DeliveryOutcome = %d, want DeliverySentUnknown (%d)", zero, DeliverySentUnknown)
+}
+
+func TestIsHandshakeTimeout(t *testing.T) {
+	timeout := &HandshakeRejectedError{StatusCode: http.StatusRequestTimeout, Status: "408 Request Timeout"}
+	notFound := &HandshakeRejectedError{StatusCode: http.StatusNotFound, Status: "404 Not Found"}
+	require.True(t, IsHandshakeTimeout(timeout), "408 must be classified as a handshake timeout")
+	require.True(t, IsHandshakeTimeout(fmt.Errorf("read first record: %w", timeout)), "wrapped 408 must be classified")
+	require.False(t, IsHandshakeTimeout(notFound), "404 must not be classified as a handshake timeout")
+	require.False(t, IsHandshakeTimeout(context.DeadlineExceeded), "unrelated errors must not be classified")
+	require.False(t, IsHandshakeTimeout(nil), "nil must not be classified")
 }
 
 func TestClassifyDelivery(t *testing.T) {
