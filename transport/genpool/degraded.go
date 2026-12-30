@@ -134,7 +134,7 @@ func (p *pool) acquireProbeOn(g *generation) (*Lease, bool) {
 		p.degradedProbeUnsupported.Load() {
 		return nil, false
 	}
-	p.takeLeaseLocked(g, true)
+	p.takeLeaseLocked(g, true, "")
 	return &Lease{pool: p, gen: g, probe: true}, true
 }
 

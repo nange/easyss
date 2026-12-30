@@ -138,7 +138,7 @@ func (t *Transport) Open(ctx context.Context, req transport.OpenRequest) (transp
 		idx = 1
 	}
 	np := t.pools[idx]
-	lease, created, err := np.pool.Acquire(ctx, req.Probe)
+	lease, created, err := np.pool.acquire(ctx, req.Probe, req.Target)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
@@ -234,6 +234,7 @@ func (t *Transport) Stats() transport.TransportStats {
 		ts.H3ActiveStreams = snap.Active
 		ts.H3Conns = snap.Conns
 		ts.H3ConnsStatus = ts.PriorityConnsStatus
+		ts.H3ExpiringTargets = formatExpiringTargets(snap)
 		ts.H3State = diag.H3StateActive
 		ts.H3Congestion = t.h3Congestion()
 	} else {
@@ -241,12 +242,15 @@ func (t *Transport) Stats() transport.TransportStats {
 		ts.PriorityActiveStreams = priority.Active
 		ts.PriorityConns = priority.Conns
 		ts.PriorityConnsStatus = formatStatus(priority)
+		var bulk *Snapshot
 		if len(t.pools) > 1 {
-			bulk := t.pools[1].pool.Snapshot()
-			ts.BulkActiveStreams = bulk.Active
-			ts.BulkConns = bulk.Conns
-			ts.BulkConnsStatus = formatStatus(bulk)
+			snap := t.pools[1].pool.Snapshot()
+			bulk = &snap
+			ts.BulkActiveStreams = snap.Active
+			ts.BulkConns = snap.Conns
+			ts.BulkConnsStatus = formatStatus(snap)
 		}
+		ts.H2ExpiringTargets = formatH2ExpiringTargets(priority, bulk)
 		ts.Conns = ts.PriorityConns + ts.BulkConns
 		ts.ActiveStreams = ts.PriorityActiveStreams + ts.BulkActiveStreams
 	}
@@ -341,6 +345,48 @@ func formatStatus(snap Snapshot) string {
 	}
 	b.WriteByte(']')
 	return b.String()
+}
+
+// formatExpiringTargets 列出已封存代上仍未结束的业务流目标，同一目标多条流各列一项。
+func formatExpiringTargets(snap Snapshot) string {
+	return joinTargetEntries(expiringTargetEntries("", snap))
+}
+
+// formatH2ExpiringTargets 合并 priority/bulk 两个池的条目并加池名前缀；两个池的代号各自从 0 开始。
+func formatH2ExpiringTargets(priority Snapshot, bulk *Snapshot) string {
+	entries := expiringTargetEntries("priority", priority)
+	if bulk != nil {
+		entries = append(entries, expiringTargetEntries("bulk", *bulk)...)
+	}
+	return joinTargetEntries(entries)
+}
+
+// expiringTargetEntries 返回已封存代上仍未结束业务流的目标条目 "<index>:<target>"；
+// prefix 非空时前置 "<prefix>:"。
+func expiringTargetEntries(prefix string, snap Snapshot) []string {
+	gens := append([]GenSnapshot(nil), snap.Generations...)
+	slices.SortFunc(gens, func(a, b GenSnapshot) int { return a.Index - b.Index })
+	var entries []string
+	for _, g := range gens {
+		if !g.Sealed {
+			continue
+		}
+		for _, target := range g.Targets {
+			entry := strconv.Itoa(g.Index) + ":" + target
+			if prefix != "" {
+				entry = prefix + ":" + entry
+			}
+			entries = append(entries, entry)
+		}
+	}
+	return entries
+}
+
+func joinTargetEntries(entries []string) string {
+	if len(entries) == 0 {
+		return ""
+	}
+	return "[" + strings.Join(entries, ", ") + "]"
 }
 
 func isWebPageResponse(ct string) bool {

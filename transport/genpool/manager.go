@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -69,12 +70,14 @@ type generation struct {
 	rt    Generation
 	done  chan struct{}
 
-	state       genState
-	sealed      atomic.Bool
-	probeOnly   bool // 路径确认探针创建；确认成功前不参与普通业务调度。
-	leases      int
-	business    int
-	probes      int
+	state     genState
+	sealed    atomic.Bool
+	probeOnly bool // 路径确认探针创建；确认成功前不参与普通业务调度。
+	leases    int
+	business  int
+	probes    int
+	// targets 是本代仍活跃的业务流按目标 "host:port" 的计数，探针流不记入；由 p.mu 保护。
+	targets     map[string]int
 	startedAt   time.Time
 	expiresAt   time.Time
 	idleAt      time.Time
@@ -109,7 +112,9 @@ type Lease struct {
 	pool  *pool
 	gen   *generation
 	probe bool
-	once  sync.Once
+	// target 是业务流的代理目标 "host:port"，空串表示调用方未提供；释放时据此扣减代的目标计数。
+	target string
+	once   sync.Once
 }
 
 func (l *Lease) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -200,6 +205,11 @@ func newPool(cfg PoolConfig) *pool {
 // acquisition happen under the same lock, so either the lease belongs to the
 // retiring generation or it lands on its successor.
 func (p *pool) Acquire(ctx context.Context, probe bool) (*Lease, bool, error) {
+	return p.acquire(ctx, probe, "")
+}
+
+// acquire 额外记录业务流的代理目标，供统计摘要列出已封存代上仍未结束的流。
+func (p *pool) acquire(ctx context.Context, probe bool, target string) (*Lease, bool, error) {
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, false, err
@@ -275,13 +285,13 @@ func (p *pool) Acquire(ctx context.Context, probe bool) (*Lease, bool, error) {
 				continue
 			}
 		}
-		p.takeLeaseLocked(chosen, probe)
+		p.takeLeaseLocked(chosen, probe, target)
 		p.mu.Unlock()
-		return &Lease{pool: p, gen: chosen, probe: probe}, created, nil
+		return &Lease{pool: p, gen: chosen, probe: probe, target: target}, created, nil
 	}
 }
 
-func (p *pool) takeLeaseLocked(g *generation, probe bool) {
+func (p *pool) takeLeaseLocked(g *generation, probe bool, target string) {
 	if g.leases == 0 {
 		g.idleAt = time.Time{}
 	}
@@ -290,6 +300,12 @@ func (p *pool) takeLeaseLocked(g *generation, probe bool) {
 		g.probes++
 	} else {
 		g.business++
+		if target != "" {
+			if g.targets == nil {
+				g.targets = make(map[string]int)
+			}
+			g.targets[target]++
+		}
 	}
 	p.rescheduleLocked()
 }
@@ -445,7 +461,7 @@ func (p *pool) acquireFreshProbe(ctx context.Context) (*Lease, error) {
 	}
 	g := p.newGenerationLocked()
 	g.probeOnly = true
-	p.takeLeaseLocked(g, true)
+	p.takeLeaseLocked(g, true, "")
 	return &Lease{pool: p, gen: g, probe: true}, nil
 }
 
@@ -645,6 +661,13 @@ func (p *pool) release(l *Lease) {
 		}
 	} else if g.business > 0 {
 		g.business--
+		if l.target != "" && g.targets[l.target] > 0 {
+			if g.targets[l.target] == 1 {
+				delete(g.targets, l.target)
+			} else {
+				g.targets[l.target]--
+			}
+		}
 	}
 	if g.state == genActive {
 		if p.cfg.MaxBytes > 0 && g.bytes.Load() >= p.cfg.MaxBytes && !p.deferPlannedSealLocked(g) {
@@ -821,9 +844,11 @@ type GenSnapshot struct {
 	Sealed      bool
 	Closing     bool
 	Connections int
-	Created     time.Time
-	Heavy       int32
-	Degraded    bool
+	// Targets 是本代仍活跃的业务流代理目标 "host:port"，同一目标每条流各占一项；空表示未跟踪。
+	Targets  []string
+	Created  time.Time
+	Heavy    int32
+	Degraded bool
 }
 
 type Snapshot struct {
@@ -844,10 +869,20 @@ func (p *pool) Snapshot() Snapshot {
 	items := make([]item, 0, len(p.gens))
 	snap := Snapshot{}
 	for _, g := range p.gens {
+		var targets []string
+		if len(g.targets) > 0 {
+			targets = make([]string, 0, g.business)
+			for target, n := range g.targets {
+				for range n {
+					targets = append(targets, target)
+				}
+			}
+			slices.Sort(targets)
+		}
 		items = append(items, item{g: g, s: GenSnapshot{
 			ID: g.id, Index: g.index, Active: g.business, Leases: g.leases,
 			Sealed: g.state != genActive, Closing: g.state == genClosing, Created: g.startedAt,
-			Heavy: g.heavy.Load(), Degraded: g.degraded.Load(),
+			Heavy: g.heavy.Load(), Degraded: g.degraded.Load(), Targets: targets,
 		}})
 		snap.Active += g.business
 		snap.Leases += g.leases
