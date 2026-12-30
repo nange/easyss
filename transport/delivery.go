@@ -15,7 +15,8 @@ const (
 	// 退役）：可以换新流重试，不是路径故障，不得退役或判死连接。
 	DeliveryNotSent
 	// DeliveryRejected 服务端明确拒绝握手（非 200，或 200 但返回网页）：重试不会改变结论，
-	// 直接返回错误，不退役或判死连接。
+	// 直接返回错误。普通配置/限流拒绝不退役或判死连接；408 首记录超时属于连接级失败，
+	// 传输层在返回该错误前已经封存当前代。
 	DeliveryRejected
 	// DeliveryConfirmedDead 写后同连接判活确认连接不可用，且路径已由探针确认失败：
 	// 不得重放请求，后续新流改走其他路径。
@@ -24,6 +25,7 @@ const (
 
 // ClassifyDelivery 把 bootstrap 失败归类为送达结果。服务端拒绝与传输层证明未送达优先于
 // confirmedDead：拒绝是终态，未送达的请求没有到达服务端，都不应据 confirmedDead 判死连接。
+// 408 同样归为拒绝，但它的连接代治理已由传输层在返回错误前完成；本分类只决定不重放。
 // 两者都不成立时 confirmedDead 才生效；其余情况一律返回零值 DeliverySentUnknown。分类
 // 本身不决定写前本机发送错误的重试，写前重试语义仍由代理的既有策略处理。
 func ClassifyDelivery(err error, confirmedDead bool) DeliveryOutcome {

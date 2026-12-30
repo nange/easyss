@@ -1094,6 +1094,12 @@ func (r *reducer) observeUpgradeHardFailure(stamp routeStamp) {
 	if s.probeInFlight {
 		// 在飞探针结束前不能发新探针，但硬失败不能只靠可被成功流清零的计数保留。
 		s.probeUrgentPending = true
+		if !s.lastProbeAt.IsZero() {
+			at := s.lastProbeAt.Add(config.H3UpgradeStreamProbeMinInterval)
+			if s.probeUrgentBackoffUntil.Before(at) {
+				s.probeUrgentBackoffUntil = at
+			}
+		}
 		return
 	}
 	r.retryRetainedUpgradeProbe(now)

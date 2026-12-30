@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/transport"
 	"github.com/stretchr/testify/require"
 )
@@ -98,8 +99,11 @@ func TestUpgradeConfigRejectionDoesNotRequestUrgentProbe(t *testing.T) {
 func TestUpgradeHardFailureSurvivesSuccessWhileProbeInFlight(t *testing.T) {
 	h := newUpgradeHarness(t)
 	h.startUpgraded(t, time.Now())
+	now := time.Now()
 	h.tr.ctl.mu.Lock()
 	h.tr.ctl.st.probeInFlight = true
+	h.tr.ctl.st.lastProbeAt = now
+	h.tr.ctl.st.probeUrgentBackoffUntil = time.Time{}
 	h.tr.ctl.mu.Unlock()
 	h.secondary.stream = &fakeStream{
 		awaitErr: &transport.HandshakeRejectedError{
@@ -112,9 +116,12 @@ func TestUpgradeHardFailureSurvivesSuccessWhileProbeInFlight(t *testing.T) {
 	require.Error(t, stream.AwaitResponse(context.Background()))
 	h.tr.ctl.mu.Lock()
 	pending := h.tr.ctl.st.probeUrgentPending
+	backoff := h.tr.ctl.st.probeUrgentBackoffUntil
 	h.tr.ctl.st.probeInFlight = false
 	h.tr.ctl.mu.Unlock()
 	require.True(t, pending, "the hard failure must stay pending while another probe is in flight")
+	require.False(t, backoff.Before(now.Add(config.H3UpgradeStreamProbeMinInterval)),
+		"the next urgent probe must respect the minimum interval, backoff=%v", backoff)
 
 	h.secondary.stream = &fakeStream{}
 	okStream, err := h.tr.Open(context.Background(), transport.OpenRequest{})
@@ -125,5 +132,51 @@ func TestUpgradeHardFailureSurvivesSuccessWhileProbeInFlight(t *testing.T) {
 	h.tr.ctl.mu.Unlock()
 	require.True(t, pending, "a later successful stream must not clear the pending hard failure")
 	require.NoError(t, okStream.Close())
+	require.NoError(t, stream.Close())
+}
+
+func TestRescueReadConnectionFailureDoesNotPauseH3(t *testing.T) {
+	primary := &fakeTransport{stream: &fakeStream{}}
+	secondary := &fakeTransport{stream: &fakeStream{}}
+	tr := newTestTransport(primary, secondary, nil)
+	t.Cleanup(func() { _ = tr.Close() })
+	tr.ctl.reportH2Failure(routeStamp{h2Gen: 0}, errors.New("h2 blocked"))
+	require.True(t, tr.ctl.stateSnapshot().h2Down)
+
+	for range 2 {
+		secondary.stream = &fakeStream{readErr: confirmedConnectionFailure(errors.New("connection lost"))}
+		stream, err := tr.Open(context.Background(), transport.OpenRequest{})
+		require.NoError(t, err)
+		require.NoError(t, stream.AwaitResponse(context.Background()))
+		_, err = stream.Read(make([]byte, 8))
+		require.Error(t, err)
+		require.NoError(t, stream.Close())
+	}
+	tr.ctl.mu.Lock()
+	failures := tr.ctl.st.h3Failures
+	tr.ctl.mu.Unlock()
+	require.Zero(t, failures, "multiple streams on one dead rescue connection must not trip the h3 cooldown")
+	require.False(t, tr.ctl.h3CoolingDown())
+}
+
+func TestRescueHandshakeTimeoutCountsOneFailure(t *testing.T) {
+	primary := &fakeTransport{stream: &fakeStream{}}
+	secondary := &fakeTransport{stream: &fakeStream{}}
+	tr := newTestTransport(primary, secondary, nil)
+	t.Cleanup(func() { _ = tr.Close() })
+	tr.ctl.reportH2Failure(routeStamp{h2Gen: 0}, errors.New("h2 blocked"))
+	secondary.stream = &fakeStream{awaitErr: &transport.HandshakeRejectedError{
+		StatusCode: http.StatusRequestTimeout,
+		Status:     "408 Request Timeout",
+	}}
+
+	stream, err := tr.Open(context.Background(), transport.OpenRequest{})
+	require.NoError(t, err)
+	require.Error(t, stream.AwaitResponse(context.Background()))
+	tr.ctl.mu.Lock()
+	failures := tr.ctl.st.h3Failures
+	tr.ctl.mu.Unlock()
+	require.Equal(t, 1, failures, "a 408 in rescue must still count as one h3 failure")
+	require.False(t, tr.ctl.h3CoolingDown())
 	require.NoError(t, stream.Close())
 }

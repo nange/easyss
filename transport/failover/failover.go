@@ -215,9 +215,6 @@ func (t *Transport) openSecondary(ctx context.Context, req transport.OpenRequest
 			Attempt:   stream,
 			callerCtx: ctx,
 			onRescue:  func(ok bool) { t.ctl.reportRescue(stamp, ok) },
-			onH3Failure: func(error) {
-				t.ctl.reportRescue(stamp, false)
-			},
 		}
 		return attempt, nil
 	}
@@ -397,8 +394,9 @@ type watchAttempt struct {
 	onWriteError func(error)
 	// onRescue 只在 h3 流上设置：消费首个真实结果（是否拿到响应）给救援负反馈/触发升级探测用。
 	onRescue func(ok bool)
-	// onH3Failure 只在 h3 流上设置：消费 408、已确认连接故障等硬失败；它不受首结果
-	// one-shot 限制，首响应成功后仍可再上报一次连接失效。
+	// onH3Failure 只在 h3 升级流上设置：消费 408、已确认连接故障等硬失败；它不受首结果
+	// one-shot 限制，首响应成功后仍可再上报一次连接失效。救援态不设置，避免同一连接
+	// 上的多条流把 h3 救援失败计数集中推过阈值。
 	onH3Failure func(error)
 	// bootstrapped 由会话层在首记录冲刷完成后标记。
 	bootstrapped atomic.Bool
@@ -407,7 +405,7 @@ type watchAttempt struct {
 	reported atomic.Bool
 	// connDeadReported 让同步返回的错误与连接所有者的异步通知只上报一次连接故障。
 	connDeadReported atomic.Bool
-	// hardFailureReported 让同一条 h3 尝试的 408/连接故障只上报一次，独立于首结果 one-shot。
+	// hardFailureReported 让同一条 h3 升级尝试的 408/连接故障只上报一次，独立于首结果 one-shot。
 	hardFailureReported atomic.Bool
 }
 
@@ -442,8 +440,12 @@ func (s *watchAttempt) Write(p []byte) (int, error) {
 		// 非 408 的明确拒绝是配置/限流结论，不是传输层失败：原样返回交给会话层分类。
 		// 判死会永久关掉这条传输，而恢复探测打的是同一个服务端，拒绝的原因不会自己消失。
 		if transport.IsHandshakeRejected(err) || transport.IsServerAnsweredWithPage(err) {
-			if transport.IsHandshakeTimeout(err) && s.onH3Failure != nil {
-				s.reportHardFailure(err)
+			if transport.IsHandshakeTimeout(err) {
+				if s.onH3Failure != nil {
+					s.reportHardFailure(err)
+				} else {
+					s.reportRescue(false)
+				}
 			} else {
 				s.reportRescue(true)
 			}
@@ -533,7 +535,11 @@ func (s *watchAttempt) AwaitResponse(ctx context.Context) error {
 		// 拿到任何响应都证明救援通路可用：网页应答是配置问题，不是传输问题。
 		s.reportRescue(true)
 	case transport.IsHandshakeTimeout(err):
-		s.reportHardFailure(err)
+		if s.onH3Failure != nil {
+			s.reportHardFailure(err)
+		} else {
+			s.reportRescue(false)
+		}
 	case errors.Is(err, transport.ErrPoolRetired) || errors.Is(err, transport.ErrDialRetired):
 		// 连接池换代把未发出的请求拒之门外，不是路径结论；会话层会换新流重试，
 		// settleDeadStream 再次调用本方法时也不得据此上报负反馈。
@@ -542,7 +548,11 @@ func (s *watchAttempt) AwaitResponse(ctx context.Context) error {
 		// isTeardown 口径一致。awaiter 自己返回的 DeadlineExceeded 仍按失败计；
 		// 等待窗口到期后的真实结论由随后 ConnAlive 的首个 known 结果或 Abort 已处理时的路径结论给出。
 	case transport.IsConnectionFailure(err) || errors.Is(err, transport.ErrPathUnavailable):
-		s.reportHardFailure(err)
+		if s.onH3Failure != nil {
+			s.reportHardFailure(err)
+		} else {
+			s.reportRescue(false)
+		}
 	case !transport.IsHandshakeRejected(err):
 		s.reportRescue(false)
 	}
