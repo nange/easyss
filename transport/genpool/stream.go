@@ -251,7 +251,7 @@ func (s *stream) AwaitResponse(ctx context.Context) error {
 	select {
 	case <-s.respReady:
 		err := s.roundTripError()
-		if err != nil && !transport.IsHandshakeRejected(err) {
+		if err != nil && (!transport.IsHandshakeRejected(err) || transport.IsHandshakeTimeout(err)) {
 			return err
 		}
 		return nil

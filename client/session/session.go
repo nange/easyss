@@ -278,8 +278,8 @@ func (o *Opener) Open(ctx context.Context, req Request) (*Session, error) {
 		lastErr = err
 		outcome := transport.ClassifyDelivery(err, connDead)
 
-		// 服务端以 200 返回网页而非隧道流（非 200 已在 AwaitResponse 就绪、留给首读分类）：
-		// 换连接与重试都不会改变结论，还会把健康连接判死；直接返回，不治理连接。
+		// 服务端以 200 返回网页而非隧道流（非 408 的非 200 已在 AwaitResponse 就绪、
+		// 留给首读分类；408 已在传输层封存当前代）：重试不会改变结论，直接返回。
 		if outcome == transport.DeliveryRejected {
 			_ = att.Close()
 			return nil, err
@@ -369,7 +369,7 @@ func (o *Opener) awaitBootstrapResponse(ctx context.Context, att transport.Attem
 	cancel()
 
 	if err == nil {
-		// 响应已就绪：成功，或非 200 拒绝（由后续首读给出 HandshakeRejectedError）。
+		// 响应已就绪：成功，或非 408 的非 200 拒绝（由后续首读给出 HandshakeRejectedError）。
 		return nil, false
 	}
 	if ctx.Err() != nil {

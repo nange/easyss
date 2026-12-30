@@ -352,7 +352,11 @@ func (r *reducer) attemptOutcome(ev attemptOutcome) {
 	case outcomeRescue:
 		r.observeRescue(ev.stamp, ev.ok)
 	case outcomeUpgrade:
-		r.observeUpgradeResult(ev.stamp, ev.ok)
+		if ev.hard {
+			r.observeUpgradeHardFailure(ev.stamp)
+		} else {
+			r.observeUpgradeResult(ev.stamp, ev.ok)
+		}
 	}
 }
 
@@ -726,12 +730,15 @@ func (r *reducer) applyUrgentProbeResult(now time.Time, h2, h3 probeOutcome) {
 }
 
 // noteH3ProbeSuccess 清掉 h3 探针的失败与限流状态；质量探针和故障归因探针共用。
+// 仍有待办 urgent 时保留其退避，否则成功探针会抹掉在飞期间硬失败刚排好的最小间隔。
 func (r *reducer) noteH3ProbeSuccess() {
 	s := r.s
 	s.h3ProbeFailStreak = 0
 	s.probeBackoff = 0
 	s.probeBackoffUntil = time.Time{}
-	s.probeUrgentBackoffUntil = time.Time{}
+	if !s.probeUrgentPending {
+		s.probeUrgentBackoffUntil = time.Time{}
+	}
 }
 
 // noteH3ProbeFailure 记录归因到 h3 的单侧探针失败；h2 同轮也未成功时不能归因，
@@ -1072,6 +1079,33 @@ func (r *reducer) observeUpgradeResult(stamp routeStamp, ok bool) {
 	if !s.probeInFlight {
 		r.retryRetainedUpgradeProbe(now)
 	}
+}
+
+// observeUpgradeHardFailure 消费 408 或连接所有者确认的 h3 故障：这类证据不等待连续
+// 第二次失败，也不被随后某条流成功清零，直接请求归因探针。
+func (r *reducer) observeUpgradeHardFailure(stamp routeStamp) {
+	s := r.s
+	if s.upgrade == upgradeOff || s.upgradeEpoch != stamp.upgradeEpoch || s.h2Down {
+		return
+	}
+	now := r.env.now
+	if r.requestUpgradeProbe(now) {
+		s.upgradeFailStreak = 0
+		return
+	}
+	s.upgradeFailStreak = max(s.upgradeFailStreak, config.H3UpgradeStreamFailThreshold)
+	if s.probeInFlight {
+		// 在飞探针结束前不能发新探针，但硬失败不能只靠可被成功流清零的计数保留。
+		s.probeUrgentPending = true
+		if !s.lastProbeAt.IsZero() {
+			at := s.lastProbeAt.Add(config.H3UpgradeStreamProbeMinInterval)
+			if s.probeUrgentBackoffUntil.Before(at) {
+				s.probeUrgentBackoffUntil = at
+			}
+		}
+		return
+	}
+	r.retryRetainedUpgradeProbe(now)
 }
 
 // requestUpgradeProbe 请求一轮故障归因探针，由 maybeLaunchProbe 在下一判定周期发起。

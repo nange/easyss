@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 
 	"github.com/nange/easyss/v3/transport/diag"
 )
@@ -27,6 +28,13 @@ func (e *HandshakeRejectedError) Error() string {
 func IsHandshakeRejected(err error) bool {
 	var e *HandshakeRejectedError
 	return errors.As(err, &e)
+}
+
+// IsHandshakeTimeout 报告服务端在读取首记录时超时（HTTP 408）。这属于连接/路径问题，
+// 不是配置拒绝；调用方不能把它当作成功或归因到密码。
+func IsHandshakeTimeout(err error) bool {
+	var e *HandshakeRejectedError
+	return errors.As(err, &e) && e.StatusCode == http.StatusRequestTimeout
 }
 
 // ServerAnsweredWithPageError 表示服务端用 HTTP 200 返回了网页而不是隧道流：首记录在
@@ -149,8 +157,9 @@ type Attempt interface {
 	// MarkBootstrapSent 标记 bootstrap 记录已冲刷：既是 RTT 起点，也是“已经写可能已送达”的界限。
 	MarkBootstrapSent()
 	// AwaitResponse 在不消费响应体的情况下等待响应就绪。响应已就绪（含以非 200 拒绝握手，
-	// 已转成 HandshakeRejectedError）返回 nil；"200 但返回网页"（ServerAnsweredWithPageError）
-	// 与其余传输层错误一样返回该错误，调用方据此快速失败。
+	// 已转成 HandshakeRejectedError）返回 nil；408 首记录超时表示连接/路径未能完成握手，
+	// 必须返回该错误。"200 但返回网页"（ServerAnsweredWithPageError）与其余传输层错误同样
+	// 返回错误，调用方据此快速失败。
 	AwaitResponse(ctx context.Context) error
 	// ConnAlive 在本流所在连接上做存活探测；ok=false 表示实现无法把结果可靠归因到同一
 	// 物理连接，调用方按原样返回超时错误。
