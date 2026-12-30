@@ -356,6 +356,29 @@ func TestTrajectoryRepairTrialUpgradeThenNoPeriodicReview(t *testing.T) {
 	})
 }
 
+// 诊断里的 probe_mode 必须与实际发起形态同源：off 常态排期显示 h2 优先，到点发起的也是 probeH2First。
+func TestTrajectoryOffPeriodicProbeModeMatchesLaunch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tr := newTrajectory(t, func(c *controller) {
+			c.st.startupProbePending = false
+			c.st.h3Seen = true
+			c.st.nextProbeAt = c.st.nextTick.Add(15 * time.Second)
+		})
+		defer tr.ctl.close()
+		tr.advertise()
+
+		_, _, up := tr.snapshot()
+		require.NotNil(t, up.NextProbeAt, "periodic schedule missing: %+v", up)
+		require.Equal(t, "h2_then_h3_if_degraded", up.ProbeMode, "probe mode = %q, want h2_then_h3_if_degraded", up.ProbeMode)
+
+		tr.advance(20 * time.Second)
+		call := tr.expectProbe()
+		require.Equal(t, probeH2First, call.task.mode, "launched probe mode = %v, want probeH2First", call.task.mode)
+		require.False(t, call.task.bypassIdle, "off periodic probe must stay idle-gated")
+		tr.finishProbe(call, outcomeOK(1<<20, 60*time.Millisecond), outcomeOK(1<<20, 60*time.Millisecond))
+	})
+}
+
 // 机会型 trial 的 canary 计数属于控制器状态：1/4 新流交给 h3，其余留在 h2。
 func TestTrajectoryOpportunityCanaryRoutesInController(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

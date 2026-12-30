@@ -38,9 +38,10 @@ func TestProbeGateAndScheduleShareDeadline(t *testing.T) {
 	check := func(now time.Time) (periodic, urgent probeLaunchGate, schedule time.Time) {
 		st := tr.ctl.stateSnapshot()
 		en := tr.ctl.observe(now)
+		schedule, _ = probeScheduleOf(&st, tr.ctl, en, now)
 		return probeLaunchGateOf(&st, tr.ctl, en, false),
 			probeLaunchGateOf(&st, tr.ctl, en, true),
-			probeScheduleAtOf(&st, tr.ctl, en, now)
+			schedule
 	}
 
 	// 周期排期与限流退避取较晚者。
