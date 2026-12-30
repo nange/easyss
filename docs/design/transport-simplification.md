@@ -230,7 +230,7 @@ type controller struct {
 | `trial` | opportunity 按既有 canary 比例把 1/4 新流交给 h3；repair 全部走 h3 | 任一轮满足质量条件立即晋升 `upgraded`；连续未达标或超时回退并进入冷却；repair 期间 h2 探针恢复则立即退出 |
 | `upgraded` | h3；h2 判死仍由 h3 救援路径处理 | 周期质量复核显示 h2 达到下限且 h3 不再明显更优并达到确认轮次时回退；h3 流失败只积累证据并触发急需质量探针，不直接判回退 |
 
-机会型 trial 的 canary 选择、探针发起门禁、新鲜度、限流退避、启动/冷却/恢复后的强制复核、h3 单侧失败回收空闲连接都在控制器内由同一组纯函数计算。`blockedReason` 和 `next_probe_at` 的统计必须读取这同一个结果，不能为展示另写一份近似逻辑。`Stats` 从一次 `cloneState` 生成 `H3State`、升级诊断和探针排期，消除了现有两段重复 `switch`。
+机会型 trial 的 canary 选择、探针发起门禁、新鲜度、限流退避、启动/冷却/恢复后的强制复核、h3 单侧失败回收空闲连接都在控制器内由同一组纯函数计算。`blockedReason`、`next_probe_at` 和 `probe_mode` 的统计必须读取这同一个结果（`probe_mode` 与发起时的探针形态共用同一判定），不能为展示另写一份近似逻辑。`Stats` 从一次 `cloneState` 生成 `H3State`、升级诊断和探针排期，消除了现有两段重复 `switch`。
 
 ### 5.4 与数据面的关系
 
@@ -286,7 +286,7 @@ type scheduler interface {
 - `PoolStats.Conns` 的唯一定义是“当前代里确实持有至少一条存活连接的槽位数”，不是存活槽位数。h2 和 h3 都按槽位当前是否存在连接身份或适配器上报的池存活信号计算；`Live` 仍是活跃槽位数。适配器在连接登记、替换、自然结束时更新该信号，不能让调度器在锁内通过 `poolAlive()` 取适配器锁；跨池/代的一致性快照在锁外采样或按代校验，不能用互相加锁的读取拼出瞬态值。
 - `PoolStats.Status` / `*_conns_status` 与 `Conns` 是两个口径：状态串始终列出当前全部 `Live` 槽位（包括尚无连接的 idle 槽），条目数应与 `Live` 一致，不能用它推导 `Conns`，也不能把空槽从状态摘要中隐去；需要“仅已连接槽位”的视图时应新增字段。h2、h3 都遵循此定义。
 - `connpool.Conn` 的字节计数归连接令牌后，统计不再由 h2/h3 分别决定是否实现 `ByteUsage` 并产生不同口径。
-- `auto` 的 `H3State`、升级原因、阻塞原因、`next_probe_at` 等只来自控制器的同一份快照；`failover.Stats` 只合并 h2 的通用计数、h3 的通用计数和该快照，不再次推导状态。
+- `auto` 的 `H3State`、升级原因、阻塞原因、`next_probe_at`、`probe_mode` 等只来自控制器的同一份快照；`failover.Stats` 只合并 h2 的通用计数、h3 的通用计数和该快照，不再次推导状态。
 - 对外仍由适配边界填旧字段：`conns`、`priority_conns`/`bulk_conns`、`h3_conns`、`h3_state` 等键不改。内部的中性池视图不泄漏到 JSON，也不要求 h3 声明不存在的 priority/bulk 分类。
 
 ## 7. 已单独落地的小修：h2 `Conns`

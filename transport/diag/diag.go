@@ -40,6 +40,7 @@ type H3UpgradeStats struct {
 	LastExitReason   string     `json:"last_exit_reason,omitempty"`
 	BlockedReason    string     `json:"blocked_reason,omitempty"` // 当前未进入 trial 的阻塞原因；进入 trial 后清空
 	NextProbeAt      *time.Time `json:"next_probe_at,omitempty"`  // 下一次质量探针的排期；无未来排期时省略，到点仍受空闲门控约束（启动首轮、trial 确认、冷却重试与故障恢复复核除外）
+	ProbeMode        string     `json:"probe_mode,omitempty"`     // 下一轮质量探针的形态，与 next_probe_at 同源：h2_only / h2_then_h3_if_degraded / h2_h3_paired
 	CooldownMS       int64      `json:"cooldown_ms,omitempty"`
 }
 

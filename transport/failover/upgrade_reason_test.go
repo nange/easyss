@@ -195,6 +195,182 @@ func TestUpgradeStatsNextProbeAt(t *testing.T) {
 	}
 }
 
+func TestProbeModeOfAndName(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		mutate func(*state)
+		want   probeMode
+	}{
+		{name: "off periodic", mutate: func(*state) {}, want: probeH2First},
+		{name: "off urgent", mutate: func(s *state) { s.probeUrgentPending = true }, want: probeBoth},
+		{name: "off startup", mutate: func(s *state) { s.startupProbePending = true }, want: probeBoth},
+		{name: "off retry", mutate: func(s *state) { s.retryProbePending = true }, want: probeBoth},
+		{name: "off heal", mutate: func(s *state) { s.healProbePending = true }, want: probeBoth},
+		{name: "off h3 retry", mutate: func(s *state) { s.h3RetryPending = true }, want: probeBoth},
+		{name: "trial", mutate: func(s *state) { s.upgrade = upgradeTrial }, want: probeBoth},
+		{name: "upgraded", mutate: func(s *state) { s.upgrade = upgradeUpgraded }, want: probeBoth},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := &state{upgrade: upgradeOff}
+			tt.mutate(s)
+			require.Equal(t, tt.want, probeModeOf(s), "probeModeOf = %v, want %v", probeModeOf(s), tt.want)
+		})
+	}
+	require.Equal(t, "h2_only", probeModeName(probeH2First, false))
+	require.Equal(t, "h2_then_h3_if_degraded", probeModeName(probeH2First, true))
+	require.Equal(t, "h2_h3_paired", probeModeName(probeBoth, true))
+	require.Equal(t, "h2_only", probeModeName(probeBoth, false))
+}
+
+// probe_mode 与 next_probe_at 同源：有未来排期时才输出，形态必须反映该轮是否会测 h3。
+func TestUpgradeStatsProbeMode(t *testing.T) {
+	base := time.Now()
+	next := base.Add(30 * time.Minute)
+	setOff := func(h *upgradeHarness, mutate func(*state)) {
+		h.tr.ctl.updateState(func(s *state) {
+			s.upgrade = upgradeOff
+			s.startupProbePending = false
+			s.retryProbePending = false
+			s.healProbePending = false
+			s.probeUrgentPending = false
+			s.h3RetryPending = false
+			s.h3Seen = true
+			s.nextProbeAt = next
+			if mutate != nil {
+				mutate(s)
+			}
+		})
+	}
+	for _, tt := range []struct {
+		name  string
+		setup func(h *upgradeHarness)
+		want  string
+	}{
+		{
+			name:  "off periodic with h3 available",
+			setup: func(h *upgradeHarness) { h.advertise(); setOff(h, nil) },
+			want:  "h2_then_h3_if_degraded",
+		},
+		{
+			name: "off periodic with Alt-Svc expired",
+			setup: func(h *upgradeHarness) {
+				h.advertise()
+				setOff(h, nil)
+				h.altSvc.mu.Lock()
+				h.altSvc.expires = base.Add(-time.Second)
+				h.altSvc.mu.Unlock()
+			},
+			want: "h2_only",
+		},
+		{
+			name: "off periodic during h3 probe cooldown",
+			setup: func(h *upgradeHarness) {
+				h.advertise()
+				setOff(h, func(s *state) { s.h3ProbeCooldownUntil = base.Add(time.Minute) })
+			},
+			want: "h2_only",
+		},
+		{
+			name: "off startup pending",
+			setup: func(h *upgradeHarness) {
+				h.advertise()
+				setOff(h, func(s *state) { s.startupProbePending = true })
+			},
+			want: "h2_h3_paired",
+		},
+		{
+			name: "off retry pending",
+			setup: func(h *upgradeHarness) {
+				h.advertise()
+				setOff(h, func(s *state) { s.retryProbePending = true })
+			},
+			want: "h2_h3_paired",
+		},
+		{
+			name: "off h3 retry pending",
+			setup: func(h *upgradeHarness) {
+				h.advertise()
+				setOff(h, func(s *state) { s.h3RetryPending = true })
+			},
+			want: "h2_h3_paired",
+		},
+		{
+			name: "off h3 retry pending during h3 probe cooldown",
+			setup: func(h *upgradeHarness) {
+				h.advertise()
+				setOff(h, func(s *state) {
+					s.h3RetryPending = true
+					s.h3ProbeCooldownUntil = base.Add(time.Minute)
+				})
+			},
+			want: "h2_only",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newUpgradeHarness(t)
+			tt.setup(h)
+			up := h.tr.Stats().H3Upgrade
+			require.NotNil(t, up, "upgrade stats missing")
+			require.NotNil(t, up.NextProbeAt, "next probe missing: %+v", up)
+			require.True(t, up.NextProbeAt.Equal(next), "next probe = %v, want %v", up.NextProbeAt, next)
+			require.Equal(t, tt.want, up.ProbeMode, "probe mode = %q, want %q", up.ProbeMode, tt.want)
+		})
+	}
+	t.Run("trial is paired", func(t *testing.T) {
+		h := newUpgradeHarness(t)
+		h.startRepairTrial(t, base)
+		up := h.tr.Stats().H3Upgrade
+		require.NotNil(t, up, "upgrade stats missing")
+		require.Equal(t, "h2_h3_paired", up.ProbeMode, "trial probe mode = %q, want paired", up.ProbeMode)
+	})
+	t.Run("upgraded has no schedule", func(t *testing.T) {
+		h := newUpgradeHarness(t)
+		h.startUpgraded(t, base)
+		up := h.tr.Stats().H3Upgrade
+		require.NotNil(t, up, "upgrade stats missing")
+		require.Nil(t, up.NextProbeAt, "upgraded next probe = %v, want nil", up.NextProbeAt)
+		require.Empty(t, up.ProbeMode, "upgraded probe mode = %q, want empty", up.ProbeMode)
+	})
+	t.Run("due now hides both", func(t *testing.T) {
+		h := newUpgradeHarness(t)
+		h.advertise()
+		setOff(h, func(s *state) { s.nextProbeAt = base.Add(-time.Minute) })
+		up := h.tr.Stats().H3Upgrade
+		require.NotNil(t, up, "upgrade stats missing")
+		require.Nil(t, up.NextProbeAt, "due next probe = %v, want nil", up.NextProbeAt)
+		require.Empty(t, up.ProbeMode, "due probe mode = %q, want empty", up.ProbeMode)
+	})
+}
+
+// probe_mode 的 JSON 输出：有排期时给出形态，无排期的 upgraded 相位省略该字段。
+func TestProbeModeJSONSerialization(t *testing.T) {
+	base := time.Now()
+	h := newUpgradeHarness(t)
+	h.advertise()
+	h.tr.ctl.updateState(func(s *state) {
+		s.startupProbePending = false
+		s.h3Seen = true
+		s.nextProbeAt = base.Add(30 * time.Minute)
+	})
+	up := h.tr.Stats().H3Upgrade
+	require.NotNil(t, up, "upgrade stats missing")
+	raw, err := json.Marshal(up)
+	require.NoError(t, err, "marshal upgrade stats")
+	var decoded struct {
+		NextProbeAt string `json:"next_probe_at"`
+		ProbeMode   string `json:"probe_mode"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &decoded), "unmarshal upgrade stats")
+	require.Equal(t, "h2_then_h3_if_degraded", decoded.ProbeMode, "json probe_mode = %q, want h2_then_h3_if_degraded", decoded.ProbeMode)
+	require.NotEmpty(t, decoded.NextProbeAt, "json next_probe_at missing: %s", raw)
+
+	upgraded := newUpgradeHarness(t)
+	upgraded.startUpgraded(t, base)
+	raw, err = json.Marshal(upgraded.tr.Stats().H3Upgrade)
+	require.NoError(t, err, "marshal upgraded stats")
+	require.NotContains(t, string(raw), `"probe_mode"`, "upgraded stats without a schedule must omit probe_mode: %s", raw)
+}
+
 // 内部排期取 UTC 时间（模拟 Android 上 time.Local 为 UTC）时，导出的 /stats 字段也必须带 +08:00。
 func TestUpgradeStatsNextProbeAtUsesChinaTimezone(t *testing.T) {
 	h := newUpgradeHarness(t)
@@ -291,6 +467,7 @@ func TestUpgradeStatsNextProbeAtHiddenWhenProbeIdleGateBlocks(t *testing.T) {
 	up := h.tr.Stats().H3Upgrade
 	require.False(t, up == nil || up.ProbeIdleSkips != 1, "upgrade stats after idle skip = %+v, want 1 idle skip", up)
 	require.Nil(t, up.NextProbeAt, "next probe while idle-gated, want nil")
+	require.Empty(t, up.ProbeMode, "probe mode while idle-gated, want empty")
 }
 
 // 探针执行中下一轮排期尚未确定，不能把内部节流点当作未来排期输出。
@@ -316,6 +493,7 @@ func TestUpgradeStatsNextProbeAtHiddenWhileProbeInFlight(t *testing.T) {
 	{
 		up := h.tr.Stats().H3Upgrade
 		require.False(t, up == nil || up.NextProbeAt != nil, "next probe while a probe is running = %+v, want nil", up)
+		require.Empty(t, up.ProbeMode, "probe mode while a probe is running, want empty")
 	}
 
 	close(release)
@@ -381,8 +559,10 @@ func TestUpgradeStatsNextProbeAtHiddenWhenProbeBlocked(t *testing.T) {
 			require.Equal(t, tt.wantBlocked, up.BlockedReason, "blocked reason = %q, want %q", up.BlockedReason, tt.wantBlocked)
 			if tt.wantH2Schedule {
 				require.NotNil(t, up.NextProbeAt, "h2 periodic probe must remain scheduled when only h3 is unsupported")
+				require.Equal(t, "h2_only", up.ProbeMode, "probe mode with h3 unsupported = %q, want h2_only", up.ProbeMode)
 			} else {
 				require.Nil(t, up.NextProbeAt, "next probe while blocked, want nil")
+				require.Empty(t, up.ProbeMode, "probe mode while blocked = %q, want empty", up.ProbeMode)
 			}
 		})
 	}

@@ -1731,7 +1731,7 @@ func TestOffPhaseH2PeriodicIgnoresH3ProbeCooldown(t *testing.T) {
 	h.injectProbe(at, outcomeOK(1<<20, 60*time.Millisecond), outcomeFailed())
 	retryAt := h.tr.ctl.stateSnapshot().nextProbeAt
 	st := h.tr.ctl.stateSnapshot()
-	scheduled := probeScheduleAtOf(&st, h.tr.ctl, h.tr.ctl.observe(at), at)
+	scheduled, _ := probeScheduleOf(&st, h.tr.ctl, h.tr.ctl.observe(at), at)
 	{
 		want := at.Add(config.H3UpgradeProbeRetryBase)
 		require.True(t, retryAt.Equal(want), "retry nextProbeAt = %v, want %v", retryAt, want)

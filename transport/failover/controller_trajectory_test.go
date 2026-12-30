@@ -356,6 +356,64 @@ func TestTrajectoryRepairTrialUpgradeThenNoPeriodicReview(t *testing.T) {
 	})
 }
 
+// 诊断里的 probe_mode 必须与实际发起形态同源：off 常态排期显示 h2 优先，到点发起的也是 probeH2First。
+func TestTrajectoryOffPeriodicProbeModeMatchesLaunch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tr := newTrajectory(t, func(c *controller) {
+			c.st.startupProbePending = false
+			c.st.h3Seen = true
+			c.st.nextProbeAt = c.st.nextTick.Add(15 * time.Second)
+		})
+		defer tr.ctl.close()
+		tr.advertise()
+
+		_, _, up := tr.snapshot()
+		require.NotNil(t, up.NextProbeAt, "periodic schedule missing: %+v", up)
+		require.Equal(t, "h2_then_h3_if_degraded", up.ProbeMode, "probe mode = %q, want h2_then_h3_if_degraded", up.ProbeMode)
+
+		tr.advance(20 * time.Second)
+		call := tr.expectProbe()
+		require.Equal(t, probeH2First, call.task.mode, "launched probe mode = %v, want probeH2First", call.task.mode)
+		require.False(t, call.task.bypassIdle, "off periodic probe must stay idle-gated")
+		tr.finishProbe(call, outcomeOK(1<<20, 60*time.Millisecond), outcomeOK(1<<20, 60*time.Millisecond))
+	})
+}
+
+// h3 连续两次探针失败后同时进入探针冷却与短退避重试：排期仍在，但这轮 h3 不允许探测，只能报 h2_only。
+func TestTrajectoryProbeModeDuringH3ProbeCooldown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tr := newTrajectory(t, func(c *controller) {
+			c.st.startupProbePending = false
+			c.st.h3Seen = true
+		})
+		defer tr.ctl.close()
+		tr.advertise()
+
+		tr.advance(5 * time.Second)
+		call := tr.expectProbe()
+		require.Equal(t, probeH2First, call.task.mode, "periodic off probe mode = %v, want probeH2First", call.task.mode)
+		tr.finishProbe(call,
+			outcomeOK(20<<10, 60*time.Millisecond),
+			outcomeFailed())
+
+		_, _, up := tr.snapshot()
+		require.Equal(t, "h2_h3_paired", up.ProbeMode, "probe mode after first h3 failure = %q, want h2_h3_paired", up.ProbeMode)
+
+		tr.advance(30 * time.Second)
+		call = tr.expectProbe()
+		require.Equal(t, probeBoth, call.task.mode, "retry probe mode = %v, want probeBoth", call.task.mode)
+		tr.finishProbe(call,
+			outcomeOK(1<<20, 60*time.Millisecond),
+			outcomeFailed())
+
+		st, _, up := tr.snapshot()
+		require.False(t, st.h3ProbeCooldownUntil.IsZero(), "h3 probe cooldown must be armed after two failures")
+		require.True(t, st.h3RetryPending, "h3 retry must stay pending until the next launch tick")
+		require.NotNil(t, up.NextProbeAt, "retry schedule must still be visible: %+v", up)
+		require.Equal(t, "h2_only", up.ProbeMode, "probe mode during h3 probe cooldown = %q, want h2_only", up.ProbeMode)
+	})
+}
+
 // 机会型 trial 的 canary 计数属于控制器状态：1/4 新流交给 h3，其余留在 h2。
 func TestTrajectoryOpportunityCanaryRoutesInController(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

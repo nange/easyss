@@ -271,6 +271,8 @@ func (r *reducer) maybeLaunchProbe() {
 	}
 	phase := s.upgrade
 	interval, _ := r.c.probeIntervalForPhase(phase)
+	retryH3 := s.h3RetryPending
+	mode := probeModeOf(s)
 	if urgent {
 		s.probeUrgentPending = false
 		s.upgradeFailStreak = 0
@@ -283,11 +285,6 @@ func (r *reducer) maybeLaunchProbe() {
 	}
 	if gate.healForce {
 		s.healProbePending = false
-	}
-	retryH3 := s.h3RetryPending
-	mode := probeBoth
-	if phase == upgradeOff && !urgent && !gate.startupForce && !gate.retryForce && !gate.healForce && !retryH3 {
-		mode = probeH2First
 	}
 	if retryH3 {
 		s.h3RetryPending = false
@@ -313,6 +310,28 @@ func (r *reducer) maybeLaunchProbe() {
 	}
 	s.probeTaskID = task.id
 	r.add(launchProbeEffect{task: task})
+}
+
+// probeModeOf 返回下一轮质量探针的形态：off 常态先测 h2，只有强制重试/归因或升级相位才成对测量。
+func probeModeOf(s *state) probeMode {
+	if s.upgrade != upgradeOff {
+		return probeBoth
+	}
+	if s.probeUrgentPending || s.startupProbePending || s.retryProbePending || s.healProbePending || s.h3RetryPending {
+		return probeBoth
+	}
+	return probeH2First
+}
+
+// probeModeName 把探针形态映射为诊断值：h3 当前不可用时，无论原定优先还是成对，该轮都只测 h2。
+func probeModeName(mode probeMode, h3Allowed bool) string {
+	if !h3Allowed {
+		return "h2_only"
+	}
+	if mode == probeBoth {
+		return "h2_h3_paired"
+	}
+	return "h2_then_h3_if_degraded"
 }
 
 func (r *reducer) probeFinished(ev probeFinished) {
@@ -1413,14 +1432,14 @@ func (r *reducer) noteH2Recovered() {
 	s.nextProbeAt = time.Time{}
 }
 
-// probeScheduleAtOf 从同一个门禁推导对外可见的下一次质量探针时间：时间门禁未到时返回
-// 其截止时间；可立即发起（含仅剩空闲门控）或存在事件/永久阻塞时没有未来排期，返回零值。
-func probeScheduleAtOf(s *state, c *controller, en env, now time.Time) time.Time {
+// probeScheduleOf 从同一个门禁推导对外可见的下一次质量探针时间与形态：时间门禁未到时返回
+// 截止时间与该轮形态；可立即发起（含仅剩空闲门控）或存在事件/永久阻塞时没有未来排期。
+func probeScheduleOf(s *state, c *controller, en env, now time.Time) (time.Time, string) {
 	gate := probeLaunchGateOf(s, c, en, s.probeUrgentPending)
 	if gate.ready || !gate.retryAt.After(now) {
-		return time.Time{}
+		return time.Time{}, ""
 	}
-	return gate.retryAt
+	return gate.retryAt, probeModeName(probeModeOf(s), gate.h3Allowed)
 }
 
 // h3StateOf 是 H3State 的唯一推导；hasSecondary 为假表示 h3 池尚未惰性建出。
@@ -1456,7 +1475,7 @@ func upgradeStatsOf(s *state, c *controller, en env, now time.Time) *diag.H3Upgr
 	if phase == upgradeOff {
 		blocked, _ = upgradeDecisionOf(s, c, en, now)
 	}
-	nextProbeAt := probeScheduleAtOf(s, c, en, now)
+	nextProbeAt, probeMode := probeScheduleOf(s, c, en, now)
 	cooldownUntil := s.cooldownUntil
 	probeUnsupported := probeEndpointUnsupportedAt(s, now)
 
@@ -1465,6 +1484,7 @@ func upgradeStatsOf(s *state, c *controller, en env, now time.Time) *diag.H3Upgr
 		Reason:           reason.String(),
 		ProbeUnsupported: probeUnsupported,
 		ProbeFloorBPS:    int64(config.H3UpgradeMinGoodput),
+		ProbeMode:        probeMode,
 	}
 	st.H2ProbeStatus = h2.probeState(now)
 	st.H3ProbeStatus = h3.probeState(now)
