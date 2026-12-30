@@ -135,6 +135,60 @@ func TestUpgradeHardFailureSurvivesSuccessWhileProbeInFlight(t *testing.T) {
 	require.NoError(t, stream.Close())
 }
 
+func TestUrgentBackoffSurvivesSuccessfulInFlightProbe(t *testing.T) {
+	h := newUpgradeHarness(t)
+	h.startUpgraded(t, time.Now())
+	now := time.Now()
+	h.tr.ctl.mu.Lock()
+	s := &h.tr.ctl.st
+	s.probeInFlight = true
+	s.probeTaskID = 42
+	s.probeRound = 7
+	s.lastProbeAt = now
+	s.probeUrgentBackoffUntil = time.Time{}
+	phase := s.upgrade
+	epoch := s.upgradeEpoch
+	evidence := s.probeEvidence
+	round := s.probeRound
+	taskID := s.probeTaskID
+	h.tr.ctl.mu.Unlock()
+
+	h.secondary.stream = &fakeStream{
+		awaitErr: &transport.HandshakeRejectedError{
+			StatusCode: http.StatusRequestTimeout,
+			Status:     "408 Request Timeout",
+		},
+	}
+	stream, err := h.tr.Open(context.Background(), transport.OpenRequest{})
+	require.NoError(t, err)
+	require.Error(t, stream.AwaitResponse(context.Background()))
+	h.tr.ctl.mu.Lock()
+	pending := h.tr.ctl.st.probeUrgentPending
+	backoff := h.tr.ctl.st.probeUrgentBackoffUntil
+	h.tr.ctl.mu.Unlock()
+	require.True(t, pending)
+	require.False(t, backoff.Before(now.Add(config.H3UpgradeStreamProbeMinInterval)),
+		"backoff after in-flight hard failure = %v, want at least the minimum interval", backoff)
+
+	h.tr.ctl.sendWithEnv(probeFinished{
+		taskID: taskID,
+		round:  round,
+		launch: probeRoundLaunch{phase: phase, epoch: epoch, evidence: evidence},
+		result: probeResult{
+			h2: outcomeOK(20<<10, 60*time.Millisecond),
+			h3: outcomeOK(400<<10, 80*time.Millisecond),
+		},
+	}, h.tr.ctl.observeFull(now))
+	h.tr.ctl.mu.Lock()
+	pending = h.tr.ctl.st.probeUrgentPending
+	backoff = h.tr.ctl.st.probeUrgentBackoffUntil
+	h.tr.ctl.mu.Unlock()
+	require.True(t, pending, "the hard failure must stay pending after the successful probe")
+	require.False(t, backoff.Before(now.Add(config.H3UpgradeStreamProbeMinInterval)),
+		"successful probe must not clear the pending urgent minimum interval, backoff=%v", backoff)
+	require.NoError(t, stream.Close())
+}
+
 func TestRescueReadConnectionFailureDoesNotPauseH3(t *testing.T) {
 	primary := &fakeTransport{stream: &fakeStream{}}
 	secondary := &fakeTransport{stream: &fakeStream{}}

@@ -1063,8 +1063,7 @@ func TestReadConnectionFailurePreservesMarkerAndRetiresGeneration(t *testing.T) 
 	require.Error(t, err)
 	require.True(t, transport.IsConnectionFailure(err), "read error must keep its connection-failure marker")
 	require.ErrorIs(t, err, cause)
-	require.True(t, tr.pools[0].pool.Snapshot().Generations[0].Sealed,
-		"a confirmed connection failure must seal the generation")
+	require.True(t, attempt.Draining(), "a confirmed connection failure must seal the generation")
 	require.NoError(t, attempt.Close())
 }
 

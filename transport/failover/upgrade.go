@@ -730,12 +730,15 @@ func (r *reducer) applyUrgentProbeResult(now time.Time, h2, h3 probeOutcome) {
 }
 
 // noteH3ProbeSuccess 清掉 h3 探针的失败与限流状态；质量探针和故障归因探针共用。
+// 仍有待办 urgent 时保留其退避，否则成功探针会抹掉在飞期间硬失败刚排好的最小间隔。
 func (r *reducer) noteH3ProbeSuccess() {
 	s := r.s
 	s.h3ProbeFailStreak = 0
 	s.probeBackoff = 0
 	s.probeBackoffUntil = time.Time{}
-	s.probeUrgentBackoffUntil = time.Time{}
+	if !s.probeUrgentPending {
+		s.probeUrgentBackoffUntil = time.Time{}
+	}
 }
 
 // noteH3ProbeFailure 记录归因到 h3 的单侧探针失败；h2 同轮也未成功时不能归因，
