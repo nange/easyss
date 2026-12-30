@@ -604,18 +604,24 @@ func TestStatsCarriesH3Congestion(t *testing.T) {
 // h3 的逐槽位状态来自 secondary 自己的 Stats；failover 汇总不能只留下计数而丢掉列表。
 func TestStatsCarriesH3SlotStatus(t *testing.T) {
 	const status = "[0:2:active, 1:0:idle]"
+	const targets = "[1:example.com:443]"
+	const h2Targets = "[priority:0:example.org:443]"
 	primary := &fakeTransport{stats: transport.TransportStats{
 		PriorityConnsStatus: "[0:1:active]",
+		H2ExpiringTargets:   h2Targets,
 	}}
 	secondary := &fakeTransport{stats: transport.TransportStats{
-		H3Conns:       2,
-		H3ConnsStatus: status,
+		H3Conns:           2,
+		H3ConnsStatus:     status,
+		H3ExpiringTargets: targets,
 	}}
 	tr := newTestTransport(primary, secondary, nil)
 
 	{
 		got := tr.Stats().H3ConnsStatus
 		require.Empty(t, got, "h3 slot status before the pool is built = %q, want empty", got)
+		require.Empty(t, tr.Stats().H3ExpiringTargets, "h3 expiring targets before the pool is built must be empty")
+		require.Equal(t, h2Targets, tr.Stats().H2ExpiringTargets, "primary h2 expiring targets must not depend on the h3 pool")
 	}
 	{
 		_, err := tr.secondaryTransport()
@@ -623,6 +629,8 @@ func TestStatsCarriesH3SlotStatus(t *testing.T) {
 	}
 	got := tr.Stats()
 	require.Equal(t, status, got.H3ConnsStatus, "h3 slot status = %q, want %q", got.H3ConnsStatus, status)
+	require.Equal(t, targets, got.H3ExpiringTargets, "h3 expiring targets must survive the failover aggregation")
+	require.Equal(t, h2Targets, got.H2ExpiringTargets, "h2 expiring targets must stay the primary's after aggregation")
 	require.Equal(t, "[0:1:active]", got.PriorityConnsStatus, "primary slot status = %q, must stay the h2 pool's", got.PriorityConnsStatus)
 }
 

@@ -171,7 +171,7 @@ type OpenRequest struct {
 	// 触发扩容，只占用一个代防止回收并用于路径测量；200 响应须为 application/octet-stream，
 	// 否则按端点不可用报错。
 	Probe bool
-	// Target 是目标地址 "host:port"，从不参与调度，只用于把新 generation 创建事件归因到触发它的请求。
+	// Target 是目标地址 "host:port"，从不参与调度，只用于新 generation 创建事件与已封存代未结束流的诊断归因。
 	Target string
 }
 
@@ -193,6 +193,9 @@ type TransportStats struct {
 	PriorityConnsStatus string `json:"priority_conns_status,omitempty"`
 	// BulkConnsStatus 与 PriorityConnsStatus 同口径。
 	BulkConnsStatus string `json:"bulk_conns_status,omitempty"`
+	// H2ExpiringTargets 是已封存 h2 代上仍未结束的业务流目标，元素形如 "<pool>:<index>:<target>"，
+	// pool 为 priority/bulk，同一目标有多条流时重复；没有这类流时省略。
+	H2ExpiringTargets string `json:"h2_expiring_targets,omitempty"`
 	// HTTP/3 传输：仅在 protocol=h3 或 auto 使用 h3 时为非零。H3State 取 standby（h3 池尚未建立）/
 	// active（h2 已判死、流量正在走 h3）/trial（路径质量满足条件，正在用探针试用 h3）/
 	// upgraded（质量确认后保留 h3）/unsupported（服务端没有 h3）/cooling（连续 h3 失败后暂停）/
@@ -202,6 +205,9 @@ type TransportStats struct {
 	H3State         diag.H3State `json:"h3_state,omitempty"`
 	// H3ConnsStatus 是 h3 全部存活代的状态摘要，元素形如 "<index>:<active>:<status>"；没有 h3 池时省略。
 	H3ConnsStatus string `json:"h3_conns_status,omitempty"`
+	// H3ExpiringTargets 是已封存 h3 代上仍未结束的业务流目标，元素形如 "<index>:<target>"，
+	// 同一目标有多条流时重复；没有这类流时省略。
+	H3ExpiringTargets string `json:"h3_expiring_targets,omitempty"`
 	// H3Congestion 是当前存活 QUIC 连接上拥塞控制器的时点快照，优先取 active 未封存代；h3 没建连接时为 nil。
 	H3Congestion *diag.CongestionStats `json:"h3_congestion,omitempty"`
 	// H3Upgrade 是 auto 模式 h3 升级判定的时点依据；显式 h2/h3 模式没有该快照。

@@ -80,4 +80,20 @@ func TestH3StatsAttrsUpgradeDiagnostics(t *testing.T) {
 	}
 	got = attrsMap(h3StatsAttrs(withStatus))
 	require.Equal(t, "[0:2:active, 1:0:idle]", got["h3_conns_status"], "h3 slot status missing from periodic stats: %v", got)
+	require.NotContains(t, got, "h3_expiring_targets", "no expiring targets means no attribute: %v", got)
+
+	withTargets := stats.Snapshot{
+		H3State:           "upgraded",
+		H3ConnsStatus:     "[0:1:expiring]",
+		H3ExpiringTargets: "[0:example.com:443]",
+	}
+	got = attrsMap(h3StatsAttrs(withTargets))
+	require.Equal(t, "[0:example.com:443]", got["h3_expiring_targets"], "expiring targets missing from periodic stats: %v", got)
+}
+
+func TestH2StatsAttrsExpiringTargets(t *testing.T) {
+	require.Empty(t, h2StatsAttrs(stats.Snapshot{}), "no h2 expiring targets means no attrs")
+	got := attrsMap(h2StatsAttrs(stats.Snapshot{H2ExpiringTargets: "[priority:0:example.com:443]"}))
+	require.Equal(t, "[priority:0:example.com:443]", got["h2_expiring_targets"],
+		"h2 expiring targets missing from periodic stats: %v", got)
 }

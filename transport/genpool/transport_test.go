@@ -508,6 +508,120 @@ func TestFormatStatusIncludesHeavyAndDegraded(t *testing.T) {
 	require.Equal(t, "[0:1:heavy, 1:1:degraded, 2:0:heavy+expiring, 3:0:degraded+expiring, 4:0:heavy+degraded+expiring]", formatStatus(snap))
 }
 
+func TestFormatExpiringTargetsListsOnlySealedGenerations(t *testing.T) {
+	t.Parallel()
+	snap := Snapshot{Generations: []GenSnapshot{
+		{Index: 2, Active: 2, Targets: []string{"active.example:443"}},
+		{Index: 1, Active: 3, Sealed: true, Targets: []string{"a.example:443", "a.example:443", "b.example:443"}},
+		{Index: 3, Active: 0, Sealed: true},
+		{Index: 4, Active: 1, Sealed: true, Targets: []string{"[2001:db8::2]:443"}},
+	}}
+	require.Equal(t, "[1:a.example:443, 1:a.example:443, 1:b.example:443, 4:[2001:db8::2]:443]", formatExpiringTargets(snap))
+	require.Empty(t, formatExpiringTargets(Snapshot{Generations: []GenSnapshot{
+		{Index: 0, Active: 1, Targets: []string{"active.example:443"}},
+	}}))
+}
+
+func TestFormatH2ExpiringTargetsLabelsPoolsAndKeepsStreamMultiplicity(t *testing.T) {
+	t.Parallel()
+	priority := Snapshot{Generations: []GenSnapshot{
+		{Index: 1, Active: 1, Targets: []string{"active.example:443"}},
+		{Index: 0, Active: 2, Sealed: true, Targets: []string{"a.example:443", "a.example:443"}},
+	}}
+	bulk := Snapshot{Generations: []GenSnapshot{
+		{Index: 0, Active: 2, Sealed: true, Targets: []string{"b.example:443", "c.example:443"}},
+		{Index: 1, Active: 1, Sealed: true},
+	}}
+	require.Equal(t, "[priority:0:a.example:443, priority:0:a.example:443, bulk:0:b.example:443, bulk:0:c.example:443]",
+		formatH2ExpiringTargets(priority, &bulk))
+	require.Equal(t, "[priority:0:a.example:443, priority:0:a.example:443]", formatH2ExpiringTargets(priority, nil))
+	require.Empty(t, formatH2ExpiringTargets(Snapshot{Generations: []GenSnapshot{
+		{Index: 0, Active: 1, Targets: []string{"active.example:443"}},
+	}}, nil))
+}
+
+func TestPoolTracksTargetsForSealedGenerations(t *testing.T) {
+	t.Parallel()
+	f := &scriptedFactory{newFn: func(int) *scriptedGeneration {
+		return newScriptedGeneration(func(*http.Request) (*http.Response, error) {
+			return okResponse(io.NopCloser(strings.NewReader("ok"))), nil
+		})
+	}}
+	trAny, err := NewH3(Config{
+		Pool: PoolConfig{NewGeneration: f.New, MaxGenerations: 1}, ServerURL: "https://example.test",
+	})
+	require.NoError(t, err)
+	tr := trAny.(*Transport)
+	t.Cleanup(func() { _ = tr.Close() })
+	p := tr.pools[0].pool
+
+	first, _, err := p.acquire(context.Background(), false, "b.example:443")
+	require.NoError(t, err)
+	second, _, err := p.acquire(context.Background(), false, "a.example:443")
+	require.NoError(t, err)
+	third, _, err := p.acquire(context.Background(), false, "a.example:443")
+	require.NoError(t, err)
+	probe, _, err := p.acquire(context.Background(), true, "probe.example:443")
+	require.NoError(t, err)
+
+	require.Empty(t, formatExpiringTargets(p.Snapshot()), "active generations must not report expiring targets")
+	first.Retire(false)
+	require.Equal(t, "[0:a.example:443, 0:a.example:443, 0:b.example:443]", formatExpiringTargets(p.Snapshot()))
+
+	second.Release()
+	require.Equal(t, "[0:a.example:443, 0:b.example:443]", formatExpiringTargets(p.Snapshot()),
+		"release must drop only that stream's target")
+	third.Release()
+	probe.Release()
+	require.Equal(t, "[0:b.example:443]", formatExpiringTargets(p.Snapshot()), "probe streams are not business targets")
+	first.Release()
+	require.Empty(t, formatExpiringTargets(p.Snapshot()))
+}
+
+func TestH2StatsReportExpiringTargetsAcrossPools(t *testing.T) {
+	t.Parallel()
+	f := &scriptedFactory{newFn: func(int) *scriptedGeneration {
+		return newScriptedGeneration(func(*http.Request) (*http.Response, error) {
+			return okResponse(io.NopCloser(strings.NewReader("ok"))), nil
+		})
+	}}
+	trAny, err := NewH2(H2Config{
+		Priority:  PoolConfig{NewGeneration: f.New, MaxGenerations: 1},
+		Bulk:      PoolConfig{NewGeneration: f.New, MaxGenerations: 1},
+		ServerURL: "https://example.test",
+	})
+	require.NoError(t, err)
+	tr := trAny.(*Transport)
+	t.Cleanup(func() { _ = tr.Close() })
+
+	priority, err := tr.Open(context.Background(), transport.OpenRequest{
+		Endpoint: config.EndpointTCP, HighPriority: true, Target: "prio.example:443",
+	})
+	require.NoError(t, err)
+	bulk, err := tr.Open(context.Background(), transport.OpenRequest{
+		Endpoint: config.EndpointTCP, Target: "bulk.example:443",
+	})
+	require.NoError(t, err)
+
+	require.Empty(t, tr.Stats().H2ExpiringTargets, "active generations must not report expiring targets")
+	require.Empty(t, tr.Stats().H3ExpiringTargets, "h2 transport must not report h3 targets")
+
+	priority.(*stream).lease.Retire(false)
+	bulk.(*stream).lease.Retire(false)
+	got := tr.Stats()
+	require.Equal(t, "[priority:0:prio.example:443, bulk:0:bulk.example:443]", got.H2ExpiringTargets)
+	require.Equal(t, "[0:1:expiring]", got.PriorityConnsStatus)
+	require.Equal(t, "[0:1:expiring]", got.BulkConnsStatus)
+
+	require.NoError(t, priority.Close())
+	require.Eventually(t, func() bool {
+		return tr.Stats().H2ExpiringTargets == "[bulk:0:bulk.example:443]"
+	}, time.Second, time.Millisecond, "closing a stream must drop only its target entry")
+	require.NoError(t, bulk.Close())
+	require.Eventually(t, func() bool { return tr.Stats().H2ExpiringTargets == "" },
+		time.Second, time.Millisecond, "the drained generation must clear expiring targets")
+}
+
 func TestOpenRejectsAfterTransportClose(t *testing.T) {
 	t.Parallel()
 	f := &scriptedFactory{newFn: func(int) *scriptedGeneration {

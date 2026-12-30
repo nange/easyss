@@ -232,6 +232,8 @@ func TestSnapshotJSONKeys(t *testing.T) {
 	snap.PriorityConnsStatus = "0:1:active"
 	snap.BulkConnsStatus = "0:0:idle"
 	snap.H3ConnsStatus = "[0:2:active, 1:0:idle]"
+	snap.H2ExpiringTargets = "[priority:0:example.org:443]"
+	snap.H3ExpiringTargets = "[0:example.com:443]"
 	snap.GrowEvents = []diag.GrowEvent{{Pool: "bulk", Live: 1, Endpoint: "bulk", Target: "example.com:443"}}
 
 	raw, err := json.Marshal(snap)
@@ -260,7 +262,9 @@ func TestSnapshotJSONKeys(t *testing.T) {
 		"dns_proxy_queries",
 		"download_speed",
 		"download_speed_human",
+		"h2_expiring_targets",
 		"h3_conns_status",
+		"h3_expiring_targets",
 		"padding_bytes",
 		"peak_download_speed_human",
 		"peak_upload_speed_human",

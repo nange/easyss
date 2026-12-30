@@ -345,6 +345,7 @@ func (t *Transport) Stats() transport.TransportStats {
 	ts.H3Conns = h3.Conns
 	ts.H3ActiveStreams = h3.ActiveStreams
 	ts.H3ConnsStatus = h3.H3ConnsStatus
+	ts.H3ExpiringTargets = h3.H3ExpiringTargets
 	ts.H3Congestion = h3.H3Congestion
 	if len(h3.GrowEvents) > 0 {
 		// 两条传输各自维护自己的环形缓冲；合并后仍按时间最新在前，避免只看 h2 的

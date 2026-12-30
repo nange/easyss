@@ -586,8 +586,17 @@ func (s *session) logStatsOnce() {
 		"slot_grown_h3", snap.SlotGrownH3,
 		"conn_rotated", snap.ConnRotated,
 	}
+	attrs = append(attrs, h2StatsAttrs(snap)...)
 	attrs = append(attrs, h3StatsAttrs(snap)...)
 	log.Info("[STATS]", attrs...)
+}
+
+// h2StatsAttrs 只在存在仍未结束的已封存 h2 业务流时附带目标列表，避免周期日志出现空属性。
+func h2StatsAttrs(snap stats.Snapshot) []any {
+	if snap.H2ExpiringTargets == "" {
+		return nil
+	}
+	return []any{"h2_expiring_targets", snap.H2ExpiringTargets}
 }
 
 // h3StatsAttrs 补非待命状态、升级相位及退出/冷却/空闲跳过等排障字段（质量值只在 trial/upgraded 时出现）：
@@ -599,6 +608,9 @@ func h3StatsAttrs(snap stats.Snapshot) []any {
 	}
 	if snap.H3ConnsStatus != "" {
 		attrs = append(attrs, "h3_conns_status", snap.H3ConnsStatus)
+	}
+	if snap.H3ExpiringTargets != "" {
+		attrs = append(attrs, "h3_expiring_targets", snap.H3ExpiringTargets)
 	}
 	if up := snap.H3Upgrade; up != nil {
 		attrs = append(attrs, "h3_upgrade_phase", up.Phase)
