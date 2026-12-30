@@ -219,6 +219,7 @@ func TestProbeModeOfAndName(t *testing.T) {
 	require.Equal(t, "h2_only", probeModeName(probeH2First, false))
 	require.Equal(t, "h2_then_h3_if_degraded", probeModeName(probeH2First, true))
 	require.Equal(t, "h2_h3_paired", probeModeName(probeBoth, true))
+	require.Equal(t, "h2_only", probeModeName(probeBoth, false))
 }
 
 // probe_mode 与 next_probe_at 同源：有未来排期时才输出，形态必须反映该轮是否会测 h3。
@@ -293,6 +294,17 @@ func TestUpgradeStatsProbeMode(t *testing.T) {
 			},
 			want: "h2_h3_paired",
 		},
+		{
+			name: "off h3 retry pending during h3 probe cooldown",
+			setup: func(h *upgradeHarness) {
+				h.advertise()
+				setOff(h, func(s *state) {
+					s.h3RetryPending = true
+					s.h3ProbeCooldownUntil = base.Add(time.Minute)
+				})
+			},
+			want: "h2_only",
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			h := newUpgradeHarness(t)
@@ -330,7 +342,8 @@ func TestUpgradeStatsProbeMode(t *testing.T) {
 	})
 }
 
-func TestUpgradeStatsProbeModeJSON(t *testing.T) {
+// probe_mode 的 JSON 输出：有排期时给出形态，无排期的 upgraded 相位省略该字段。
+func TestProbeModeJSONSerialization(t *testing.T) {
 	base := time.Now()
 	h := newUpgradeHarness(t)
 	h.advertise()

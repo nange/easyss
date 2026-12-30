@@ -323,13 +323,13 @@ func probeModeOf(s *state) probeMode {
 	return probeH2First
 }
 
-// probeModeName 把探针形态映射为诊断值：h2 优先但 h3 当前不可用时，该轮退化为只测 h2。
+// probeModeName 把探针形态映射为诊断值：h3 当前不可用时，无论原定优先还是成对，该轮都只测 h2。
 func probeModeName(mode probeMode, h3Allowed bool) string {
-	if mode == probeBoth {
-		return "h2_h3_paired"
-	}
 	if !h3Allowed {
 		return "h2_only"
+	}
+	if mode == probeBoth {
+		return "h2_h3_paired"
 	}
 	return "h2_then_h3_if_degraded"
 }
