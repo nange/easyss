@@ -61,6 +61,9 @@ type Transport struct {
 	secondary    transport.Transport
 	secondaryErr error
 
+	// stopDegraded 解除 h2 慢证据观察者；Close 时调用，nil 表示底层传输不支持该通知。
+	stopDegraded func()
+
 	// done 在 Close 时关闭：Open 与惰性构造据此拒绝新工作，避免关闭后再建出 h3。
 	done      chan struct{}
 	closeOnce sync.Once
@@ -103,6 +106,9 @@ func newTransport(cfg Config, upgradeCheck time.Duration) *Transport {
 		canBuildSecondary: cfg.BuildSecondary != nil,
 	}, systemClock{}, r, upgradeCheck)
 	r.c = t.ctl
+	if notifier, ok := cfg.Primary.(transport.DegradedNotifier); ok {
+		t.stopDegraded = notifier.OnDegraded(t.ctl.reportH2Degraded)
+	}
 	t.ctl.start()
 	return t
 }
@@ -297,6 +303,9 @@ func (t *Transport) Close() error {
 	t.openWG.Wait()
 	// 先停止接收新路由并等待管理循环与在途任务退出，再关闭两条传输：否则任务可能
 	// 在关闭后惰性建出 h3，或向已关闭的传输写探针。
+	if t.stopDegraded != nil {
+		t.stopDegraded()
+	}
 	t.ctl.close()
 	t.mu.Lock()
 	secondary := t.secondary

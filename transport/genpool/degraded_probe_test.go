@@ -452,3 +452,57 @@ func TestCloseWaitsForDegradedProbe(t *testing.T) {
 	}
 	lease.Release()
 }
+
+// 降级必须由同代主动探针确认两次后才通知；第一次慢确认、fast 探针与仅被动采样都不能通知。
+func TestDegradedConfirmationNotifiesOnce(t *testing.T) {
+	t.Parallel()
+	clock := newFakeClock()
+	f := &fakeFactory{}
+	p := newPool(PoolConfig{
+		NewGeneration: f.New, MaxGenerations: 2, MaxLiveGenerations: 2, GrowAt: 10,
+		Clock: clock, EnableHeavy: true, EnableDegraded: true,
+	})
+	t.Cleanup(func() { _ = p.Close(context.Background()) })
+
+	var notified atomic.Int32
+	p.onDegraded = func() { notified.Add(1) }
+	p.degradedProbe = func(context.Context, *Lease) degradedProbeResult {
+		return degradedProbeResult{verdict: degradedProbeSlow, speedBPS: 1}
+	}
+	lease, _, err := p.Acquire(context.Background(), false)
+	require.NoError(t, err)
+	startSustainedLowThroughput(clock, lease)
+	waitDegradedProbeIdle(t, lease.gen)
+	require.Zero(t, notified.Load(), "passive sampling alone must not notify")
+
+	advanceToNextSlowProbe(clock, lease)
+	waitDegradedProbeIdle(t, lease.gen)
+	require.Eventually(t, func() bool { return notified.Load() == 1 }, time.Second, time.Millisecond,
+		"confirmed degraded generation must notify once")
+	require.True(t, lease.gen.degraded.Load())
+	lease.Release()
+}
+
+// 探针判 fast（路径没问题、是源站慢）时不得发出降级通知。
+func TestFastDegradedProbeDoesNotNotify(t *testing.T) {
+	t.Parallel()
+	clock := newFakeClock()
+	f := &fakeFactory{}
+	p := newPool(PoolConfig{
+		NewGeneration: f.New, MaxGenerations: 1, MaxLiveGenerations: 1, GrowAt: 10,
+		Clock: clock, EnableHeavy: true, EnableDegraded: true,
+	})
+	t.Cleanup(func() { _ = p.Close(context.Background()) })
+
+	var notified atomic.Int32
+	p.onDegraded = func() { notified.Add(1) }
+	p.degradedProbe = func(context.Context, *Lease) degradedProbeResult {
+		return degradedProbeResult{verdict: degradedProbeFast, speedBPS: 1 << 20}
+	}
+	lease, _, err := p.Acquire(context.Background(), false)
+	require.NoError(t, err)
+	startSustainedLowThroughput(clock, lease)
+	waitDegradedProbeIdle(t, lease.gen)
+	require.Zero(t, notified.Load(), "a fast probe must not notify degraded")
+	lease.Release()
+}

@@ -206,6 +206,7 @@ func TestProbeModeOfAndName(t *testing.T) {
 		{name: "off startup", mutate: func(s *state) { s.startupProbePending = true }, want: probeBoth},
 		{name: "off retry", mutate: func(s *state) { s.retryProbePending = true }, want: probeBoth},
 		{name: "off heal", mutate: func(s *state) { s.healProbePending = true }, want: probeBoth},
+		{name: "off slow evidence", mutate: func(s *state) { s.slowProbePending = true }, want: probeBoth},
 		{name: "off h3 retry", mutate: func(s *state) { s.h3RetryPending = true }, want: probeBoth},
 		{name: "trial", mutate: func(s *state) { s.upgrade = upgradeTrial }, want: probeBoth},
 		{name: "upgraded", mutate: func(s *state) { s.upgrade = upgradeUpgraded }, want: probeBoth},

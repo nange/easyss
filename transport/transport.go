@@ -108,6 +108,13 @@ type ConnectionFailureNotifier interface {
 	OnConnectionFailure(fn func(error)) (stop func())
 }
 
+// DegradedNotifier 是可选的事件接口：h2 在同代 /v3/probe 主动确认路径变慢后通知上层，
+// 使 auto 模式不等周期质量探针即可复测 h2/h3。它不是路径故障结论、不切换调度；fn 必须
+// 快速返回，返回的 stop 幂等。
+type DegradedNotifier interface {
+	OnDegraded(fn func()) (stop func())
+}
+
 // PathConfirmer 是持有路径门的传输可选实现。恢复任务通过它立即发起或加入一次路径确认
 // 探针，而不是让普通 Open 被路径门以 ErrPathUnavailable 拒绝后当成探测失败。调用方负责
 // 退避节奏；返回值只表示路径当前是否可达。

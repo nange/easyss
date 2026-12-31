@@ -162,7 +162,7 @@ const (
 	// 成对探针。启动首轮、trial 确认、冷却重试与故障恢复复核豁免空闲门控；其余 h2 周期
 	// 探测只在路径相对空闲时发起。真实流失败只触发及时探针，不直接改变相位。
 	H3UpgradeCheckInterval          = HealthCheckInterval
-	H3UpgradeProbeInterval          = 60 * time.Minute // off 相位 h2 常态测速节奏；首次出现 Alt-Svc 立即做一次成对判定
+	H3UpgradeProbeInterval          = 60 * time.Minute // off 相位 h2 常态测速节奏；首次出现 Alt-Svc 立即做一次成对判定，h2 同代慢证据可提前触发复测
 	H3UpgradeReviewInterval         = 2 * time.Hour    // upgraded 期故障归因退避的基准，不再做周期复核
 	H3UpgradeTrialProbeInterval     = 15 * time.Second
 	H3UpgradeProbeMultiplier        = 4                                       // 质量测量统一用 4×128KB，降低首块占比

@@ -146,6 +146,7 @@ type probeLaunchGate struct {
 	startupForce bool
 	retryForce   bool
 	healForce    bool
+	slowForce    bool
 	h3Allowed    bool
 	bypassIdle   bool
 	// retryAt 只在该轮不是被事件门禁挡住、而是尚有未来时间门禁时非零，供排期视图复用。
@@ -180,7 +181,7 @@ func probeLaunchGateOf(s *state, c *controller, en env, urgent bool) probeLaunch
 	}
 	h3Allowed := h3ProbeAllowedAt(s, c, en)
 	h3Required := urgent || s.startupProbePending || s.retryProbePending || s.healProbePending ||
-		phase == upgradeTrial || phase == upgradeUpgraded
+		s.slowProbePending || phase == upgradeTrial || phase == upgradeUpgraded
 	if h3Required && !h3Allowed {
 		return probeLaunchGate{}
 	}
@@ -194,8 +195,8 @@ func probeLaunchGateOf(s *state, c *controller, en env, urgent bool) probeLaunch
 		addDeadline(s.probeUrgentBackoffUntil)
 	} else {
 		addDeadline(s.probeBackoffUntil)
-		if !s.healProbePending {
-			// healForce 的复核由恢复事件立即发起，不等待周期排期；但速率退避与冷却仍生效。
+		if !s.healProbePending && !s.slowProbePending {
+			// healForce 的复核与慢证据触发的复测由事件立即发起，不等待周期排期；但速率退避与冷却仍生效。
 			addDeadline(s.nextProbeAt)
 		}
 	}
@@ -211,13 +212,17 @@ func probeLaunchGateOf(s *state, c *controller, en env, urgent bool) probeLaunch
 		return probeLaunchGate{ready: true, bypassIdle: true, h3Allowed: h3Allowed}
 	}
 	if s.healProbePending {
-		return probeLaunchGate{ready: true, healForce: true, bypassIdle: true, h3Allowed: h3Allowed}
+		return probeLaunchGate{
+			ready: true, healForce: true, slowForce: s.slowProbePending,
+			bypassIdle: true, h3Allowed: h3Allowed,
+		}
 	}
-	if phase == upgradeOff && (s.startupProbePending || s.retryProbePending) {
+	if phase == upgradeOff && (s.startupProbePending || s.retryProbePending || s.slowProbePending) {
 		return probeLaunchGate{
 			ready:        true,
 			startupForce: s.startupProbePending,
 			retryForce:   s.retryProbePending,
+			slowForce:    s.slowProbePending,
 			h3Allowed:    h3Allowed,
 			bypassIdle:   true,
 		}
@@ -242,7 +247,8 @@ func (r *reducer) tick() {
 
 // maybeLaunchProbe 在需要时发起探针：启动首轮、trial 确认和故障归因探针做 h2/h3 成对测量；
 // off 常态只先测 h2，h2 低于阈值或失败时由同一任务追加 h3；upgraded 不再做周期复核。
-// 启动首轮、trial 确认、试用冷却后的重试与故障恢复复核跳过空闲门控，避免繁忙流量挡住能力验证和重试。
+// 启动首轮、trial 确认、试用冷却后的重试、故障恢复复核与 h2 慢证据触发跳过空闲门控，
+// 避免繁忙流量挡住能力验证、重试与劣化复测。
 func (r *reducer) maybeLaunchProbe() {
 	s := r.s
 	now := r.env.now
@@ -253,6 +259,8 @@ func (r *reducer) maybeLaunchProbe() {
 		// h3 不可用时不能在 off 态留下一次性待办：否则 h2 的常态测速也会被 h3Required 卡住。
 		s.retryProbePending = false
 		s.healProbePending = false
+		s.slowProbePending = false
+		s.slowProbeAcked = false
 		s.probeUrgentPending = false
 		if s.h3Seen {
 			// 已经宣告过 h3 后当前不可用（如 Alt-Svc 过期），不再保留启动首轮判定，避免永久阻塞 h2。
@@ -286,6 +294,9 @@ func (r *reducer) maybeLaunchProbe() {
 	if gate.healForce {
 		s.healProbePending = false
 	}
+	if gate.slowForce {
+		s.slowProbePending = false
+	}
 	if retryH3 {
 		s.h3RetryPending = false
 	}
@@ -317,7 +328,8 @@ func probeModeOf(s *state) probeMode {
 	if s.upgrade != upgradeOff {
 		return probeBoth
 	}
-	if s.probeUrgentPending || s.startupProbePending || s.retryProbePending || s.healProbePending || s.h3RetryPending {
+	if s.probeUrgentPending || s.startupProbePending || s.retryProbePending || s.healProbePending ||
+		s.slowProbePending || s.h3RetryPending {
 		return probeBoth
 	}
 	return probeH2First
@@ -390,6 +402,9 @@ func (r *reducer) onH2Failed(stamp routeStamp, cause error) {
 	s.cooldownUntil = time.Time{}
 	s.pathEpoch++
 	s.pathDown = false
+	s.slowProbePending = false
+	s.slowProbeAcked = false
+	s.slowProbeThrottleUntil = time.Time{}
 	r.invalidateProbeEvidence()
 	r.stopPathHeal()
 	r.revertUpgrade(now, "h2 transport failed", 0)
@@ -485,6 +500,9 @@ func (r *reducer) h3BecameUnavailable(cause error) {
 	s.startupProbePending = false
 	s.retryProbePending = false
 	s.healProbePending = false
+	s.slowProbePending = false
+	s.slowProbeAcked = false
+	s.slowProbeThrottleUntil = time.Time{}
 	s.probeUrgentPending = false
 	r.resetProbeRetry()
 	r.stat(statH3Unsupported)
@@ -556,6 +574,7 @@ func (r *reducer) applyProbeRound(now time.Time, round uint64, h2, h3 probeOutco
 	switch h2.status {
 	case probeOK:
 		s.quality.h2.recordProbeSuccess(now, round, h2.rtt, h2.bps)
+		r.rearmSlowEvidence(h2.bps)
 	case probeFailed:
 		s.quality.h2.recordProbeFailure(now, round)
 	default:
@@ -606,6 +625,7 @@ func (r *reducer) applyH2OnlyProbeRound(now time.Time, round uint64, h2 probeOut
 	switch h2.status {
 	case probeOK:
 		s.quality.h2.recordProbeSuccess(now, round, h2.rtt, h2.bps)
+		r.rearmSlowEvidence(h2.bps)
 		s.probeBackoff = 0
 		s.probeBackoffUntil = time.Time{}
 	case probeFailed:
@@ -924,6 +944,7 @@ func (r *reducer) startTrial(now time.Time, reason upgradeReason) {
 	s.trial = trial
 	s.upgradeFailStreak = 0
 	s.retryProbePending = false
+	s.slowProbePending = false
 	r.resetProbeRetry()
 	s.h3Failures = 0
 	s.upgradeEpoch++
@@ -1017,6 +1038,7 @@ func (r *reducer) promoteUpgrade(now time.Time, h3 qualitySample) {
 	s.lastTrial = s.trial
 	s.trial = trialState{}
 	s.retryProbePending = false
+	s.slowProbePending = false
 	r.resetProbeRetry()
 	s.nextProbeAt = time.Time{}
 	r.info("[TRANSPORT] h3 upgrade confirmed by quality",
@@ -1041,6 +1063,7 @@ func (r *reducer) revertUpgrade(now time.Time, reason string, cooldown time.Dura
 	s.h3Failures = 0
 	s.upgradeEpoch++
 	s.retryProbePending = false
+	s.slowProbePending = false
 	r.resetProbeRetry()
 	nextProbeAt := now.Add(r.c.probeInterval)
 	if cooldown > 0 {
@@ -1127,6 +1150,42 @@ func (r *reducer) observeUpgradeHardFailure(stamp routeStamp) {
 	r.retryRetainedUpgradeProbe(now)
 }
 
+// requestDegradedProbe 消费 h2 同代主动探针确认的慢证据：off 相位排一轮立即发起的成对
+// 质量复测（不等周期排期、不豁免节流与冷却），让 h3 升级判定无需等常态周期即可拿到新鲜
+// 样本。h2 判死、升级相位或既有待办（urgent/启动/重试/heal）已会触发复测时不叠加；同一
+// 段劣化只触发一次（ack 由 h2 探针恢复健康、网络软状态清理或 h2 判死重新武装），持续劣化
+// 时不让 genpool 每代一次的慢确认反复触发成对测量。
+func (r *reducer) requestDegradedProbe() {
+	s := r.s
+	now := r.env.now
+	if s.closed || s.h2Down || s.upgrade != upgradeOff || s.slowProbeAcked ||
+		s.probeUrgentPending || s.startupProbePending || s.retryProbePending || s.healProbePending {
+		return
+	}
+	if !h3ProbeAllowedAt(s, r.c, r.env) {
+		return
+	}
+	if now.Before(s.slowProbeThrottleUntil) {
+		return
+	}
+	s.slowProbeAcked = true
+	s.slowProbePending = true
+	s.slowProbeThrottleUntil = now.Add(config.H3UpgradeStreamProbeMinInterval)
+	s.nextProbeAt = time.Time{}
+	r.info("[TRANSPORT] h2 degraded evidence, scheduling an immediate quality probe")
+	// 立即尝试发起：慢证据的价值就在于不等下一次策略 tick；被时间门禁挡住时由后续 tick 重试。
+	r.maybeLaunchProbe()
+}
+
+// rearmSlowEvidence 在某轮 h2 质量探针达到 256KiB/s 慢速门槛后重新武装慢证据触发：
+// 劣化被探针确认修复后，下一次劣化才值得再抢占一轮即时复测；此时残留的慢证据待办已过时，一并清掉。
+func (r *reducer) rearmSlowEvidence(bps float64) {
+	if bps >= float64(config.H3UpgradeH2SlowThreshold) {
+		r.s.slowProbeAcked = false
+		r.s.slowProbePending = false
+	}
+}
+
 // requestUpgradeProbe 请求一轮故障归因探针，由 maybeLaunchProbe 在下一判定周期发起。
 // 最小间隔避免真实流持续失败而探针成功时反复重探；在飞探针或限流退避不满足时返回 false，
 // 调用方保留失败计数，等待下一次失败或探针结束后重试。
@@ -1180,6 +1239,9 @@ func (r *reducer) clearNetworkSoftState() {
 	s.cooldownUntil = time.Time{}
 	s.upgradeFailStreak = 0
 	s.retryProbePending = false
+	s.slowProbePending = false
+	s.slowProbeAcked = false
+	s.slowProbeThrottleUntil = time.Time{}
 	r.resetProbeRetry()
 }
 

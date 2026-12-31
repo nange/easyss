@@ -179,10 +179,12 @@ type pool struct {
 	// degradedProbe 由 h2 Transport 注入；nil 表示无法主动确认，不得仅凭被动采样降级。
 	degradedProbe            degradedProbeFunc
 	degradedProbeUnsupported atomic.Bool
-	probeWG                  sync.WaitGroup
-	timer                    Timer
-	timerSeq                 uint64
-	closeErr                 error
+	// onDegraded 在该池某代被同代主动探针确认降级时回调；由 Transport 注入，nil 表示不通知。
+	onDegraded func()
+	probeWG    sync.WaitGroup
+	timer      Timer
+	timerSeq   uint64
+	closeErr   error
 }
 
 func newPool(cfg PoolConfig) *pool {

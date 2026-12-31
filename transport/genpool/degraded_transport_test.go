@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -237,4 +238,50 @@ func TestClassifyDegradedPayload(t *testing.T) {
 			require.Equal(t, tc.want, got)
 		})
 	}
+}
+
+// h2 Transport 暴露 OnDegraded 可选通知接口：确认降级时回调一次，stop 幂等解除注册，
+// 解除后不再收到通知；h3 不开启 heavy/degraded，也不应因该接口改变行为。
+func TestOnDegradedNotifiesAndUnregisters(t *testing.T) {
+	t.Parallel()
+	trAny, err := NewH2(H2Config{
+		Priority: PoolConfig{
+			NewGeneration:  func() Generation { return &degradedResponseGeneration{} },
+			MaxGenerations: 1,
+		},
+		ServerURL: "https://example.test", ProbeToken: "token",
+	})
+	require.NoError(t, err)
+	tr := trAny.(*Transport)
+	t.Cleanup(func() { _ = tr.Close() })
+
+	var notified atomic.Int32
+	stop := tr.OnDegraded(func() { notified.Add(1) })
+	require.NotNil(t, tr.pools[0].pool.onDegraded, "NewH2 must wire pool degraded confirmation to the transport observer")
+	tr.pools[0].pool.onDegraded()
+	require.EqualValues(t, 1, notified.Load(), "registered observer must receive the notification")
+	stop()
+	stop() // 幂等
+	tr.notifyDegraded()
+	require.EqualValues(t, 1, notified.Load(), "unregistered observer must not receive further notifications")
+
+	var _ transport.DegradedNotifier = tr
+}
+
+// OnDegraded(nil) 是空操作，不 panic。
+func TestOnDegradedNilObserverIsNoop(t *testing.T) {
+	t.Parallel()
+	trAny, err := NewH2(H2Config{
+		Priority: PoolConfig{
+			NewGeneration:  func() Generation { return &degradedResponseGeneration{} },
+			MaxGenerations: 1,
+		},
+		ServerURL: "https://example.test", ProbeToken: "token",
+	})
+	require.NoError(t, err)
+	tr := trAny.(*Transport)
+	t.Cleanup(func() { _ = tr.Close() })
+	stop := tr.OnDegraded(nil)
+	stop()
+	tr.notifyDegraded()
 }

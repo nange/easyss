@@ -69,6 +69,46 @@ type Transport struct {
 	closeOnce sync.Once
 	closeDone chan struct{}
 	closeErr  error
+
+	degradedMu        sync.Mutex
+	degradedObservers map[*degradedObserver]struct{}
+}
+
+type degradedObserver struct{ fn func() }
+
+// OnDegraded 注册同代探针确认的慢证据观察者；返回的 stop 幂等。fn 在探针 goroutine
+// 里同步调用，必须快速返回，不能等待网络或关闭操作。
+func (t *Transport) OnDegraded(fn func()) func() {
+	if fn == nil {
+		return func() {}
+	}
+	obs := &degradedObserver{fn: fn}
+	t.degradedMu.Lock()
+	if t.degradedObservers == nil {
+		t.degradedObservers = make(map[*degradedObserver]struct{})
+	}
+	t.degradedObservers[obs] = struct{}{}
+	t.degradedMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			t.degradedMu.Lock()
+			delete(t.degradedObservers, obs)
+			t.degradedMu.Unlock()
+		})
+	}
+}
+
+func (t *Transport) notifyDegraded() {
+	t.degradedMu.Lock()
+	observers := make([]*degradedObserver, 0, len(t.degradedObservers))
+	for obs := range t.degradedObservers {
+		observers = append(observers, obs)
+	}
+	t.degradedMu.Unlock()
+	for _, obs := range observers {
+		obs.fn()
+	}
 }
 
 func NewH2(cfg H2Config) (transport.Transport, error) {
@@ -87,6 +127,7 @@ func NewH2(cfg H2Config) (transport.Transport, error) {
 	t.path = newPathGuard(pathConfig{Clock: cfg.Priority.Clock, Probe: t.pathProbe()})
 	for i := range t.pools {
 		t.pools[i].pool.degradedProbe = t.probeDegraded
+		t.pools[i].pool.onDegraded = t.notifyDegraded
 	}
 	return t, nil
 }

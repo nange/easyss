@@ -349,7 +349,8 @@ func New(cfg *clientconfig.ClientConfig) (*Client, error) {
 //   - h2：只用 h2（与引入 h3 之前完全一致）
 //   - h3：只用 h3，失败不回落（实验性开关，便于验证与压测）
 //   - auto：h2 优先；启动时按 /v3/probe 做一次质量判定，升级到 h3 后不再周期复核；
-//     保持 h2 时只周期测 h2，h2 慢于 256KiB/s 或失败时才追加 h3 探测
+//     保持 h2 时周期测 h2（默认 60 分钟），h2 慢于 256KiB/s 或失败时才追加 h3 探测；
+//     h2 传输同代探针确认慢证据时会提前触发一轮成对质量复测
 //
 // h3 池在 auto 的常规路径上是惰性创建的，不占 UDP socket。
 func (c *Client) newTransport(utlsCfg *utls.Config, probeToken string) (transport.Transport, error) {
