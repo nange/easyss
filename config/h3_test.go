@@ -40,6 +40,13 @@ func TestH3ServerCaddyDefaults(t *testing.T) {
 	require.Equal(t, 16<<10, ServerMaxHeaderBytes, "H1/H2 max header bytes = %d, want 16KiB (Caddy default)", ServerMaxHeaderBytes)
 }
 
+// H3UpgradeProbeInterval 是 off 相位 h2 常态测速节奏：1 小时的取舍是探测流量的上限；
+// 限流退避上限随它派生（2 倍），改节奏时两者必须一起看。
+func TestH3UpgradePeriodicProbeCadence(t *testing.T) {
+	require.Equal(t, time.Hour, H3UpgradeProbeInterval, "off phase h2 probe interval = %v, want 1h", H3UpgradeProbeInterval)
+	require.Equal(t, 2*time.Hour, H3UpgradeProbeMaxBackoff, "rate limit probe backoff cap = %v, want 2h", H3UpgradeProbeMaxBackoff)
+}
+
 // upgraded 复核间隔与修复型 RTT 下限是流量与升级倾向的取舍旋钮，显式钉住避免误改。
 func TestH3UpgradeReviewAndRepairThresholds(t *testing.T) {
 	require.Equal(t, 2*time.Hour, H3UpgradeReviewInterval, "upgraded review interval = %v, want 2h", H3UpgradeReviewInterval)

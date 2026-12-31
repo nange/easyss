@@ -1134,7 +1134,7 @@ func TestProbeRateLimitBacksOff(t *testing.T) {
 	h.tr.ctl.mu.Unlock()
 	require.False(t, backoff != config.H3UpgradeProbeInterval || !next.Equal(at.Add(backoff)), "rate limit backoff = %v next=%v, want first backoff at the probe interval", backoff, next)
 
-	// 常态相位 probeInterval 为 30 分钟：连续 429 翻倍到上限 60 分钟，之后不再增长。
+	// 常态相位 probeInterval 为 60 分钟：连续 429 翻倍到上限 120 分钟，之后不再增长。
 	secondAt := at.Add(2 * time.Hour)
 	h.injectProbe(secondAt, probeOutcome{status: probeRateLimited}, probeOutcome{status: probeRateLimited})
 	h.tr.ctl.mu.Lock()
@@ -1149,7 +1149,7 @@ func TestProbeRateLimitBacksOff(t *testing.T) {
 	require.Equal(t, config.H3UpgradeProbeMaxBackoff, thirdBackoff, "capped rate limit backoff = %v, want %v", thirdBackoff, config.H3UpgradeProbeMaxBackoff)
 }
 
-// trial 内的 429 按 trial 探针间隔退避并翻倍，不能被常态的 30 分钟间隔拖成 60 分钟。
+// trial 内的 429 按 trial 探针间隔退避并翻倍，不能被常态的 60 分钟间隔拖成 120 分钟。
 func TestProbeRateLimitBackoffUsesTrialInterval(t *testing.T) {
 	h := newUpgradeHarness(t)
 	h.tr.ctl.setTuning(func(c *controller) { c.trialProbeInterval = config.H3UpgradeTrialProbeInterval })
@@ -1562,7 +1562,7 @@ func TestStartupQualityMissSeedsRetrySequenceOnce(t *testing.T) {
 		nextAt = next
 	}
 
-	// 第 5 次连续质量不达标：预算用尽，回到 30 分钟常态节奏，且计数不再清零。
+	// 第 5 次连续质量不达标：预算用尽，回到 60 分钟常态节奏，且计数不再清零。
 	h.tr.ctl.mu.Lock()
 	h.tr.ctl.st.nextProbeAt = nextAt.Add(h.tr.ctl.probeInterval)
 	h.tr.ctl.mu.Unlock()
@@ -1609,7 +1609,7 @@ func TestStartupQualityMissAfterRealProbeSeedsRetry(t *testing.T) {
 	}
 }
 
-// 启动首轮质量不达标才允许植入序列；非启动首轮的质量不达标仍按常态 30 分钟排期。
+// 启动首轮质量不达标才允许植入序列；非启动首轮的质量不达标仍按常态 60 分钟排期。
 func TestNonStartupQualityMissDoesNotSeedRetry(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -2380,7 +2380,7 @@ func TestTrialProbesBypassIdleGate(t *testing.T) {
 	}
 }
 
-// trial 超时进入冷却后，下一次质量探针排在冷却结束，而不是被 30 分钟常态间隔覆盖；
+// trial 超时进入冷却后，下一次质量探针排在冷却结束，而不是被 60 分钟常态间隔覆盖；
 // 冷却未结束前不发起，结束后繁忙流量下也会豁免一次空闲门控发起重试，之后恢复常态门控。
 func TestUpgradeCooldownRetryScheduledAtCooldownEnd(t *testing.T) {
 	h := newUpgradeHarness(t)
