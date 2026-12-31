@@ -13,14 +13,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// degradedNotifyingTransport 模拟带同代主动探针确认能力的 h2：测试可手动触发慢证据通知。
-type degradedNotifyingTransport struct {
+// slowEvidenceTransport 模拟带同代主动探针确认能力的 h2：测试可手动触发慢证据通知。
+type slowEvidenceTransport struct {
 	*fakeTransport
 	mu        sync.Mutex
-	observers []func()
+	observers []func(transport.SlowEvidenceKind)
 }
 
-func (t *degradedNotifyingTransport) OnDegraded(fn func()) func() {
+func (t *slowEvidenceTransport) OnSlowEvidence(fn func(transport.SlowEvidenceKind)) func() {
 	if fn == nil {
 		return func() {}
 	}
@@ -38,22 +38,30 @@ func (t *degradedNotifyingTransport) OnDegraded(fn func()) func() {
 	}
 }
 
-func (t *degradedNotifyingTransport) notifyDegraded() {
+func (t *slowEvidenceTransport) notifySlowEvidence(kind transport.SlowEvidenceKind) {
 	t.mu.Lock()
-	observers := append([]func(){}, t.observers...)
+	observers := append([]func(transport.SlowEvidenceKind){}, t.observers...)
 	t.mu.Unlock()
 	for _, fn := range observers {
 		if fn != nil {
-			fn()
+			fn(kind)
 		}
 	}
 }
 
+func (t *slowEvidenceTransport) notifyDegraded() {
+	t.notifySlowEvidence(transport.SlowEvidenceDegraded)
+}
+
+func (t *slowEvidenceTransport) notifySuspect() {
+	t.notifySlowEvidence(transport.SlowEvidenceSuspect)
+}
+
 func (h *upgradeHarness) primaryTransport() transport.Transport { return h.tr.cfg.Primary }
 
-func newDegradedHarness(t *testing.T) (*upgradeHarness, *degradedNotifyingTransport) {
+func newSlowEvidenceHarness(t *testing.T) (*upgradeHarness, *slowEvidenceTransport) {
 	t.Helper()
-	primary := &degradedNotifyingTransport{fakeTransport: &fakeTransport{stream: &fakeStream{}}}
+	primary := &slowEvidenceTransport{fakeTransport: &fakeTransport{stream: &fakeStream{}}}
 	secondary := &fakeTransport{stream: &fakeStream{}}
 	altSvc := NewAltSvc(443)
 	tr := newTransport(Config{
@@ -83,7 +91,7 @@ func newDegradedHarness(t *testing.T) (*upgradeHarness, *degradedNotifyingTransp
 // 慢证据到达时 off 相位应立刻排一轮成对质量探针，不等常态周期、也不被空闲门控挡住；
 // 若 h2 确实慢而 h3 更快，这一轮就能直接进入修复型 trial。
 func TestDegradedEvidenceTriggersImmediatePairedProbe(t *testing.T) {
-	h, primary := newDegradedHarness(t)
+	h, primary := newSlowEvidenceHarness(t)
 	h.advertise()
 	h.primary.stats.ActiveStreams = config.H3UpgradeIdleMaxStreams + 1
 	h.tr.runner.probeSpeed = func() (int64, int64) {
@@ -114,9 +122,40 @@ func TestDegradedEvidenceTriggersImmediatePairedProbe(t *testing.T) {
 	require.Equal(t, upgradeTrial, phaseOf(h.tr), "phase = %v, want repair trial", phaseOf(h.tr))
 }
 
+// 被动采样上报的 suspect 证据（无需 genpool degraded 确认）同样应立即触发成对质量复测，
+// 覆盖 80–256KiB/s 的慢速区间：h2 测得 150KiB/s、h3 400KiB/s 时应进入机会型 trial。
+func TestSlowSuspectEvidenceTriggersImmediatePairedProbe(t *testing.T) {
+	h, primary := newSlowEvidenceHarness(t)
+	h.advertise()
+	var h2Calls, h3Calls atomic.Int32
+	h.tr.runner.probeFn = func(_ context.Context, tr transport.Transport) probeOutcome {
+		if tr == h.primaryTransport() {
+			h2Calls.Add(1)
+			return outcomeOK(150<<10, 80*time.Millisecond)
+		}
+		h3Calls.Add(1)
+		return outcomeOK(400<<10, 90*time.Millisecond)
+	}
+
+	primary.notifySuspect()
+
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		h.tr.ctl.mu.Lock()
+		inFlight := h.tr.ctl.st.probeInFlight
+		phase := h.tr.ctl.st.upgrade
+		reason := h.tr.ctl.st.upgradeReason
+		h.tr.ctl.mu.Unlock()
+		assert.False(c, inFlight, "probe still in flight")
+		assert.Equal(c, upgradeTrial, phase, "suspect evidence must trigger an immediate paired probe")
+		assert.Equal(c, reasonOpportunity, reason, "h2 150KiB/s vs h3 400KiB/s should enter opportunity trial")
+	}, 3*time.Second, 5*time.Millisecond, "suspect evidence did not trigger an immediate paired probe")
+	require.EqualValues(t, 1, h2Calls.Load(), "h2 probe calls = %d, want 1", h2Calls.Load())
+	require.EqualValues(t, 1, h3Calls.Load(), "h3 probe calls = %d, want 1", h3Calls.Load())
+}
+
 // 同一段劣化期间重复的慢证据不能反复抢占成对探针；h2 质量探针恢复健康后重新武装。
 func TestDegradedEvidenceAckedUntilH2Healthy(t *testing.T) {
-	h, primary := newDegradedHarness(t)
+	h, primary := newSlowEvidenceHarness(t)
 	h.advertise()
 	var h2Calls atomic.Int32
 	h.tr.runner.probeFn = func(_ context.Context, tr transport.Transport) probeOutcome {
@@ -173,7 +212,7 @@ func TestDegradedEvidenceAckedUntilH2Healthy(t *testing.T) {
 
 // 没有 Alt-Svc 宣告（h3 不可用）时，慢证据不能留下待办阻塞后续的 h2 常态测速。
 func TestDegradedEvidenceIgnoredWhenH3NotAdvertised(t *testing.T) {
-	h, primary := newDegradedHarness(t)
+	h, primary := newSlowEvidenceHarness(t)
 	h.tr.ctl.updateState(func(s *state) { s.h3Seen = false })
 	primary.notifyDegraded()
 	h.tr.ctl.mu.Lock()
@@ -195,7 +234,7 @@ func TestDegradedEvidenceCoalescesWithExistingForceProbes(t *testing.T) {
 		{"heal", func(s *state) { s.healProbePending = true }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			h, primary := newDegradedHarness(t)
+			h, primary := newSlowEvidenceHarness(t)
 			h.advertise()
 			h.tr.ctl.updateState(func(s *state) { tc.armed(s); s.nextProbeAt = time.Time{} })
 			var h2Calls atomic.Int32
@@ -238,7 +277,7 @@ func TestDegradedEvidenceIgnoredOutsideOffPhase(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			h, primary := newDegradedHarness(t)
+			h, primary := newSlowEvidenceHarness(t)
 			h.advertise()
 			h.tr.ctl.setTuning(func(c *controller) { c.trialProbeInterval = time.Hour })
 			tc.setup(h)
@@ -254,7 +293,7 @@ func TestDegradedEvidenceIgnoredOutsideOffPhase(t *testing.T) {
 
 // Close 必须解除慢证据订阅，关闭后的通知不能再进入已关闭的控制器。
 func TestCloseUnsubscribesDegradedEvidence(t *testing.T) {
-	h, primary := newDegradedHarness(t)
+	h, primary := newSlowEvidenceHarness(t)
 	h.advertise()
 	require.NoError(t, h.tr.Close())
 	primary.notifyDegraded()

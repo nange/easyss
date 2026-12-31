@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/nange/easyss/v3/config"
+	"github.com/nange/easyss/v3/transport"
 	"github.com/nange/easyss/v3/transport/diag"
 )
 
@@ -1150,12 +1151,13 @@ func (r *reducer) observeUpgradeHardFailure(stamp routeStamp) {
 	r.retryRetainedUpgradeProbe(now)
 }
 
-// requestDegradedProbe 消费 h2 同代主动探针确认的慢证据：off 相位排一轮立即发起的成对
-// 质量复测（不等周期排期、不豁免节流与冷却），让 h3 升级判定无需等常态周期即可拿到新鲜
-// 样本。h2 判死、升级相位或既有待办（urgent/启动/重试/heal）已会触发复测时不叠加；同一
-// 段劣化只触发一次（ack 由 h2 探针恢复健康、网络软状态清理或 h2 判死重新武装），持续劣化
-// 时不让 genpool 每代一次的慢确认反复触发成对测量。
-func (r *reducer) requestDegradedProbe() {
+// requestSlowEvidence 消费 h2 上报的慢证据（被动采样疑似或同代探针确认降级）：off 相位
+// 排一轮立即发起的成对质量复测（不等周期排期、不豁免节流与冷却），让 h3 升级判定无需等
+// 常态周期即可拿到新鲜样本；疑似证据由这轮探针自行确认，误报只多一轮测量。h2 判死、升级
+// 相位或既有待办（urgent/启动/重试/heal）已会触发复测时不叠加；同一段劣化只触发一次（ack
+// 由 h2 探针恢复健康、网络软状态清理或 h2 判死重新武装），持续劣化时不让 genpool 每代一次
+// 的慢确认反复触发成对测量。
+func (r *reducer) requestSlowEvidence(kind transport.SlowEvidenceKind) {
 	s := r.s
 	now := r.env.now
 	if s.closed || s.h2Down || s.upgrade != upgradeOff || s.slowProbeAcked ||
@@ -1172,7 +1174,7 @@ func (r *reducer) requestDegradedProbe() {
 	s.slowProbePending = true
 	s.slowProbeThrottleUntil = now.Add(config.H3UpgradeStreamProbeMinInterval)
 	s.nextProbeAt = time.Time{}
-	r.info("[TRANSPORT] h2 degraded evidence, scheduling an immediate quality probe")
+	r.info("[TRANSPORT] h2 slow evidence, scheduling an immediate quality probe", "kind", kind.String())
 	// 立即尝试发起：慢证据的价值就在于不等下一次策略 tick；被时间门禁挡住时由后续 tick 重试。
 	r.maybeLaunchProbe()
 }

@@ -10,6 +10,7 @@ import (
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/log"
 	"github.com/nange/easyss/v3/stats"
+	"github.com/nange/easyss/v3/transport"
 	"github.com/nange/easyss/v3/transport/internal/probeutil"
 )
 
@@ -123,6 +124,7 @@ func (p *pool) clearDegradedProbe(g *generation) {
 	g.low = 0
 	g.suspect = false
 	g.probeSlow = 0
+	g.slowLow = 0
 	g.healthMu.Unlock()
 }
 
@@ -219,8 +221,6 @@ func (p *pool) applyDegradedProbe(g *generation, result degradedProbeResult) {
 	}
 	g.healthMu.Unlock()
 
-	// 只在状态迁移与锁释放之后通知；回调在探针 goroutine 中同步执行，不能持锁调用。
-	notifyDegraded := false
 	switch event {
 	case "fast":
 		log.Debug("[TRANSPORT] degraded probe fast", "gen", g.id, "probe_kb_s", int64(result.speedBPS)/1024)
@@ -232,7 +232,6 @@ func (p *pool) applyDegradedProbe(g *generation, result degradedProbeResult) {
 		stats.RecordSlotDegraded()
 		log.Info("[TRANSPORT] slot degraded", "gen", g.id, "probe_kb_s", int64(result.speedBPS)/1024)
 		p.retireDegraded(g)
-		notifyDegraded = true
 	case "unsupported":
 		if firstUnsupported {
 			log.Warn("[TRANSPORT] degraded probe unsupported; automatic degraded disabled", "gen", g.id)
@@ -240,8 +239,9 @@ func (p *pool) applyDegradedProbe(g *generation, result degradedProbeResult) {
 	case "inconclusive":
 		log.Debug("[TRANSPORT] degraded probe inconclusive", "gen", g.id)
 	}
-	if notifyDegraded && p.onDegraded != nil {
-		p.onDegraded()
+	// 只在状态迁移与锁释放之后通知；回调在探针 goroutine 中同步执行，不能持锁调用。
+	if event == "degraded" {
+		p.notifySlowEvidence(transport.SlowEvidenceDegraded)
 	}
 }
 

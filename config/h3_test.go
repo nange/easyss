@@ -47,6 +47,15 @@ func TestH3UpgradePeriodicProbeCadence(t *testing.T) {
 	require.Equal(t, 2*time.Hour, H3UpgradeProbeMaxBackoff, "rate limit probe backoff cap = %v, want 2h", H3UpgradeProbeMaxBackoff)
 }
 
+// h2 慢疑似通道的门槛与 auto 的 h3 条件探测线一致、连续 2 个采样周期上报；
+// genpool degraded 封存仍是 80KiB/s、3 个被动周期的怀疑门槛，两套语义互不影响。
+func TestH2SlowSuspectThresholds(t *testing.T) {
+	require.Equal(t, H3UpgradeH2SlowThreshold, H2SlowSuspectThreshold, "slow suspect threshold must match the h3 conditional probe threshold")
+	require.Equal(t, 2, H2SlowSuspectPersistCycles, "slow suspect needs 2 consecutive samples")
+	require.Equal(t, 3, DegradedPersistCycles, "degraded sealing persistence stays unchanged")
+	require.Equal(t, 80<<10, DegradedThroughputThreshold, "degraded sealing threshold stays unchanged")
+}
+
 // upgraded 复核间隔与修复型 RTT 下限是流量与升级倾向的取舍旋钮，显式钉住避免误改。
 func TestH3UpgradeReviewAndRepairThresholds(t *testing.T) {
 	require.Equal(t, 2*time.Hour, H3UpgradeReviewInterval, "upgraded review interval = %v, want 2h", H3UpgradeReviewInterval)
