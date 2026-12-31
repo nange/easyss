@@ -108,6 +108,34 @@ type ConnectionFailureNotifier interface {
 	OnConnectionFailure(fn func(error)) (stop func())
 }
 
+// SlowEvidenceKind 区分 h2 上报的两类慢证据：被动采样疑似与同代探针确认降级。
+type SlowEvidenceKind uint8
+
+const (
+	// SlowEvidenceSuspect 是 h2 被动采样连续低吞吐得到的疑似路径变慢，尚未经主动探针确认。
+	SlowEvidenceSuspect SlowEvidenceKind = iota
+	// SlowEvidenceDegraded 是 h2 同代 /v3/probe 连续确认的连接级降级结论。
+	SlowEvidenceDegraded
+)
+
+func (k SlowEvidenceKind) String() string {
+	switch k {
+	case SlowEvidenceSuspect:
+		return "suspect"
+	case SlowEvidenceDegraded:
+		return "degraded"
+	default:
+		return "unknown"
+	}
+}
+
+// SlowEvidenceNotifier 是可选的事件接口：h2 在被动采样出现慢疑似或同代探针确认降级后
+// 通知上层，使 auto 模式不等周期质量探针即可复测 h2/h3。慢疑似由上层自己的探针确认；
+// 它不是路径故障结论、不切换调度。fn 必须快速返回，返回的 stop 幂等。
+type SlowEvidenceNotifier interface {
+	OnSlowEvidence(fn func(SlowEvidenceKind)) (stop func())
+}
+
 // PathConfirmer 是持有路径门的传输可选实现。恢复任务通过它立即发起或加入一次路径确认
 // 探针，而不是让普通 Open 被路径门以 ErrPathUnavailable 拒绝后当成探测失败。调用方负责
 // 退避节奏；返回值只表示路径当前是否可达。

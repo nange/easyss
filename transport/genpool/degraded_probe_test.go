@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/nange/easyss/v3/config"
+	"github.com/nange/easyss/v3/transport"
 )
 
 func addLowThroughputSample(clock *fakeClock, lease *Lease) {
@@ -450,5 +451,252 @@ func TestCloseWaitsForDegradedProbe(t *testing.T) {
 	case <-time.After(time.Second):
 		require.FailNow(t, "Close did not finish after the degraded probe returned")
 	}
+	lease.Release()
+}
+
+// 降级必须由同代主动探针确认两次后才通知 degraded；第一次慢确认不能通知 degraded。
+// 连续低吞吐的被动采样（<256KiB/s）在第二周期先上报一次 suspect。
+func TestDegradedConfirmationNotifiesOnce(t *testing.T) {
+	t.Parallel()
+	clock := newFakeClock()
+	f := &fakeFactory{}
+	p := newPool(PoolConfig{
+		NewGeneration: f.New, MaxGenerations: 2, MaxLiveGenerations: 2, GrowAt: 10,
+		Clock: clock, EnableHeavy: true, EnableDegraded: true,
+	})
+	t.Cleanup(func() { _ = p.Close(context.Background()) })
+
+	var suspect, degraded atomic.Int32
+	p.onSlowEvidence = func(kind transport.SlowEvidenceKind) {
+		switch kind {
+		case transport.SlowEvidenceSuspect:
+			suspect.Add(1)
+		case transport.SlowEvidenceDegraded:
+			degraded.Add(1)
+		}
+	}
+	p.degradedProbe = func(context.Context, *Lease) degradedProbeResult {
+		return degradedProbeResult{verdict: degradedProbeSlow, speedBPS: 1}
+	}
+	lease, _, err := p.Acquire(context.Background(), false)
+	require.NoError(t, err)
+	startSustainedLowThroughput(clock, lease)
+	waitDegradedProbeIdle(t, lease.gen)
+	require.Eventually(t, func() bool { return suspect.Load() == 1 }, time.Second, time.Millisecond,
+		"passive low throughput must report one suspect evidence")
+	require.Zero(t, degraded.Load(), "passive sampling alone must not report degraded")
+
+	advanceToNextSlowProbe(clock, lease)
+	waitDegradedProbeIdle(t, lease.gen)
+	require.Eventually(t, func() bool { return degraded.Load() == 1 }, time.Second, time.Millisecond,
+		"confirmed degraded generation must notify once")
+	require.EqualValues(t, 1, suspect.Load(), "degraded confirmation must not duplicate the suspect evidence")
+	require.True(t, lease.gen.degraded.Load())
+	lease.Release()
+}
+
+// 探针判 fast（路径没问题、是源站慢）时不得发出降级通知；被动采样仍可能先上报 suspect。
+func TestFastDegradedProbeDoesNotNotify(t *testing.T) {
+	t.Parallel()
+	clock := newFakeClock()
+	f := &fakeFactory{}
+	p := newPool(PoolConfig{
+		NewGeneration: f.New, MaxGenerations: 1, MaxLiveGenerations: 1, GrowAt: 10,
+		Clock: clock, EnableHeavy: true, EnableDegraded: true,
+	})
+	t.Cleanup(func() { _ = p.Close(context.Background()) })
+
+	var suspect, degraded atomic.Int32
+	p.onSlowEvidence = func(kind transport.SlowEvidenceKind) {
+		switch kind {
+		case transport.SlowEvidenceSuspect:
+			suspect.Add(1)
+		case transport.SlowEvidenceDegraded:
+			degraded.Add(1)
+		}
+	}
+	p.degradedProbe = func(context.Context, *Lease) degradedProbeResult {
+		return degradedProbeResult{verdict: degradedProbeFast, speedBPS: 1 << 20}
+	}
+	lease, _, err := p.Acquire(context.Background(), false)
+	require.NoError(t, err)
+	startSustainedLowThroughput(clock, lease)
+	waitDegradedProbeIdle(t, lease.gen)
+	require.Zero(t, degraded.Load(), "a fast probe must not notify degraded")
+	lease.Release()
+}
+
+// 被动采样连续 2 个周期低于 256KiB/s（但高于 80KiB/s）时通过 suspect 证据通知 failover；
+// 这属于上层复测通道，不能触发 genpool 自身的 degraded 主动探针或封存。
+func TestPassiveSlowSuspectReportsAtSlowThreshold(t *testing.T) {
+	t.Parallel()
+	clock := newFakeClock()
+	f := &fakeFactory{}
+	p := newPool(PoolConfig{
+		NewGeneration: f.New, MaxGenerations: 1, MaxLiveGenerations: 1, GrowAt: 10,
+		Clock: clock, EnableHeavy: true, EnableDegraded: true,
+	})
+	t.Cleanup(func() { _ = p.Close(context.Background()) })
+
+	var suspect, degraded, probes atomic.Int32
+	p.onSlowEvidence = func(kind transport.SlowEvidenceKind) {
+		switch kind {
+		case transport.SlowEvidenceSuspect:
+			suspect.Add(1)
+		case transport.SlowEvidenceDegraded:
+			degraded.Add(1)
+		}
+	}
+	p.degradedProbe = func(context.Context, *Lease) degradedProbeResult {
+		probes.Add(1)
+		return degradedProbeResult{verdict: degradedProbeFast, speedBPS: 1 << 20}
+	}
+	lease, _, err := p.Acquire(context.Background(), false)
+	require.NoError(t, err)
+	lease.gen.heavy.Add(1)
+	lease.AddReadBytes(1) // 采样基线
+
+	// 160KiB/s：低于 256KiB/s 的 suspect 门槛，高于 80KiB/s 的 degraded 门槛。
+	clock.Advance(config.HealthCheckInterval)
+	lease.AddReadBytes(800 * 1024)
+	require.Zero(t, suspect.Load(), "one low sample must not report suspect")
+	clock.Advance(config.HealthCheckInterval)
+	lease.AddReadBytes(800 * 1024)
+	require.Eventually(t, func() bool { return suspect.Load() == 1 }, time.Second, time.Millisecond,
+		"two consecutive samples below 256KiB/s must report suspect")
+	require.Zero(t, degraded.Load(), "suspect evidence must not be reported as degraded")
+	require.Zero(t, probes.Load(), "suspect evidence must not start the genpool degraded probe")
+	require.False(t, lease.gen.degraded.Load(), "suspect evidence must not seal the generation")
+
+	// 同一次低吞吐期间不再重复上报。
+	clock.Advance(config.HealthCheckInterval)
+	lease.AddReadBytes(800 * 1024)
+	require.EqualValues(t, 1, suspect.Load(), "the same low-throughput spell must report suspect once")
+	lease.Release()
+}
+
+// 吞吐恢复到 256KiB/s 以上后 suspect 重新武装，再次低于门槛时还能上报。
+func TestPassiveSlowSuspectRearmsAfterRecovery(t *testing.T) {
+	t.Parallel()
+	clock := newFakeClock()
+	f := &fakeFactory{}
+	p := newPool(PoolConfig{
+		NewGeneration: f.New, MaxGenerations: 1, MaxLiveGenerations: 1, GrowAt: 10,
+		Clock: clock, EnableHeavy: true, EnableDegraded: true,
+	})
+	t.Cleanup(func() { _ = p.Close(context.Background()) })
+
+	var suspect atomic.Int32
+	p.onSlowEvidence = func(kind transport.SlowEvidenceKind) {
+		if kind == transport.SlowEvidenceSuspect {
+			suspect.Add(1)
+		}
+	}
+	p.degradedProbe = func(context.Context, *Lease) degradedProbeResult {
+		return degradedProbeResult{verdict: degradedProbeFast, speedBPS: 1 << 20}
+	}
+	lease, _, err := p.Acquire(context.Background(), false)
+	require.NoError(t, err)
+	lease.gen.heavy.Add(1)
+	lease.AddReadBytes(1)
+
+	clock.Advance(config.HealthCheckInterval)
+	lease.AddReadBytes(800 * 1024)
+	clock.Advance(config.HealthCheckInterval)
+	lease.AddReadBytes(800 * 1024)
+	require.Eventually(t, func() bool { return suspect.Load() == 1 }, time.Second, time.Millisecond)
+
+	// 恢复到 400KiB/s 以上，重新武装。
+	clock.Advance(config.HealthCheckInterval)
+	lease.AddReadBytes(2 << 20)
+	clock.Advance(config.HealthCheckInterval)
+	lease.AddReadBytes(800 * 1024)
+	clock.Advance(config.HealthCheckInterval)
+	lease.AddReadBytes(800 * 1024)
+	require.Eventually(t, func() bool { return suspect.Load() == 2 }, time.Second, time.Millisecond,
+		"recovered throughput must re-arm the passive slow-suspect report")
+	lease.Release()
+}
+
+// fast 主动探针会停止采样并丢弃锁存；采样重新启动后再次连续低吞吐必须还能上报 suspect。
+func TestPassiveSlowSuspectRearmsAfterFastProbe(t *testing.T) {
+	t.Parallel()
+	clock := newFakeClock()
+	f := &fakeFactory{}
+	p := newPool(PoolConfig{
+		NewGeneration: f.New, MaxGenerations: 1, MaxLiveGenerations: 1, GrowAt: 10,
+		Clock: clock, EnableHeavy: true, EnableDegraded: true,
+	})
+	t.Cleanup(func() { _ = p.Close(context.Background()) })
+
+	var suspect, probeCalls atomic.Int32
+	p.onSlowEvidence = func(kind transport.SlowEvidenceKind) {
+		if kind == transport.SlowEvidenceSuspect {
+			suspect.Add(1)
+		}
+	}
+	p.degradedProbe = func(context.Context, *Lease) degradedProbeResult {
+		probeCalls.Add(1)
+		return degradedProbeResult{verdict: degradedProbeFast, speedBPS: 1 << 20}
+	}
+	lease, _, err := p.Acquire(context.Background(), false)
+	require.NoError(t, err)
+	lease.gen.heavy.Add(1)
+	lease.AddReadBytes(1)
+	for range config.DegradedPersistCycles {
+		clock.Advance(config.HealthCheckInterval)
+		lease.AddReadBytes(300 * 1024)
+	}
+	waitDegradedProbeIdle(t, lease.gen)
+	require.Eventually(t, func() bool { return probeCalls.Load() == 1 }, time.Second, time.Millisecond,
+		"low passive samples must trigger one degraded probe")
+	require.Eventually(t, func() bool { return suspect.Load() == 1 }, time.Second, time.Millisecond)
+
+	clock.Advance(config.DegradedProbeHoldWindow + time.Second)
+	lease.AddReadBytes(1) // 采样重启基线
+	for range config.H2SlowSuspectPersistCycles {
+		clock.Advance(config.HealthCheckInterval)
+		lease.AddReadBytes(800 * 1024) // 160KiB/s
+	}
+	require.Eventually(t, func() bool { return suspect.Load() == 2 }, time.Second, time.Millisecond,
+		"sampling restart after a fast probe must re-arm the suspect report")
+	lease.Release()
+}
+
+// 超过两个健康周期的读取长间隔会重置基线；之后的连续低吞吐必须还能再次上报 suspect。
+func TestPassiveSlowSuspectRearmsAfterReadGap(t *testing.T) {
+	t.Parallel()
+	clock := newFakeClock()
+	f := &fakeFactory{}
+	p := newPool(PoolConfig{
+		NewGeneration: f.New, MaxGenerations: 1, MaxLiveGenerations: 1, GrowAt: 10,
+		Clock: clock, EnableHeavy: true, EnableDegraded: true,
+	})
+	t.Cleanup(func() { _ = p.Close(context.Background()) })
+
+	var suspect atomic.Int32
+	p.onSlowEvidence = func(kind transport.SlowEvidenceKind) {
+		if kind == transport.SlowEvidenceSuspect {
+			suspect.Add(1)
+		}
+	}
+	lease, _, err := p.Acquire(context.Background(), false)
+	require.NoError(t, err)
+	lease.gen.heavy.Add(1)
+	lease.AddReadBytes(1)
+	for range config.H2SlowSuspectPersistCycles {
+		clock.Advance(config.HealthCheckInterval)
+		lease.AddReadBytes(800 * 1024)
+	}
+	require.Eventually(t, func() bool { return suspect.Load() == 1 }, time.Second, time.Millisecond)
+
+	clock.Advance(2*config.HealthCheckInterval + time.Second)
+	lease.AddReadBytes(1) // 长读间隔重置基线
+	for range config.H2SlowSuspectPersistCycles {
+		clock.Advance(config.HealthCheckInterval)
+		lease.AddReadBytes(800 * 1024)
+	}
+	require.Eventually(t, func() bool { return suspect.Load() == 2 }, time.Second, time.Millisecond,
+		"a long read gap must re-arm the suspect report")
 	lease.Release()
 }

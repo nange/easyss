@@ -8,6 +8,7 @@ import (
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/log"
 	"github.com/nange/easyss/v3/stats"
+	"github.com/nange/easyss/v3/transport"
 	"github.com/nange/easyss/v3/transport/diag"
 )
 
@@ -206,6 +207,9 @@ type state struct {
 	startupProbePending     bool
 	retryProbePending       bool
 	healProbePending        bool
+	slowProbePending        bool      // h2 同代探针确认慢证据后的强制成对质量探针待办
+	slowProbeAcked          bool      // 本次劣化已触发过即时复测：h2 质量探针恢复健康前不再重复触发
+	slowProbeThrottleUntil  time.Time // 慢证据触发的节流截止时间
 	probeRetryCount         int
 	probeRetryQuality       bool
 	h3RetryPending          bool
@@ -314,11 +318,16 @@ type cleanupFinished struct {
 
 type h3BecameUnavailable struct{ cause error }
 
+// h2SlowEvidence 是 h2 上报的慢证据（被动采样疑似或同代探针确认降级）：不是路径故障，
+// 只触发一次即时质量复测。
+type h2SlowEvidence struct{ kind transport.SlowEvidenceKind }
+
 func (attemptOutcome) isEvent()      {}
 func (probeFinished) isEvent()       {}
 func (recoveryFinished) isEvent()    {}
 func (cleanupFinished) isEvent()     {}
 func (h3BecameUnavailable) isEvent() {}
+func (h2SlowEvidence) isEvent()      {}
 
 type controllerConfig struct {
 	probeEndpoint     string
@@ -454,6 +463,8 @@ func (r *reducer) handle(ev event) {
 		r.cleanupFinished(ev)
 	case h3BecameUnavailable:
 		r.h3BecameUnavailable(ev.cause)
+	case h2SlowEvidence:
+		r.requestSlowEvidence(ev.kind)
 	}
 }
 
@@ -814,6 +825,11 @@ func (c *controller) reportUpgradeHardFailure(stamp routeStamp) {
 
 func (c *controller) reportH3Unavailable(cause error) {
 	c.sendWithEnv(h3BecameUnavailable{cause: cause}, c.observe(c.clock.Now()))
+}
+
+// reportSlowEvidence 接收 h2 上报的慢证据（被动采样疑似或同代探针确认降级），触发一次即时质量复测。
+func (c *controller) reportSlowEvidence(kind transport.SlowEvidenceKind) {
+	c.sendWithEnv(h2SlowEvidence{kind: kind}, c.observe(c.clock.Now()))
 }
 
 func (c *controller) abandonUpgrade(epoch uint64, reason string) {

@@ -69,6 +69,48 @@ type Transport struct {
 	closeOnce sync.Once
 	closeDone chan struct{}
 	closeErr  error
+
+	slowMu        sync.Mutex
+	slowObservers map[*slowObserver]struct{}
+}
+
+type slowObserver struct {
+	fn func(transport.SlowEvidenceKind)
+}
+
+// OnSlowEvidence 注册 h2 慢证据观察者（被动采样疑似或同代探针确认降级）；返回的 stop 幂等。
+// fn 可能在数据面读路径或探针 goroutine 中同步调用，必须快速返回，不能等待网络或关闭操作。
+func (t *Transport) OnSlowEvidence(fn func(transport.SlowEvidenceKind)) func() {
+	if fn == nil {
+		return func() {}
+	}
+	obs := &slowObserver{fn: fn}
+	t.slowMu.Lock()
+	if t.slowObservers == nil {
+		t.slowObservers = make(map[*slowObserver]struct{})
+	}
+	t.slowObservers[obs] = struct{}{}
+	t.slowMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			t.slowMu.Lock()
+			delete(t.slowObservers, obs)
+			t.slowMu.Unlock()
+		})
+	}
+}
+
+func (t *Transport) notifySlowEvidence(kind transport.SlowEvidenceKind) {
+	t.slowMu.Lock()
+	observers := make([]*slowObserver, 0, len(t.slowObservers))
+	for obs := range t.slowObservers {
+		observers = append(observers, obs)
+	}
+	t.slowMu.Unlock()
+	for _, obs := range observers {
+		obs.fn(kind)
+	}
 }
 
 func NewH2(cfg H2Config) (transport.Transport, error) {
@@ -87,6 +129,7 @@ func NewH2(cfg H2Config) (transport.Transport, error) {
 	t.path = newPathGuard(pathConfig{Clock: cfg.Priority.Clock, Probe: t.pathProbe()})
 	for i := range t.pools {
 		t.pools[i].pool.degradedProbe = t.probeDegraded
+		t.pools[i].pool.onSlowEvidence = t.notifySlowEvidence
 	}
 	return t, nil
 }

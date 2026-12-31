@@ -228,7 +228,7 @@ func TestH3RescueLivenessFailureRecyclesAndEscalates(t *testing.T) {
 	require.Greater(t, backoff, 10*time.Millisecond, "rescue cooldown after a failed liveness probe = %v, want escalation above the first 10ms cooldown", backoff)
 }
 
-// 成对探针确认两条路径同时失败时，下一轮不能等 30 分钟的常态探针：后台轻量探测
+// 成对探针确认两条路径同时失败时，下一轮不能等 60 分钟的常态探针：后台轻量探测
 // 任一路径成功即触发一轮绕过空闲门控的完整复核。
 func TestBothProbeFailureRunsPathHealAndRevalidates(t *testing.T) {
 	h := newUpgradeHarness(t)

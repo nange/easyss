@@ -10,6 +10,7 @@ import (
 	"github.com/nange/easyss/v3/config"
 	"github.com/nange/easyss/v3/log"
 	"github.com/nange/easyss/v3/stats"
+	"github.com/nange/easyss/v3/transport"
 	"github.com/nange/easyss/v3/transport/internal/probeutil"
 )
 
@@ -123,6 +124,8 @@ func (p *pool) clearDegradedProbe(g *generation) {
 	g.low = 0
 	g.suspect = false
 	g.probeSlow = 0
+	g.slowLow = 0
+	g.slowNotified = false
 	g.healthMu.Unlock()
 }
 
@@ -160,6 +163,8 @@ func (p *pool) applyDegradedProbe(g *generation, result degradedProbeResult) {
 		g.low = 0
 		g.suspect = false
 		g.probeSlow = 0
+		g.slowLow = 0
+		g.slowNotified = false
 		g.healthMu.Unlock()
 		return
 	}
@@ -169,6 +174,8 @@ func (p *pool) applyDegradedProbe(g *generation, result degradedProbeResult) {
 		g.suspect = false
 		g.probeSlow = 0
 		g.probeBackoff = 0
+		g.slowLow = 0
+		g.slowNotified = false
 		g.lastProbeAt = now
 		g.probeHoldUntil = now.Add(config.DegradedProbeHoldWindow)
 		g.sampling = false
@@ -200,6 +207,8 @@ func (p *pool) applyDegradedProbe(g *generation, result degradedProbeResult) {
 		g.suspect = false
 		g.probeSlow = 0
 		g.probeBackoff = 0
+		g.slowLow = 0
+		g.slowNotified = false
 		g.lastProbeAt = now
 		g.sampling = false
 		g.stopStallTimerLocked()
@@ -236,6 +245,10 @@ func (p *pool) applyDegradedProbe(g *generation, result degradedProbeResult) {
 		}
 	case "inconclusive":
 		log.Debug("[TRANSPORT] degraded probe inconclusive", "gen", g.id)
+	}
+	// 只在状态迁移与锁释放之后通知；回调在探针 goroutine 中同步执行，不能持锁调用。
+	if event == "degraded" {
+		p.notifySlowEvidence(transport.SlowEvidenceDegraded)
 	}
 }
 

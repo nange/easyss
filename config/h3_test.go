@@ -40,6 +40,33 @@ func TestH3ServerCaddyDefaults(t *testing.T) {
 	require.Equal(t, 16<<10, ServerMaxHeaderBytes, "H1/H2 max header bytes = %d, want 16KiB (Caddy default)", ServerMaxHeaderBytes)
 }
 
+// H3UpgradeProbeInterval 是 off 相位 h2 常态测速节奏：1 小时的取舍是探测流量的上限；
+// 限流退避上限随它派生（2 倍），改节奏时两者必须一起看。
+func TestH3UpgradePeriodicProbeCadence(t *testing.T) {
+	require.Equal(t, time.Hour, H3UpgradeProbeInterval, "off phase h2 probe interval = %v, want 1h", H3UpgradeProbeInterval)
+	require.Equal(t, 2*time.Hour, H3UpgradeProbeMaxBackoff, "rate limit probe backoff cap = %v, want 2h", H3UpgradeProbeMaxBackoff)
+}
+
+// h2 慢疑似通道的门槛与 auto 的 h3 条件探测线一致、连续 2 个采样周期上报；
+// genpool degraded 封存仍是 80KiB/s、3 个被动周期的怀疑门槛，两套语义互不影响。
+func TestH2SlowSuspectThresholds(t *testing.T) {
+	require.Equal(t, H3UpgradeH2SlowThreshold, H2SlowSuspectThreshold, "slow suspect threshold must match the h3 conditional probe threshold")
+	require.Equal(t, 2, H2SlowSuspectPersistCycles, "slow suspect needs 2 consecutive samples")
+	require.Equal(t, 3, DegradedPersistCycles, "degraded sealing persistence stays unchanged")
+	require.Equal(t, 80<<10, DegradedThroughputThreshold, "degraded sealing threshold stays unchanged")
+	require.Equal(t, 180<<10, H2SlowConfirmFloorBPS, "h2 borderline confirmation floor = 180KiB/s")
+	require.Less(t, H2SlowConfirmFloorBPS, H3UpgradeH2SlowThreshold, "confirmation band must sit below the 256KiB/s threshold")
+}
+
+// 单次质量探针预算必须覆盖 512KiB 在 degraded 门槛 80KiB/s 下的 6.4s 传输时间并留余量：
+// 12s 给出约 1.9× 余量，缩到 6s 会把 80KiB/s 附近的慢路径误判为超时失败。
+func TestH3UpgradeProbeTimeoutCoversDegradedThroughput(t *testing.T) {
+	need := time.Duration(ProbePayloadSize*H3UpgradeProbeMultiplier) * time.Second / time.Duration(DegradedThroughputThreshold)
+	require.Equal(t, 6400*time.Millisecond, need, "512KiB at 80KiB/s needs 6.4s")
+	require.Equal(t, 12*time.Second, H3UpgradeProbeTimeout, "H3UpgradeProbeTimeout = %v, want 12s", H3UpgradeProbeTimeout)
+	require.Greater(t, H3UpgradeProbeTimeout, need, "single request timeout must exceed the 80KiB/s transfer time")
+}
+
 // upgraded 复核间隔与修复型 RTT 下限是流量与升级倾向的取舍旋钮，显式钉住避免误改。
 func TestH3UpgradeReviewAndRepairThresholds(t *testing.T) {
 	require.Equal(t, 2*time.Hour, H3UpgradeReviewInterval, "upgraded review interval = %v, want 2h", H3UpgradeReviewInterval)
