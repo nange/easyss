@@ -143,3 +143,30 @@ func TestConfirmRoundUsesSingleMeasureProbe(t *testing.T) {
 	require.Equal(t, 1, tr.opens, "confirmation probe must use a single request (no warmup)")
 	require.Equal(t, config.EndpointProbe+"?mult="+strconv.Itoa(config.H3UpgradeProbeMultiplier), tr.req.Endpoint, "confirmation probe endpoint = %q", tr.req.Endpoint)
 }
+
+// 一轮质量探针最坏 5 次单请求（h2 预热+测量、边界确认、h3 预热+测量），整轮预算必须按 5 次
+// 单请求超时计：父 ctx 的截止时间距调用至少 5×H3UpgradeProbeTimeout，避免截断确认后的 h3。
+func TestProbeRoundBudgetCoversFiveRequests(t *testing.T) {
+	h := newOffPhaseProbeHarness(t)
+	remainingCh := make(chan time.Duration, 1)
+	h.tr.runner.probeFn = func(ctx context.Context, tr transport.Transport) probeOutcome {
+		if tr == h.primaryTransport() {
+			if deadline, ok := ctx.Deadline(); ok {
+				select {
+				case remainingCh <- time.Until(deadline):
+				default:
+				}
+			}
+		}
+		return outcomeOK(1<<20, 60*time.Millisecond)
+	}
+	h.tr.ctl.upgradeTick(time.Now())
+	select {
+	case remaining := <-remainingCh:
+		want := probeRoundMaxRequests * config.H3UpgradeProbeTimeout
+		require.GreaterOrEqual(t, remaining, want-200*time.Millisecond, "probe round budget remaining = %v, want at least %v", remaining, want)
+		require.LessOrEqual(t, remaining, want+time.Second, "probe round budget remaining = %v, want at most %v", remaining, want+time.Second)
+	case <-time.After(3 * time.Second):
+		require.FailNow(t, "probe did not run")
+	}
+}

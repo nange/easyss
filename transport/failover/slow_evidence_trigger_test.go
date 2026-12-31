@@ -180,7 +180,8 @@ func TestDegradedEvidenceAckedUntilH2Healthy(t *testing.T) {
 	h.tr.ctl.mu.Unlock()
 	require.True(t, acked, "slow evidence must be acknowledged until h2 is seen healthy")
 
-	// 同段劣化内重复确认：不排新的即时探针。
+	// 同段劣化内重复确认：先越过 30s throttle，证明抑制来自 ack 而不是节流。
+	h.tr.ctl.updateState(func(s *state) { s.slowProbeThrottleUntil = time.Time{} })
 	primary.notifyDegraded()
 	h.tr.ctl.upgradeTick(time.Now())
 	require.Equal(t, first, h2Calls.Load(), "a repeat confirmation during the same degradation must not re-trigger a probe")
@@ -296,9 +297,64 @@ func TestCloseUnsubscribesDegradedEvidence(t *testing.T) {
 	h, primary := newSlowEvidenceHarness(t)
 	h.advertise()
 	require.NoError(t, h.tr.Close())
+	primary.mu.Lock()
+	observers := append([]func(transport.SlowEvidenceKind){}, primary.observers...)
+	primary.mu.Unlock()
+	require.Len(t, observers, 1, "test must register exactly one observer")
+	for i, fn := range observers {
+		require.Nil(t, fn, "observer %d must be removed on Close", i)
+	}
 	primary.notifyDegraded()
 	h.tr.ctl.mu.Lock()
 	acked := h.tr.ctl.st.slowProbeAcked
 	h.tr.ctl.mu.Unlock()
 	require.False(t, acked, "closed transport must not react to a late degraded notification")
+}
+
+// h3 只是短时冷却（探针冷却）时，慢证据必须保留待办、不被 tick 清掉，冷却结束后立即复测；
+// 已确认的 ack 也不能在冷却期间被清掉。
+func TestSlowEvidenceRetainedAcrossH3ProbeCooldown(t *testing.T) {
+	h, primary := newSlowEvidenceHarness(t)
+	h.advertise()
+	h.tr.ctl.updateState(func(s *state) { s.h3ProbeCooldownUntil = time.Now().Add(time.Minute) })
+	primary.notifySuspect()
+	h.tr.ctl.mu.Lock()
+	pending, acked := h.tr.ctl.st.slowProbePending, h.tr.ctl.st.slowProbeAcked
+	h.tr.ctl.mu.Unlock()
+	require.True(t, pending && acked, "evidence during a short h3 probe cooldown must be retained: pending=%v acked=%v", pending, acked)
+	h.tr.ctl.upgradeTick(time.Now())
+	h.tr.ctl.mu.Lock()
+	pending, acked = h.tr.ctl.st.slowProbePending, h.tr.ctl.st.slowProbeAcked
+	h.tr.ctl.mu.Unlock()
+	require.True(t, pending && acked, "ticks during a short h3 cooldown must not drop retained evidence: pending=%v acked=%v", pending, acked)
+	var h2Calls, h3Calls atomic.Int32
+	h.tr.runner.probeFn = func(_ context.Context, tr transport.Transport) probeOutcome {
+		if tr == h.primaryTransport() {
+			h2Calls.Add(1)
+			return outcomeOK(20<<10, 80*time.Millisecond)
+		}
+		h3Calls.Add(1)
+		return outcomeOK(400<<10, 90*time.Millisecond)
+	}
+	h.tr.ctl.updateState(func(s *state) { s.h3ProbeCooldownUntil = time.Now().Add(-time.Second) })
+	h.tr.ctl.upgradeTick(time.Now())
+	require.Eventually(t, func() bool {
+		h.tr.ctl.mu.Lock()
+		defer h.tr.ctl.mu.Unlock()
+		return !h.tr.ctl.st.probeInFlight
+	}, 3*time.Second, 5*time.Millisecond, "retained slow evidence did not launch after the h3 cooldown ended")
+	require.EqualValues(t, 1, h2Calls.Load(), "h2 probe calls = %d, want 1", h2Calls.Load())
+	require.EqualValues(t, 1, h3Calls.Load(), "h3 probe calls = %d, want 1", h3Calls.Load())
+}
+
+// h3 永久不可用（unsupported）时慢证据不能留下待办。
+func TestSlowEvidenceDroppedWhenH3Unsupported(t *testing.T) {
+	h, primary := newSlowEvidenceHarness(t)
+	h.advertise()
+	h.tr.ctl.updateState(func(s *state) { s.h3Unsupported = true })
+	primary.notifySuspect()
+	h.tr.ctl.mu.Lock()
+	pending, acked := h.tr.ctl.st.slowProbePending, h.tr.ctl.st.slowProbeAcked
+	h.tr.ctl.mu.Unlock()
+	require.False(t, pending || acked, "slow evidence must not arm a pending probe while h3 is unsupported: pending=%v acked=%v", pending, acked)
 }

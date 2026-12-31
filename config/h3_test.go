@@ -58,6 +58,15 @@ func TestH2SlowSuspectThresholds(t *testing.T) {
 	require.Less(t, H2SlowConfirmFloorBPS, H3UpgradeH2SlowThreshold, "confirmation band must sit below the 256KiB/s threshold")
 }
 
+// 单次质量探针预算必须覆盖 512KiB 在 degraded 门槛 80KiB/s 下的 6.4s 传输时间并留余量：
+// 12s 给出约 1.9× 余量，缩到 6s 会把 80KiB/s 附近的慢路径误判为超时失败。
+func TestH3UpgradeProbeTimeoutCoversDegradedThroughput(t *testing.T) {
+	need := time.Duration(ProbePayloadSize*H3UpgradeProbeMultiplier) * time.Second / time.Duration(DegradedThroughputThreshold)
+	require.Equal(t, 6400*time.Millisecond, need, "512KiB at 80KiB/s needs 6.4s")
+	require.Equal(t, 12*time.Second, H3UpgradeProbeTimeout, "H3UpgradeProbeTimeout = %v, want 12s", H3UpgradeProbeTimeout)
+	require.Greater(t, H3UpgradeProbeTimeout, need, "single request timeout must exceed the 80KiB/s transfer time")
+}
+
 // upgraded 复核间隔与修复型 RTT 下限是流量与升级倾向的取舍旋钮，显式钉住避免误改。
 func TestH3UpgradeReviewAndRepairThresholds(t *testing.T) {
 	require.Equal(t, 2*time.Hour, H3UpgradeReviewInterval, "upgraded review interval = %v, want 2h", H3UpgradeReviewInterval)

@@ -164,6 +164,20 @@ func h3ProbeAllowedAt(s *state, c *controller, en env) bool {
 	return s.upgrade != upgradeOff || en.advertisedH3
 }
 
+// h3ShortTermUnavailable 报告 off 相位 h3 当前不可测是否只源于短时冷却或恢复任务
+// （h3 救援冷却、h3 探针冷却、恢复清理在飞）：这类不可用结束后 h3 会重新可用，慢证据
+// 待办与 ack 应保留到那时；h3 unsupported、探针端点不可用、Alt-Svc 未宣告等不可用由调用方
+// 清掉慢证据状态，避免待办一直卡住 h2 常态探针。
+func h3ShortTermUnavailable(s *state, c *controller, en env) bool {
+	if !c.hasProbeEndpoint() || s.h3Unsupported || probeEndpointUnsupportedAt(s, en.now) {
+		return false
+	}
+	if s.upgrade == upgradeOff && !en.advertisedH3 {
+		return false
+	}
+	return h3RescueUnavailableAt(s, en.now) || h3ProbeCoolingDownAt(s, en.now)
+}
+
 // probeLaunchGateOf 是探针发起与下一次排期的唯一门禁实现：公共/事件门禁立即返回，
 // 时间门禁（节流、退避、冷却）统一算出截止时间；空闲门控只由实际发起/升级诊断计算，
 // 排期视图不触发传输统计查询。
@@ -258,11 +272,15 @@ func (r *reducer) maybeLaunchProbe() {
 	}
 	if s.upgrade == upgradeOff && !h3ProbeAllowedAt(s, r.c, r.env) {
 		// h3 不可用时不能在 off 态留下一次性待办：否则 h2 的常态测速也会被 h3Required 卡住。
+		// 短时冷却（h3 探针/救援冷却、恢复任务在飞）结束后 h3 会重新可用，慢证据待办与 ack
+		// 保留到那时；只有确实不可用才清掉。
 		s.retryProbePending = false
 		s.healProbePending = false
-		s.slowProbePending = false
-		s.slowProbeAcked = false
 		s.probeUrgentPending = false
+		if !h3ShortTermUnavailable(s, r.c, r.env) {
+			s.slowProbePending = false
+			s.slowProbeAcked = false
+		}
 		if s.h3Seen {
 			// 已经宣告过 h3 后当前不可用（如 Alt-Svc 过期），不再保留启动首轮判定，避免永久阻塞 h2。
 			s.startupProbePending = false
@@ -1164,7 +1182,7 @@ func (r *reducer) requestSlowEvidence(kind transport.SlowEvidenceKind) {
 		s.probeUrgentPending || s.startupProbePending || s.retryProbePending || s.healProbePending {
 		return
 	}
-	if !h3ProbeAllowedAt(s, r.c, r.env) {
+	if !h3ProbeAllowedAt(s, r.c, r.env) && !h3ShortTermUnavailable(s, r.c, r.env) {
 		return
 	}
 	if now.Before(s.slowProbeThrottleUntil) {

@@ -359,6 +359,7 @@ func (p *pool) noteRead(g *generation, n int64) {
 		g.sampling = true
 		g.low = 0
 		g.slowLow = 0
+		g.slowNotified = false
 		g.lastRecv = recv
 		g.lastAt = now
 		p.ensureStallTimerLocked(g)
@@ -376,6 +377,7 @@ func (p *pool) noteRead(g *generation, n int64) {
 		g.lastAt = now
 		g.low = 0
 		g.slowLow = 0
+		g.slowNotified = false
 		g.healthMu.Unlock()
 		return
 	}
@@ -484,6 +486,7 @@ func (p *pool) noteHeavy(g *generation) {
 		g.suspect = false
 		g.probeSlow = 0
 		g.slowLow = 0
+		g.slowNotified = false
 		g.lastRecv = g.recv
 		g.lastAt = now
 	}

@@ -17,6 +17,11 @@ type autoRunner struct {
 	probeSpeed func() (uploadBPS, downloadBPS int64)
 }
 
+// probeRoundMaxRequests 是一轮质量探针最坏的单请求次数：h2 预热+测量、边界确认（h2 单次
+// 512KiB）、失败或慢时追加 h3 预热+测量。整轮预算必须按最多次数计算，否则父 ctx 会提前
+// 截断最后一个请求，把原本有效的样本变成 probeFailed。
+const probeRoundMaxRequests = 5
+
 func (r *autoRunner) IdleBlock() string { return r.probeIdleBlock() }
 
 func (r *autoRunner) RunProbe(ctx context.Context, task probeTask) probeResult {
@@ -24,8 +29,8 @@ func (r *autoRunner) RunProbe(ctx context.Context, task probeTask) probeResult {
 	if r.c.currentPhase() == upgradeTrial {
 		mode = probeRoundTrial
 	}
-	// 周期探针一次包含预热+测量两次请求，总预算按 4 次单请求超时计；Close 会取消 ctx。
-	ctx, cancel := context.WithTimeout(ctx, 4*config.H3UpgradeProbeTimeout+time.Second)
+	// 一次质量探针最坏 5 次单请求（见 probeRoundMaxRequests），总预算按最多次数计；Close 会取消 ctx。
+	ctx, cancel := context.WithTimeout(ctx, probeRoundMaxRequests*config.H3UpgradeProbeTimeout+time.Second)
 	defer cancel()
 	ctx = context.WithValue(ctx, probeRoundModeKey{}, mode)
 	skipIdleChecks := func() bool {
