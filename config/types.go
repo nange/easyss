@@ -158,7 +158,7 @@ const (
 	ProbeMaxBackoff = 10 * time.Minute
 
 	// 质量驱动的 h3 升级（auto 模式）：启动时做一次成对判定；之后 off 常态只测 h2，
-	// h2 慢于 256KiB/s 或失败时追加 h3；upgraded 不再周期复核。吞吐/RTT 质量判据只信
+	// h2 慢于 256KiB/s 或失败时追加 h3（边界带先补测一轮确认）；upgraded 不再周期复核。吞吐/RTT 质量判据只信
 	// 成对探针。启动首轮、trial 确认、冷却重试与故障恢复复核豁免空闲门控；其余 h2 周期
 	// 探测只在路径相对空闲时发起。真实流失败只触发及时探针，不直接改变相位。
 	H3UpgradeCheckInterval          = HealthCheckInterval
@@ -196,8 +196,12 @@ const (
 	// H2SlowSuspectThreshold/H2SlowSuspectPersistCycles 控制 h2 被动采样向 failover 上报
 	// slow 疑似证据：连续若干个采样周期低于与 h3 条件探测相同的门槛即通知上层做成对质量
 	// 复测。它只触发上层复测，不改变 DegradedThroughputThreshold 的 degraded 封存判定。
-	H2SlowSuspectThreshold            = H3UpgradeH2SlowThreshold
-	H2SlowSuspectPersistCycles        = 2
+	H2SlowSuspectThreshold     = H3UpgradeH2SlowThreshold
+	H2SlowSuspectPersistCycles = 2
+	// H2SlowConfirmFloorBPS 是 h2 质量探针的抖动确认带下限：单轮结果落在
+	// [H2SlowConfirmFloorBPS, H3UpgradeH2SlowThreshold) 时，再补测一轮单次 512KiB 的 h2
+	// 质量探针；两轮都低于 256KiB/s 才按慢处理。带外结果不补测，常态流量不变。
+	H2SlowConfirmFloorBPS             = 180 << 10
 	H3UpgradeProbeUnsupportedCooldown = 30 * time.Minute
 	// off 相位 h2 成功而 h3 探针无有效结果时的短退避重试；预算用尽后回常态探针间隔。
 	H3UpgradeProbeRetryBase  = 30 * time.Second

@@ -33,15 +33,18 @@ func (r *autoRunner) RunProbe(ctx context.Context, task probeTask) probeResult {
 	}
 	closed := func() bool { return r.c.ctx.Err() != nil }
 	var h3Err error
-	gatedProbe := func(tr transport.Transport) (probeOutcome, bool) {
+	gatedProbeCtx := func(probeCtx context.Context, tr transport.Transport) (probeOutcome, bool) {
 		if closed() || (!skipIdleChecks() && !r.probeIdle()) {
 			return probeOutcome{}, false
 		}
-		out := r.probeFn(ctx, tr)
+		out := r.probeFn(probeCtx, tr)
 		if closed() || (!skipIdleChecks() && !r.probeIdle()) {
 			return probeOutcome{}, false
 		}
 		return out, true
+	}
+	gatedProbe := func(tr transport.Transport) (probeOutcome, bool) {
+		return gatedProbeCtx(ctx, tr)
 	}
 	probeH2 := func() (probeOutcome, bool) {
 		return gatedProbe(r.t.cfg.Primary)
@@ -57,9 +60,36 @@ func (r *autoRunner) RunProbe(ctx context.Context, task probeTask) probeResult {
 		}
 		return gatedProbe(secondary)
 	}
+	// confirmH2Slow 在 h2 单轮结果落在 256KiB/s 门槛附近的抖动带时补测一轮单次 512KiB
+	// 质量探针（不预热）：两轮都低于门槛才保留慢样本，任一轮达到门槛取较高 goodput 的样本；
+	// 带外结果不补测。确认轮出错时以确认轮结果为准，交给既有错误分类处理。
+	confirmH2Slow := func(h2 probeOutcome) (probeOutcome, bool) {
+		if r.c.currentPhase() != upgradeOff || !h2SlowConfirmNeeded(h2) {
+			return h2, true
+		}
+		confirmCtx := context.WithValue(ctx, probeRoundModeKey{}, probeRoundConfirm)
+		out, ok := gatedProbeCtx(confirmCtx, r.t.cfg.Primary)
+		if !ok {
+			return probeOutcome{}, false
+		}
+		if out.status != probeOK {
+			return out, true
+		}
+		if out.bps > h2.bps {
+			return out, true
+		}
+		return h2, true
+	}
 
 	if task.mode == probeH2First {
 		h2, ok := probeH2()
+		if closed() {
+			return probeResult{aborted: true}
+		}
+		if !ok {
+			return probeResult{skipped: true, h3Err: h3Err}
+		}
+		h2, ok = confirmH2Slow(h2)
 		if closed() {
 			return probeResult{aborted: true}
 		}
@@ -92,6 +122,9 @@ func (r *autoRunner) RunProbe(ctx context.Context, task probeTask) probeResult {
 			h2, ok = probeH2()
 		}
 	}
+	if ok {
+		h2, ok = confirmH2Slow(h2)
+	}
 	if closed() {
 		return probeResult{aborted: true}
 	}
@@ -99,6 +132,14 @@ func (r *autoRunner) RunProbe(ctx context.Context, task probeTask) probeResult {
 		return probeResult{skipped: true, h3Err: h3Err}
 	}
 	return probeResult{h2: h2, h3: h3, h3Err: h3Err}
+}
+
+// h2SlowConfirmNeeded 报告 h2 单轮质量探针结果是否落在 256KiB/s 门槛附近的抖动确认带
+// [H2SlowConfirmFloorBPS, H3UpgradeH2SlowThreshold)：只有这段区间的结果才补测一轮，远离门槛的
+// 结果（<180KiB/s 明确慢、>=256KiB/s 明确快）维持原判，不增加流量。
+func h2SlowConfirmNeeded(o probeOutcome) bool {
+	return o.status == probeOK && o.bps >= float64(config.H2SlowConfirmFloorBPS) &&
+		o.bps < config.H3UpgradeH2SlowThreshold
 }
 
 // h2NeedsH3 是 off 相位条件探测的追加条件：h2 探针失败，或 h2 goodput 低于 256KiB/s。

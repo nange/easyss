@@ -1671,7 +1671,7 @@ func TestOffPhaseH3ProbeRetryRespectsIdleGateAndResetsOnSuccess(t *testing.T) {
 	h.tr.runner.probeFn = func(_ context.Context, tr transport.Transport) probeOutcome {
 		calls.Add(1)
 		if tr == h.primary {
-			return outcomeOK(config.H3UpgradeH2SlowThreshold-1, 60*time.Millisecond)
+			return outcomeOK(config.H2SlowConfirmFloorBPS-1, 60*time.Millisecond)
 		}
 		return outcomeOK(1<<20, 60*time.Millisecond)
 	}

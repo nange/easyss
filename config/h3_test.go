@@ -54,6 +54,8 @@ func TestH2SlowSuspectThresholds(t *testing.T) {
 	require.Equal(t, 2, H2SlowSuspectPersistCycles, "slow suspect needs 2 consecutive samples")
 	require.Equal(t, 3, DegradedPersistCycles, "degraded sealing persistence stays unchanged")
 	require.Equal(t, 80<<10, DegradedThroughputThreshold, "degraded sealing threshold stays unchanged")
+	require.Equal(t, 180<<10, H2SlowConfirmFloorBPS, "h2 borderline confirmation floor = 180KiB/s")
+	require.Less(t, H2SlowConfirmFloorBPS, H3UpgradeH2SlowThreshold, "confirmation band must sit below the 256KiB/s threshold")
 }
 
 // upgraded 复核间隔与修复型 RTT 下限是流量与升级倾向的取舍旋钮，显式钉住避免误改。

@@ -41,6 +41,9 @@ type probeRoundMode uint8
 const (
 	probeRoundPeriodic probeRoundMode = iota
 	probeRoundTrial
+	// probeRoundConfirm 是慢速确认探针：不预热，单次 512KiB 测量，仅在 h2 结果落在
+	// 256KiB/s 门槛附近的抖动带时追加一轮。
+	probeRoundConfirm
 )
 
 // probeRoundModeKey 将整轮测量模式随 ctx 传入默认 probeFn；测试替换的 probeFn 可忽略。
@@ -87,7 +90,7 @@ func newTransport(cfg Config, upgradeCheck time.Duration) *Transport {
 	t := &Transport{cfg: cfg, done: make(chan struct{})}
 	r := &autoRunner{t: t}
 	r.probeFn = func(ctx context.Context, tr transport.Transport) probeOutcome {
-		if mode, _ := ctx.Value(probeRoundModeKey{}).(probeRoundMode); mode == probeRoundTrial {
+		if mode, _ := ctx.Value(probeRoundModeKey{}).(probeRoundMode); mode == probeRoundTrial || mode == probeRoundConfirm {
 			return probeTransport(ctx, tr, cfg.ProbeEndpoint, cfg.ProbeToken)
 		}
 		return probePeriodicTransport(ctx, tr, cfg.ProbeEndpoint, cfg.ProbeToken)
