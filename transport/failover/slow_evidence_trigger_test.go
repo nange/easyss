@@ -246,7 +246,16 @@ func TestSlowEvidenceCooldownBlocksAfterHealthyProbe(t *testing.T) {
 	require.False(t, acked, "healthy h2 probe must clear ack")
 
 	primary.notifySuspect()
-	require.EqualValues(t, 1, h2Calls.Load(), "suspect evidence inside cooldown must not launch another probe")
+	h.tr.ctl.mu.Lock()
+	acked = h.tr.ctl.st.slowProbeAcked
+	pending := h.tr.ctl.st.slowProbePending
+	throttle := h.tr.ctl.st.slowProbeThrottleUntil
+	inFlight := h.tr.ctl.st.probeInFlight
+	h.tr.ctl.mu.Unlock()
+	require.False(t, acked, "suspect evidence inside cooldown must not arm ack")
+	require.False(t, pending, "suspect evidence inside cooldown must not arm a pending probe")
+	require.True(t, throttle.Equal(cooldown), "suspect evidence inside cooldown must not extend the cooldown")
+	require.False(t, inFlight, "suspect evidence inside cooldown must not launch a probe")
 
 	h.tr.ctl.updateState(func(s *state) { s.slowProbeThrottleUntil = time.Time{} })
 	primary.notifySuspect()
