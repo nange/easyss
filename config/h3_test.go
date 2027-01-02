@@ -56,6 +56,9 @@ func TestH2SlowSuspectThresholds(t *testing.T) {
 	require.Equal(t, 80<<10, DegradedThroughputThreshold, "degraded sealing threshold stays unchanged")
 	require.Equal(t, 180<<10, H2SlowConfirmFloorBPS, "h2 borderline confirmation floor = 180KiB/s")
 	require.Less(t, H2SlowConfirmFloorBPS, H3UpgradeH2SlowThreshold, "confirmation band must sit below the 256KiB/s threshold")
+	require.Equal(t, 5*time.Minute, H3UpgradeSlowEvidenceCooldown, "slow evidence cooldown = %v, want 5m", H3UpgradeSlowEvidenceCooldown)
+	require.Greater(t, H3UpgradeSlowEvidenceCooldown, H3UpgradeStreamProbeMinInterval,
+		"slow evidence cooldown must stay independent of the 30s failure-probe interval")
 }
 
 // 单次质量探针预算必须覆盖 512KiB 在 degraded 门槛 80KiB/s 下的 6.4s 传输时间并留余量：

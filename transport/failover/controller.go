@@ -209,7 +209,7 @@ type state struct {
 	healProbePending        bool
 	slowProbePending        bool      // h2 同代探针确认慢证据后的强制成对质量探针待办
 	slowProbeAcked          bool      // 本次劣化已触发过即时复测：h2 质量探针恢复健康前不再重复触发
-	slowProbeThrottleUntil  time.Time // 慢证据触发的节流截止时间
+	slowProbeThrottleUntil  time.Time // 慢证据触发的固定冷却截止时间
 	probeRetryCount         int
 	probeRetryQuality       bool
 	h3RetryPending          bool

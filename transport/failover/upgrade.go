@@ -1174,7 +1174,7 @@ func (r *reducer) observeUpgradeHardFailure(stamp routeStamp) {
 // 常态周期即可拿到新鲜样本；疑似证据由这轮探针自行确认，误报只多一轮测量。h2 判死、升级
 // 相位或既有待办（urgent/启动/重试/heal）已会触发复测时不叠加；同一段劣化只触发一次（ack
 // 由 h2 探针恢复健康、网络软状态清理或 h2 判死重新武装），持续劣化时不让 genpool 每代一次
-// 的慢确认反复触发成对测量。
+// 的慢确认反复触发成对测量；每次触发还进入独立固定冷却，冷却期内不因快探针清除 ack 而重复触发。
 func (r *reducer) requestSlowEvidence(kind transport.SlowEvidenceKind) {
 	s := r.s
 	now := r.env.now
@@ -1190,15 +1190,16 @@ func (r *reducer) requestSlowEvidence(kind transport.SlowEvidenceKind) {
 	}
 	s.slowProbeAcked = true
 	s.slowProbePending = true
-	s.slowProbeThrottleUntil = now.Add(config.H3UpgradeStreamProbeMinInterval)
+	s.slowProbeThrottleUntil = now.Add(config.H3UpgradeSlowEvidenceCooldown)
 	s.nextProbeAt = time.Time{}
 	r.info("[TRANSPORT] h2 slow evidence, scheduling an immediate quality probe", "kind", kind.String())
 	// 立即尝试发起：慢证据的价值就在于不等下一次策略 tick；被时间门禁挡住时由后续 tick 重试。
 	r.maybeLaunchProbe()
 }
 
-// rearmSlowEvidence 在某轮 h2 质量探针达到 256KiB/s 慢速门槛后重新武装慢证据触发：
+// rearmSlowEvidence 在某轮 h2 质量探针达到 256KiB/s 慢速门槛后清除慢证据 ack：
 // 劣化被探针确认修复后，下一次劣化才值得再抢占一轮即时复测；此时残留的慢证据待办已过时，一并清掉。
+// 慢证据的固定冷却由 requestSlowEvidence 独立维护，不在这里清除。
 func (r *reducer) rearmSlowEvidence(bps float64) {
 	if bps >= float64(config.H3UpgradeH2SlowThreshold) {
 		r.s.slowProbeAcked = false
