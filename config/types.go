@@ -186,7 +186,9 @@ const (
 	H3UpgradeCooldown               = 5 * time.Minute
 	H3UpgradeStreamFailThreshold    = 2                // 升级流首响应传输失败连续阈值，达到后请求即时探针
 	H3UpgradeStreamProbeMinInterval = 30 * time.Second // 真实流失败触发即时探针的最小间隔
-	H3UpgradeCanaryDivisor          = 4
+	// H3UpgradeSlowEvidenceCooldown 是慢证据触发即时质量探针后的独立固定冷却，避免快探针清除 ack 后被同段慢证据反复抢占。
+	H3UpgradeSlowEvidenceCooldown = 5 * time.Minute
+	H3UpgradeCanaryDivisor        = 4
 	// 质量判定的空闲与绝对下限：h2/h3 活跃流、隧道上下行速度都在阈值内才发起常态探针
 	//（启动首轮、trial 确认、冷却重试与故障恢复复核除外）；目标路径 goodput 低于下限时不做质量驱动的切换，故障路径不受此限。
 	H3UpgradeIdleMaxStreams     = 64

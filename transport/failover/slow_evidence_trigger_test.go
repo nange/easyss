@@ -153,7 +153,7 @@ func TestSlowSuspectEvidenceTriggersImmediatePairedProbe(t *testing.T) {
 	require.EqualValues(t, 1, h3Calls.Load(), "h3 probe calls = %d, want 1", h3Calls.Load())
 }
 
-// 同一段劣化期间重复的慢证据不能反复抢占成对探针；h2 质量探针恢复健康后重新武装。
+// 同一段劣化期间重复的慢证据不能反复抢占成对探针；h2 质量探针恢复健康后清除 ack。
 func TestDegradedEvidenceAckedUntilH2Healthy(t *testing.T) {
 	h, primary := newSlowEvidenceHarness(t)
 	h.advertise()
@@ -186,7 +186,7 @@ func TestDegradedEvidenceAckedUntilH2Healthy(t *testing.T) {
 	h.tr.ctl.upgradeTick(time.Now())
 	require.Equal(t, first, h2Calls.Load(), "a repeat confirmation during the same degradation must not re-trigger a probe")
 
-	// h2 质量探针恢复健康后重新武装，下一次慢证据可以再次即时触发。
+	// h2 质量探针恢复健康后清除 ack，下一次慢证据还需越过固定冷却（另测）。
 	h.tr.ctl.updateState(func(s *state) { s.slowProbeThrottleUntil = time.Time{} })
 	h.injectProbe(time.Now(), outcomeOK(1<<20, 60*time.Millisecond), outcomeOK(1<<20, 60*time.Millisecond))
 	h.tr.ctl.mu.Lock()
@@ -209,6 +209,63 @@ func TestDegradedEvidenceAckedUntilH2Healthy(t *testing.T) {
 		assert.False(c, inFlight, "re-armed probe still in flight")
 	}, 3*time.Second, 5*time.Millisecond, "re-armed degraded evidence did not trigger a probe")
 	require.Greater(t, h2Calls.Load(), first, "re-armed degraded evidence must launch a fresh probe")
+}
+
+// 快探针清除 ack 后仍须遵守慢证据固定冷却，冷却到期才允许下一轮即时复测。
+func TestSlowEvidenceCooldownBlocksAfterHealthyProbe(t *testing.T) {
+	h, primary := newSlowEvidenceHarness(t)
+	h.advertise()
+	var h2Calls atomic.Int32
+	h.tr.runner.probeFn = func(_ context.Context, tr transport.Transport) probeOutcome {
+		if tr == h.primaryTransport() {
+			h2Calls.Add(1)
+		}
+		return outcomeOK(20<<10, 80*time.Millisecond)
+	}
+
+	primary.notifySuspect()
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		h.tr.ctl.mu.Lock()
+		inFlight := h.tr.ctl.st.probeInFlight
+		h.tr.ctl.mu.Unlock()
+		assert.False(c, inFlight, "first immediate probe still in flight")
+	}, 3*time.Second, 5*time.Millisecond)
+	require.EqualValues(t, 1, h2Calls.Load(), "first suspect must launch one h2 probe")
+
+	h.tr.ctl.mu.Lock()
+	cooldown := h.tr.ctl.st.slowProbeThrottleUntil
+	h.tr.ctl.mu.Unlock()
+	require.Greater(t, time.Until(cooldown), 4*time.Minute,
+		"slow evidence cooldown must be independent of the 30s failure-probe interval")
+
+	// 健康的 h2 质量探针会清除 ack，但不能绕过固定冷却。
+	h.injectProbe(time.Now(), outcomeOK(1<<20, 60*time.Millisecond), outcomeOK(1<<20, 60*time.Millisecond))
+	h.tr.ctl.mu.Lock()
+	acked := h.tr.ctl.st.slowProbeAcked
+	h.tr.ctl.mu.Unlock()
+	require.False(t, acked, "healthy h2 probe must clear ack")
+
+	primary.notifySuspect()
+	h.tr.ctl.mu.Lock()
+	acked = h.tr.ctl.st.slowProbeAcked
+	pending := h.tr.ctl.st.slowProbePending
+	throttle := h.tr.ctl.st.slowProbeThrottleUntil
+	inFlight := h.tr.ctl.st.probeInFlight
+	h.tr.ctl.mu.Unlock()
+	require.False(t, acked, "suspect evidence inside cooldown must not arm ack")
+	require.False(t, pending, "suspect evidence inside cooldown must not arm a pending probe")
+	require.True(t, throttle.Equal(cooldown), "suspect evidence inside cooldown must not extend the cooldown")
+	require.False(t, inFlight, "suspect evidence inside cooldown must not launch a probe")
+
+	h.tr.ctl.updateState(func(s *state) { s.slowProbeThrottleUntil = time.Time{} })
+	primary.notifySuspect()
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		h.tr.ctl.mu.Lock()
+		inFlight := h.tr.ctl.st.probeInFlight
+		h.tr.ctl.mu.Unlock()
+		assert.False(c, inFlight, "probe after cooldown still in flight")
+		assert.EqualValues(c, 2, h2Calls.Load(), "cooldown expiry must allow a fresh probe")
+	}, 3*time.Second, 5*time.Millisecond)
 }
 
 // 没有 Alt-Svc 宣告（h3 不可用）时，慢证据不能留下待办阻塞后续的 h2 常态测速。

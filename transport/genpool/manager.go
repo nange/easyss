@@ -97,10 +97,11 @@ type generation struct {
 	lastAt   time.Time
 	low      int
 	suspect  bool
-	// slowLow/slowNotified 属于上报 failover 的 slow 疑似通道：连续低于慢速门槛后每代只
-	// 上报一次，不参与 degraded 的怀疑与封存判定（low/suspect 仍按 80KB/s 门槛）。
-	slowLow      int
-	slowNotified bool
+	// slowLow/slowNotified/slowHealthySeen 属于上报 failover 的 slow 疑似通道：本轮 heavy
+	// 采样先见到健康吞吐后，连续低于慢速门槛才每代上报一次，不参与 degraded 的怀疑与封存判定。
+	slowLow         int
+	slowNotified    bool
+	slowHealthySeen bool
 
 	probeInFlight  bool
 	probeSlow      int
@@ -320,7 +321,8 @@ func (p *pool) takeLeaseLocked(g *generation, probe bool, target string) {
 // noteRead 是 h2 专用的保守降级采样：只在有 heavy 流、读取持续发生且相邻样本间隔
 // 不超过两个健康周期时评估吞吐。读取停顿或长间隔直接重设基线；低于 80KB/s 的低吞吐
 // 只产生怀疑，必须由同代 /v3/probe 主动确认，不能仅凭应用层吞吐判定连接劣化。同一份
-// 采样还维护上报 failover 的 slow 疑似通道（连续低于 256KiB/s，与 degraded 判定独立）。
+// 采样还维护上报 failover 的 slow 疑似通道（本轮先见健康吞吐，随后连续低于 256KiB/s，
+// 与 degraded 判定独立）。
 func (p *pool) noteRead(g *generation, n int64) {
 	if g == nil || !p.cfg.EnableDegraded || n <= 0 {
 		return
@@ -337,6 +339,7 @@ func (p *pool) noteRead(g *generation, n int64) {
 		g.suspect = false
 		g.slowLow = 0
 		g.slowNotified = false
+		g.slowHealthySeen = false
 		g.lastRecv = recv
 		g.lastAt = now
 		g.healthMu.Unlock()
@@ -350,6 +353,7 @@ func (p *pool) noteRead(g *generation, n int64) {
 		g.probeSlow = 0
 		g.slowLow = 0
 		g.slowNotified = false
+		g.slowHealthySeen = false
 		g.lastRecv = recv
 		g.lastAt = now
 		g.healthMu.Unlock()
@@ -360,6 +364,7 @@ func (p *pool) noteRead(g *generation, n int64) {
 		g.low = 0
 		g.slowLow = 0
 		g.slowNotified = false
+		g.slowHealthySeen = false
 		g.lastRecv = recv
 		g.lastAt = now
 		p.ensureStallTimerLocked(g)
@@ -378,6 +383,7 @@ func (p *pool) noteRead(g *generation, n int64) {
 		g.low = 0
 		g.slowLow = 0
 		g.slowNotified = false
+		g.slowHealthySeen = false
 		g.healthMu.Unlock()
 		return
 	}
@@ -385,12 +391,13 @@ func (p *pool) noteRead(g *generation, n int64) {
 	g.lastRecv = recv
 	g.lastAt = now
 	if throughput >= float64(config.H2SlowSuspectThreshold) {
+		g.slowHealthySeen = true
 		g.slowLow = 0
 		g.slowNotified = false
 	} else if g.degraded.Load() || now.Before(g.probeHoldUntil) {
 		// degraded 已封存或刚被主动探针判 fast：当前低吞吐不算路径慢疑似。
 		g.slowLow = 0
-	} else if !g.slowNotified {
+	} else if !g.slowNotified && g.slowHealthySeen {
 		if g.slowLow < config.H2SlowSuspectPersistCycles {
 			g.slowLow++
 		}
@@ -463,6 +470,7 @@ func (p *pool) noteNoHeavy(g *generation) {
 	g.probeSlow = 0
 	g.slowLow = 0
 	g.slowNotified = false
+	g.slowHealthySeen = false
 	g.lastRecv = g.recv
 	g.lastAt = p.clock.Now()
 	g.healthMu.Unlock()
@@ -487,6 +495,7 @@ func (p *pool) noteHeavy(g *generation) {
 		g.probeSlow = 0
 		g.slowLow = 0
 		g.slowNotified = false
+		g.slowHealthySeen = false
 		g.lastRecv = g.recv
 		g.lastAt = now
 	}

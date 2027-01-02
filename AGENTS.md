@@ -132,6 +132,12 @@ Makefile 用 `-ldflags -X` 只注入 `version.Name`、`GitTag`、`BuildDate`；`
 
 ## 规范约定
 
+### h2 慢证据约定
+
+- h2 被动慢证据按连接代采样；本轮 heavy 采样中必须先出现 ≥256KiB/s 的健康吞吐，之后连续 2 个周期低于 256KiB/s 才上报 `suspect`。从未达到健康吞吐的持续低速流不触发该通道，严重低速仍由 degraded 路径处理。
+- 慢证据触发的即时质量探针使用独立的固定 5 分钟冷却（`H3UpgradeSlowEvidenceCooldown`）；h2 快探针可以清除 ack，但不能绕过冷却。真实流失败探针的 30 秒最小间隔保持不变。
+- 不引入 EWMA、多级退避或 episode 状态机，保持该通道只有“健康门槛 + 固定冷却”两层约束。
+
 ### 代码约定
 
 - **测试注入**：**不新增包级可变函数钩子**（`var x = func...`），一律用构造器参数、结构体字段或接口注入；测试只改自己构造的实例（`client.sysDeps`、`tun.platform`、`handler.outboundDeps`、`runner.options`、`appDeps`、`tunhelper` 的 `ops`（包内测试）、`sysproxy.State`、`dns.systemServers` 等）。

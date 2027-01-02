@@ -126,6 +126,7 @@ func (p *pool) clearDegradedProbe(g *generation) {
 	g.probeSlow = 0
 	g.slowLow = 0
 	g.slowNotified = false
+	g.slowHealthySeen = false
 	g.healthMu.Unlock()
 }
 
@@ -165,6 +166,7 @@ func (p *pool) applyDegradedProbe(g *generation, result degradedProbeResult) {
 		g.probeSlow = 0
 		g.slowLow = 0
 		g.slowNotified = false
+		g.slowHealthySeen = false
 		g.healthMu.Unlock()
 		return
 	}
@@ -176,6 +178,7 @@ func (p *pool) applyDegradedProbe(g *generation, result degradedProbeResult) {
 		g.probeBackoff = 0
 		g.slowLow = 0
 		g.slowNotified = false
+		g.slowHealthySeen = false
 		g.lastProbeAt = now
 		g.probeHoldUntil = now.Add(config.DegradedProbeHoldWindow)
 		g.sampling = false
@@ -209,6 +212,7 @@ func (p *pool) applyDegradedProbe(g *generation, result degradedProbeResult) {
 		g.probeBackoff = 0
 		g.slowLow = 0
 		g.slowNotified = false
+		g.slowHealthySeen = false
 		g.lastProbeAt = now
 		g.sampling = false
 		g.stopStallTimerLocked()

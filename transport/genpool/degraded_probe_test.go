@@ -17,9 +17,15 @@ func addLowThroughputSample(clock *fakeClock, lease *Lease) {
 	lease.AddReadBytes(300 * 1024)
 }
 
+func addHealthyThroughputSample(clock *fakeClock, lease *Lease) {
+	clock.Advance(config.HealthCheckInterval)
+	lease.AddReadBytes(2 << 20)
+}
+
 func startSustainedLowThroughput(clock *fakeClock, lease *Lease) {
 	lease.gen.heavy.Add(1)
 	lease.AddReadBytes(1)
+	addHealthyThroughputSample(clock, lease)
 	for range config.DegradedPersistCycles {
 		addLowThroughputSample(clock, lease)
 	}
@@ -555,8 +561,9 @@ func TestPassiveSlowSuspectReportsAtSlowThreshold(t *testing.T) {
 	require.NoError(t, err)
 	lease.gen.heavy.Add(1)
 	lease.AddReadBytes(1) // 采样基线
+	addHealthyThroughputSample(clock, lease)
 
-	// 160KiB/s：低于 256KiB/s 的 suspect 门槛，高于 80KiB/s 的 degraded 门槛。
+	// 先建立健康基线，再进入 160KiB/s：低于 suspect 门槛，高于 degraded 门槛。
 	clock.Advance(config.HealthCheckInterval)
 	lease.AddReadBytes(800 * 1024)
 	require.Zero(t, suspect.Load(), "one low sample must not report suspect")
@@ -572,6 +579,44 @@ func TestPassiveSlowSuspectReportsAtSlowThreshold(t *testing.T) {
 	clock.Advance(config.HealthCheckInterval)
 	lease.AddReadBytes(800 * 1024)
 	require.EqualValues(t, 1, suspect.Load(), "the same low-throughput spell must report suspect once")
+	lease.Release()
+}
+
+// 本轮采样从未达到健康吞吐时，持续低速不能作为路径变慢的 suspect 证据。
+func TestPassiveSlowSuspectRequiresHealthySample(t *testing.T) {
+	t.Parallel()
+	clock := newFakeClock()
+	f := &fakeFactory{}
+	p := newPool(PoolConfig{
+		NewGeneration: f.New, MaxGenerations: 1, MaxLiveGenerations: 1, GrowAt: 10,
+		Clock: clock, EnableHeavy: true, EnableDegraded: true,
+	})
+	t.Cleanup(func() { _ = p.Close(context.Background()) })
+
+	var suspect atomic.Int32
+	p.onSlowEvidence = func(kind transport.SlowEvidenceKind) {
+		if kind == transport.SlowEvidenceSuspect {
+			suspect.Add(1)
+		}
+	}
+	lease, _, err := p.Acquire(context.Background(), false)
+	require.NoError(t, err)
+	lease.gen.heavy.Add(1)
+	lease.AddReadBytes(1)
+
+	for range config.H2SlowSuspectPersistCycles {
+		clock.Advance(config.HealthCheckInterval)
+		lease.AddReadBytes(800 * 1024)
+	}
+	require.Zero(t, suspect.Load(), "low throughput from the start must not report suspect")
+
+	addHealthyThroughputSample(clock, lease)
+	for range config.H2SlowSuspectPersistCycles {
+		clock.Advance(config.HealthCheckInterval)
+		lease.AddReadBytes(800 * 1024)
+	}
+	require.Eventually(t, func() bool { return suspect.Load() == 1 }, time.Second, time.Millisecond,
+		"a healthy sample must arm the following slow samples")
 	lease.Release()
 }
 
@@ -599,6 +644,7 @@ func TestPassiveSlowSuspectRearmsAfterRecovery(t *testing.T) {
 	require.NoError(t, err)
 	lease.gen.heavy.Add(1)
 	lease.AddReadBytes(1)
+	addHealthyThroughputSample(clock, lease)
 
 	clock.Advance(config.HealthCheckInterval)
 	lease.AddReadBytes(800 * 1024)
@@ -607,8 +653,7 @@ func TestPassiveSlowSuspectRearmsAfterRecovery(t *testing.T) {
 	require.Eventually(t, func() bool { return suspect.Load() == 1 }, time.Second, time.Millisecond)
 
 	// 恢复到 400KiB/s 以上，重新武装。
-	clock.Advance(config.HealthCheckInterval)
-	lease.AddReadBytes(2 << 20)
+	addHealthyThroughputSample(clock, lease)
 	clock.Advance(config.HealthCheckInterval)
 	lease.AddReadBytes(800 * 1024)
 	clock.Advance(config.HealthCheckInterval)
@@ -618,8 +663,8 @@ func TestPassiveSlowSuspectRearmsAfterRecovery(t *testing.T) {
 	lease.Release()
 }
 
-// fast 主动探针会停止采样并丢弃锁存；采样重新启动后再次连续低吞吐必须还能上报 suspect。
-func TestPassiveSlowSuspectRearmsAfterFastProbe(t *testing.T) {
+// fast 主动探针会停止采样并丢弃锁存；采样重新启动后仍须先见到健康样本才能再次上报 suspect。
+func TestPassiveSlowSuspectNeedsHealthyAfterFastProbeRestart(t *testing.T) {
 	t.Parallel()
 	clock := newFakeClock()
 	f := &fakeFactory{}
@@ -643,6 +688,7 @@ func TestPassiveSlowSuspectRearmsAfterFastProbe(t *testing.T) {
 	require.NoError(t, err)
 	lease.gen.heavy.Add(1)
 	lease.AddReadBytes(1)
+	addHealthyThroughputSample(clock, lease)
 	for range config.DegradedPersistCycles {
 		clock.Advance(config.HealthCheckInterval)
 		lease.AddReadBytes(300 * 1024)
@@ -658,13 +704,19 @@ func TestPassiveSlowSuspectRearmsAfterFastProbe(t *testing.T) {
 		clock.Advance(config.HealthCheckInterval)
 		lease.AddReadBytes(800 * 1024) // 160KiB/s
 	}
+	require.EqualValues(t, 1, suspect.Load(), "sampling restart alone must not arm suspect without a healthy sample")
+	addHealthyThroughputSample(clock, lease)
+	for range config.H2SlowSuspectPersistCycles {
+		clock.Advance(config.HealthCheckInterval)
+		lease.AddReadBytes(800 * 1024)
+	}
 	require.Eventually(t, func() bool { return suspect.Load() == 2 }, time.Second, time.Millisecond,
-		"sampling restart after a fast probe must re-arm the suspect report")
+		"a healthy sample after sampling restart must re-arm the suspect report")
 	lease.Release()
 }
 
-// 超过两个健康周期的读取长间隔会重置基线；之后的连续低吞吐必须还能再次上报 suspect。
-func TestPassiveSlowSuspectRearmsAfterReadGap(t *testing.T) {
+// 超过两个健康周期的读取长间隔会重置基线；之后仍须先见到健康样本才能再次上报 suspect。
+func TestPassiveSlowSuspectNeedsHealthyAfterReadGap(t *testing.T) {
 	t.Parallel()
 	clock := newFakeClock()
 	f := &fakeFactory{}
@@ -684,6 +736,7 @@ func TestPassiveSlowSuspectRearmsAfterReadGap(t *testing.T) {
 	require.NoError(t, err)
 	lease.gen.heavy.Add(1)
 	lease.AddReadBytes(1)
+	addHealthyThroughputSample(clock, lease)
 	for range config.H2SlowSuspectPersistCycles {
 		clock.Advance(config.HealthCheckInterval)
 		lease.AddReadBytes(800 * 1024)
@@ -696,7 +749,13 @@ func TestPassiveSlowSuspectRearmsAfterReadGap(t *testing.T) {
 		clock.Advance(config.HealthCheckInterval)
 		lease.AddReadBytes(800 * 1024)
 	}
+	require.EqualValues(t, 1, suspect.Load(), "a long read gap alone must not arm suspect without a healthy sample")
+	addHealthyThroughputSample(clock, lease)
+	for range config.H2SlowSuspectPersistCycles {
+		clock.Advance(config.HealthCheckInterval)
+		lease.AddReadBytes(800 * 1024)
+	}
 	require.Eventually(t, func() bool { return suspect.Load() == 2 }, time.Second, time.Millisecond,
-		"a long read gap must re-arm the suspect report")
+		"a healthy sample after the read gap must re-arm the suspect report")
 	lease.Release()
 }
